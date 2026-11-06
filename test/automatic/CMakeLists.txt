@@ -340,6 +340,7 @@ add_executable(
   system/timer/test_timer.cpp
   utils/crc/test_crc.cpp
   utils/cycle_value/test_cycle_value.cpp
+  utils/ellipsoid_fit/test_ellipsoid_fit.cpp
   utils/float_encoder/test_encoder.cpp
   utils/inertia/test_inertia.cpp
   utils/kinematic/test_kinematic.cpp

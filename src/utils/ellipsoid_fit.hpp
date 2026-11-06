@@ -1,0 +1,415 @@
+#pragma once
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <type_traits>
+
+#include "libxr_def.hpp"
+
+namespace LibXR
+{
+
+using DefaultScalar = LIBXR_DEFAULT_SCALAR;
+
+/**
+ * @brief 轴对齐椭球的最小二乘拟合，只累加法方程，不保存样本。
+ *        Least-squares fit of an axis-aligned ellipsoid that accumulates the normal
+ *        equations and stores no samples.
+ *
+ * 拟合 a y² + b z² + c x + d y + e z + f = -x²。结果是中心和三个半轴。
+ * Fits a y² + b z² + c x + d y + e z + f = -x². The result is the centre and the three
+ * semi-axes.
+ *
+ * 本类只做拟合：哪些样本可以参与、结果代表什么，都由调用方决定。比如加速度计只能喂静止时的
+ * 样本，磁力计可以喂转动中的样本。累加的是普通求和，float 下样本数不要超过 1e5（double
+ * 下可支持更多样本）。
+ * This class only fits: which samples may take part and what the result means are up to
+ * the caller. For example an accelerometer must feed still samples only, while a
+ * magnetometer may feed samples taken while turning. The sums are plain, so keep the
+ * count below 1e5 with float (double tolerates much larger counts).
+ *
+ * @tparam Scalar 浮点数值类型。
+ *                Floating-point numeric type.
+ */
+template <typename Scalar = DefaultScalar>
+class EllipsoidFit
+{
+  static_assert(std::is_floating_point_v<Scalar>,
+                "EllipsoidFit requires a floating-point Scalar type");
+
+ public:
+  /**
+   * @brief 拟合结果。
+   *        Fit result.
+   */
+  struct Result
+  {
+    Scalar center[3];  ///< 中心 / Centre
+    Scalar radius[3];  ///< 半轴 / Semi-axes
+    /// 缩放后的代数均方根残差（sqrt(mean(F²)) / (2 * radius[0])，其中
+    /// F = (x-x0)² + a(y-y0)² + b(z-z0)² - radius[0]²），单位同输入；
+    /// 近球面且误差较小时近似几何曲面均方根距离。
+    /// Scaled RMS algebraic residual (sqrt(mean(F²)) / (2 * radius[0]) for
+    /// F = (x-x0)² + a(y-y0)² + b(z-z0)² - radius[0]²) in input units;
+    /// approximates geometric RMS surface distance for near-spherical
+    /// ellipsoids with small error.
+    Scalar residual;
+  };
+
+  /**
+   * @brief 清空已累加的样本。
+   *        Clear the accumulated samples.
+   */
+  void Reset() { *this = EllipsoidFit(); }
+
+  /**
+   * @brief 累加一个样本。含非有限值、相对首样本平移或任何累加项溢出，或样本数达到
+   *        UINT32_MAX 时整条跳过且不修改状态。
+   *        Accumulate one sample. Skipped without modifying state if non-finite, if
+   *        shifted terms or any accumulated sum overflow, or once Count() reaches
+   *        UINT32_MAX.
+   */
+  void Add(Scalar x, Scalar y, Scalar z)
+  {
+    if (count_ == std::numeric_limits<uint32_t>::max())
+    {
+      return;
+    }
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+    {
+      return;
+    }
+
+    const Scalar ox = (count_ == 0) ? x : origin_[0];
+    const Scalar oy = (count_ == 0) ? y : origin_[1];
+    const Scalar oz = (count_ == 0) ? z : origin_[2];
+    const Scalar dx = x - ox;
+    const Scalar dy = y - oy;
+    const Scalar dz = z - oz;
+    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz))
+    {
+      return;
+    }
+
+    const Scalar t = -dx * dx;
+    const Scalar v[UNKNOWNS] = {dy * dy, dz * dz, dx, dy, dz, static_cast<Scalar>(1)};
+    if (!std::isfinite(t) || !std::isfinite(v[0]) || !std::isfinite(v[1]))
+    {
+      return;
+    }
+
+    Scalar next_normal[UNKNOWNS][UNKNOWNS + 1];
+    for (size_t r = 0; r < UNKNOWNS; r++)
+    {
+      for (size_t c = 0; c < UNKNOWNS; c++)
+      {
+        const Scalar sum = normal_[r][c] + v[r] * v[c];
+        if (!std::isfinite(sum))
+        {
+          return;
+        }
+        next_normal[r][c] = sum;
+      }
+      const Scalar rhs_sum = normal_[r][UNKNOWNS] + v[r] * t;
+      if (!std::isfinite(rhs_sum))
+      {
+        return;
+      }
+      next_normal[r][UNKNOWNS] = rhs_sum;
+    }
+
+    const Scalar next_target_sum = target_sum_ + t * t;
+    if (!std::isfinite(next_target_sum))
+    {
+      return;
+    }
+
+    if (count_ == 0)
+    {
+      origin_[0] = x;
+      origin_[1] = y;
+      origin_[2] = z;
+    }
+
+    for (size_t r = 0; r < UNKNOWNS; r++)
+    {
+      for (size_t c = 0; c <= UNKNOWNS; c++)
+      {
+        normal_[r][c] = next_normal[r][c];
+      }
+    }
+    target_sum_ = next_target_sum;
+
+    const Scalar sample[3] = {x, y, z};
+    for (size_t i = 0; i < 3; i++)
+    {
+      if (count_ == 0 || sample[i] < min_[i])
+      {
+        min_[i] = sample[i];
+      }
+      if (count_ == 0 || sample[i] > max_[i])
+      {
+        max_[i] = sample[i];
+      }
+    }
+    count_++;
+  }
+
+  /**
+   * @brief 已累加的样本数。
+   *        Number of accumulated samples.
+   */
+  uint32_t Count() const { return count_; }
+
+  /**
+   * @brief 各轴的最小值，没有样本时为 0。
+   *        Minimum of each axis, 0 without samples.
+   */
+  const Scalar* Min() const { return min_; }
+
+  /**
+   * @brief 各轴的最大值，没有样本时为 0。
+   *        Maximum of each axis, 0 without samples.
+   */
+  const Scalar* Max() const { return max_; }
+
+  /**
+   * @brief 用已累加的样本求解，不改变累加状态，之后可以继续累加。
+   *        Solve from the accumulated samples without changing them, so more samples may
+   *        follow.
+   *
+   * @param out 结果，传入 nullptr 或返回 false 时不写。
+   *            Result, not written when nullptr is passed or false is returned.
+   * @return 样本确定了一个有效椭球且 out 非空时返回 true；out 为空、样本太少、共面或
+   *         最小/最大轴跨度比不大于 1e-3 等退化情况返回 false。
+   *         True when out is non-null and the samples determine a valid ellipsoid; false
+   *         for nullptr, too few samples, coplanar samples, axis-span ratio not greater
+   *         than 1e-3, and other degenerate cases.
+   */
+  bool Solve(Result* out) const
+  {
+    if (out == nullptr || count_ < UNKNOWNS)
+    {
+      return false;
+    }
+
+    const Scalar half = static_cast<Scalar>(0.5);
+    const Scalar lx = (max_[0] - min_[0]) * half;
+    const Scalar ly = (max_[1] - min_[1]) * half;
+    const Scalar lz = (max_[2] - min_[2]) * half;
+    const Scalar max_l = std::fmax(lx, std::fmax(ly, lz));
+    const Scalar min_l = std::fmin(lx, std::fmin(ly, lz));
+    if (!(max_l > static_cast<Scalar>(0)) || !std::isfinite(max_l) ||
+        !(min_l > max_l * MIN_AXIS_RATIO))
+    {
+      return false;
+    }
+
+    const Scalar inv_lx = static_cast<Scalar>(1) / lx;
+    const Scalar inv_ly = static_cast<Scalar>(1) / ly;
+    const Scalar inv_lz = static_cast<Scalar>(1) / lz;
+    const Scalar inv_lx2 = inv_lx * inv_lx;
+    const Scalar inv_ly2 = inv_ly * inv_ly;
+    const Scalar inv_lz2 = inv_lz * inv_lz;
+    const Scalar inv = static_cast<Scalar>(1) / static_cast<Scalar>(count_);
+    if (!std::isfinite(inv_lx) || !std::isfinite(inv_ly) || !std::isfinite(inv_lz) ||
+        !std::isfinite(inv_lx2) || !std::isfinite(inv_ly2) || !std::isfinite(inv_lz2))
+    {
+      return false;
+    }
+
+    const Scalar col_scale[UNKNOWNS] = {inv_ly2, inv_lz2, inv_lx,
+                                        inv_ly,  inv_lz,  static_cast<Scalar>(1)};
+    Scalar m_norm[UNKNOWNS][UNKNOWNS];
+    Scalar rhs_norm[UNKNOWNS];
+    for (size_t r = 0; r < UNKNOWNS; r++)
+    {
+      for (size_t c = 0; c < UNKNOWNS; c++)
+      {
+        const Scalar val = (normal_[r][c] * inv) * col_scale[r] * col_scale[c];
+        if (!std::isfinite(val))
+        {
+          return false;
+        }
+        m_norm[r][c] = val;
+      }
+      const Scalar rhs_val = (normal_[r][UNKNOWNS] * inv) * col_scale[r] * inv_lx2;
+      if (!std::isfinite(rhs_val))
+      {
+        return false;
+      }
+      rhs_norm[r] = rhs_val;
+    }
+
+    Scalar eq[UNKNOWNS];
+    for (size_t k = 0; k < UNKNOWNS; k++)
+    {
+      if (!(m_norm[k][k] > static_cast<Scalar>(0)) || !std::isfinite(m_norm[k][k]))
+      {
+        return false;
+      }
+      eq[k] = static_cast<Scalar>(1) / std::sqrt(m_norm[k][k]);
+      if (!std::isfinite(eq[k]) || !(eq[k] > static_cast<Scalar>(0)))
+      {
+        return false;
+      }
+    }
+
+    Scalar m[UNKNOWNS][UNKNOWNS + 1];
+    for (size_t r = 0; r < UNKNOWNS; r++)
+    {
+      for (size_t c = 0; c < UNKNOWNS; c++)
+      {
+        m[r][c] = m_norm[r][c] * eq[r] * eq[c];
+      }
+      m[r][UNKNOWNS] = rhs_norm[r] * eq[r];
+    }
+
+    Scalar u[UNKNOWNS];
+    if (!Eliminate(m, u))
+    {
+      return false;
+    }
+
+    Scalar s_norm[UNKNOWNS];
+    for (size_t k = 0; k < UNKNOWNS; k++)
+    {
+      s_norm[k] = u[k] * eq[k];
+      if (!std::isfinite(s_norm[k]))
+      {
+        return false;
+      }
+    }
+
+    const Scalar a_n = s_norm[0];
+    const Scalar b_n = s_norm[1];
+    if (!(a_n > static_cast<Scalar>(0)) || !(b_n > static_cast<Scalar>(0)))
+    {
+      return false;
+    }
+
+    const Scalar u0 = -s_norm[2] * half;
+    const Scalar v0 = -s_norm[3] * half / a_n;
+    const Scalar w0 = -s_norm[4] * half / b_n;
+    const Scalar r2_u = u0 * u0 + a_n * v0 * v0 + b_n * w0 * w0 - s_norm[5];
+    if (!(r2_u > static_cast<Scalar>(0)) || !std::isfinite(r2_u))
+    {
+      return false;
+    }
+    const Scalar ru = std::sqrt(r2_u);
+    const Scalar rx = ru * lx;
+    const Scalar ry = (ru / std::sqrt(a_n)) * ly;
+    const Scalar rz = (ru / std::sqrt(b_n)) * lz;
+    const Scalar cx = origin_[0] + u0 * lx;
+    const Scalar cy = origin_[1] + v0 * ly;
+    const Scalar cz = origin_[2] + w0 * lz;
+
+    // 按各轴半跨度归一化后的代数残差平方和 = sᵀMs - 2sᵀc + Σt²（无量纲），F 满足 x²
+    // 系数为 1，最终以 2 * rx 缩放到输入单位；对强各向异性椭球不等于按逐点 |∇F|
+    // 归一化后的几何距离
+    // Per-axis-normalized algebraic SSE = sᵀMs - 2sᵀc + Σt² (dimensionless) for F with
+    // unit x² coefficient, scaled by 2 * rx into input units; on strongly anisotropic
+    // ellipsoids this does not equal point-wise |∇F|-normalized geometric distance
+    Scalar sse_norm = (target_sum_ * inv) * inv_lx2 * inv_lx2;
+    for (size_t r = 0; r < UNKNOWNS; r++)
+    {
+      Scalar row = static_cast<Scalar>(0);
+      for (size_t c = 0; c < UNKNOWNS; c++)
+      {
+        row += m_norm[r][c] * s_norm[c];
+      }
+      sse_norm += s_norm[r] * (row - static_cast<Scalar>(2) * rhs_norm[r]);
+    }
+    const Scalar res = sse_norm > static_cast<Scalar>(0)
+                           ? std::sqrt(sse_norm) * lx * half / ru
+                           : static_cast<Scalar>(0);
+
+    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) ||
+        !std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz) ||
+        !std::isfinite(res))
+    {
+      return false;
+    }
+
+    out->center[0] = cx;
+    out->center[1] = cy;
+    out->center[2] = cz;
+    out->radius[0] = rx;
+    out->radius[1] = ry;
+    out->radius[2] = rz;
+    out->residual = res;
+    return true;
+  }
+
+ private:
+  static constexpr size_t UNKNOWNS = 6;
+  static constexpr Scalar MIN_AXIS_RATIO = static_cast<Scalar>(1e-3);
+
+  /**
+   * @brief 在按轴归一化并对称平衡后的矩阵上执行列主元高斯消元。
+   *        Gaussian elimination with partial pivoting on the axis-normalized,
+   * symmetrically equilibrated system.
+   *
+   * @return 主元非有限或相对过小时返回 false。
+   *         False when a pivot is non-finite or relatively too small.
+   */
+  static bool Eliminate(Scalar (&m)[UNKNOWNS][UNKNOWNS + 1], Scalar (&s)[UNKNOWNS])
+  {
+    constexpr Scalar PIVOT_LIMIT = (sizeof(Scalar) <= sizeof(float))
+                                       ? static_cast<Scalar>(1e-5)
+                                       : static_cast<Scalar>(1e-10);
+    for (size_t c = 0; c < UNKNOWNS; c++)
+    {
+      size_t pivot = c;
+      for (size_t r = c + 1; r < UNKNOWNS; r++)
+      {
+        if (std::fabs(m[r][c]) > std::fabs(m[pivot][c]))
+        {
+          pivot = r;
+        }
+      }
+      if (!std::isfinite(m[pivot][c]) || !(std::fabs(m[pivot][c]) > PIVOT_LIMIT))
+      {
+        return false;
+      }
+      if (pivot != c)
+      {
+        for (size_t k = c; k <= UNKNOWNS; k++)
+        {
+          const Scalar tmp = m[c][k];
+          m[c][k] = m[pivot][k];
+          m[pivot][k] = tmp;
+        }
+      }
+      for (size_t r = c + 1; r < UNKNOWNS; r++)
+      {
+        const Scalar f = m[r][c] / m[c][c];
+        for (size_t k = c; k <= UNKNOWNS; k++)
+        {
+          m[r][k] -= f * m[c][k];
+        }
+      }
+    }
+    for (size_t r = UNKNOWNS; r-- > 0;)
+    {
+      Scalar v = m[r][UNKNOWNS];
+      for (size_t c = r + 1; c < UNKNOWNS; c++)
+      {
+        v -= m[r][c] * s[c];
+      }
+      s[r] = v / m[r][r];
+    }
+    return true;
+  }
+
+  Scalar normal_[UNKNOWNS][UNKNOWNS + 1] = {};
+  Scalar target_sum_ = static_cast<Scalar>(0);
+  Scalar origin_[3] = {};
+  Scalar min_[3] = {};
+  Scalar max_[3] = {};
+  uint32_t count_ = 0;
+};
+
+}  // namespace LibXR

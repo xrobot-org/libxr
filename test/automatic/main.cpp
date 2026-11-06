@@ -77,6 +77,7 @@ void test_type();
 void test_string();
 void test_cycle_value();
 void test_pid();
+void test_ellipsoid_fit();
 void test_pipe();
 void test_print();
 void test_cb();
@@ -295,6 +296,7 @@ constexpr GroupedTestCase kMainTestCases[] = {
     {"motion_tests", {"transform", &RunVoidEntry<test_transform>, false}},
 
     {"control_tests", {"pid", &RunVoidEntry<test_pid>, false}},
+    {"control_tests", {"ellipsoid_fit", &RunVoidEntry<test_ellipsoid_fit>, false}},
 
     {"system_tests", {"ramfs", &RunVoidEntry<test_ramfs>, false}},
     {"system_tests", {"power", &RunVoidEntry<test_power>, false}},
