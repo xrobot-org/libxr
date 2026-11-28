@@ -2471,7 +2471,7 @@ void TestStatusWindow()
     SendOut(0, {});
     TEST_ASSERT(ctx.rearmed && fl.klass.out_done.size() == 1U &&
                 fl.klass.out_done[0].result == ErrorCode::ABORTED &&
-                fl.klass.received.empty());
+                fl.klass.out_done[0].actual == 40U && fl.klass.received.empty());
     const Bytes fresh_out = Pattern(16, 0x33);
     TEST_ASSERT(Ctl::RxPacket(1, fresh_out.data(), fresh_out.size(), false));
     Irq();
@@ -2479,6 +2479,85 @@ void TestStatusWindow()
                 fl.klass.out_done.back().result == ErrorCode::OK &&
                 fl.klass.out_done.back().actual == 16U && fl.klass.received == fresh_out);
     Ctl::rx_latch = false;
+  }
+  // 状态窗内已有两个 IN 完成被锁存时，ServiceLatched 先交付 EP1 且其回调 Flush 了 EP2：
+  // StopHardware 必须计入 EP2 已锁存的那一包（单包报 OK 且 actual=20，多包报 ABORTED 且
+  // actual=64），不能直接清掉 latched_ 当未发生 / With two IN completions latched inside
+  // the status window, when EP1's ServiceLatched callback Flushes EP2, StopHardware
+  // must collect EP2's latched packet (OK/20 for single-packet, ABORTED/64 for
+  // multi-packet) rather than discarding latched_
+  {
+    struct Clean
+    {
+      Clean() { Ctl::Reset(); }
+    } clean;
+    Block ep0_out, ep0_in, ep1_out, ep1_in, ep2_out, ep2_in;
+    BulkClass k1{EPNumber::EP1};
+    BulkClass k2{EPNumber::EP2};
+    TestDevice dev({{ep0_out.Raw(64), 64}, {ep1_out.Raw(), 64}, {ep2_out.Raw(), 64}},
+                   {{ep0_in.Raw(64), 64}, {ep1_in.Raw(128), 64}, {ep2_in.Raw(), 64}},
+                   {{&k1, &k2}});
+    dev.Init(false);
+    dev.Start(false);
+    Ctl::BusReset();
+    Irq();
+    ControlNone(Make(0x00U, 5U, 9U, 0U, 0U));
+    ControlNone(Make(0x00U, 9U, 1U, 0U, 0U));
+    TEST_ASSERT(k1.in != nullptr && k2.in != nullptr);
+
+    struct FlushCtx
+    {
+      Endpoint* target = nullptr;
+      bool flushed = false;
+    } fctx;
+    fctx.target = k2.in;
+    auto flush_k2_cb = Callback<const Completion&>::Create(
+        [](bool in_isr, FlushCtx* c, const Completion& comp)
+        {
+          if (comp.result == ErrorCode::OK && !c->flushed)
+          {
+            c->flushed = true;
+            c->target->Flush(in_isr);
+          }
+        },
+        &fctx);
+    k1.in->SetOnComplete(flush_k2_cb);
+
+    auto enter_status_window = [&](uint8_t seed)
+    {
+      k1.response = Pattern(10, seed);
+      SendSetup(Make(0xC1U, REQ_IN, 0U, 0U, 10U));
+      Irq();
+      TEST_ASSERT(TakeIn(0) == Pattern(10, seed));
+      TEST_ASSERT((Ctl::ep[0] & STAT_RX) == RX_VALID);
+    };
+
+    TEST_ASSERT(k1.Send(Pattern(16, 0x11)) == ErrorCode::OK);
+    TEST_ASSERT(k2.Send(Pattern(20, 0x22)) == ErrorCode::OK);
+    enter_status_window(0x2C);
+    Ctl::AckIn(1);
+    Ctl::AckIn(2);
+    Irq();
+    TEST_ASSERT(k2.in_done.empty());
+    SendOut(0, {});
+    TEST_ASSERT(fctx.flushed && k2.in_done.size() == 1U &&
+                k2.in_done[0].result == ErrorCode::OK && k2.in_done[0].actual == 20U);
+
+    fctx.flushed = false;
+    k2.in_done.clear();
+    TEST_ASSERT(k1.Send(Pattern(16, 0x33)) == ErrorCode::OK);
+    TEST_ASSERT(k2.Send(Pattern(128, 0x44)) == ErrorCode::OK);
+    enter_status_window(0x2D);
+    Ctl::AckIn(1);
+    Ctl::AckIn(2);
+    Irq();
+    TEST_ASSERT(k2.in_done.empty());
+    SendOut(0, {});
+    TEST_ASSERT(fctx.flushed && k2.in_done.size() == 1U &&
+                k2.in_done[0].result == ErrorCode::ABORTED &&
+                k2.in_done[0].actual == 64U);
+    TEST_ASSERT(k2.Send(Pattern(12, 0x55)) == ErrorCode::OK);
+    TEST_ASSERT(TakeIn(2) == Pattern(12, 0x55));
   }
   Ctl::fast_ack = true;
 
@@ -2585,6 +2664,79 @@ void TestStatusWindowEnds()
     TEST_ASSERT(ControlIn(Make(0xC1U, REQ_IN, 0U, 0U, 10U)) == Pattern(10, 0x25));
     TEST_ASSERT(f.klass.Send(Pattern(40, 0x17)) == ErrorCode::OK);
     TEST_ASSERT(TakeIn(1) == Pattern(40, 0x17));
+  }
+  {
+    // BULK 闸 + 早到 OUT 启用时（CH32 USBD 配置）：
+    // 1) 状态窗内新 SETUP 被入口 CaptureSetup() 捕入 setup_shadow_ 并清掉 CTR_RX，
+    //    HoldStatusWindow() 必须立刻退出而不是等到数满 4 个 SOF；
+    // 2) 状态窗里锁存的完成必须先于结束状态窗的影子 SETUP 与影子状态包交付。
+    // With BULK gate + early OUT enabled (CH32 USBD configuration):
+    // 1) When a new SETUP arrives inside the status window, CaptureSetup() clears CTR_RX
+    //    into setup_shadow_pending_; HoldStatusWindow() must exit immediately without
+    //    waiting 4 SOFs;
+    // 2) Completions latched in the status window must be delivered before both
+    //    ServiceSetupShadow() and ServiceEp0Shadow().
+    Ctl::blind_out = true;
+    Ctl::early_out = true;
+    Ctl::ep0_gate = true;
+    struct OrderCtx
+    {
+      BulkClass* klass = nullptr;
+      unsigned calls = 0U;
+      size_t aborts_at_cb = 99U;
+      size_t completes_at_cb = 99U;
+      bool idle_at_cb = false;
+    } order_ctx;
+    Fixture f;
+    order_ctx.klass = &f.klass;
+    auto order_cb = Callback<const Completion&>::Create(
+        [](bool, OrderCtx* c, const Completion& comp)
+        {
+          ++c->calls;
+          c->aborts_at_cb = c->klass->aborts;
+          c->completes_at_cb = c->klass->completes;
+          c->idle_at_cb = c->klass->in != nullptr &&
+                          c->klass->in->GetState() == Endpoint::State::IDLE;
+          c->klass->in_done.push_back(comp);
+        },
+        &order_ctx);
+    f.klass.in->SetOnComplete(order_cb);
+
+    TEST_ASSERT(f.klass.Send(Pattern(40, 0x1A)) == ErrorCode::OK);
+    ReadUpToStatus(f, 0x2E);
+    Ctl::AckIn(1);
+    Irq();
+    TEST_ASSERT(f.klass.in_done.empty());
+    SendSetup(Make(0x80U, 6U, 0x0100U, 0U, 18U));
+    Irq();
+    TEST_ASSERT(order_ctx.calls == 1U && order_ctx.aborts_at_cb == 0U &&
+                order_ctx.idle_at_cb);
+    TEST_ASSERT(f.klass.in_done.size() == 1U &&
+                f.klass.in_done[0].result == ErrorCode::OK &&
+                f.klass.in_done[0].actual == 40U);
+    TEST_ASSERT(f.klass.aborts == 1U && f.klass.completes == 0U);
+    const Bytes device = TakeIn(0);
+    TEST_ASSERT(device.size() == 18U && device[1] == 1U);
+    SendOut(0, {});
+
+    order_ctx.calls = 0U;
+    order_ctx.completes_at_cb = 99U;
+    f.klass.in_done.clear();
+    f.klass.completes = 0U;
+    TEST_ASSERT(f.klass.Send(Pattern(40, 0x1B)) == ErrorCode::OK);
+    ReadUpToStatus(f, 0x2F);
+    Ctl::AckIn(1);
+    Irq();
+    TEST_ASSERT(f.klass.in_done.empty());
+    SendOut(0, {});
+    TEST_ASSERT(order_ctx.calls == 1U && order_ctx.completes_at_cb == 0U);
+    TEST_ASSERT(f.klass.completes == 1U && f.klass.in_done.size() == 1U &&
+                f.klass.in_done[0].result == ErrorCode::OK &&
+                f.klass.in_done[0].actual == 40U);
+
+    Ctl::ep0_gate = false;
+    Ctl::early_out = false;
+    Ctl::blind_out = false;
   }
 }
 

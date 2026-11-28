@@ -221,7 +221,8 @@ bool FSDevEndpoint::Arm()
   const uint8_t num = Num();
   if (IsIn())
   {
-    const size_t bytes = LibXR::min(length_ - progress_, size_t{MaxPacketSize()});
+    const size_t bytes =
+        LibXR::min(length_ - progress_, size_t{GetConfig().max_packet_size});
     if (bytes != 0U)
     {
       device_.PmaWrite(pma_addr_, data_ + progress_, bytes);
@@ -236,7 +237,7 @@ bool FSDevEndpoint::Arm()
   // of a packet already latched.
   if (!EarlyOut())
   {
-    device_.SetRxCountEncoded(num, MaxPacketSize());
+    device_.SetRxCountEncoded(num, GetConfig().max_packet_size);
   }
   return SetStat(FSDEV_STAT_RX_VALID);
 }
@@ -253,7 +254,7 @@ bool FSDevEndpoint::Completed(uint32_t epr) const
 bool FSDevEndpoint::TakePacket(ErrorCode& result)
 {
   const uint8_t num = Num();
-  const size_t packet = MaxPacketSize();
+  const size_t packet = GetConfig().max_packet_size;
   result = ErrorCode::OK;
   if (IsIn())
   {
@@ -329,7 +330,7 @@ void FSDevEndpoint::OnShadowPacket(bool in_isr, const uint8_t* data, size_t byte
   {
     return;
   }
-  const size_t packet = MaxPacketSize();
+  const size_t packet = GetConfig().max_packet_size;
   const size_t room = length_ - progress_;
   const size_t take = LibXR::min(bytes, room);
   if (take != 0U)
@@ -636,22 +637,23 @@ Endpoint::StopOutcome FSDevEndpoint::StopHardware(bool in_isr)
   //    packets of EP0 may come early: while the bus runs the core stops a request of EP0
   //    only after a SETUP, and a SETUP is taken only with CTR_RX clear, so an ordinary
   //    packet latched now came after the SETUP and belongs to the next request.
+  const uint16_t latch_bit =
+      (num > 0U && num < FSDevDevice::MAX_EPS)
+          ? static_cast<uint16_t>(in ? (0x0100U << num) : (0x0001U << num))
+          : 0U;
+  const bool was_latched = (device_.latched_ & latch_bit) != 0U;
+  device_.latched_ = static_cast<uint16_t>(device_.latched_ & ~latch_bit);
   uint32_t epr = device_.ReadEp(num);
-  if (busy_ && Completed(epr) && !EarlyOut())
+  if (busy_ && (Completed(epr) || was_latched) && !EarlyOut())
   {
     ended = TakePacket(result);
     epr = device_.ReadEp(num);
   }
   busy_ = false;
-  if (num > 0U && num < FSDevDevice::MAX_EPS)
+  if (latch_bit != 0U && !in && !Completed(epr))
   {
-    device_.latched_ = static_cast<uint16_t>(
-        device_.latched_ & ~(IsIn() ? (0x0100U << num) : (0x0001U << num)));
-    if (!IsIn() && !Completed(epr))
-    {
-      device_.rx_counts_valid_ =
-          static_cast<uint16_t>(device_.rx_counts_valid_ & ~(1U << num));
-    }
+    device_.rx_counts_valid_ =
+        static_cast<uint16_t>(device_.rx_counts_valid_ & ~(1U << num));
   }
 
   // 2. STAT 不是 VALID：硬件不会为本端点开始事务（RM0008 p.630，推断），已停稳。包完成
@@ -908,7 +910,7 @@ void FSDevEndpoint::IsoEmpty(uint8_t buffer)
   }
   else
   {
-    device_.SetIsoRxSize(Num(), buffer, MaxPacketSize());
+    device_.SetIsoRxSize(Num(), buffer, GetConfig().max_packet_size);
   }
 }
 
@@ -1431,9 +1433,10 @@ void FSDevDevice::ReleaseEp0Status()
 
 bool FSDevDevice::HoldStatusWindow()
 {
-  // 状态包已被快速确认收下：等待结束。 / The fast acknowledgement took the status
-  // packet: the wait is over.
-  if (ep0_shadow_pending_)
+  // 状态包已被快速确认收下，或入口已捕获 SETUP：等待结束。 / The fast
+  // acknowledgement took the status packet, or a SETUP was captured at entry: the
+  // wait is over.
+  if (ep0_shadow_pending_ || setup_shadow_pending_)
   {
     status_window_ = false;
     return false;
@@ -1702,6 +1705,15 @@ void FSDevDevice::ServiceHardware(bool in_isr)
     AdvanceStops(in_isr, true);
     OnBusReset(in_isr, Speed::FULL);
   }
+  if (latched_ != 0U)
+  {
+    // 等状态包期间记下的完成早于结束状态窗的影子包或新 SETUP，先处理。总线复位之后
+    // latched_ 已清零，不会再走到这里。
+    // Completions latched while the status packet was awaited precede any shadow packet
+    // or SETUP that ends the wait and are handled first. After a bus reset latched_ is
+    // already cleared.
+    ServiceLatched(in_isr);
+  }
   if (ep0_shadow_pending_)
   {
     // 快速确认收下的 EP0 包早于现在还锁存着的 SETUP，先处理。
@@ -1713,15 +1725,6 @@ void FSDevDevice::ServiceHardware(bool in_isr)
   {
     // 入口读走的 SETUP（BULK 闸）。 / The SETUP read at the entry (BULK gate).
     ServiceSetupShadow(in_isr);
-  }
-  if (latched_ != 0U)
-  {
-    // 等状态包期间记下的完成早于现在锁存的。总线复位之后各端点已没有请求，记下的完成
-    // 只被清掉。
-    // Completions latched while the status packet was awaited precede those latched now.
-    // After a bus reset no endpoint has a request and a latched completion is only
-    // cleared.
-    ServiceLatched(in_isr);
   }
   if ((istr & FSDEV_ISTR_CTR) != 0U)
   {
