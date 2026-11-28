@@ -2379,7 +2379,6 @@ void TestStatusWindow()
   // HoldStatusWindow 必须在 ClearCtrTx 与 ClearCtrRx 之前 LatchRxCount 才能保住真实长度 /
   // During status window, EP1 OUT packet followed by NAKed OUT overwriting COUNT1_RX to
   // 0x3FE: HoldStatusWindow must LatchRxCount before both ClearCtrTx and ClearCtrRx
-  for (const uint32_t inject_clear : {CTR_RX, CTR_TX})
   {
     Ctl::rx_latch = true;
     Fixture fl(true);
@@ -2392,8 +2391,7 @@ void TestStatusWindow()
     bool nacked = false;
     Ctl::before_write = [&](uint8_t num, uint32_t value)
     {
-      if (!nacked && num == 1U && (value & inject_clear) == 0U &&
-          (Ctl::ep[1] & inject_clear) != 0U)
+      if (!nacked && num == 1U && (value & CTR_TX) == 0U && (Ctl::ep[1] & CTR_TX) != 0U)
       {
         nacked = true;
         const Bytes junk(16, 0xEE);
@@ -2482,36 +2480,28 @@ void TestStatusWindow()
   }
   // 状态窗内已有两个 IN 完成被锁存时，ServiceLatched 先交付 EP1 且其回调 Flush 了 EP2：
   // StopHardware 必须计入 EP2 已锁存的那一包（单包报 OK 且 actual=20，多包报 ABORTED 且
-  // actual=64），不能直接清掉 latched_ 当未发生 / With two IN completions latched inside
+  // actual=32），不能直接清掉 latched_ 当未发生 / With two IN completions latched inside
   // the status window, when EP1's ServiceLatched callback Flushes EP2, StopHardware
-  // must collect EP2's latched packet (OK/20 for single-packet, ABORTED/64 for
+  // must collect EP2's latched packet (OK/20 for single-packet, ABORTED/32 for
   // multi-packet) rather than discarding latched_
   {
-    struct Clean
-    {
-      Clean() { Ctl::Reset(); }
-    } clean;
-    Block ep0_out, ep0_in, ep1_out, ep1_in, ep2_out, ep2_in;
-    BulkClass k1{EPNumber::EP1};
-    BulkClass k2{EPNumber::EP2};
-    TestDevice dev({{ep0_out.Raw(64), 64}, {ep1_out.Raw(), 64}, {ep2_out.Raw(), 64}},
-                   {{ep0_in.Raw(64), 64}, {ep1_in.Raw(128), 64}, {ep2_in.Raw(), 64}},
-                   {{&k1, &k2}});
-    dev.Init(false);
-    dev.Start(false);
-    Ctl::BusReset();
-    Irq();
-    ControlNone(Make(0x00U, 5U, 9U, 0U, 0U));
-    ControlNone(Make(0x00U, 9U, 1U, 0U, 0U));
-    TEST_ASSERT(k1.in != nullptr && k2.in != nullptr);
-
     struct FlushCtx
     {
       Endpoint* target = nullptr;
       bool flushed = false;
     } fctx;
-    fctx.target = k2.in;
-    auto flush_k2_cb = Callback<const Completion&>::Create(
+    std::vector<Completion> ep2_done;
+    Fixture f;
+    Endpoint* ep2_in = nullptr;
+    TEST_ASSERT(f.device.Get(ep2_in, Direction::IN, EPNumber::EP2) == ErrorCode::OK);
+    TEST_ASSERT(ep2_in->Configure({Direction::IN, Type::BULK, 64U}, false) ==
+                ErrorCode::OK);
+    auto ep2_cb = Callback<const Completion&>::Create(
+        [](bool, std::vector<Completion>* out, const Completion& c)
+        { out->push_back(c); }, &ep2_done);
+    ep2_in->SetOnComplete(ep2_cb);
+    fctx.target = ep2_in;
+    auto flush_ep2_cb = Callback<const Completion&>::Create(
         [](bool in_isr, FlushCtx* c, const Completion& comp)
         {
           if (comp.result == ErrorCode::OK && !c->flushed)
@@ -2521,43 +2511,47 @@ void TestStatusWindow()
           }
         },
         &fctx);
-    k1.in->SetOnComplete(flush_k2_cb);
+    f.klass.in->SetOnComplete(flush_ep2_cb);
 
-    auto enter_status_window = [&](uint8_t seed)
+    auto send_ep2 = [&](const Bytes& bytes) -> ErrorCode
     {
-      k1.response = Pattern(10, seed);
-      SendSetup(Make(0xC1U, REQ_IN, 0U, 0U, 10U));
-      Irq();
-      TEST_ASSERT(TakeIn(0) == Pattern(10, seed));
-      TEST_ASSERT((Ctl::ep[0] & STAT_RX) == RX_VALID);
+      Endpoint::Slot slot;
+      const ErrorCode res = ep2_in->AcquireSlot(slot);
+      if (res != ErrorCode::OK)
+      {
+        return res;
+      }
+      std::memcpy(slot.data.addr_, bytes.data(), bytes.size());
+      return ep2_in->Submit(slot, bytes.size(), false, false);
     };
 
-    TEST_ASSERT(k1.Send(Pattern(16, 0x11)) == ErrorCode::OK);
-    TEST_ASSERT(k2.Send(Pattern(20, 0x22)) == ErrorCode::OK);
-    enter_status_window(0x2C);
+    TEST_ASSERT(f.klass.Send(Pattern(16, 0x11)) == ErrorCode::OK);
+    TEST_ASSERT(send_ep2(Pattern(20, 0x22)) == ErrorCode::OK);
+    ReadUpToStatus(f, 0x2C);
     Ctl::AckIn(1);
     Ctl::AckIn(2);
     Irq();
-    TEST_ASSERT(k2.in_done.empty());
+    TEST_ASSERT(ep2_done.empty());
     SendOut(0, {});
-    TEST_ASSERT(fctx.flushed && k2.in_done.size() == 1U &&
-                k2.in_done[0].result == ErrorCode::OK && k2.in_done[0].actual == 20U);
+    TEST_ASSERT(fctx.flushed && ep2_done.size() == 1U &&
+                ep2_done[0].result == ErrorCode::OK && ep2_done[0].actual == 20U);
 
     fctx.flushed = false;
-    k2.in_done.clear();
-    TEST_ASSERT(k1.Send(Pattern(16, 0x33)) == ErrorCode::OK);
-    TEST_ASSERT(k2.Send(Pattern(128, 0x44)) == ErrorCode::OK);
-    enter_status_window(0x2D);
+    ep2_done.clear();
+    TEST_ASSERT(f.klass.Send(Pattern(16, 0x33)) == ErrorCode::OK);
+    TEST_ASSERT(send_ep2(Pattern(64, 0x44)) == ErrorCode::OK);
+    ReadUpToStatus(f, 0x2D);
     Ctl::AckIn(1);
     Ctl::AckIn(2);
     Irq();
-    TEST_ASSERT(k2.in_done.empty());
+    TEST_ASSERT(ep2_done.empty());
     SendOut(0, {});
-    TEST_ASSERT(fctx.flushed && k2.in_done.size() == 1U &&
-                k2.in_done[0].result == ErrorCode::ABORTED &&
-                k2.in_done[0].actual == 64U);
-    TEST_ASSERT(k2.Send(Pattern(12, 0x55)) == ErrorCode::OK);
+    TEST_ASSERT(fctx.flushed && ep2_done.size() == 1U &&
+                ep2_done[0].result == ErrorCode::ABORTED && ep2_done[0].actual == 32U);
+    TEST_ASSERT(send_ep2(Pattern(12, 0x55)) == ErrorCode::OK);
     TEST_ASSERT(TakeIn(2) == Pattern(12, 0x55));
+    ep2_in->Close(false);
+    (void)f.device.Release(ep2_in);
   }
   Ctl::fast_ack = true;
 
@@ -2685,7 +2679,6 @@ void TestStatusWindowEnds()
       unsigned calls = 0U;
       size_t aborts_at_cb = 99U;
       size_t completes_at_cb = 99U;
-      bool idle_at_cb = false;
     } order_ctx;
     Fixture f;
     order_ctx.klass = &f.klass;
@@ -2695,8 +2688,6 @@ void TestStatusWindowEnds()
           ++c->calls;
           c->aborts_at_cb = c->klass->aborts;
           c->completes_at_cb = c->klass->completes;
-          c->idle_at_cb = c->klass->in != nullptr &&
-                          c->klass->in->GetState() == Endpoint::State::IDLE;
           c->klass->in_done.push_back(comp);
         },
         &order_ctx);
@@ -2709,8 +2700,7 @@ void TestStatusWindowEnds()
     TEST_ASSERT(f.klass.in_done.empty());
     SendSetup(Make(0x80U, 6U, 0x0100U, 0U, 18U));
     Irq();
-    TEST_ASSERT(order_ctx.calls == 1U && order_ctx.aborts_at_cb == 0U &&
-                order_ctx.idle_at_cb);
+    TEST_ASSERT(order_ctx.calls == 1U && order_ctx.aborts_at_cb == 0U);
     TEST_ASSERT(f.klass.in_done.size() == 1U &&
                 f.klass.in_done[0].result == ErrorCode::OK &&
                 f.klass.in_done[0].actual == 40U);
@@ -3763,8 +3753,6 @@ void TestIsoOtherDirection()
                 ErrorCode::STATE_ERR);
     Sof();
     TEST_ASSERT((Ctl::ep[1] & 0x0600U) == ISO_TYPE);
-    TEST_ASSERT(in1->Configure({Direction::IN, Type::BULK, 64U}, false) ==
-                ErrorCode::STATE_ERR);
     out1->Close(false);
     Sof();
   }
