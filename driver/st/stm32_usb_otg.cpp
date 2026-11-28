@@ -748,7 +748,7 @@ void STM32USBOtgDevice::ServiceHardware(bool in_isr)
     {
       STM32OtgEndpoint* ep = out_[i];
       if (ep == nullptr || !ep->active_ || ep->stopping_ ||
-          ep->GetType() != Endpoint::Type::ISOCHRONOUS)
+          ep->GetConfig().type != Endpoint::Type::ISOCHRONOUS)
       {
         continue;
       }
@@ -1201,7 +1201,8 @@ void STM32USBOtgDevice::HandleIsoIncomplete(bool in_isr)
   for (uint8_t i = 1; i < endpoint_count_; ++i)
   {
     STM32OtgEndpoint* ep = in_[i];
-    if (ep == nullptr || !ep->active_ || ep->GetType() != Endpoint::Type::ISOCHRONOUS)
+    if (ep == nullptr || !ep->active_ ||
+        ep->GetConfig().type != Endpoint::Type::ISOCHRONOUS)
     {
       continue;
     }
@@ -1383,8 +1384,8 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   UNUSED(in_isr);
   ASSERT(!active_);
   const uint8_t num = Num();
-  const uint32_t packet = MaxPacketSize();
-  const bool iso = GetType() == Type::ISOCHRONOUS;
+  const uint32_t packet = GetConfig().max_packet_size;
+  const bool iso = GetConfig().type == Type::ISOCHRONOUS;
   // 核心按 HardwareLimits 保证长度。
   // The core keeps the length within HardwareLimits.
   ASSERT(num == 0U || request.length <= MAX_BYTES);
@@ -1541,7 +1542,8 @@ void STM32OtgEndpoint::FillFifo()
   // Bounded by the free FIFO space; whole packets only.
   while (hw_done_ < hw_length_)
   {
-    const size_t length = LibXR::min(hw_length_ - hw_done_, size_t{MaxPacketSize()});
+    const size_t length =
+        LibXR::min(hw_length_ - hw_done_, size_t{GetConfig().max_packet_size});
     const uint32_t words = static_cast<uint32_t>((length + 3U) / 4U);
     if ((regs->DTXFSTS & USB_OTG_DTXFSTS_INEPTFSAV) < words)
     {
@@ -1624,7 +1626,7 @@ size_t STM32OtgEndpoint::OutBytes() const
 
 size_t STM32OtgEndpoint::InBytesSent() const
 {
-  const size_t packet = MaxPacketSize();
+  const size_t packet = GetConfig().max_packet_size;
   const size_t remaining =
       (controller_.InEp(Num())->DIEPTSIZ & USB_OTG_DIEPTSIZ_PKTCNT) >> PKTCNT_POS;
   const size_t total = hw_length_ == 0U ? 1U : (hw_length_ + packet - 1U) / packet;
@@ -2031,9 +2033,10 @@ ErrorCode STM32OtgEndpoint::ClearStallHardware(bool in_isr)
                     USB_OTG_DIEPCTL_STALL == USB_OTG_DOEPCTL_STALL &&
                     USB_OTG_DIEPCTL_SD0PID_SEVNFRM == USB_OTG_DOEPCTL_SD0PID_SEVNFRM,
                 "DIEPCTL and DOEPCTL share the bit layout used here");
-  const uint32_t data0 = (GetType() == Type::BULK || GetType() == Type::INTR)
-                             ? USB_OTG_DIEPCTL_SD0PID_SEVNFRM
-                             : 0U;
+  const uint32_t data0 =
+      (GetConfig().type == Type::BULK || GetConfig().type == Type::INTR)
+          ? USB_OTG_DIEPCTL_SD0PID_SEVNFRM
+          : 0U;
   volatile uint32_t& ctl =
       IsIn() ? controller_.InEp(num)->DIEPCTL : controller_.OutEp(num)->DOEPCTL;
   ctl = (ctl & KEEP) | data0;

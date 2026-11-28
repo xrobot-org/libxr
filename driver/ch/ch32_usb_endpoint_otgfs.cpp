@@ -243,7 +243,7 @@ ErrorCode CH32EndpointOtgFs::StartHardware(const HwRequest& request, bool in_isr
   UNUSED(in_isr);
   const EPNumber ep = GetNumber();
   const bool is_ep0 = ep == EPNumber::EP0;
-  const bool iso = GetType() == Type::ISOCHRONOUS;
+  const bool iso = GetConfig().type == Type::ISOCHRONOUS;
 
   transfer_requested_ = request.length;
   transfer_accumulated_ = 0U;
@@ -265,7 +265,7 @@ ErrorCode CH32EndpointOtgFs::StartHardware(const HwRequest& request, bool in_isr
 
   if (GetDirection() == Direction::IN)
   {
-    const size_t mps = MaxPacketSize();
+    const size_t mps = GetConfig().max_packet_size;
     const size_t chunk = request.length > mps ? mps : request.length;
     if (shared && chunk != 0U)
     {
@@ -379,8 +379,8 @@ Endpoint::StopOutcome CH32EndpointOtgFs::SettleStop(const StopEvent& event)
   const size_t size = event.size;
   const bool tog_ok = event.tog_ok;
   const bool is_ep0 = GetNumber() == EPNumber::EP0;
-  const bool iso = GetType() == Type::ISOCHRONOUS;
-  const size_t mps = MaxPacketSize();
+  const bool iso = GetConfig().type == Type::ISOCHRONOUS;
+  const size_t mps = GetConfig().max_packet_size;
   if (GetDirection() == Direction::IN)
   {
     size_t chunk = mps;
@@ -595,7 +595,7 @@ void CH32EndpointOtgFs::AdvanceToggle()
   // 等时固定 DATA0。EP0 的相位由 StartHardware 每次整字节写入，这里翻的位不起作用。
   // Isochronous stays DATA0. EP0's phase is written whole by every StartHardware, so the
   // bit flipped here has no effect on it.
-  if (GetType() == Type::ISOCHRONOUS)
+  if (GetConfig().type == Type::ISOCHRONOUS)
   {
     return;
   }
@@ -637,13 +637,13 @@ void CH32EndpointOtgFs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
   }
   const EPNumber ep = GetNumber();
   const bool is_ep0 = ep == EPNumber::EP0;
-  const bool iso = GetType() == Type::ISOCHRONOUS;
+  const bool iso = GetConfig().type == Type::ISOCHRONOUS;
 
   if (GetDirection() == Direction::IN)
   {
     if (transfer_remaining_ > 0U)
     {
-      const size_t mps = MaxPacketSize();
+      const size_t mps = GetConfig().max_packet_size;
       const size_t chunk = transfer_remaining_ > mps ? mps : transfer_remaining_;
       if (single_direction_ || is_ep0)
       {
@@ -685,7 +685,8 @@ void CH32EndpointOtgFs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
     // Single direction: the DMA advances per packet and the request completes once when
     // full or on a short packet.
     transfer_accumulated_ += size;
-    if (transfer_accumulated_ < transfer_requested_ && size == MaxPacketSize())
+    if (transfer_accumulated_ < transfer_requested_ &&
+        size == GetConfig().max_packet_size)
     {
       transfer_cursor_ += size;
       *Dma(ep) = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(transfer_cursor_));

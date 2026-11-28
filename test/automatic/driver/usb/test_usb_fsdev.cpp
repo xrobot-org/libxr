@@ -2376,21 +2376,24 @@ void TestStatusWindow()
     TEST_ASSERT(f.klass.in_done.size() == 2U);
   }
   // 状态窗期间收到 EP1 OUT 后又来一个被 NAK 的包篡改 COUNT1_RX 为 0x3FE：
-  // HoldStatusWindow 必须在 ClearCtrRx 之前 LatchRxCount 才能保住真实长度 /
+  // HoldStatusWindow 必须在 ClearCtrTx 与 ClearCtrRx 之前 LatchRxCount 才能保住真实长度 /
   // During status window, EP1 OUT packet followed by NAKed OUT overwriting COUNT1_RX to
-  // 0x3FE: HoldStatusWindow must LatchRxCount before ClearCtrRx
+  // 0x3FE: HoldStatusWindow must LatchRxCount before both ClearCtrTx and ClearCtrRx
+  for (const uint32_t inject_clear : {CTR_RX, CTR_TX})
   {
     Ctl::rx_latch = true;
-    Ctl::nak_count = true;
     Fixture fl(true);
+    Ctl::nak_count = true;
     const Bytes latched_data = Pattern(32, 0x77);
+    TEST_ASSERT(fl.klass.Send(Pattern(16, 0x33)) == ErrorCode::OK);
     ReadUpToStatus(fl, 0x29);
     TEST_ASSERT(Ctl::RxPacket(1, latched_data.data(), latched_data.size(), false));
     Ctl::AckIn(1);
     bool nacked = false;
     Ctl::before_write = [&](uint8_t num, uint32_t value)
     {
-      if (!nacked && num == 1U && (value & CTR_RX) == 0U && (Ctl::ep[1] & CTR_RX) != 0U)
+      if (!nacked && num == 1U && (value & inject_clear) == 0U &&
+          (Ctl::ep[1] & inject_clear) != 0U)
       {
         nacked = true;
         const Bytes junk(16, 0xEE);
@@ -2400,10 +2403,81 @@ void TestStatusWindow()
     Irq();
     Ctl::before_write = nullptr;
     TEST_ASSERT(nacked && fl.klass.out_done.empty());
+    TEST_ASSERT((Ctl::BufCount(1U, 1U) & 0x3FFU) == 0x3FEU);
     SendOut(0, {});
     TEST_ASSERT(fl.klass.out_done.size() == 1U && fl.klass.out_done[0].actual == 32U &&
                 fl.klass.received == latched_data);
     Ctl::nak_count = false;
+    Ctl::rx_latch = false;
+  }
+  // OUT 正在 Flush 停止时若最后一包在状态窗内完成，HoldStatusWindow 清掉 CTR_RX 并保留
+  // 计数后，ServiceLatched -> AdvanceStop 结束停止时必须作废该计数，以免下一包读到旧长度
+  // / When an OUT request is stopping (Flush) and its final packet completes inside the
+  // status window, ServiceLatched -> AdvanceStop must invalidate the latched count kept
+  // across ClearCtrRx so the next Receive() does not read the discarded packet's length
+  {
+    Ctl::rx_latch = true;
+    Fixture fl(true);
+    Ctl::nak_count = false;
+    fl.klass.out->Flush(false);
+    TEST_ASSERT(fl.klass.out_done.size() == 1U &&
+                fl.klass.out_done[0].result == ErrorCode::ABORTED);
+    ReadUpToStatus(fl, 0x2A);
+    const Bytes dropped_data = Pattern(48, 0xAA);
+    TEST_ASSERT(Ctl::RxPacket(1, dropped_data.data(), dropped_data.size(), false, true));
+    Irq();
+    SendOut(0, {});
+    const Bytes next_data = Pattern(12, 0x55);
+    TEST_ASSERT(fl.klass.out->Receive(64U, false) == ErrorCode::OK);
+    TEST_ASSERT(Ctl::RxPacket(1, next_data.data(), next_data.size(), false));
+    Irq();
+    TEST_ASSERT(fl.klass.out_done.size() == 2U &&
+                fl.klass.out_done.back().result == ErrorCode::OK &&
+                fl.klass.out_done.back().actual == 12U && fl.klass.received == next_data);
+    Ctl::rx_latch = false;
+  }
+  // ServiceLatched 先交付 IN 完成且该回调调用同号 OUT 的 Flush() 时，不能再把已作废的
+  // OUT 完成当成成功包交付 / When ServiceLatched delivers an IN completion whose
+  // callback Flushes the same-number OUT, the invalidated latched OUT must not be
+  // delivered as a completed packet
+  {
+    struct Ctx
+    {
+      Endpoint* out = nullptr;
+      bool rearmed = false;
+    } ctx;
+    auto cancel_out_cb = Callback<const Completion&>::Create(
+        [](bool in_isr, Ctx* c, const Completion& comp)
+        {
+          if (comp.result == ErrorCode::OK && !c->rearmed)
+          {
+            c->out->Flush(in_isr);
+            c->rearmed = (c->out->Receive(64U, in_isr) == ErrorCode::OK);
+          }
+        },
+        &ctx);
+    Ctl::rx_latch = true;
+    Fixture fl(true);
+    Ctl::nak_count = false;
+    ctx.out = fl.klass.out;
+    fl.klass.in->SetOnComplete(cancel_out_cb);
+    TEST_ASSERT(fl.klass.Send(Pattern(20, 0x11)) == ErrorCode::OK);
+    ReadUpToStatus(fl, 0x2B);
+    const Bytes stale_out = Pattern(40, 0xCC);
+    TEST_ASSERT(Ctl::RxPacket(1, stale_out.data(), stale_out.size(), false));
+    Ctl::AckIn(1);
+    Irq();
+    TEST_ASSERT(fl.klass.out_done.empty());
+    SendOut(0, {});
+    TEST_ASSERT(ctx.rearmed && fl.klass.out_done.size() == 1U &&
+                fl.klass.out_done[0].result == ErrorCode::ABORTED &&
+                fl.klass.received.empty());
+    const Bytes fresh_out = Pattern(16, 0x33);
+    TEST_ASSERT(Ctl::RxPacket(1, fresh_out.data(), fresh_out.size(), false));
+    Irq();
+    TEST_ASSERT(fl.klass.out_done.size() == 2U &&
+                fl.klass.out_done.back().result == ErrorCode::OK &&
+                fl.klass.out_done.back().actual == 16U && fl.klass.received == fresh_out);
     Ctl::rx_latch = false;
   }
   Ctl::fast_ack = true;
@@ -3469,6 +3543,9 @@ void TestIsoStop(bool drd)
 /// the number is refused both ways; with PMA sizes that differ no isochronous endpoint
 void TestIsoOtherDirection()
 {
+  int cb_dummy = 0;
+  auto noop_cb = Callback<const Completion&>::Create([](bool, int*, const Completion&) {},
+                                                     &cb_dummy);
   {
     IsoFixture f(Direction::IN, false, false);
     Endpoint* in1 = nullptr;
@@ -3495,6 +3572,49 @@ void TestIsoOtherDirection()
     TEST_ASSERT(out1->Configure({Direction::OUT, Type::BULK, 64U}, false) ==
                 ErrorCode::OK);
     TEST_ASSERT(Ctl::iso_bad_stat == 0U);
+
+    // 另一方向正在停止（DISABLED 但 stopping_）：不能配 ISOCHRONOUS，不同硬件类型也拒，
+    // 同类型可配；停止结束后可配 ISOCHRONOUS / Partner stopping (DISABLED with
+    // stopping_): ISOCHRONOUS and mismatched hardware type are refused, matching type
+    // succeeds; after stop settles ISOCHRONOUS succeeds
+    out1->SetOnComplete(noop_cb);
+    in1->Close(false);
+    TEST_ASSERT(out1->Receive(64U, false) == ErrorCode::OK);
+    out1->Close(false);
+    TEST_ASSERT(out1->GetState() == Endpoint::State::DISABLED &&
+                (Ctl::ep[1] & 0x0600U) == 0x0000U);
+    TEST_ASSERT(in1->Configure({Direction::IN, Type::ISOCHRONOUS, 64U}, false) ==
+                ErrorCode::STATE_ERR);
+    TEST_ASSERT(in1->Configure({Direction::IN, Type::INTR, 64U}, false) ==
+                ErrorCode::FAILED);
+    TEST_ASSERT(in1->Configure({Direction::IN, Type::BULK, 64U}, false) == ErrorCode::OK);
+    in1->Close(false);
+    Sof();
+    TEST_ASSERT(in1->Configure({Direction::IN, Type::ISOCHRONOUS, 64U}, false) ==
+                ErrorCode::OK);
+    in1->Close(false);
+
+    // 另一方向正在停止旧的 BULK 时又重配成 ISOCHRONOUS（IDLE，GetType()==ISOCHRONOUS 但
+    // 硬件仍为 BULK，iso_==false）：本端连 BULK 也必须拒以防共享 EP_TYPE 竞态
+    // Partner pending-stop BULK reconfigured to ISOCHRONOUS (IDLE, GetType()==ISOCHRONOUS
+    // while hardware is still BULK and iso_==false): partner BULK must also be refused
+    TEST_ASSERT(out1->Configure({Direction::OUT, Type::BULK, 64U}, false) ==
+                ErrorCode::OK);
+    TEST_ASSERT(out1->Receive(64U, false) == ErrorCode::OK);
+    out1->Close(false);
+    TEST_ASSERT(out1->Configure({Direction::OUT, Type::ISOCHRONOUS, 64U}, false) ==
+                ErrorCode::OK);
+    TEST_ASSERT(out1->GetState() == Endpoint::State::IDLE &&
+                out1->GetType() == Type::ISOCHRONOUS &&
+                (Ctl::ep[1] & 0x0600U) == 0x0000U);
+    TEST_ASSERT(in1->Configure({Direction::IN, Type::BULK, 64U}, false) ==
+                ErrorCode::STATE_ERR);
+    Sof();
+    TEST_ASSERT((Ctl::ep[1] & 0x0600U) == ISO_TYPE);
+    TEST_ASSERT(in1->Configure({Direction::IN, Type::BULK, 64U}, false) ==
+                ErrorCode::STATE_ERR);
+    out1->Close(false);
+    Sof();
   }
   {
     IsoFixture f(Direction::IN, false, false, 32U);

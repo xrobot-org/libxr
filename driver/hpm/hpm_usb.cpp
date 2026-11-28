@@ -596,7 +596,6 @@ void HPMUSBDevice::FinishPendingStops(bool in_isr)
 
 void HPMUSBDevice::AdvanceStops(bool in_isr)
 {
-  const uint64_t now = NowUs();
   for (uint8_t i = 0; i < MAX_ENDPOINTS; ++i)
   {
     for (HPMUSBEndpoint* ep : {in_[i], out_[i]})
@@ -606,8 +605,14 @@ void HPMUSBDevice::AdvanceStops(bool in_isr)
         continue;
       }
       const uint32_t bit = ep->Bit();
-      const uint64_t age = now - ep->stop_at_us_;
-      if ((regs_->ENDPTFLUSH & bit) == 0U && (regs_->ENDPTSTAT & bit) != 0U)
+      const uint64_t now = NowUs();
+      const uint64_t age = now >= ep->stop_at_us_ ? now - ep->stop_at_us_ : 0U;
+      if (age >= HPMUSBEndpoint::STOP_TIMEOUT_US && !ep->self_stop_)
+      {
+        ep->stop_failed_ = true;
+        ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+      }
+      else if ((regs_->ENDPTFLUSH & bit) == 0U && (regs_->ENDPTSTAT & bit) != 0U)
       {
         // FLUSH 已清而 STAT 仍为 1：装入与 FLUSH 相撞，按手册再 FLUSH（SDK
         // usb_dcd_edpt_close 的循环）。
@@ -619,11 +624,6 @@ void HPMUSBDevice::AdvanceStops(bool in_isr)
       {
         ep->reflushed_ = true;
         regs_->ENDPTFLUSH = bit;
-      }
-      else if (age >= HPMUSBEndpoint::STOP_TIMEOUT_US && !ep->self_stop_)
-      {
-        ep->stop_failed_ = true;
-        ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
       }
     }
   }

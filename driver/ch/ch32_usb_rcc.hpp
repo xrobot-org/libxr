@@ -39,10 +39,12 @@ inline void ConfigureUsb48MFromSysclk()
     RCC_USBCLKConfig(RCC_USBCLKSource_PLLCLK_Div1);
     return;
   }
-#if defined(RCC_USB5PRE_JUDGE) && defined(RCC_USBCLKSource_PLLCLK_Div5)
+#if defined(RCC_USBCLKSource_PLLCLK_Div5)
   if (sysclk_hz == 240000000u)
   {
-    ASSERT(RCC_USB5PRE_JUDGE() == SET);
+#if !defined(CH32V20x_D8W)
+    REQUIRE(RCC_USB5PRE_JUDGE() == SET);
+#endif
     RCC_USBCLKConfig(RCC_USBCLKSource_PLLCLK_Div5);
     return;
   }
@@ -50,26 +52,30 @@ inline void ConfigureUsb48MFromSysclk()
 #elif defined(RCC_USBCLK48MCLKSource_PLLCLK) && \
     defined(RCC_USBFSCLKSource_PLLCLK_Div1) &&  \
     defined(RCC_USBFSCLKSource_PLLCLK_Div2) && defined(RCC_USBFSCLKSource_PLLCLK_Div3)
-  RCC_USBCLK48MConfig(RCC_USBCLK48MCLKSource_PLLCLK);
-
+  uint32_t divider = 0u;
   if (sysclk_hz == 144000000u)
   {
-    RCC_USBFSCLKConfig(RCC_USBFSCLKSource_PLLCLK_Div3);
-    return;
+    divider = RCC_USBFSCLKSource_PLLCLK_Div3;
   }
-  if (sysclk_hz == 96000000u)
+  else if (sysclk_hz == 96000000u)
   {
-    RCC_USBFSCLKConfig(RCC_USBFSCLKSource_PLLCLK_Div2);
-    return;
+    divider = RCC_USBFSCLKSource_PLLCLK_Div2;
   }
-  if (sysclk_hz == 48000000u)
+  else if (sysclk_hz == 48000000u)
   {
-    RCC_USBFSCLKConfig(RCC_USBFSCLKSource_PLLCLK_Div1);
+    divider = RCC_USBFSCLKSource_PLLCLK_Div1;
+  }
+  else
+  {
+    REQUIRE(false);
     return;
   }
+  RCC_USBCLK48MConfig(RCC_USBCLK48MCLKSource_PLLCLK);
+  RCC_USBFSCLKConfig(divider);
+  return;
 #endif
 
-  ASSERT(false);
+  REQUIRE(false);
 }
 
 #if defined(RCC_HSBHSPLLCLKSource_HSE) && defined(RCC_USBPLL_Div1) &&                   \

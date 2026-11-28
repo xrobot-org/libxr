@@ -303,7 +303,7 @@ void CH32USBOtgFS::ServiceHardware(bool in_isr)
         }
         Ep* ep = Ep::map_[now_ep][is_out ? OUT_IDX : IN_IDX];
         if (ep == nullptr || !ep->transfer_active_ ||
-            ep->GetType() != USB::Endpoint::Type::ISOCHRONOUS)
+            ep->GetConfig().type != USB::Endpoint::Type::ISOCHRONOUS)
         {
           break;
         }
@@ -344,9 +344,9 @@ void CH32USBOtgFS::ServiceHardware(bool in_isr)
         Ep* out = Ep::map_[late_ep][OUT_IDX];
         Ep* in = Ep::map_[late_ep][IN_IDX];
         const bool out_waits = out != nullptr && out->transfer_active_ &&
-                               out->GetType() == USB::Endpoint::Type::ISOCHRONOUS;
+                               out->GetConfig().type == USB::Endpoint::Type::ISOCHRONOUS;
         const bool in_waits = in != nullptr && in->transfer_active_ &&
-                              in->GetType() == USB::Endpoint::Type::ISOCHRONOUS;
+                              in->GetConfig().type == USB::Endpoint::Type::ISOCHRONOUS;
         if (out_waits && !in_waits)
         {
           out->TransferComplete(in_isr, late_len, (late & USBFS_UIS_TOG_OK) != 0U);

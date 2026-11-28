@@ -249,7 +249,7 @@ ErrorCode CH32EndpointOtgHs::StartHardware(const HwRequest& request, bool in_isr
   const EPNumber ep = GetNumber();
   const bool is_in = GetDirection() == Direction::IN;
   const bool is_ep0 = ep == EPNumber::EP0;
-  const bool iso = GetType() == Type::ISOCHRONOUS;
+  const bool iso = GetConfig().type == Type::ISOCHRONOUS;
 
   // UEPn_TX_LEN、TX_CTRL、RX_CTRL 在同一个 32 位字里。挂 OUT 接收、写 RX_CTRL 时 IN 恰好
   // 完成一个包，控制器对 IN toggle 的自动推进会丢，下一个 IN 用旧相位发出，主机当作重复包
@@ -272,7 +272,7 @@ ErrorCode CH32EndpointOtgHs::StartHardware(const HwRequest& request, bool in_isr
   {
     other = map_[EPNumberToInt8(ep)][IN_IDX];
     if (other != nullptr && other->GetState() != State::DISABLED &&
-        other->GetType() != Type::ISOCHRONOUS)
+        other->GetConfig().type != Type::ISOCHRONOUS)
     {
       other_tog = *TxCtrl(ep) & USBHS_UEP_T_TOG_MASK;
     }
@@ -311,7 +311,7 @@ ErrorCode CH32EndpointOtgHs::StartHardware(const HwRequest& request, bool in_isr
     // The slot is the DMA buffer; a request longer than one packet is split at the
     // packet size and the completion path sends the rest.
     SetDma(TxDma(ep), ep, request.data);
-    const size_t mps = MaxPacketSize();
+    const size_t mps = GetConfig().max_packet_size;
     const size_t chunk = request.length > mps ? mps : request.length;
     transfer_remaining_ = request.length - chunk;
     transfer_cursor_ += chunk;
@@ -442,7 +442,7 @@ Endpoint::StopOutcome CH32EndpointOtgHs::StopHardware(bool in_isr)
     if (is_in && idle && (USBHSD->INT_FG & USBHS_UIF_TRANSFER) != 0U &&
         (USBHSD->INT_ST & (USBHS_UIS_TOKEN_MASK | USBHS_UIS_ENDP_MASK)) ==
             (USBHS_UIS_TOKEN_IN | n) &&
-        ep != EPNumber::EP0 && GetType() != Type::ISOCHRONOUS && !InPacketAcked())
+        ep != EPNumber::EP0 && GetConfig().type != Type::ISOCHRONOUS && !InPacketAcked())
     {
       volatile uint8_t* ctrl = TxCtrl(ep);
       *ctrl = static_cast<uint8_t>(*ctrl ^ USBHS_UEP_T_TOG_DATA1);
@@ -506,8 +506,8 @@ Endpoint::StopOutcome CH32EndpointOtgHs::SettleStop(const StopEvent& event, bool
   const size_t rx_len = event.rx_len;
   const EPNumber ep = GetNumber();
   const bool is_ep0 = ep == EPNumber::EP0;
-  const bool iso = GetType() == Type::ISOCHRONOUS;
-  const size_t mps = MaxPacketSize();
+  const bool iso = GetConfig().type == Type::ISOCHRONOUS;
+  const size_t mps = GetConfig().max_packet_size;
   if (iso_in_)
   {
     // 装上的包已发出（toggle 已变）：寄存器留给 OnIsoInSent 在这次发送之后改写。没发出：
@@ -892,7 +892,7 @@ void CH32EndpointOtgHs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
   const EPNumber ep = GetNumber();
   const bool is_in = GetDirection() == Direction::IN;
   const bool is_ep0 = ep == EPNumber::EP0;
-  const bool iso = GetType() == Type::ISOCHRONOUS;
+  const bool iso = GetConfig().type == Type::ISOCHRONOUS;
 
   // 软件 toggle：TOG_OK 的包已被应答、主机已翻相位，软件跟着翻，没有请求在途时也翻。
   // TOG_OK=0 是主机重发的旧包，不翻。
@@ -923,7 +923,7 @@ void CH32EndpointOtgHs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
     {
       RepairLostToggle();
     }
-    const size_t mps = MaxPacketSize();
+    const size_t mps = GetConfig().max_packet_size;
     if (transfer_remaining_ > 0U)
     {
       const size_t chunk = transfer_remaining_ > mps ? mps : transfer_remaining_;
@@ -972,7 +972,8 @@ void CH32EndpointOtgHs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
     // Bulk and interrupt: the RX DMA advances per packet and the request completes once
     // when full or on a short packet.
     transfer_accumulated_ += size;
-    if (transfer_accumulated_ < transfer_requested_ && size == MaxPacketSize())
+    if (transfer_accumulated_ < transfer_requested_ &&
+        size == GetConfig().max_packet_size)
     {
       transfer_cursor_ += size;
       *RxDma(ep) = Address(transfer_cursor_);

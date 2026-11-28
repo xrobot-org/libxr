@@ -1018,7 +1018,8 @@ void ESP32USBDevice::HandleIsoIncomplete(bool in_isr)
   for (uint8_t i = 1U; i <= MAX_IN_NUMBER; ++i)
   {
     ESP32USBEndpoint* ep = in_[i];
-    if (ep == nullptr || !ep->active_ || ep->GetType() != Endpoint::Type::ISOCHRONOUS)
+    if (ep == nullptr || !ep->active_ ||
+        ep->GetConfig().type != Endpoint::Type::ISOCHRONOUS)
     {
       continue;
     }
@@ -1167,8 +1168,8 @@ ErrorCode ESP32USBEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   UNUSED(in_isr);
   ASSERT(!active_);
   const uint8_t num = Num();
-  const uint32_t packet = MaxPacketSize();
-  const bool iso = GetType() == Type::ISOCHRONOUS;
+  const uint32_t packet = GetConfig().max_packet_size;
+  const bool iso = GetConfig().type == Type::ISOCHRONOUS;
   const auto length = static_cast<uint32_t>(request.length);
   // 核心按 HardwareLimits 保证长度和包数。
   // The core keeps the length and the packet count within HardwareLimits.
@@ -1280,7 +1281,7 @@ size_t ESP32USBEndpoint::OutBytes() const
 
 size_t ESP32USBEndpoint::InBytesSent() const
 {
-  const size_t packet = MaxPacketSize();
+  const size_t packet = GetConfig().max_packet_size;
   const uint32_t mask = Num() == 0U ? 0x3U : 0x7FU;
   const size_t remaining = (InEp(Num())->tsiz >> TSIZ_PKTCNT_POS) & mask;
   const size_t total = hw_length_ == 0U ? 1U : (hw_length_ + packet - 1U) / packet;
@@ -1620,7 +1621,7 @@ ErrorCode ESP32USBEndpoint::ClearStallHardware(bool in_isr)
   {
     return ErrorCode::OK;
   }
-  const bool data0 = GetType() == Type::BULK || GetType() == Type::INTR;
+  const bool data0 = GetConfig().type == Type::BULK || GetConfig().type == Type::INTR;
   EpRegs* regs = IsIn() ? InEp(num) : OutEp(num);
   regs->ctl = (regs->ctl & CTL_KEEP & ~CTL_STALL) | (data0 ? CTL_SD0PID : 0U);
   return ErrorCode::OK;
