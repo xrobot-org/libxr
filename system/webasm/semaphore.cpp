@@ -60,7 +60,7 @@ ErrorCode Semaphore::Wait(uint32_t timeout)
     }
     Timer::RefreshTimerInIdle();
   }
-  return ErrorCode::TIMEOUT;
+  return TryAcquire(count) ? ErrorCode::OK : ErrorCode::TIMEOUT;
 }
 
 void Semaphore::PostFromCallback(bool in_isr)

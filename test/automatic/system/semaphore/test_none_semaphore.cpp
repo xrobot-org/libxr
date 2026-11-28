@@ -133,8 +133,27 @@ int main()
   auto_step_enabled.store(1U, std::memory_order_release);
   TEST_ASSERT(sem.Wait(20U) == ErrorCode::OK);
   auto_step_enabled.store(0U, std::memory_order_release);
-  Timer::Stop(handle);
   TEST_ASSERT(timer_ctx.ticks >= 3U);
+
+  // 3b. 超时边界精确到点唤醒：最后一次 RefreshTimerInIdle() 在 elapsed == timeout
+  // 时刻触发 Post 后退出循环，Wait() 仍须消费令牌返回 OK 且不得残留计数。
+  // Exact timeout-boundary wakeup: when the final RefreshTimerInIdle() posts at
+  // elapsed == timeout right before the loop exits, Wait() must consume the token and
+  // return OK with Value() == 0.
+  timer_ctx.target_tick = 0U;
+  for (uint32_t i = 0U; i < 64U; ++i)
+  {
+    Timer::RefreshTimerInIdle();  // 追齐 last_refresh_time 与 now_ms
+  }
+  timer_ctx.ticks = 0U;
+  timer_ctx.target_tick = 1U;
+  auto_step_skip.store(1U, std::memory_order_relaxed);
+  auto_step_enabled.store(1U, std::memory_order_release);
+  TEST_ASSERT(sem.Wait(1U) == ErrorCode::OK);
+  auto_step_enabled.store(0U, std::memory_order_release);
+  Timer::Stop(handle);
+  TEST_ASSERT(timer_ctx.ticks == 1U);
+  TEST_ASSERT(sem.Value() == 0U);
 
   // 4. 并发 Post / Wait(0) 交错：验证不丢计数、不发生下溢且建立 acquire/release 同步。
   // Concurrent Post / Wait(0) stress: verify no lost tokens, no underflow, and

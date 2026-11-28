@@ -145,6 +145,71 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   ASSERT(hcan_ != nullptr && hcan_->Instance != nullptr);
 
   CAN_TypeDef* can = hcan_->Instance;
+  const auto& bt = cfg.bit_timing;
+
+  // 纯参数范围校验（0 表示保留原值），在关中断与 HAL_CAN_Stop 之前完成，
+  // 避免非法参数把正常运行的 bxCAN 留在停机且关中断状态。
+  // Validate pure timing ranges before stopping CAN or touching registers.
+  constexpr uint32_t BRP_FIELD_MAX =
+      (CAN_BTR_BRP_Msk >> CAN_BTR_BRP_Pos);  // 存的是 brp-1
+  constexpr uint32_t TS1_FIELD_MAX =
+      (CAN_BTR_TS1_Msk >> CAN_BTR_TS1_Pos);  // 存的是 ts1-1
+  constexpr uint32_t TS2_FIELD_MAX =
+      (CAN_BTR_TS2_Msk >> CAN_BTR_TS2_Pos);  // 存的是 ts2-1
+  constexpr uint32_t SJW_FIELD_MAX =
+      (CAN_BTR_SJW_Msk >> CAN_BTR_SJW_Pos);  // 存的是 sjw-1
+
+  // 实际可配置的量（寄存器值 + 1）
+  constexpr uint32_t BRP_MAX = BRP_FIELD_MAX + 1u;  // 1..1024
+  constexpr uint32_t TS1_MAX = TS1_FIELD_MAX + 1u;  // 1..16
+  constexpr uint32_t TS2_MAX = TS2_FIELD_MAX + 1u;  // 1..8
+  constexpr uint32_t SJW_MAX = SJW_FIELD_MAX + 1u;  // 1..4
+
+  // brp 范围检查
+  if (bt.brp != 0u)
+  {
+    if (bt.brp < 1u || bt.brp > BRP_MAX)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+  }
+
+  // tseg1 = prop_seg + phase_seg1（先防 uint32_t 加法回绕）
+  uint32_t tseg1 = 0u;
+  if (bt.prop_seg != 0u || bt.phase_seg1 != 0u)
+  {
+    if (bt.prop_seg > TS1_MAX || bt.phase_seg1 > TS1_MAX - bt.prop_seg)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+    tseg1 = bt.prop_seg + bt.phase_seg1;
+    if (tseg1 < 1u)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+  }
+
+  if (bt.phase_seg2 != 0u)
+  {
+    if (bt.phase_seg2 < 1u || bt.phase_seg2 > TS2_MAX)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+  }
+
+  if (bt.sjw != 0u)
+  {
+    if (bt.sjw < 1u || bt.sjw > SJW_MAX)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+
+    // 规范上 SJW ≤ TSEG2（只在二者都要更新时检查）
+    if (bt.phase_seg2 != 0u && bt.sjw > bt.phase_seg2)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+  }
 
   // 先关掉与 Init 对应的中断
   uint32_t it_mask = 0u;
@@ -193,66 +258,6 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
     CLEAR_BIT(can->MCR, CAN_MCR_NART);
   }
 #endif
-
-  const auto& bt = cfg.bit_timing;
-
-  // 参数范围校验（0 表示保留原值）。
-  // Derive field maxima from masks instead of hard-coded constants.
-  constexpr uint32_t BRP_FIELD_MAX =
-      (CAN_BTR_BRP_Msk >> CAN_BTR_BRP_Pos);  // 存的是 brp-1
-  constexpr uint32_t TS1_FIELD_MAX =
-      (CAN_BTR_TS1_Msk >> CAN_BTR_TS1_Pos);  // 存的是 ts1-1
-  constexpr uint32_t TS2_FIELD_MAX =
-      (CAN_BTR_TS2_Msk >> CAN_BTR_TS2_Pos);  // 存的是 ts2-1
-  constexpr uint32_t SJW_FIELD_MAX =
-      (CAN_BTR_SJW_Msk >> CAN_BTR_SJW_Pos);  // 存的是 sjw-1
-
-  // 实际可配置的量（寄存器值 + 1）
-  constexpr uint32_t BRP_MAX = BRP_FIELD_MAX + 1u;  // 1..1024
-  constexpr uint32_t TS1_MAX = TS1_FIELD_MAX + 1u;  // 1..16
-  constexpr uint32_t TS2_MAX = TS2_FIELD_MAX + 1u;  // 1..8
-  constexpr uint32_t SJW_MAX = SJW_FIELD_MAX + 1u;  // 1..4
-
-  // brp 范围检查
-  if (bt.brp != 0u)
-  {
-    if (bt.brp < 1u || bt.brp > BRP_MAX)
-    {
-      return ErrorCode::ARG_ERR;
-    }
-  }
-
-  // tseg1 = prop_seg + phase_seg1
-  uint32_t tseg1 = bt.prop_seg + bt.phase_seg1;
-  if (bt.prop_seg != 0u || bt.phase_seg1 != 0u)
-  {
-    if (tseg1 < 1u || tseg1 > TS1_MAX)
-    {
-      return ErrorCode::ARG_ERR;
-    }
-  }
-
-  if (bt.phase_seg2 != 0u)
-  {
-    if (bt.phase_seg2 < 1u || bt.phase_seg2 > TS2_MAX)
-    {
-      return ErrorCode::ARG_ERR;
-    }
-  }
-
-  if (bt.sjw != 0u)
-  {
-    if (bt.sjw < 1u || bt.sjw > SJW_MAX)
-    {
-      return ErrorCode::ARG_ERR;
-    }
-
-    // 规范上 SJW ≤ TSEG2（只在二者都要更新时检查）
-    if (bt.phase_seg2 != 0u && bt.sjw > bt.phase_seg2)
-    {
-      return ErrorCode::ARG_ERR;
-    }
-  }
 
   uint32_t btr_old = can->BTR;
   uint32_t btr_new = btr_old;
@@ -616,6 +621,11 @@ extern "C" void HAL_CAN_ErrorCallback(CAN_HandleTypeDef* hcan)
   }
 
   HAL_CAN_ResetError(hcan);
+
+  if (can)
+  {
+    can->TxService();
+  }
 }
 
 extern "C" void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef* hcan)

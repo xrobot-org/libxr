@@ -22,6 +22,11 @@ struct BxCanStubState
   uint32_t mailbox_mask = 0U;  // bit 0..2 occupied
   bool force_next_add_fail = false;
   bool started = false;
+  uint32_t deactivate_calls = 0U;
+  uint32_t stop_calls = 0U;
+  uint32_t start_calls = 0U;
+  uint32_t activate_calls = 0U;
+  uint32_t reset_error_calls = 0U;
   std::function<void()> on_stop_hook;
   std::function<void()> on_zero_tsr_hook;
   std::atomic<uint32_t> active_add_calls{0U};
@@ -58,6 +63,11 @@ struct BxCanStubState
     mailbox_mask = 0U;
     force_next_add_fail = false;
     started = false;
+    deactivate_calls = 0U;
+    stop_calls = 0U;
+    start_calls = 0U;
+    activate_calls = 0U;
+    reset_error_calls = 0U;
     on_stop_hook = nullptr;
     on_zero_tsr_hook = nullptr;
     regs->TSR.on_zero_read.store(nullptr, std::memory_order_relaxed);
@@ -93,6 +103,7 @@ extern "C"
   HAL_StatusTypeDef HAL_CAN_Start(CAN_HandleTypeDef* hcan)
   {
     std::lock_guard<std::mutex> lk(g_bxcan_state.mtx);
+    ++g_bxcan_state.start_calls;
     g_bxcan_state.started = true;
     g_bxcan_state.mailbox_mask = 0U;
     g_bxcan_state.force_next_add_fail = false;
@@ -105,6 +116,7 @@ extern "C"
     std::function<void()> hook;
     {
       std::lock_guard<std::mutex> lk(g_bxcan_state.mtx);
+      ++g_bxcan_state.stop_calls;
       g_bxcan_state.started = false;
       g_bxcan_state.UpdateTsr(hcan->Instance);
       hook = std::move(g_bxcan_state.on_stop_hook);
@@ -118,11 +130,15 @@ extern "C"
 
   HAL_StatusTypeDef HAL_CAN_ActivateNotification(CAN_HandleTypeDef*, uint32_t)
   {
+    std::lock_guard<std::mutex> lk(g_bxcan_state.mtx);
+    ++g_bxcan_state.activate_calls;
     return HAL_OK;
   }
 
   HAL_StatusTypeDef HAL_CAN_DeactivateNotification(CAN_HandleTypeDef*, uint32_t)
   {
+    std::lock_guard<std::mutex> lk(g_bxcan_state.mtx);
+    ++g_bxcan_state.deactivate_calls;
     return HAL_OK;
   }
 
@@ -173,7 +189,12 @@ extern "C"
     return HAL_ERROR;
   }
 
-  HAL_StatusTypeDef HAL_CAN_ResetError(CAN_HandleTypeDef*) { return HAL_OK; }
+  HAL_StatusTypeDef HAL_CAN_ResetError(CAN_HandleTypeDef*)
+  {
+    std::lock_guard<std::mutex> lk(g_bxcan_state.mtx);
+    ++g_bxcan_state.reset_error_calls;
+    return HAL_OK;
+  }
 
   uint32_t HAL_RCC_GetPCLK1Freq(void) { return 42000000U; }
 }
@@ -245,6 +266,63 @@ void RunStm32CanProdTests()
   for (uint32_t i = 0U; i < 8U; ++i)
   {
     TEST_ASSERT(g_bxcan_state.transmitted_ids[i] == 0x10U + i);
+  }
+
+  // 1b. 验证 SetConfig 纯参数 ARG_ERR（含 uint32_t 加法回绕）在关中断/Stop 之前返回：
+  // 零 HAL 调用、零 MCR/BTR 写入，且控制器保持运行状态。
+  // Pure-parameter ARG_ERR (including overflow) returns before Deactivate/Stop/MCR write.
+  {
+    const uint32_t init_mcr = 0U;
+    const uint32_t init_btr =
+        ((3U - 1U) << CAN_BTR_BRP_Pos) | ((10U - 1U) << CAN_BTR_TS1_Pos) |
+        ((3U - 1U) << CAN_BTR_TS2_Pos) | ((1U - 1U) << CAN_BTR_SJW_Pos);
+    CAN1->MCR = init_mcr;
+    CAN1->BTR = init_btr;
+
+    auto assert_arg_err_untouched = [&](const CAN::Configuration& bad)
+    {
+      const uint32_t d0 = g_bxcan_state.deactivate_calls;
+      const uint32_t st0 = g_bxcan_state.stop_calls;
+      const uint32_t sr0 = g_bxcan_state.start_calls;
+      const uint32_t a0 = g_bxcan_state.activate_calls;
+      TEST_ASSERT(can.SetConfig(bad) == ErrorCode::ARG_ERR);
+      TEST_ASSERT(g_bxcan_state.started);
+      TEST_ASSERT(g_bxcan_state.deactivate_calls == d0);
+      TEST_ASSERT(g_bxcan_state.stop_calls == st0);
+      TEST_ASSERT(g_bxcan_state.start_calls == sr0);
+      TEST_ASSERT(g_bxcan_state.activate_calls == a0);
+      TEST_ASSERT(CAN1->MCR == init_mcr);
+      TEST_ASSERT(CAN1->BTR == init_btr);
+    };
+
+    CAN::Configuration bad{};
+    bad.mode.one_shot = true;
+    bad.bit_timing.brp = 1025U;
+    assert_arg_err_untouched(bad);
+
+    bad = {};
+    bad.mode.one_shot = true;
+    bad.bit_timing.prop_seg = UINT32_MAX;
+    bad.bit_timing.phase_seg1 = 2U;
+    assert_arg_err_untouched(bad);
+
+    bad = {};
+    bad.bit_timing.prop_seg = 10U;
+    bad.bit_timing.phase_seg1 = 8U;
+    assert_arg_err_untouched(bad);
+
+    bad = {};
+    bad.bit_timing.phase_seg2 = 9U;
+    assert_arg_err_untouched(bad);
+
+    bad = {};
+    bad.bit_timing.sjw = 5U;
+    assert_arg_err_untouched(bad);
+
+    bad = {};
+    bad.bit_timing.phase_seg2 = 2U;
+    bad.bit_timing.sjw = 3U;
+    assert_arg_err_untouched(bad);
   }
 
   // 2. 停机重配 SetConfig() 恢复：无新 AddMessage() 与完成回调时须自动续发滞留帧。
@@ -339,6 +417,84 @@ void RunStm32CanProdTests()
     TEST_ASSERT(g_bxcan_state.transmitted_ids[1] == 0x61U);
     TEST_ASSERT(g_bxcan_state.transmitted_ids[2] == 0x62U);
     TEST_ASSERT(g_bxcan_state.transmitted_ids[3] == 0x63U);
+  }
+
+  // 2d. 发送邮箱错误（one_shot ALST / TERR）回调续发验证：
+  // HAL_CAN_IRQHandler 清除 RQCPx 后仅触发 HAL_CAN_ErrorCallback 而非
+  // TxMailbox*CompleteCallback；须按 ProcessErrorInterrupt -> HAL_CAN_ResetError ->
+  // TxService 顺序续发 retry 槽与软件队列中的挂起帧。
+  // TX mailbox error callback resume (ALST/TERR): HAL_CAN_ErrorCallback must dispatch
+  // error callback, reset HAL error, then resume stranded retry + queued frames.
+  {
+    struct ErrorCbProbe
+    {
+      uint32_t calls = 0U;
+      uint32_t reset_calls_during_cb = 0U;
+      size_t tx_size_during_cb = 0U;
+      uint32_t last_error_id = 0U;
+    } probe{};
+
+    auto err_cb = CAN::Callback::Create(
+        [](bool in_isr, ErrorCbProbe* p, const CAN::ClassicPack& pack)
+        {
+          TEST_ASSERT(in_isr);
+          TEST_ASSERT(pack.type == CAN::Type::ERROR);
+          ++p->calls;
+          p->last_error_id = pack.id;
+          std::lock_guard<std::mutex> lk(g_bxcan_state.mtx);
+          p->reset_calls_during_cb = g_bxcan_state.reset_error_calls;
+          p->tx_size_during_cb = g_bxcan_state.transmitted_ids.size();
+        },
+        &probe);
+    can.Register(err_cb, CAN::Type::ERROR, CAN::FilterMode::ID_MASK, 0U, 0U);
+
+    {
+      std::lock_guard<std::mutex> lk(g_bxcan_state.mtx);
+      g_bxcan_state.transmitted_ids.clear();
+      g_bxcan_state.mailbox_mask = 0U;
+      g_bxcan_state.reset_error_calls = 0U;
+      g_bxcan_state.UpdateTsr(CAN1);
+    }
+    TEST_ASSERT(can.AddMessage(make_pack(0x80U)) == ErrorCode::OK);
+    TEST_ASSERT(can.AddMessage(make_pack(0x81U)) == ErrorCode::OK);
+    TEST_ASSERT(can.AddMessage(make_pack(0x82U)) == ErrorCode::OK);
+    {
+      std::lock_guard<std::mutex> lk(g_bxcan_state.mtx);
+      g_bxcan_state.force_next_add_fail = true;
+      g_bxcan_state.UpdateTsr(CAN1);
+    }
+    TEST_ASSERT(can.AddMessage(make_pack(0x83U)) == ErrorCode::OK);  // retry slot
+    TEST_ASSERT(can.AddMessage(make_pack(0x84U)) == ErrorCode::OK);  // software queue
+    TEST_ASSERT(g_bxcan_state.transmitted_ids.size() == 3U);
+
+    // 模拟邮箱 0 因 ALST/TERR 腾空，仅进入 HAL_CAN_ErrorCallback。
+    {
+      std::lock_guard<std::mutex> lk(g_bxcan_state.mtx);
+      g_bxcan_state.mailbox_mask &= ~1U;
+      CAN1->ESR = (0x03U << 4);  // ACK error LEC
+      g_bxcan_state.UpdateTsr(CAN1);
+    }
+    HAL_CAN_ErrorCallback(&hcan);
+    TEST_ASSERT(probe.calls == 1U);
+    TEST_ASSERT(probe.last_error_id ==
+                static_cast<uint32_t>(CAN::ErrorID::CAN_ERROR_ID_ACK));
+    TEST_ASSERT(probe.reset_calls_during_cb == 0U);
+    TEST_ASSERT(probe.tx_size_during_cb == 3U);
+    TEST_ASSERT(g_bxcan_state.reset_error_calls == 1U);
+    TEST_ASSERT(g_bxcan_state.transmitted_ids.size() == 4U);
+    TEST_ASSERT(g_bxcan_state.transmitted_ids[3] == 0x83U);
+
+    // 模拟邮箱 1 再次因错误腾空，续发软件队列中的 0x84U。
+    {
+      std::lock_guard<std::mutex> lk(g_bxcan_state.mtx);
+      g_bxcan_state.mailbox_mask &= ~2U;
+      g_bxcan_state.UpdateTsr(CAN1);
+    }
+    HAL_CAN_ErrorCallback(&hcan);
+    TEST_ASSERT(probe.calls == 2U);
+    TEST_ASSERT(g_bxcan_state.reset_error_calls == 2U);
+    TEST_ASSERT(g_bxcan_state.transmitted_ids.size() == 5U);
+    TEST_ASSERT(g_bxcan_state.transmitted_ids[4] == 0x84U);
   }
 
   // 3. 多线程并发 AddMessage() 与 HAL_CAN_TxMailbox*CompleteCallback 交错。

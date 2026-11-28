@@ -71,8 +71,12 @@ typedef enum
 typedef struct Ch32CanRegs
 {
 #ifdef __cplusplus
+  Ch32CanMmioReg CTLR;
+  Ch32CanMmioReg STATR;
   Ch32CanMmioReg TSTATR;
 #else
+  volatile uint32_t CTLR;
+  volatile uint32_t STATR;
   volatile uint32_t TSTATR;
 #endif
   volatile uint32_t ERRSR;
@@ -183,6 +187,11 @@ extern "C"
 #define CAN_ErrorCode_BitRecessiveErr 0x40U
 #define CAN_ErrorCode_BitDominantErr 0x50U
 #define CAN_ErrorCode_CRCErr 0x60U
+
+#define CAN_CTLR_INRQ ((uint16_t)0x0001)
+#define CAN_CTLR_SLEEP ((uint16_t)0x0002)
+#define CAN_STATR_INAK ((uint16_t)0x0001)
+#define CAN_STATR_SLAK ((uint16_t)0x0002)
 
 #define CAN_TSTATR_TME0 (1U << 26)
 #define CAN_TSTATR_TME1 (1U << 27)

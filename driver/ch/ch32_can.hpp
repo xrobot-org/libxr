@@ -103,6 +103,9 @@ class CH32CAN : public CAN
   ClassicPack tx_retry_pack_{};
 
   SerializedService tx_service_;  ///< 发送服务串行化调度器 / TX service serializer.
+  /// 控制器已确认处于 Normal 模式（0=否，1=是；用 4 字节原子避免 RV32 1B 原子调用） /
+  /// Controller confirmed in Normal mode (0=no, 1=yes; 4-byte atomic avoids 1B libcalls).
+  std::atomic<uint32_t> controller_normal_{0U};
 
   /// 缓存配置（用于保留原值语义） / Cached configuration for keep-previous semantics
   CAN::Configuration cfg_cache_{};

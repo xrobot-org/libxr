@@ -228,6 +228,7 @@ ErrorCode STM32CANFD::Init(void)
   HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_TX_FIFO_EMPTY, 0);
   HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_TX_COMPLETE, 0xFFFFFFFF);
 
+  TxService();
   return ErrorCode::OK;
 }
 

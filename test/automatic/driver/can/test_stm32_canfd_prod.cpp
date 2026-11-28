@@ -623,6 +623,32 @@ void RunStm32CanfdProdTests()
     TEST_ASSERT(st.transmitted[2].id == 0x322U);
   }
 
+  // 4d. 公开 Init() 续发对称性（与 STM32CAN::Init() 对齐）：在停机态入队后调用 Init()，
+  // 须在激活通知后立即通过 TxService() 续发全部滞留帧（保持 FD 优先）。
+  // Public Init() TX resume parity with STM32CAN::Init().
+  {
+    auto& st = g_fdcan_state[0];
+    st.Reset(4U);
+    st.started = false;
+
+    CAN::ClassicPack pc{};
+    pc.id = 0x340U;
+    pc.type = CAN::Type::STANDARD;
+    pc.dlc = 4U;
+    FDCAN::FDPack pfd{};
+    pfd.id = 0x341U;
+    pfd.type = CAN::Type::STANDARD;
+    pfd.len = 8U;
+    TEST_ASSERT(can1.AddMessage(pc) == ErrorCode::OK);
+    TEST_ASSERT(can1.AddMessage(pfd) == ErrorCode::OK);
+    TEST_ASSERT(st.transmitted.empty());
+
+    TEST_ASSERT(can1.Init() == ErrorCode::OK);
+    TEST_ASSERT(st.transmitted.size() == 2U);
+    TEST_ASSERT(st.transmitted[0].is_fd && st.transmitted[0].id == 0x341U);
+    TEST_ASSERT(!st.transmitted[1].is_fd && st.transmitted[1].id == 0x340U);
+  }
+
   // 5. Bus-Off 进入与退出恢复：验证 OnMessage 先于 TxService() 的回调顺序、
   // 单次失败注入仅 kick 一次（无重复重试），以及退出后自动续发滞留帧。
   // Bus-Off entry/exit: verify OnMessage-before-TxService ordering, single-kick on
