@@ -6,9 +6,9 @@ These tests use LibXR public APIs on the target system. The user selects and cal
 
 ## 使用方法 / Usage
 
-先完成系统初始化，再从普通任务中调用测试。每项测试直接按调用方给定的栈大小（字节，由平台选择，如 Cortex-M 2048、ESP32/Linux 4096）创建一个辅助 `Thread` 完成全部轮次，返回前确认协作线程已退出上下文访问。在 RTOS 上辅助线程完成后保持休眠，不调用 `Join`，如需延长压测请直接增大 `iterations`。
+先完成系统初始化，再从普通任务中调用测试。每项测试直接按调用方给定的栈大小（字节，由平台选择，如 Cortex-M 2048、ESP32/Linux 4096）创建一个辅助 `Thread` 完成全部轮次，返回前确认协作线程已退出上下文访问。在 RTOS 上辅助线程完成后保持休眠不回收，因此**每项测试只应调用一次**；如需延长压测请直接增大 `iterations`。
 
-Initialize the system, then call the tests from a normal task. Each test creates one helper `Thread` with the caller-supplied stack size in bytes (choose per platform, e.g. 2048 on Cortex-M or 4096 on ESP32/Linux) for all rounds and confirms completion before returning. On RTOS the helper thread parks after completion without `Join`; increase `iterations` for longer stress runs.
+Initialize the system, then call the tests from a normal task. Each test creates one helper `Thread` with the caller-supplied stack size in bytes (choose per platform, e.g. 2048 on Cortex-M or 4096 on ESP32/Linux) for all rounds and confirms completion before returning. On RTOS the helper thread stays parked without reclamation, so **invoke each test once** and increase `iterations` for longer stress runs.
 
 把 `test/` 和本目录加入应用的头文件搜索路径，例如：
 

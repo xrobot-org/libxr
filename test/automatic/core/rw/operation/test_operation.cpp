@@ -44,10 +44,10 @@ void test_operation()
   TEST_ASSERT(!wait.TryPost(false, ErrorCode::OK));
   TEST_ASSERT(sem.Wait(0U) == ErrorCode::TIMEOUT);
 
-  // 3. 边界竞争：Wait(0) 与 TryPost 并发竞争；若 TryPost 认领成功，Wait 必须通过
-  // WaitClaimedNotification 回收通知并返回真实错误码；若先分离，TryPost 返回 false。
-  // Boundary race between Wait(0) and TryPost: either TryPost claims and Wait drains
-  // and returns the completion result, or Wait detaches first and TryPost returns false.
+  // 3. 边界竞争：Wait(0) 与 TryPost 并发竞争，检查双向结果一致且不残留信号量计数
+  // （属于并发压力检查，不承诺每次必命中“已认领但尚未 Post”的精确时序窗口）。
+  // Concurrent race between Wait(0) and TryPost: verifies consistent result and no
+  // leaked semaphore token (stress check; does not guarantee hitting every interleaving).
   for (int round = 0; round < 200; ++round)
   {
     const ErrorCode expected = ((round & 1) != 0) ? ErrorCode::FAILED : ErrorCode::OK;
@@ -79,8 +79,8 @@ void test_operation()
     TEST_ASSERT(sem.Wait(0U) == ErrorCode::TIMEOUT);
   }
 
-  // 4. 确定性已认领回收：TryPost 完成前 sem 已计数，随后下一次 Start/Wait 仍可复用。
-  // Deterministic post-then-wait and reuse after claimed completion.
+  // 4. 先完成后等待（TryPost 返回后再调用 Wait）以及重复复用，确认结果正确且无残留计数。
+  // Post-before-Wait completion (Wait called after TryPost has returned) and reuse.
   wait.Start(sem);
   TEST_ASSERT(wait.TryPost(true, ErrorCode::FAILED));
   TEST_ASSERT(wait.Wait(0U) == ErrorCode::FAILED);
