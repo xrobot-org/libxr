@@ -2,14 +2,22 @@
  * @file test_uart_config_stress.hpp
  * @brief UART 并发配置压力测试 / UART concurrent configuration stress test.
  *
- * 收发期间借用 ASync 反复提交配置，检查请求完成及停止干扰后的恢复。
- * Use a borrowed ASync to submit configurations during I/O; check completion and
- * recovery afterward. Payload loss or corruption during switching is allowed.
+ * 收发期间使用协作线程（多线程）或 1 ms
+ * Timer（裸机）反复提交配置，检查请求完成及停止干扰后的恢复。 Use a helper thread
+ * (threaded systems) or 1 ms Timer (bare metal) to submit configurations during I/O;
+ * check completion and recovery afterward. Payload loss or corruption during switching is
+ * allowed.
  */
 #pragma once
 
-#include "async.hpp"
+#include <atomic>
+#include <cstdint>
+
 #include "test_uart.hpp"
+
+#if defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
+#include "timer.hpp"
+#endif
 
 namespace LibXR::Test
 {
@@ -38,7 +46,6 @@ struct UARTConfigStressResult
  * @param uart 已初始化的串口 / Initialized UART.
  * @param semaphore 调用方保留的 BLOCK 完成信号量 / Caller-retained semaphore for BLOCK
  * completion.
- * @param worker 独占借用的 READY 状态 ASync / Exclusively borrowed READY ASync.
  * @param tx 发送工作区，其大小为每包长度 / TX work buffer; its size is the packet length.
  * @param rx 接收工作区 / RX work buffer.
  * @param configs 每轮轮换起点的合法配置列表，尝试间隔 1 ms / Legal configurations tried
@@ -48,6 +55,12 @@ struct UARTConfigStressResult
  * @param quiet_ms 停止干扰后留给线路排空和配置生效的时间，由调用方确定 /
  *        Caller-chosen time for wire drain and configuration application after
  * interference.
+ * @param stack_depth 多线程后端辅助线程栈大小（字节，按平台指定，如 Cortex-M 2048、
+ *        ESP32/Linux 4096）；裸机后端忽略 / Helper thread stack size in bytes on threaded
+ *        backends (choose per target, e.g. 2048 on Cortex-M, 4096 on ESP32/Linux);
+ *        ignored on bare metal.
+ * @param priority 多线程后端辅助线程优先级；裸机后端忽略 / Helper thread priority on
+ *        threaded backends; ignored on bare metal.
  * @param timeout_ms 每次读及各收敛等待的上限，不强制中断同步后端调用 /
  *        Timeout for each read and convergence wait; cannot preempt synchronous backend
  * calls.
@@ -56,11 +69,18 @@ struct UARTConfigStressResult
  * passes before return.
  */
 inline UARTConfigStressResult TestUARTConfigStress(
-    UART& uart, Semaphore& semaphore, ASync& worker, RawData tx, RawData rx,
+    UART& uart, Semaphore& semaphore, RawData tx, RawData rx,
     std::initializer_list<UART::Configuration> configs, UART::Configuration stable_config,
-    uint32_t quiet_ms, uint32_t timeout_ms = 1000, uint32_t iterations = 100)
+    uint32_t quiet_ms, size_t stack_depth,
+    Thread::Priority priority = Thread::Priority::MEDIUM, uint32_t timeout_ms = 1000,
+    uint32_t iterations = 100)
 {
-  TEST_ASSERT(worker.GetStatus() == ASync::Status::READY);
+#if !defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
+  TEST_ASSERT(stack_depth > 0U);
+#else
+  UNUSED(stack_depth);
+  UNUSED(priority);
+#endif
   TEST_ASSERT(iterations > 0 && configs.size() > 0 &&
               configs.size() <= UINT32_MAX / iterations);
   TEST_ASSERT(timeout_ms > 0 && timeout_ms < UINT32_MAX / 2U);
@@ -84,30 +104,88 @@ inline UARTConfigStressResult TestUARTConfigStress(
     std::initializer_list<UART::Configuration> configs;
     UARTConfigStressResult result;
     size_t first_config = 0;
+    uint32_t timeout_ms = 0;
+    uint32_t iterations = 0;
     std::atomic<uint32_t> reading{0}, tx_calls{0}, tx_failed{0}, bad_result{0};
-  } context{uart, configs, {}};
-  auto config_job = ASync::Job::Create(
-      [](bool, Context* self, ASync*)
+#if defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
+    std::atomic<uint32_t> step_pending{0};
+#else
+    Semaphore round_start{0};
+    Semaphore round_done{0};
+    std::atomic<uint32_t> done{0};
+#endif
+
+    void RunConfigPass()
+    {
+      // 有限任务独立结束；裸机 Timer 中不能等调用线程发出停止信号。
+      // Finish independently; a cooperative Timer job cannot wait for its caller.
+      size_t index = first_config;
+      for (size_t i = 0; i < configs.size(); ++i)
       {
-        // 有限任务独立结束；裸机 Timer 中不能等调用线程发出停止信号。
-        // Finish independently; a cooperative Timer job cannot wait for its caller.
-        size_t index = self->first_config;
-        for (size_t i = 0; i < self->configs.size(); ++i)
+        const bool is_reading = reading.load(std::memory_order_acquire) != 0U;
+        const auto ec = uart.SetConfig(configs.begin()[index]);
+        TEST_ASSERT(ec == ErrorCode::OK || ec == ErrorCode::BUSY);
+        if (ec == ErrorCode::OK)
+          ++result.config_ok;
+        else
+          ++result.config_busy;
+        if (is_reading && reading.load(std::memory_order_acquire) != 0U)
+          ++result.during_read;
+        if (++index == configs.size()) index = 0;
+        Thread::Sleep(1);
+      }
+    }
+  } context{uart, configs, {}, 0, timeout_ms, iterations};
+
+#if defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
+  static std::atomic<Context*> active_context{nullptr};
+  static Timer::TimerHandle timer_handle = nullptr;
+  if (timer_handle == nullptr)
+  {
+    timer_handle = Timer::CreateTask<std::atomic<Context*>*>(
+        [](std::atomic<Context*>* slot)
         {
-          const bool reading = self->reading.load(std::memory_order_acquire) != 0;
-          const auto ec = self->uart.SetConfig(self->configs.begin()[index]);
-          TEST_ASSERT(ec == ErrorCode::OK || ec == ErrorCode::BUSY);
-          if (ec == ErrorCode::OK)
-            ++self->result.config_ok;
-          else
-            ++self->result.config_busy;
-          if (reading && self->reading.load(std::memory_order_acquire) != 0)
-            ++self->result.during_read;
-          if (++index == self->configs.size()) index = 0;
-          Thread::Sleep(1);
+          Context* self = slot->load(std::memory_order_acquire);
+          if (self == nullptr || self->step_pending.load(std::memory_order_acquire) == 0U)
+          {
+            return;
+          }
+          self->RunConfigPass();
+          self->step_pending.store(0U, std::memory_order_release);
+        },
+        &active_context, 1U);
+    Timer::Add(timer_handle);
+  }
+  TEST_ASSERT(active_context.exchange(&context, std::memory_order_acq_rel) == nullptr);
+  Timer::Start(timer_handle);
+#else
+  Thread worker;
+  worker.Create<Context*>(
+      &context,
+      [](Context* self)
+      {
+        const uint32_t total_rounds = self->iterations;
+        const uint32_t deadline_ms = self->timeout_ms;
+        for (uint32_t round = 0; round < total_rounds; ++round)
+        {
+          TEST_ASSERT(self->round_start.Wait(deadline_ms) == ErrorCode::OK);
+          self->RunConfigPass();
+          self->round_done.Post();
         }
+        // 所有信号量 Post 均已返回，以单条 release 原子写结束对栈上下文的最后访问。
+        // All Semaphore::Post calls have returned; publish completion with one final
+        // atomic store so caller teardown cannot race with Post() epilogues.
+        self->done.store(1U, std::memory_order_release);
+#if !defined(LIBXR_SYSTEM_POSIX_HOST)
+        for (;;)
+        {
+          Thread::Sleep(UINT32_MAX);
+        }
+#endif
       },
-      &context);
+      "xr_uart_stress", stack_depth, priority);
+#endif
+
   auto callback = WriteOperation::Callback::Create(
       [](bool, Context* self, ErrorCode ec)
       {
@@ -149,29 +227,40 @@ inline UARTConfigStressResult TestUARTConfigStress(
       ++context.result.write_ok;
     else
       ++context.result.write_rejected;
-    // 轮换起点，避免总由同一配置占住唯一待处理槽。
-    // Rotate the first attempt so the same configuration does not always claim the slot.
+    // 轮换起点，避免总由同一配置占住唯一待处理槽；先唤醒协作任务再置 reading=1 包围
+    // uart.Read()，不引入额外睡眠假设。
+    // Rotate the first attempt; wake the helper before setting reading=1 around
+    // uart.Read() without extra sleep heuristics.
     context.first_config = round % configs.size();
-    TEST_ASSERT(worker.AssignJob(config_job) == ErrorCode::OK);
-    context.reading.store(1, std::memory_order_release);
+#if defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
+    context.step_pending.store(1U, std::memory_order_release);
+#else
+    context.round_start.Post();
+#endif
+    context.reading.store(1U, std::memory_order_release);
     const auto received = uart.Read(rx, read);
-    context.reading.store(0, std::memory_order_release);
+    context.reading.store(0U, std::memory_order_release);
     TEST_ASSERT(received == ErrorCode::OK || received == ErrorCode::TIMEOUT);
     if (received == ErrorCode::OK)
       ++context.result.read_ok;
     else
       ++context.result.read_timeout;
-    wait_until(
-        [&]()
-        {
-          const auto status = worker.GetStatus();
-          TEST_ASSERT(status == ASync::Status::BUSY || status == ASync::Status::DONE);
-          return status == ASync::Status::DONE;
-        });
+#if defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
+    wait_until([&]()
+               { return context.step_pending.load(std::memory_order_acquire) == 0U; });
+#else
+    TEST_ASSERT(context.round_done.Wait(timeout_ms) == ErrorCode::OK);
+#endif
     // 发送用回调跟踪到终态；不把 BLOCK Write 超时误当作请求退出。
     // Track TX to terminal completion instead of treating BLOCK timeout as retirement.
     wait_until(check_tx);
   }
+#if defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
+  Timer::Stop(timer_handle);
+  active_context.store(nullptr, std::memory_order_release);
+#else
+  wait_until([&]() { return context.done.load(std::memory_order_acquire) != 0U; });
+#endif
   TEST_ASSERT(context.result.config_ok > 0 && context.result.during_read > 0 &&
               context.result.write_ok > 0);
   wait_until(

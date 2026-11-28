@@ -362,75 +362,12 @@ static inline bool fill_keep_zero_from_cache(CAN::BitTiming& dst,
   return ok;
 }
 
-ErrorCode CH32CAN::SetConfig(const CAN::Configuration& cfg_in)
+static inline void fill_ch32_can_init(const CAN::Configuration& cfg,
+                                      CAN_InitTypeDef& init)
 {
-  if (instance_ == nullptr)
-  {
-    return ErrorCode::ARG_ERR;
-  }
-
-  // 保证所有返回路径都会恢复 IRQ 状态。
-  // Ensure IRQ state restoration on all return paths.
-  struct IrqGuard
-  {
-    CH32CAN* self;
-    explicit IrqGuard(CH32CAN* s) : self(s) { self->DisableIRQs(); }
-    ~IrqGuard() { self->EnableIRQs(); }
-  } guard(this);
-
-  ErrorCode ec = ErrorCode::OK;
-  bool entered_init = false;
-
-  // 构造实际使用的时序参数；为 0 的字段复用缓存配置。
-  // Build effective timing values; zero fields reuse cached configuration.
-  CAN::Configuration cfg = cfg_in;
-
-  if (!fill_keep_zero_from_cache(cfg.bit_timing, cfg_cache_.bit_timing))
-  {
-    return ErrorCode::ARG_ERR;
-  }
-
-  // 校验 bxCAN 时序约束。
-  // Validate bxCAN timing constraints.
   const CAN::BitTiming& bt = cfg.bit_timing;
+  const uint32_t bs1 = bt.prop_seg + bt.phase_seg1;
 
-  // BRP: 1..1024.
-  if (bt.brp < 1u || bt.brp > 1024u)
-  {
-    return ErrorCode::ARG_ERR;
-  }
-
-  // BS1 = PROP_SEG + PHASE_SEG1: 1..16.
-  const uint32_t BS1 = bt.prop_seg + bt.phase_seg1;
-  if (BS1 < 1u || BS1 > 16u)
-  {
-    return ErrorCode::ARG_ERR;
-  }
-
-  // BS2: 1..8.
-  if (bt.phase_seg2 < 1u || bt.phase_seg2 > 8u)
-  {
-    return ErrorCode::ARG_ERR;
-  }
-
-  // SJW: 1..4 and SJW <= BS2.
-  if (bt.sjw < 1u || bt.sjw > 4u || bt.sjw > bt.phase_seg2)
-  {
-    return ErrorCode::ARG_ERR;
-  }
-
-  // 进入初始化模式。
-  // Enter initialization mode.
-  if (CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Initialization) ==
-      CAN_ModeStatus_Failed)
-  {
-    return ErrorCode::FAILED;
-  }
-  entered_init = true;
-
-  // 填充并应用初始化结构体。
-  // Apply the initialization structure.
-  CAN_InitTypeDef init;
   std::memset(&init, 0, sizeof(init));
   CAN_StructInit(&init);
 
@@ -438,7 +375,7 @@ ErrorCode CH32CAN::SetConfig(const CAN::Configuration& cfg_in)
   init.CAN_Mode = ch32_can_mode_macro(cfg.mode);
 
   init.CAN_SJW = static_cast<uint8_t>(bt.sjw - 1u);
-  init.CAN_BS1 = static_cast<uint8_t>(BS1 - 1u);
+  init.CAN_BS1 = static_cast<uint8_t>(bs1 - 1u);
   init.CAN_BS2 = static_cast<uint8_t>(bt.phase_seg2 - 1u);
 
   // 工作模式映射。
@@ -452,32 +389,122 @@ ErrorCode CH32CAN::SetConfig(const CAN::Configuration& cfg_in)
   init.CAN_AWUM = DISABLE;  // auto wake-up
   init.CAN_RFLM = DISABLE;  // FIFO not locked
   init.CAN_TXFP = ENABLE;   // prioritize by TX request order
+}
 
-  if (CAN_Init(instance_, &init) != CAN_InitStatus_Success)
+ErrorCode CH32CAN::SetConfig(const CAN::Configuration& cfg_in)
+{
+  if (instance_ == nullptr)
   {
-    ec = ErrorCode::FAILED;
+    return ErrorCode::ARG_ERR;
   }
-  else
+
+  ErrorCode ec = ErrorCode::OK;
+  bool kick_tx = false;
   {
-    if (CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Normal) ==
-        CAN_ModeStatus_Failed)
+    // 保证所有返回路径都会恢复 IRQ 状态。
+    // Ensure IRQ state restoration on all return paths.
+    struct IrqGuard
     {
-      ec = ErrorCode::FAILED;
+      CH32CAN* self;
+      explicit IrqGuard(CH32CAN* s) : self(s) { self->DisableIRQs(); }
+      ~IrqGuard() { self->EnableIRQs(); }
+    } guard(this);
+
+    // 构造实际使用的时序参数；为 0 的字段复用缓存配置。
+    // Build effective timing values; zero fields reuse cached configuration.
+    CAN::Configuration cfg = cfg_in;
+    const bool has_valid_cache = (cfg_cache_.bit_timing.brp != 0u);
+
+    bool args_valid = fill_keep_zero_from_cache(cfg.bit_timing, cfg_cache_.bit_timing);
+    const CAN::BitTiming& bt = cfg.bit_timing;
+
+    // 校验 bxCAN 时序约束（先防无符号加法回绕，再保持基线参数与错误语义）。
+    // Validate bxCAN timing constraints (overflow-safe before summing).
+    if (args_valid)
+    {
+      if (bt.brp < 1u || bt.brp > 1024u || bt.prop_seg > 16u ||
+          bt.phase_seg1 > 16u - bt.prop_seg || bt.prop_seg + bt.phase_seg1 < 1u ||
+          bt.phase_seg2 < 1u || bt.phase_seg2 > 8u || bt.sjw < 1u || bt.sjw > 4u ||
+          bt.sjw > bt.phase_seg2)
+      {
+        args_valid = false;
+      }
+    }
+
+    if (!args_valid)
+    {
+      ec = ErrorCode::ARG_ERR;
     }
     else
     {
-      // 仅在配置成功后更新缓存。
-      // Update the cache only on successful configuration.
-      cfg_cache_ = cfg;
-      ec = ErrorCode::OK;
+      // 进入重配流程前关闭软件发送门控，阻止高优先级上下文在停机/重配窗口写邮箱。
+      // Close the TX gate before reconfiguring so concurrent contexts cannot load
+      // mailboxes during Init/reconfig windows.
+      controller_normal_.store(0U, std::memory_order_release);
+
+      // 进入初始化模式（若超时，WCH SDK 已置位 INRQ，不得启动发送）。
+      // Enter initialization mode (on timeout WCH SDK leaves INRQ set; do not kick TX).
+      if (CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Initialization) ==
+          CAN_ModeStatus_Failed)
+      {
+        ec = ErrorCode::FAILED;
+      }
+      else
+      {
+        CAN_InitTypeDef init;
+        fill_ch32_can_init(cfg, init);
+
+        if (CAN_Init(instance_, &init) == CAN_InitStatus_Success)
+        {
+          // CAN_Init 已将新配置写入硬件寄存器；若首次或重试切回 Normal 成功，
+          // 硬件已按新配置生效，同步更新 cfg_cache_ 并返回 OK。
+          // Hardware registers now hold cfg; if entering Normal succeeds (initial or
+          // retry), commit cfg_cache_ and report OK to keep cache/HW in sync.
+          if (CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Normal) ==
+                  CAN_ModeStatus_Success ||
+              CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Normal) ==
+                  CAN_ModeStatus_Success)
+          {
+            cfg_cache_ = cfg;
+            kick_tx = true;
+            ec = ErrorCode::OK;
+          }
+          else
+          {
+            ec = ErrorCode::FAILED;
+          }
+        }
+        else
+        {
+          ec = ErrorCode::FAILED;
+          // WCH CAN_Init 在退出 INAK 超时前已改写 CTLR/BTIMR；仅当用既有 cfg_cache_
+          // 成功回滚并重新切回 Normal 后才恢复发送，避免按新波特率发包且缓存失步。
+          // WCH CAN_Init overwrites CTLR/BTIMR before timing out; roll back to cfg_cache_
+          // before re-entering Normal and kicking TX.
+          if (has_valid_cache)
+          {
+            CAN_InitTypeDef rollback_init;
+            fill_ch32_can_init(cfg_cache_, rollback_init);
+            if (CAN_Init(instance_, &rollback_init) == CAN_InitStatus_Success &&
+                CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Normal) ==
+                    CAN_ModeStatus_Success)
+            {
+              kick_tx = true;
+            }
+          }
+        }
+      }
     }
   }
 
-  // 如果进入 init 模式后配置失败，则请求回到 normal 模式。
-  // If configuration fails after entering init mode, request normal mode.
-  if (ec != ErrorCode::OK && entered_init)
+  // 仅当本次停机重配或失败恢复已确认切回 Normal 模式时，在恢复 IRQ 后打开门控并触发
+  // TxService() 续发挂起帧；ARG_ERR 与进入 Init 失败路径不附加额外发送动作。
+  // Re-open the TX gate and kick TxService() after IRQ restore only when this call
+  // confirmed transition back to Normal mode.
+  if (kick_tx)
   {
-    (void)CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Normal);
+    controller_normal_.store(1U, std::memory_order_release);
+    TxService();
   }
 
   return ec;
@@ -513,60 +540,45 @@ void CH32CAN::TxService()
     return;
   }
 
-  tx_pend_.store(1u, std::memory_order_release);
+  constexpr uint32_t TX_EVENT = 1U;
 
-  uint32_t expected = 0u;
-  if (!tx_lock_.compare_exchange_strong(expected, 1u, std::memory_order_acquire,
-                                        std::memory_order_relaxed))
-  {
-    return;
-  }
-
-  constexpr uint32_t TME_MASK = (CAN_TSTATR_TME0 | CAN_TSTATR_TME1 | CAN_TSTATR_TME2);
-
-  for (;;)
-  {
-    tx_pend_.store(0u, std::memory_order_release);
-
-    while ((instance_->TSTATR & TME_MASK) != 0u)
-    {
-      ClassicPack p{};
-      if (tx_retry_valid_)
+  tx_service_.Invoke(
+      TX_EVENT, false,
+      [this](uint32_t, bool)
       {
-        p = tx_retry_pack_;
-      }
-      else if (tx_queue_.Get(p) != ErrorCode::OK)
-      {
-        break;
-      }
+        constexpr uint32_t TME_MASK =
+            (CAN_TSTATR_TME0 | CAN_TSTATR_TME1 | CAN_TSTATR_TME2);
+        constexpr uint32_t CTLR_NOT_NORMAL = (CAN_CTLR_INRQ | CAN_CTLR_SLEEP);
+        constexpr uint32_t STATR_NOT_NORMAL = (CAN_STATR_INAK | CAN_STATR_SLAK);
 
-      BuildTxMsg(p, tx_msg_);
+        while (controller_normal_.load(std::memory_order_acquire) != 0U &&
+               (instance_->CTLR & CTLR_NOT_NORMAL) == 0u &&
+               (instance_->STATR & STATR_NOT_NORMAL) == 0u &&
+               (instance_->TSTATR & TME_MASK) != 0u)
+        {
+          ClassicPack p{};
+          if (tx_retry_valid_)
+          {
+            p = tx_retry_pack_;
+          }
+          else if (tx_queue_.Get(p) != ErrorCode::OK)
+          {
+            break;
+          }
 
-      uint8_t mb = CAN_Transmit(instance_, &tx_msg_);
-      if (mb == CAN_TxStatus_NoMailBox)
-      {
-        tx_retry_pack_ = p;
-        tx_retry_valid_ = true;
-        break;
-      }
+          BuildTxMsg(p, tx_msg_);
 
-      tx_retry_valid_ = false;
-    }
+          uint8_t mb = CAN_Transmit(instance_, &tx_msg_);
+          if (mb == CAN_TxStatus_NoMailBox)
+          {
+            tx_retry_pack_ = p;
+            tx_retry_valid_ = true;
+            break;
+          }
 
-    tx_lock_.store(0u, std::memory_order_release);
-
-    if (tx_pend_.load(std::memory_order_acquire) == 0u)
-    {
-      return;
-    }
-
-    expected = 0u;
-    if (!tx_lock_.compare_exchange_strong(expected, 1u, std::memory_order_acquire,
-                                          std::memory_order_relaxed))
-    {
-      return;
-    }
-  }
+          tx_retry_valid_ = false;
+        }
+      });
 }
 
 ErrorCode CH32CAN::AddMessage(const ClassicPack& pack)
