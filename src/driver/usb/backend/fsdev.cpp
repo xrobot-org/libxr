@@ -221,7 +221,8 @@ bool FSDevEndpoint::Arm()
   const uint8_t num = Num();
   if (IsIn())
   {
-    const size_t bytes = LibXR::min(length_ - progress_, size_t{MaxPacketSize()});
+    const size_t bytes =
+        LibXR::min(length_ - progress_, size_t{GetConfig().max_packet_size});
     if (bytes != 0U)
     {
       device_.PmaWrite(pma_addr_, data_ + progress_, bytes);
@@ -236,7 +237,7 @@ bool FSDevEndpoint::Arm()
   // of a packet already latched.
   if (!EarlyOut())
   {
-    device_.SetRxCountEncoded(num, MaxPacketSize());
+    device_.SetRxCountEncoded(num, GetConfig().max_packet_size);
   }
   return SetStat(FSDEV_STAT_RX_VALID);
 }
@@ -253,7 +254,7 @@ bool FSDevEndpoint::Completed(uint32_t epr) const
 bool FSDevEndpoint::TakePacket(ErrorCode& result)
 {
   const uint8_t num = Num();
-  const size_t packet = MaxPacketSize();
+  const size_t packet = GetConfig().max_packet_size;
   result = ErrorCode::OK;
   if (IsIn())
   {
@@ -329,7 +330,7 @@ void FSDevEndpoint::OnShadowPacket(bool in_isr, const uint8_t* data, size_t byte
   {
     return;
   }
-  const size_t packet = MaxPacketSize();
+  const size_t packet = GetConfig().max_packet_size;
   const size_t room = length_ - progress_;
   const size_t take = LibXR::min(bytes, room);
   if (take != 0U)
@@ -390,19 +391,25 @@ Endpoint::HwLimits FSDevEndpoint::HardwareLimits(Direction direction, Type type)
 
 ErrorCode FSDevEndpoint::CheckHardware(const Config& cfg) const
 {
-  // 同一端点号的 IN、OUT 共用 EP_TYPE；对方已启用时类型必须相同。等时端点占用整个
-  // EPnR 和两个方向的 PMA：对方已启用时不能配置等时，对方是等时时不能配置本方向。
-  // IN and OUT of one number share EP_TYPE; the type must match an enabled other half.
-  // An isochronous endpoint takes the whole EPnR and the PMA of both directions: no
-  // isochronous endpoint while the other half is enabled, and nothing while the other
-  // half is isochronous.
+  // 同一端点号的 IN、OUT 共用 EP_TYPE；对方未彻底释放硬件时类型必须一致。等时端点占用
+  // 整个 EPnR 和两个方向的 PMA：对方未释放硬件时不能配置等时，对方是等时（包括待停/
+  // 刚改配置但硬件仍在收尾）时不能配置本方向。
+  // IN and OUT of one number share EP_TYPE; the type must match while the other half
+  // has not settled. An isochronous endpoint takes the whole EPnR and both PMAs: no
+  // isochronous endpoint while the other half is active or pending stop, and nothing
+  // while the other half is isochronous.
   const FSDevEndpoint* other = Partner();
   const bool other_enabled = other != nullptr && other->GetState() != State::DISABLED;
-  if ((cfg.type == Type::ISOCHRONOUS && other_enabled) || PartnerIsochronous())
+  const bool other_hw_active = other != nullptr && (other->busy_ || other->stopping_ ||
+                                                    other->stop_failed_ || other->iso_);
+  const bool other_busy = other_enabled || other_hw_active;
+  if ((cfg.type == Type::ISOCHRONOUS && other_busy) || PartnerIsochronous() ||
+      (other_enabled && other->GetType() == Type::ISOCHRONOUS))
   {
     return ErrorCode::STATE_ERR;
   }
-  if (other_enabled && other->GetType() != cfg.type)
+  if ((other_enabled && other->GetType() != cfg.type) ||
+      (other_hw_active && other->GetConfig().type != cfg.type))
   {
     return ErrorCode::FAILED;
   }
@@ -488,6 +495,17 @@ void FSDevEndpoint::ConfigureHardware(const Config& cfg)
 void FSDevEndpoint::CloseHardware(bool in_isr)
 {
   UNUSED(in_isr);
+  const uint8_t num = Num();
+  if (num > 0U && num < FSDevDevice::MAX_EPS)
+  {
+    device_.latched_ = static_cast<uint16_t>(
+        device_.latched_ & ~(IsIn() ? (0x0100U << num) : (0x0001U << num)));
+    if (!IsIn())
+    {
+      device_.rx_counts_valid_ =
+          static_cast<uint16_t>(device_.rx_counts_valid_ & ~(1U << num));
+    }
+  }
   if (device_.detach_held_)
   {
     iso_ = false;
@@ -495,7 +513,7 @@ void FSDevEndpoint::CloseHardware(bool in_isr)
     iso_head_ = 0U;
     return;
   }
-  if (Num() == 0U)
+  if (num == 0U)
   {
     return;
   }
@@ -619,13 +637,24 @@ Endpoint::StopOutcome FSDevEndpoint::StopHardware(bool in_isr)
   //    packets of EP0 may come early: while the bus runs the core stops a request of EP0
   //    only after a SETUP, and a SETUP is taken only with CTR_RX clear, so an ordinary
   //    packet latched now came after the SETUP and belongs to the next request.
+  const uint16_t latch_bit =
+      (num > 0U && num < FSDevDevice::MAX_EPS)
+          ? static_cast<uint16_t>(in ? (0x0100U << num) : (0x0001U << num))
+          : 0U;
+  const bool was_latched = (device_.latched_ & latch_bit) != 0U;
+  device_.latched_ = static_cast<uint16_t>(device_.latched_ & ~latch_bit);
   uint32_t epr = device_.ReadEp(num);
-  if (busy_ && Completed(epr) && !EarlyOut())
+  if (busy_ && (Completed(epr) || was_latched) && !EarlyOut())
   {
     ended = TakePacket(result);
     epr = device_.ReadEp(num);
   }
   busy_ = false;
+  if (latch_bit != 0U && !in && !Completed(epr))
+  {
+    device_.rx_counts_valid_ =
+        static_cast<uint16_t>(device_.rx_counts_valid_ & ~(1U << num));
+  }
 
   // 2. STAT 不是 VALID：硬件不会为本端点开始事务（RM0008 p.630，推断），已停稳。包完成
   //    后硬件自己回 NAK，SETUP 把 EP0 两方向置 NAK，总线复位和控制器复位把 EPnR 清零。
@@ -735,6 +764,14 @@ void FSDevEndpoint::AdvanceStop(bool in_isr, uint16_t frame, bool force)
   if (Completed(device_.ReadEp(Num())))
   {
     DropPacket();
+  }
+  else if (!IsIn())
+  {
+    // HoldStatusWindow 可能已清掉 CTR_RX 并保留被停包计数，停止结束时作废。
+    // HoldStatusWindow may have cleared CTR_RX while keeping the stopped packet's
+    // count; invalidate it as the stop finishes.
+    device_.rx_counts_valid_ =
+        static_cast<uint16_t>(device_.rx_counts_valid_ & ~(1U << Num()));
   }
   stopping_ = false;
   --device_.pending_stops_;
@@ -873,7 +910,7 @@ void FSDevEndpoint::IsoEmpty(uint8_t buffer)
   }
   else
   {
-    device_.SetIsoRxSize(Num(), buffer, MaxPacketSize());
+    device_.SetIsoRxSize(Num(), buffer, GetConfig().max_packet_size);
   }
 }
 
@@ -1396,9 +1433,10 @@ void FSDevDevice::ReleaseEp0Status()
 
 bool FSDevDevice::HoldStatusWindow()
 {
-  // 状态包已被快速确认收下：等待结束。 / The fast acknowledgement took the status
-  // packet: the wait is over.
-  if (ep0_shadow_pending_)
+  // 状态包已被快速确认收下，或入口已捕获 SETUP：等待结束。 / The fast
+  // acknowledgement took the status packet, or a SETUP was captured at entry: the
+  // wait is over.
+  if (ep0_shadow_pending_ || setup_shadow_pending_)
   {
     status_window_ = false;
     return false;
@@ -1464,6 +1502,10 @@ bool FSDevDevice::HoldStatusWindow()
     // A completion of another endpoint: clear its CTR and latch it. The hardware has set
     // this direction to NAK and the data in the PMA stay.
     const uint32_t epr = ReadEp(num);
+    // OUT 的计数在清 IN/OUT 完成前锁存，并在清 CTR_RX 时保住供 ServiceLatched 读取。
+    // Latch OUT count before clearing IN/OUT completions, and keep it valid across
+    // ClearCtrRx for ServiceLatched.
+    LatchRxCount(num, epr);
     if ((epr & FSDEV_EP_CTR_TX) != 0U)
     {
       ClearCtrTx(num);
@@ -1471,8 +1513,7 @@ bool FSDevDevice::HoldStatusWindow()
     }
     if ((epr & FSDEV_EP_CTR_RX) != 0U)
     {
-      LatchRxCount(num, epr);
-      ClearCtrRx(num);
+      ClearCtrRx(num, true);
       latched_ = static_cast<uint16_t>(latched_ | (0x0001U << num));
     }
   }
@@ -1481,16 +1522,18 @@ bool FSDevDevice::HoldStatusWindow()
 
 void FSDevDevice::ServiceLatched(bool in_isr)
 {
-  const uint16_t bits = latched_;
-  latched_ = 0U;
   for (uint8_t num = 1U; num < MAX_EPS; ++num)
   {
-    if ((bits & (0x0100U << num)) != 0U)
+    const uint16_t tx_bit = static_cast<uint16_t>(0x0100U << num);
+    if ((latched_ & tx_bit) != 0U)
     {
+      latched_ = static_cast<uint16_t>(latched_ & ~tx_bit);
       HandleCtrTx(in_isr, num);
     }
-    if ((bits & (0x0001U << num)) != 0U)
+    const uint16_t rx_bit = static_cast<uint16_t>(0x0001U << num);
+    if ((latched_ & rx_bit) != 0U)
     {
+      latched_ = static_cast<uint16_t>(latched_ & ~rx_bit);
       HandleCtrRx(in_isr, num);
     }
   }
@@ -1607,7 +1650,7 @@ void FSDevDevice::ClearCtrTx(uint8_t num)
   WriteEp(num, (cur & ep_keep_mask_ & ~self) | other);
 }
 
-void FSDevDevice::ClearCtrRx(uint8_t num)
+void FSDevDevice::ClearCtrRx(uint8_t num, bool keep_rx_count)
 {
   const uint32_t self = FSDEV_EP_CTR_RX | ep_err_rx_;
   const uint32_t other = FSDEV_EP_CTR_TX | ep_err_tx_;
@@ -1627,7 +1670,7 @@ void FSDevDevice::ClearCtrRx(uint8_t num)
   {
     keep = WithType(keep, ep0_out_data_ ? Endpoint::Type::BULK : Endpoint::Type::CONTROL);
   }
-  WriteEp(num, keep | other);
+  WriteEp(num, keep | other, keep_rx_count);
 }
 
 void FSDevDevice::ServiceHardware(bool in_isr)
@@ -1656,10 +1699,20 @@ void FSDevDevice::ServiceHardware(bool in_isr)
     setup_shadow_pending_ = false;
     ep0_out_data_ = false;
     rx_counts_valid_ = 0U;
+    latched_ = 0U;
     // 未结束的停止在报告复位之前结束。 / Pending stops end before the reset is
     // reported.
     AdvanceStops(in_isr, true);
     OnBusReset(in_isr, Speed::FULL);
+  }
+  if (latched_ != 0U)
+  {
+    // 等状态包期间记下的完成早于结束状态窗的影子包或新 SETUP，先处理。总线复位之后
+    // latched_ 已清零，不会再走到这里。
+    // Completions latched while the status packet was awaited precede any shadow packet
+    // or SETUP that ends the wait and are handled first. After a bus reset latched_ is
+    // already cleared.
+    ServiceLatched(in_isr);
   }
   if (ep0_shadow_pending_)
   {
@@ -1672,15 +1725,6 @@ void FSDevDevice::ServiceHardware(bool in_isr)
   {
     // 入口读走的 SETUP（BULK 闸）。 / The SETUP read at the entry (BULK gate).
     ServiceSetupShadow(in_isr);
-  }
-  if (latched_ != 0U)
-  {
-    // 等状态包期间记下的完成早于现在锁存的。总线复位之后各端点已没有请求，记下的完成
-    // 只被清掉。
-    // Completions latched while the status packet was awaited precede those latched now.
-    // After a bus reset no endpoint has a request and a latched completion is only
-    // cleared.
-    ServiceLatched(in_isr);
   }
   if ((istr & FSDEV_ISTR_CTR) != 0U)
   {

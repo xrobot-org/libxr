@@ -1041,13 +1041,14 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
   /// 读 EPnR / Read EPnR
   uint32_t ReadEp(uint8_t num) { return ReadRegister(static_cast<uint32_t>(num) * 4U); }
   /// 写 EPnR / Write EPnR
-  void WriteEp(uint8_t num, uint32_t value)
+  void WriteEp(uint8_t num, uint32_t value, bool keep_rx_count = false)
   {
     WriteRegister(static_cast<uint32_t>(num) * 4U, value);
-    if ((value & FSDEV_EP_CTR_RX) == 0U)
+    if ((value & FSDEV_EP_CTR_RX) == 0U && !keep_rx_count)
     {
-      // CTR_RX 写 0 即清：锁存的计数作废 / CTR_RX written 0 clears it: the latched
-      // count is void
+      // CTR_RX 写 0 即清：锁存的计数作废；HoldStatusWindow 延迟交付时保留。
+      // CTR_RX written 0 clears it: the latched count is void unless kept for
+      // HoldStatusWindow deferred delivery.
       rx_counts_valid_ = static_cast<uint16_t>(rx_counts_valid_ & ~(1U << num));
     }
   }
@@ -1068,7 +1069,7 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
   /// 清发送方向 CTR，保持接收方向 / Clear the transmit CTR, keep the receive one
   void ClearCtrTx(uint8_t num);
   /// 清接收方向 CTR，保持发送方向 / Clear the receive CTR, keep the transmit one
-  void ClearCtrRx(uint8_t num);
+  void ClearCtrRx(uint8_t num, bool keep_rx_count = false);
 
   /// 控制器地址与 PMA 形状；构造时固定 / Controller addresses and PMA shape; fixed
   const MemoryMap memory_map_;
