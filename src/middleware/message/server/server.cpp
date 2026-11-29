@@ -24,8 +24,7 @@ size_t ValidateServerBufferLength(size_t buffer_length)
 }  // namespace
 
 Topic::Server::Server(size_t buffer_length)
-    : topic_map_([](const uint32_t& a, const uint32_t& b) { return (a > b) - (a < b); }),
-      queue_(1, ValidateServerBufferLength(buffer_length))
+    : queue_(1, ValidateServerBufferLength(buffer_length))
 {
   parse_buff_.size_ = buffer_length;
   parse_buff_.addr_ =
@@ -41,8 +40,17 @@ void Topic::Server::Register(TopicHandle topic)
 
   ASSERT(topic->data_.payload_size + PACK_BASE_SIZE <= parse_buff_.size_);
 
-  auto* node = new RBTree<uint32_t>::Node<TopicHandle>(topic);
-  topic_map_.Insert(*node, topic->key);
+  const uint32_t key = topic->data_.crc32;
+  auto* const winner = topic_map_.FindOrAdd<LockFreeList::Node<TopicHandle>>(
+      [key](const LockFreeList::Node<TopicHandle>& node)
+      { return node.data_->data_.crc32 == key; },
+      [topic]() { return new LockFreeList::Node<TopicHandle>(topic); });
+
+  if (winner->data_ != topic)
+  {
+    ASSERT(false);
+    return;
+  }
 }
 
 size_t Topic::Server::ParseData(ConstRawData data)
@@ -166,13 +174,16 @@ Topic::Server::Step Topic::Server::HandleFrontPacket(bool from_callback, bool in
   {
     return Step::DISCARDED;
   }
-  auto* node = topic_map_.Search<TopicHandle>(header->topic_name_crc32);
+  const uint32_t topic_crc32 = header->topic_name_crc32;
+  auto* node = topic_map_.Find<LockFreeList::Node<TopicHandle>>(
+      [topic_crc32](const LockFreeList::Node<TopicHandle>& item)
+      { return item.data_->data_.crc32 == topic_crc32; });
   if (node == nullptr)
   {
     return Step::DISCARDED;
   }
 
-  TopicHandle topic_handle = *node;
+  TopicHandle topic_handle = node->data_;
   const MicrosecondTimestamp timestamp = header->GetTimestamp();
   const auto target_size = topic_handle->data_.payload_size;
   auto* payload_addr = reinterpret_cast<uint8_t*>(parse_buff_.addr_) + HEADER_SIZE;

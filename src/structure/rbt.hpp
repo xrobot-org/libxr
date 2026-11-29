@@ -297,8 +297,9 @@ class RBTree
   template <typename Data, typename Func, SizeLimitMode LimitMode = SizeLimitMode::MORE>
   ErrorCode Foreach(Func func)
   {
+    UNUSED(LimitMode);
     mutex_.Lock();
-    ErrorCode result = RbtreeForeachStart<Data>(root_, func);
+    ErrorCode result = RbtreeForeach<Data>(root_, func);
     mutex_.Unlock();
     return result;
   }
@@ -584,30 +585,6 @@ class RBTree
     {
       node->color = RbtColor::BLACK;
     }
-  }
-
-  template <typename Data, typename Func>
-  ErrorCode RbtreeForeachStart(BaseNode* node, Func func)
-  {
-    if (!node)
-    {
-      return ErrorCode::OK;
-    }
-
-    if (ErrorCode code =
-            RbtreeForeach<Data, Func>(reinterpret_cast<Node<Data>*>(node->left), func);
-        code != ErrorCode::OK)
-    {
-      return code;
-    }
-
-    if (ErrorCode code = func(*reinterpret_cast<Node<Data>*>(node));
-        code != ErrorCode::OK)
-    {
-      return code;
-    }
-
-    return RbtreeForeach<Data, Func>(reinterpret_cast<Node<Data>*>(node->right), func);
   }
 
   template <typename Data, typename Func>

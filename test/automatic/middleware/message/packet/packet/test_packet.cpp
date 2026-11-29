@@ -64,7 +64,27 @@ void TestPacketHeaderAndServerParse()
 
   LibXR::Topic::PackedData<double> packed_data;
   LibXR::Topic::Server topic_server(512);
+  TEST_ASSERT(topic_server.RegisteredTopicCount() == 0U);
   topic_server.Register(topic);
+  TEST_ASSERT(topic_server.RegisteredTopicCount() == 1U);
+  // 同一 TopicHandle 重复注册为幂等操作。
+  // Re-registering the exact same TopicHandle is an idempotent no-op.
+  topic_server.Register(topic);
+  TEST_ASSERT(topic_server.RegisteredTopicCount() == 1U);
+
+#ifndef LIBXR_DEBUG_BUILD
+  // 异句柄同 CRC32 在 Release 下保持先到胜出并拒绝覆盖。
+  // Distinct TopicHandle with colliding wire CRC32 preserves first winner in Release.
+  auto colliding_domain = LibXR::Topic::Domain("message_packet_colliding_domain");
+  auto colliding_topic =
+      LibXR::Topic::CreateTopic<double>("message_packet_tp", &colliding_domain);
+  static size_t colliding_hits = 0;
+  auto colliding_cb = LibXR::Topic::Callback::Create(
+      [](bool, void*, double&) { ++colliding_hits; }, reinterpret_cast<void*>(0));
+  colliding_topic.RegisterCallback(colliding_cb);
+  topic_server.Register(colliding_topic);
+  TEST_ASSERT(topic_server.RegisteredTopicCount() == 1U);
+#endif
 
   const double value0 = 48.48;
   const LibXR::MicrosecondTimestamp timestamp0(4004);
@@ -76,6 +96,20 @@ void TestPacketHeaderAndServerParse()
   TEST_ASSERT(rx_value == value0);
   TEST_ASSERT(TimestampUs(cb_timestamp) == TimestampUs(timestamp0));
   TEST_ASSERT(cb_in_isr);
+#ifndef LIBXR_DEBUG_BUILD
+  TEST_ASSERT(colliding_hits == 0);
+  // 验证相反注册顺序也保持先到胜出（不以新覆旧）。
+  // Verify the reverse registration order also preserves the first-published winner.
+  LibXR::Topic::Server reverse_server(512);
+  reverse_server.Register(colliding_topic);
+  reverse_server.Register(topic);
+  reverse_server.Register(colliding_topic);
+  rx_value = -1.0;
+  TEST_ASSERT(
+      reverse_server.ParseDataFromCallback(LibXR::ConstRawData(packed_data), false) == 1);
+  TEST_ASSERT(rx_value == -1.0);
+  TEST_ASSERT(colliding_hits == 1);
+#endif
 
   const double value1 = 56.56;
   const LibXR::MicrosecondTimestamp timestamp1(5005);

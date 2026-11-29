@@ -7,6 +7,9 @@
  * of a second waiter.
  */
 
+#include <atomic>
+#include <cstdint>
+
 #include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "test.hpp"
@@ -14,6 +17,29 @@
 
 namespace
 {
+struct alignas(64) OverAlignedASyncPayload
+{
+  uint32_t words[4]{};
+};
+
+#if defined(__cpp_exceptions)
+struct ThrowingASyncPayload
+{
+  static inline bool throw_on_construct = false;
+
+  ThrowingASyncPayload()
+  {
+    if (throw_on_construct)
+    {
+      throw 1;
+    }
+  }
+
+  ~ThrowingASyncPayload() = default;
+  uint32_t value = 0;
+};
+#endif
+
 struct WaitContext
 {
   LibXR::Topic::SyncSubscriber<int>* subscriber;
@@ -46,13 +72,55 @@ void TestASyncSubscriberFreshWait()
   TEST_ASSERT(!suber.Available());
 
   suber.StartWaiting();
-  UNUSED(suber.GetData());
+  TEST_ASSERT(suber.GetData() == 42);
   value = 43;
   topic.PublishFromCallback(value, LibXR::MicrosecondTimestamp(7043), false);
   TEST_ASSERT(suber.Available());
   TEST_ASSERT(suber.GetData() == value);
   TEST_ASSERT(static_cast<uint64_t>(suber.GetTimestamp()) == 7043);
   TEST_ASSERT(!suber.Available());
+
+  // 合并分配必须满足超对齐 Data，且默认构造抛异常时应回滚原始内存并保持未订阅状态。
+  // Combined allocation must honor over-aligned Data and roll back raw storage if
+  // default construction throws.
+  auto aligned_topic =
+      LibXR::Topic::CreateTopic<OverAlignedASyncPayload>("async_overaligned_tp", &domain);
+  auto aligned_suber =
+      LibXR::Topic::ASyncSubscriber<OverAlignedASyncPayload>(aligned_topic);
+  TEST_ASSERT(reinterpret_cast<uintptr_t>(&aligned_suber.GetData()) %
+                  alignof(OverAlignedASyncPayload) ==
+              0U);
+  aligned_suber.StartWaiting();
+  OverAlignedASyncPayload aligned_tx{{0x11U, 0x22U, 0x33U, 0x44U}};
+  aligned_topic.Publish(aligned_tx, LibXR::MicrosecondTimestamp(7050));
+  TEST_ASSERT(aligned_suber.Available());
+  TEST_ASSERT(aligned_suber.GetData().words[3] == 0x44U);
+
+#if defined(__cpp_exceptions)
+  auto throwing_topic =
+      LibXR::Topic::CreateTopic<ThrowingASyncPayload>("async_throwing_tp", &domain);
+  ThrowingASyncPayload::throw_on_construct = true;
+  bool caught = false;
+  try
+  {
+    LibXR::Topic::ASyncSubscriber<ThrowingASyncPayload> failed_suber(throwing_topic);
+    UNUSED(failed_suber);
+  }
+  catch (int code)
+  {
+    caught = (code == 1);
+  }
+  ThrowingASyncPayload::throw_on_construct = false;
+  TEST_ASSERT(caught);
+
+  auto ok_suber = LibXR::Topic::ASyncSubscriber<ThrowingASyncPayload>(throwing_topic);
+  ok_suber.StartWaiting();
+  ThrowingASyncPayload ok_tx{};
+  ok_tx.value = 99U;
+  throwing_topic.Publish(ok_tx, LibXR::MicrosecondTimestamp(7051));
+  TEST_ASSERT(ok_suber.Available());
+  TEST_ASSERT(ok_suber.GetData().value == 99U);
+#endif
 }
 
 void TestSyncSubscriberFreshWait()
@@ -82,7 +150,7 @@ void TestSyncSubscriberFreshWait()
                                      LibXR::Thread::Priority::MEDIUM);
 
     for (uint32_t i = 0;
-         i < 1000000 && suber.block_->data_.wait_state.load(std::memory_order_acquire) !=
+         i < 1000000 && suber.block_->wait_state.load(std::memory_order_acquire) !=
                             LibXR::Topic::SyncBlock::WAITING;
          i++)
     {
@@ -91,7 +159,7 @@ void TestSyncSubscriberFreshWait()
 
     // 确认等待线程已经登记，再检查第二个等待者被拒绝，然后才发布消息。
     // Confirm waiter registration, reject a second waiter, then publish.
-    TEST_ASSERT(suber.block_->data_.wait_state.load(std::memory_order_acquire) ==
+    TEST_ASSERT(suber.block_->wait_state.load(std::memory_order_acquire) ==
                 LibXR::Topic::SyncBlock::WAITING);
     TEST_ASSERT(suber.Wait(0) == LibXR::ErrorCode::BUSY);
     publish();

@@ -1,6 +1,8 @@
 #include "topic.hpp"
 
 #include <atomic>
+#include <cstring>
+#include <type_traits>
 
 #include "crc.hpp"
 #include "libxr_def.hpp"
@@ -8,25 +10,36 @@
 
 using namespace LibXR;
 
-template class LibXR::RBTree<uint32_t>;
-
-void Topic::EnsureDomainRegistry()
+namespace
 {
-  if (!domain_)
-  {
-    domain_ = new RBTree<uint32_t>([](const uint32_t& a, const uint32_t& b)
-                                   { return (a > b) - (a < b); });
-  }
+constinit std::atomic<Topic::DomainNode*> domains_{nullptr};
+constinit std::atomic<Topic::DomainNode*> def_domain_{nullptr};
+
+static_assert(std::is_trivially_destructible_v<decltype(domains_)>);
+static_assert(std::is_trivially_destructible_v<decltype(def_domain_)>);
+
+Topic::DomainNode* FindOrAddDomainNode(const char* name)
+{
+  const uint32_t crc32 = CRC32::Calculate(name, strlen(name));
+  return LockFreeList::FindOrAddFromHead<Topic::DomainNode>(
+      domains_, static_cast<Topic::DomainNode*>(nullptr),
+      [crc32](const Topic::DomainNode& node) { return node.key == crc32; },
+      [crc32]() { return new Topic::DomainNode(crc32); },
+      [](Topic::DomainNode* node) { delete node; });
 }
+}  // namespace
 
-Topic::Domain* Topic::EnsureDefaultDomain()
+Topic::DomainNode* Topic::EnsureDefaultDomain()
 {
-  if (!def_domain_)
+  DomainNode* def = def_domain_.load(std::memory_order_acquire);
+  if (def != nullptr)
   {
-    def_domain_ = new Domain("libxr_def_domain");
+    return def;
   }
 
-  return def_domain_;
+  def = FindOrAddDomainNode("libxr_def_domain");
+  def_domain_.store(def, std::memory_order_release);
+  return def;
 }
 
 void Topic::Lock(Topic::TopicHandle topic)
@@ -92,23 +105,7 @@ void Topic::UnlockFromCallback(Topic::TopicHandle topic)
 Topic::Domain::Domain(const char* name)
 {
   ASSERT(name != nullptr);
-
-  EnsureDomainRegistry();
-
-  auto crc32 = CRC32::Calculate(name, strlen(name));
-
-  auto domain = domain_->Search<RBTree<uint32_t>>(crc32);
-
-  if (domain != nullptr)
-  {
-    node_ = domain;
-    return;
-  }
-
-  node_ = new LibXR::RBTree<uint32_t>::Node<LibXR::RBTree<uint32_t>>(
-      [](const uint32_t& a, const uint32_t& b) { return (a > b) - (a < b); });
-
-  domain_->Insert(*node_, crc32);
+  node_ = FindOrAddDomainNode(name);
 }
 
 Topic::Topic() {}
@@ -122,47 +119,56 @@ Topic::Topic(const char* name, TypeID::ID payload_type_id, size_t payload_size,
   ASSERT(payload_alignment != 0);
   ASSERT((payload_alignment & (payload_alignment - 1)) == 0);
 
-  if (domain == nullptr)
+  DomainNode* const domain_node =
+      (domain != nullptr) ? domain->node_ : EnsureDefaultDomain();
+  ASSERT(domain_node != nullptr);
+
+  const uint32_t crc32 = CRC32::Calculate(name, strlen(name));
+
+  auto* const winner = domain_node->topics.FindOrAdd<LockFreeList::Node<Block>>(
+      [crc32](const LockFreeList::Node<Block>& node)
+      { return node.data_.crc32 == crc32; },
+      [=]()
+      {
+        auto* node = new LockFreeList::Node<Block>;
+        node->data_.payload_type_id = payload_type_id;
+        node->data_.payload_size = payload_size;
+        node->data_.payload_alignment = payload_alignment;
+        node->data_.crc32 = crc32;
+
+        if (multi_publisher)
+        {
+          struct NodeGuard
+          {
+            LockFreeList::Node<Block>* node;
+            ~NodeGuard() { delete node; }
+          } guard{node};
+          node->data_.mutex = new Mutex();
+          guard.node = nullptr;
+          node->data_.busy.store(LockState::USE_MUTEX, std::memory_order_relaxed);
+        }
+        else
+        {
+          node->data_.mutex = nullptr;
+          node->data_.busy.store(LockState::UNLOCKED, std::memory_order_relaxed);
+        }
+
+        return node;
+      },
+      [](LockFreeList::Node<Block>* node)
+      {
+        delete node->data_.mutex;
+        delete node;
+      });
+
+  RequireTypeContract(winner, payload_type_id, payload_size, payload_alignment);
+
+  if (multi_publisher)
   {
-    domain = EnsureDefaultDomain();
+    RequireMultiPublisher(winner);
   }
 
-  auto crc32 = CRC32::Calculate(name, strlen(name));
-
-  auto topic = domain->node_->data_.Search<Block>(crc32);
-
-  if (topic)
-  {
-    RequireTypeContract(topic, payload_type_id, payload_size, payload_alignment);
-
-    if (multi_publisher)
-    {
-      RequireMultiPublisher(topic);
-    }
-
-    block_ = topic;
-  }
-  else
-  {
-    block_ = new RBTree<uint32_t>::Node<Block>;
-    block_->data_.payload_type_id = payload_type_id;
-    block_->data_.payload_size = payload_size;
-    block_->data_.payload_alignment = payload_alignment;
-    block_->data_.crc32 = crc32;
-
-    if (multi_publisher)
-    {
-      block_->data_.mutex = new Mutex();
-      block_->data_.busy.store(LockState::USE_MUTEX, std::memory_order_release);
-    }
-    else
-    {
-      block_->data_.mutex = nullptr;
-      block_->data_.busy.store(LockState::UNLOCKED, std::memory_order_release);
-    }
-
-    domain->node_->data_.Insert(*block_, crc32);
-  }
+  block_ = winner;
 }
 
 Topic::Topic(TopicHandle topic) : block_(topic) {}
@@ -189,18 +195,18 @@ Topic::TopicHandle Topic::Find(const char* name, Domain* domain)
 {
   ASSERT(name != nullptr);
 
-  if (domain == nullptr)
+  DomainNode* const domain_node =
+      (domain != nullptr) ? domain->node_ : def_domain_.load(std::memory_order_acquire);
+  if (domain_node == nullptr)
   {
-    if (def_domain_ == nullptr)
-    {
-      return nullptr;
-    }
-    domain = def_domain_;
+    return nullptr;
   }
 
-  auto crc32 = CRC32::Calculate(name, strlen(name));
+  const uint32_t crc32 = CRC32::Calculate(name, strlen(name));
 
-  return domain->node_->data_.Search<Block>(crc32);
+  return domain_node->topics.Find<LockFreeList::Node<Block>>(
+      [crc32](const LockFreeList::Node<Block>& node)
+      { return node.data_.crc32 == crc32; });
 }
 
 Topic::TopicHandle Topic::WaitTopic(const char* name, uint32_t timeout, Domain* domain)
@@ -224,14 +230,4 @@ Topic::TopicHandle Topic::WaitTopic(const char* name, uint32_t timeout, Domain* 
   return topic;
 }
 
-uint32_t Topic::GetKey() const
-{
-  if (block_)
-  {
-    return block_->key;
-  }
-  else
-  {
-    return 0;
-  }
-}
+uint32_t Topic::GetKey() const { return block_ != nullptr ? block_->data_.crc32 : 0; }

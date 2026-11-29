@@ -61,7 +61,7 @@ void* operator new(std::size_t size)
   }
 
 #ifdef LIBXR_DEBUG_BUILD
-  static volatile uint32_t free_size = 0;
+  volatile uint32_t free_size = 0;
   UNUSED(free_size);
   free_size = xPortGetFreeHeapSize();
 #endif

@@ -27,6 +27,7 @@
 #include "mutex.hpp"
 #include "queue.hpp"
 #include "ramfs.hpp"
+#include "rbt.hpp"
 #include "semaphore.hpp"
 #include "slot_pool.hpp"
 #include "terminal.hpp"

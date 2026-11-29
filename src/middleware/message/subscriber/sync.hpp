@@ -28,6 +28,16 @@ struct Topic::SyncBlock : public SuberBlock
                       ///< reserved for a waiter that just timed out.
   };
 
+  /**
+   * @brief 构造一个同步订阅块 / Construct one synchronous subscriber block
+   * @param dst 接收缓冲区地址 / Destination receive buffer address
+   * @param copy_fn 按订阅精确类型执行负载拷贝的适配函数 / Typed payload copy adapter
+   */
+  SyncBlock(void* dst, void (*copy_fn)(void*, void*))
+      : SuberBlock(SuberType::SYNC), buff_addr(dst), copy_payload(copy_fn), timestamp(0)
+  {
+  }
+
   void* buff_addr;  ///< 收到消息后要拷到这里 / Received payloads are copied here.
   void (*copy_payload)(
       void* dst,
@@ -85,12 +95,7 @@ class Topic::SyncSubscriber
   {
     Topic::CheckSubscriberType<Data>(topic);
 
-    block_ = new LockFreeList::Node<SyncBlock>;
-    block_->data_.type = SuberType::SYNC;
-    block_->data_.timestamp = MicrosecondTimestamp();
-    block_->data_.wait_state.store(SyncBlock::WAIT_IDLE, std::memory_order_relaxed);
-    block_->data_.buff_addr = &data;
-    block_->data_.copy_payload = &Topic::CopyPayload<Data>;
+    block_ = new SyncBlock(&data, &Topic::CopyPayload<Data>);
     topic.block_->data_.subers.Add(*block_);
   }
 
@@ -160,35 +165,34 @@ class Topic::SyncSubscriber
   {
     ASSERT(block_ != nullptr);
 
-    auto& data = block_->data_;
     uint32_t expected = SyncBlock::WAIT_IDLE;
-    if (!data.wait_state.compare_exchange_strong(expected, SyncBlock::WAITING,
-                                                 std::memory_order_acq_rel,
-                                                 std::memory_order_acquire))
+    if (!block_->wait_state.compare_exchange_strong(expected, SyncBlock::WAITING,
+                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_acquire))
     {
       return ErrorCode::BUSY;
     }
 
-    auto wait_ans = data.sem.Wait(timeout);
+    auto wait_ans = block_->sem.Wait(timeout);
     if (wait_ans == ErrorCode::OK)
     {
-      data.wait_state.store(SyncBlock::WAIT_IDLE, std::memory_order_release);
+      block_->wait_state.store(SyncBlock::WAIT_IDLE, std::memory_order_release);
       return ErrorCode::OK;
     }
 
     expected = SyncBlock::WAITING;
-    if (data.wait_state.compare_exchange_strong(expected, SyncBlock::WAIT_IDLE,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire))
+    if (block_->wait_state.compare_exchange_strong(expected, SyncBlock::WAIT_IDLE,
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire))
     {
       return wait_ans;
     }
 
-    DEV_ASSERT(data.wait_state.load(std::memory_order_acquire) ==
+    DEV_ASSERT(block_->wait_state.load(std::memory_order_acquire) ==
                SyncBlock::WAIT_CLAIMED);
 
-    Detail::WaitClaimedNotification(data.sem);
-    data.wait_state.store(SyncBlock::WAIT_IDLE, std::memory_order_release);
+    Detail::WaitClaimedNotification(block_->sem);
+    block_->wait_state.store(SyncBlock::WAIT_IDLE, std::memory_order_release);
     return ErrorCode::OK;
   }
 
@@ -196,9 +200,8 @@ class Topic::SyncSubscriber
    * @brief 获取最近一次接收的消息时间戳 / Get the latest received message timestamp
    * @return 最近一次接收的消息时间戳 / Returns the latest received message timestamp
    */
-  MicrosecondTimestamp GetTimestamp() const { return block_->data_.timestamp; }
+  MicrosecondTimestamp GetTimestamp() const { return block_->timestamp; }
 
-  LockFreeList::Node<SyncBlock>* block_ =
-      nullptr;  ///< 订阅者数据块 / Subscriber data block.
+  SyncBlock* block_ = nullptr;  ///< 订阅者数据块 / Subscriber data block.
 };
 }  // namespace LibXR

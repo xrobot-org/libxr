@@ -1,5 +1,12 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <new>
+#include <type_traits>
+
 #include "../topic.hpp"
 
 namespace LibXR
@@ -24,6 +31,16 @@ enum class Topic::ASyncSubscriberState : uint32_t
  */
 struct Topic::ASyncBlock : public Topic::SuberBlock
 {
+  /**
+   * @brief 构造一个异步订阅块 / Construct one asynchronous subscriber block
+   * @param dst 本地接收对象地址 / Local receive object address
+   * @param copy_fn 按订阅精确类型执行负载拷贝的适配函数 / Typed payload copy adapter
+   */
+  ASyncBlock(void* dst, void (*copy_fn)(void*, void*)) noexcept
+      : SuberBlock(SuberType::ASYNC), buff_addr(dst), copy_payload(copy_fn), timestamp(0)
+  {
+  }
+
   void* buff_addr;  ///< 长期存在的本地接收对象地址 / Long-lived local receive object
                     ///< address.
   void (*copy_payload)(
@@ -53,6 +70,11 @@ class Topic::ASyncSubscriber
    * @param domain 可选的域指针 / Optional domain pointer
    * @note 包含初始化期动态内存分配，订阅者应长期存在 / Contains initialization-time
    * dynamic allocation; subscribers are expected to be long-lived
+   * @note 本地接收对象与订阅块合并在一次全局 `::operator new` 分配中构造，不调用类专属
+   *       `Data::operator new` /
+   *       The local receive object and subscriber block are constructed inside one
+   *       combined global `::operator new` allocation; class-specific `Data::operator
+   *       new` is not used
    */
   ASyncSubscriber(const char* name, Domain* domain = nullptr)
       : ASyncSubscriber(Topic(WaitTopic(name, UINT32_MAX, domain)))
@@ -65,16 +87,55 @@ class Topic::ASyncSubscriber
    * @param topic 订阅的主题 / Subscribed topic
    * @note 包含初始化期动态内存分配，订阅者应长期存在 / Contains initialization-time
    * dynamic allocation; subscribers are expected to be long-lived
+   * @note 本地接收对象与订阅块合并在一次全局 `::operator new` 分配中构造，不调用类专属
+   *       `Data::operator new` /
+   *       The local receive object and subscriber block are constructed inside one
+   *       combined global `::operator new` allocation; class-specific `Data::operator
+   *       new` is not used
    */
   ASyncSubscriber(Topic topic)
   {
     Topic::CheckSubscriberType<Data>(topic);
 
-    block_ = new LockFreeList::Node<ASyncBlock>;
-    block_->data_.type = SuberType::ASYNC;
-    block_->data_.timestamp = MicrosecondTimestamp();
-    block_->data_.buff_addr = Topic::AllocateSubscriberBuffer<Data>();
-    block_->data_.copy_payload = &Topic::CopyPayload<Data>;
+    static_assert(alignof(ASyncBlock) <= alignof(std::max_align_t));
+    constexpr size_t EXTRA_ALIGN =
+        alignof(Data) > alignof(ASyncBlock) ? (alignof(Data) - 1U) : 0U;
+    constexpr size_t BASE_OFFSET =
+        alignof(Data) <= alignof(ASyncBlock)
+            ? ((sizeof(ASyncBlock) + alignof(Data) - 1U) & ~(alignof(Data) - 1U))
+            : sizeof(ASyncBlock);
+    static_assert(BASE_OFFSET <= std::numeric_limits<size_t>::max() - EXTRA_ALIGN,
+                  "LibXR::Topic::ASyncSubscriber alignment padding overflows size_t.");
+    static_assert(
+        sizeof(Data) <= std::numeric_limits<size_t>::max() - BASE_OFFSET - EXTRA_ALIGN,
+        "LibXR::Topic::ASyncSubscriber combined allocation overflows size_t.");
+    constexpr size_t TOTAL_SIZE = BASE_OFFSET + EXTRA_ALIGN + sizeof(Data);
+
+    void* const raw = ::operator new(TOTAL_SIZE);
+    void* cursor = static_cast<unsigned char*>(raw) + sizeof(ASyncBlock);
+    size_t space = TOTAL_SIZE - sizeof(ASyncBlock);
+    void* const payload_addr = std::align(alignof(Data), sizeof(Data), cursor, space);
+    REQUIRE(reinterpret_cast<uintptr_t>(raw) % alignof(ASyncBlock) == 0U &&
+            payload_addr != nullptr);
+
+    Data* payload = nullptr;
+#if defined(__cpp_exceptions)
+    try
+    {
+      payload = ::new (payload_addr) Data;
+    }
+    catch (...)
+    {
+      ::operator delete(raw);
+      throw;
+    }
+#else
+    payload = ::new (payload_addr) Data;
+#endif
+
+    static_assert(
+        std::is_nothrow_constructible_v<ASyncBlock, void*, void (*)(void*, void*)>);
+    block_ = ::new (raw) ASyncBlock(payload, &Topic::CopyPayload<Data>);
     topic.block_->data_.subers.Add(*block_);
   }
 
@@ -133,7 +194,7 @@ class Topic::ASyncSubscriber
    */
   bool Available()
   {
-    return block_->data_.state.load(std::memory_order_acquire) ==
+    return block_->state.load(std::memory_order_acquire) ==
            ASyncSubscriberState::DATA_READY;
   }
 
@@ -149,19 +210,18 @@ class Topic::ASyncSubscriber
    */
   Data& GetData()
   {
-    if (block_->data_.state.load(std::memory_order_acquire) ==
-        ASyncSubscriberState::DATA_READY)
+    if (block_->state.load(std::memory_order_acquire) == ASyncSubscriberState::DATA_READY)
     {
-      block_->data_.state.store(ASyncSubscriberState::IDLE, std::memory_order_release);
+      block_->state.store(ASyncSubscriberState::IDLE, std::memory_order_release);
     }
-    return *reinterpret_cast<Data*>(block_->data_.buff_addr);
+    return *static_cast<Data*>(block_->buff_addr);
   }
 
   /**
    * @brief 获取最近一次接收的消息时间戳 / Get the latest received message timestamp
    * @return 最近一次接收的消息时间戳 / Returns the latest received message timestamp
    */
-  MicrosecondTimestamp GetTimestamp() const { return block_->data_.timestamp; }
+  MicrosecondTimestamp GetTimestamp() const { return block_->timestamp; }
 
   /**
    * @brief 开始等待数据更新 / Start waiting for a data update
@@ -171,13 +231,12 @@ class Topic::ASyncSubscriber
    */
   void StartWaiting()
   {
-    if (block_->data_.state.load(std::memory_order_acquire) == ASyncSubscriberState::IDLE)
+    if (block_->state.load(std::memory_order_acquire) == ASyncSubscriberState::IDLE)
     {
-      block_->data_.state.store(ASyncSubscriberState::WAITING, std::memory_order_release);
+      block_->state.store(ASyncSubscriberState::WAITING, std::memory_order_release);
     }
   }
 
-  LockFreeList::Node<ASyncBlock>* block_ =
-      nullptr;  ///< 订阅者数据块 / Subscriber data block.
+  ASyncBlock* block_ = nullptr;  ///< 订阅者数据块 / Subscriber data block.
 };
 }  // namespace LibXR
