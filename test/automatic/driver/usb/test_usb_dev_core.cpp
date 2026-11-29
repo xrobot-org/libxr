@@ -1957,9 +1957,9 @@ void TestBosAndCompositionEdgeCases()
   }
 
   // 15) BosManager 默认构造与无 BOS 设备均为零堆分配且返回 12 B 默认 BOS，
-  //     保留 BosManager(0, 0) / (0, 1) 双参数构造契约（同样零堆分配无效槽位/缓冲）。
-  // 15) BosManager() and empty-BOS device perform zero allocations and return the static
-  //     12 B DEFAULT_BOS while preserving BosManager(0, 0) / (0, 1) contracts.
+  //     BosManager(0, 0) 与默认构造行为一致，BosManager(0, 1) 保留槽位但缓冲不足返回空。
+  // 15) BosManager() / (0, 0) and empty-BOS device perform zero allocations and return
+  //     the static 12 B DEFAULT_BOS while BosManager(0, 1) keeps slot dispatch.
   {
     const uint8_t ext[7] = {7U, 0x10U, 0x02U, 0U, 0U, 0U, 0U};
     RawBosCap cap(ext, sizeof(ext));
@@ -1987,7 +1987,10 @@ void TestBosAndCompositionEdgeCases()
     TEST_ASSERT(Bytes(static_cast<const uint8_t*>(d_bos.addr_),
                       static_cast<const uint8_t*>(d_bos.addr_) + d_bos.size_) ==
                 expected_default_bos);
-    TEST_ASSERT(z_bos.addr_ == nullptr && z_bos.size_ == 0U);
+    TEST_ASSERT(z_bos.size_ == 12U);
+    TEST_ASSERT(Bytes(static_cast<const uint8_t*>(z_bos.addr_),
+                      static_cast<const uint8_t*>(z_bos.addr_) + z_bos.size_) ==
+                expected_default_bos);
     TEST_ASSERT(d_vr == ErrorCode::NOT_SUPPORT && z_vr == ErrorCode::NOT_SUPPORT);
 
     struct VendorSlotCap final : public LibXR::USB::BosCapability

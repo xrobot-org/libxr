@@ -54,8 +54,7 @@ class DeviceFeatureBuildContext
   /// 是否复合设备 / Whether the device is composite
   bool IsComposite() const { return composite_; }
 
-  /// 遍历属于当前构建器的全部特性条目（visitor 不得递归调用 ForEachEntry）
-  /// Visit every entry matching this builder (visitor must not re-enter ForEachEntry)
+  /// 遍历属于当前构建器的全部特性条目 / Visit every entry matching this builder
   void ForEachEntry(EntryVisitor visitor, void* user_data) const
   {
     if (visitor != nullptr && stream_ != nullptr)
@@ -318,17 +317,15 @@ class DeviceClass : public BosCapabilityProvider
   /**
    * @brief 贡献设备级特性（如 WinUSB MS OS 2.0）；默认无 / Contribute device-level
    *        features (such as WinUSB MS OS 2.0); none by default
-   * @note DeviceComposition 构造期间会按顺序多次调用本函数，但绝不在本函数执行期间
-   *       同步重入。每个 DeviceClass 贡献的特性绑定本类的起始接口号 `first_interface`
-   *       （即每类至多贡献一个 WinUSB 功能子集）。覆写实现必须幂等且可确定性重放
-   *       （每次调用按相同顺序贡献完全一致的 `(builder, payload)`），且 `payload`
-   *       指针须在 DeviceComposition 构造完成前保持有效。
-   *       Called sequentially multiple times during DeviceComposition construction, never
-   *       synchronously re-entered while active. Emissions bind to the class's base
-   *       `first_interface` (at most one WinUSB function subset per class). Overrides
-   * must be idempotent and deterministic (emitting the exact same `(builder, payload)`
-   *       sequence on every call), and payload pointers must remain valid until
-   *       DeviceComposition construction completes.
+   * @note DeviceComposition 构造期间按顺序调用本函数，绝不在本函数执行期间同步重入。
+   *       每个 DeviceClass 贡献的特性绑定本类的起始接口号 `first_interface`（即每类
+   *       至多贡献一个 WinUSB 功能子集）。覆写实现须保持幂等且 `payload` 指针在构造
+   *       完成前有效。
+   *       Called sequentially during DeviceComposition construction, never synchronously
+   *       re-entered while active. Emissions bind to the class's base `first_interface`
+   *       (at most one WinUSB function subset per class). Overrides must be
+   *       deterministic, and payload pointers must remain valid until DeviceComposition
+   *       construction completes.
    */
   virtual void CollectDeviceFeatures(const DeviceFeatureCollector& collector) const
   {

@@ -142,7 +142,7 @@ class BosManager
    * @brief 默认构造函数（零堆分配空 BOS 状态）/ Default constructor (zero-alloc empty
    * BOS)
    */
-  BosManager() : static_default_(true) {}
+  BosManager() = default;
 
   /**
    * @brief 构造函数 / Constructor
@@ -154,8 +154,7 @@ class BosManager
       : cap_capacity_(cap_num),
         caps_(cap_num > 0U ? new BosCapability*[cap_num] : nullptr),
         bos_buffer_(buffer_size > 0U ? RawData{new uint8_t[buffer_size], buffer_size}
-                                     : RawData{nullptr, 0U}),
-        static_default_(false)
+                                     : RawData{nullptr, 0U})
   {
   }
 
@@ -215,8 +214,7 @@ class BosManager
 
     if (count_ == 0U)
     {
-      if ((static_default_ && caps_ == nullptr && bos_buffer_.addr_ == nullptr &&
-           cap_capacity_ == 0U) ||
+      if ((caps_ == nullptr && bos_buffer_.addr_ == nullptr && cap_capacity_ == 0U) ||
           bos_buffer_.size_ >= sizeof(DEFAULT_BOS))
       {
         return {DEFAULT_BOS, sizeof(DEFAULT_BOS)};
@@ -348,7 +346,6 @@ class BosManager
     REQUIRE(caps != nullptr && count > 0U && buffer_size > 0U);
     REQUIRE(caps_ == nullptr && bos_buffer_.addr_ == nullptr && cap_capacity_ == 0U &&
             count_ == 0U);
-    static_default_ = false;
     caps_ = caps;
     cap_capacity_ = count;
     count_ = count;
@@ -360,8 +357,6 @@ class BosManager
   size_t count_ = 0;                ///< 已注册能力数量 / Registered capability count
 
   RawData bos_buffer_ = {nullptr, 0};  ///< BOS 缓冲区 / BOS buffer
-  /// 是否使用静态默认 12 B 空 BOS / Whether to serve static 12 B default BOS
-  bool static_default_ = false;
 };
 
 }  // namespace LibXR::USB

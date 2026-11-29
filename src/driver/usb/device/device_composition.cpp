@@ -51,34 +51,6 @@ size_t ClassSlots(const ConfigList& configs)
   return total;
 }
 
-constexpr uint32_t FNV_OFFSET_BASIS = 2166136261U;
-constexpr uint32_t FNV_PRIME = 16777619U;
-
-uint32_t MixFeatureEntry(uint32_t hash, const DeviceFeatureEntry& entry,
-                         DeviceFeatureBuilder builder)
-{
-  uint8_t bytes[2U + sizeof(builder) + sizeof(entry.payload)];
-  bytes[0] = entry.configuration_index;
-  bytes[1] = entry.first_interface;
-  LibXR::Memory::FastCopy(bytes + 2U, &builder, sizeof(builder));
-  LibXR::Memory::FastCopy(bytes + 2U + sizeof(builder), &entry.payload,
-                          sizeof(entry.payload));
-  for (uint8_t byte : bytes)
-  {
-    hash ^= byte;
-    hash *= FNV_PRIME;
-  }
-  return hash;
-}
-
-struct BuildReplayGuard
-{
-  const DeviceComposition* self = nullptr;
-  size_t expected_count = 0U;
-  uint32_t expected_fingerprint = FNV_OFFSET_BASIS;
-  mutable bool streaming = false;
-};
-
 }  // namespace
 
 DeviceComposition::DeviceComposition(
@@ -136,27 +108,23 @@ DeviceComposition::DeviceComposition(
   BuildBos();
 }
 
-DeviceComposition::FeatureWalkResult DeviceComposition::ForEachFeatureEmission(
-    FeatureEmissionCallback callback, void* user_data) const
+void DeviceComposition::ForEachFeatureEmission(FeatureEmissionCallback callback,
+                                               void* user_data) const
 {
   struct EmitCtx
   {
     FeatureEmissionCallback callback = nullptr;
     void* user_data = nullptr;
     DeviceFeatureEntry entry{};
-    FeatureWalkResult result{0U, FNV_OFFSET_BASIS};
-  } ctx{callback, user_data, {}, {0U, FNV_OFFSET_BASIS}};
+  } ctx{callback, user_data, {}};
 
   auto emit = [](void* raw_ctx, DeviceFeatureBuilder builder, const void* payload)
   {
     auto* state = static_cast<EmitCtx*>(raw_ctx);
     state->entry.payload = payload;
-    const size_t index = state->result.count++;
-    state->result.fingerprint =
-        MixFeatureEntry(state->result.fingerprint, state->entry, builder);
     if (state->callback != nullptr)
     {
-      state->callback(state->entry, builder, index, state->user_data);
+      state->callback(state->entry, builder, state->user_data);
     }
   };
 
@@ -173,72 +141,14 @@ DeviceComposition::FeatureWalkResult DeviceComposition::ForEachFeatureEmission(
       first_interface += item->GetInterfaceCount();
     }
   }
-  return ctx.result;
-}
-
-bool DeviceComposition::IsFirstFeatureOccurrence(size_t target_index,
-                                                 const FeatureWalkResult& expected,
-                                                 DeviceFeatureBuilder& out_builder) const
-{
-  out_builder = nullptr;
-
-  struct PickState
-  {
-    size_t target_index = 0U;
-    DeviceFeatureBuilder builder = nullptr;
-  } pick{target_index, nullptr};
-
-  const FeatureWalkResult pick_walk = ForEachFeatureEmission(
-      [](const DeviceFeatureEntry&, DeviceFeatureBuilder builder, size_t index,
-         void* raw_state)
-      {
-        auto* s = static_cast<PickState*>(raw_state);
-        if (index == s->target_index)
-        {
-          s->builder = builder;
-        }
-      },
-      &pick);
-
-  REQUIRE(pick_walk.count == expected.count &&
-          pick_walk.fingerprint == expected.fingerprint && pick.builder != nullptr);
-  out_builder = pick.builder;
-
-  if (target_index == 0U)
-  {
-    return true;
-  }
-
-  struct SeenState
-  {
-    size_t target_index = 0U;
-    DeviceFeatureBuilder target = nullptr;
-    bool seen = false;
-  } seen{target_index, out_builder, false};
-
-  const FeatureWalkResult seen_walk = ForEachFeatureEmission(
-      [](const DeviceFeatureEntry&, DeviceFeatureBuilder builder, size_t index,
-         void* raw_state)
-      {
-        auto* s = static_cast<SeenState*>(raw_state);
-        if (index < s->target_index && builder == s->target)
-        {
-          s->seen = true;
-        }
-      },
-      &seen);
-
-  REQUIRE(seen_walk.count == expected.count &&
-          seen_walk.fingerprint == expected.fingerprint);
-  return !seen.seen;
 }
 
 void DeviceComposition::StreamFeatureEntries(
     const void* owner, DeviceFeatureBuilder target,
     DeviceFeatureBuildContext::EntryVisitor visitor, void* user_data)
 {
-  const auto* guard = static_cast<const BuildReplayGuard*>(owner);
-  REQUIRE(guard != nullptr && guard->self != nullptr && !guard->streaming);
+  const auto* self = static_cast<const DeviceComposition*>(owner);
+  REQUIRE(self != nullptr);
 
   struct StreamState
   {
@@ -247,10 +157,8 @@ void DeviceComposition::StreamFeatureEntries(
     void* user_data = nullptr;
   } state{target, visitor, user_data};
 
-  guard->streaming = true;
-  const FeatureWalkResult walk = guard->self->ForEachFeatureEmission(
-      [](const DeviceFeatureEntry& entry, DeviceFeatureBuilder builder, size_t,
-         void* raw_state)
+  self->ForEachFeatureEmission(
+      [](const DeviceFeatureEntry& entry, DeviceFeatureBuilder builder, void* raw_state)
       {
         auto* s = static_cast<StreamState*>(raw_state);
         if (builder == s->target)
@@ -259,25 +167,88 @@ void DeviceComposition::StreamFeatureEntries(
         }
       },
       &state);
-  guard->streaming = false;
+}
 
-  REQUIRE(walk.count == guard->expected_count &&
-          walk.fingerprint == guard->expected_fingerprint);
+void DeviceComposition::ForEachUniqueFeatureBuilder(
+    void (*on_unique)(DeviceFeatureBuilder builder, void* user_data),
+    void* user_data) const
+{
+  for (size_t i = 0U; i < class_count_; ++i)
+  {
+    size_t emission_count = 0U;
+    const DeviceFeatureCollector count_collector(
+        [](void* raw, DeviceFeatureBuilder, const void*)
+        { ++(*static_cast<size_t*>(raw)); }, &emission_count);
+    classes_[i]->CollectDeviceFeatures(count_collector);
+
+    for (size_t k = 0U; k < emission_count; ++k)
+    {
+      struct PickState
+      {
+        size_t target_index = 0U;
+        size_t index = 0U;
+        DeviceFeatureBuilder builder = nullptr;
+      } pick{k, 0U, nullptr};
+      const DeviceFeatureCollector pick_collector(
+          [](void* raw, DeviceFeatureBuilder builder, const void*)
+          {
+            auto* s = static_cast<PickState*>(raw);
+            if (s->index++ == s->target_index)
+            {
+              s->builder = builder;
+            }
+          },
+          &pick);
+      classes_[i]->CollectDeviceFeatures(pick_collector);
+      if (pick.builder == nullptr)
+      {
+        continue;
+      }
+
+      struct SeenState
+      {
+        DeviceFeatureBuilder target = nullptr;
+        size_t limit = 0U;
+        size_t index = 0U;
+        bool seen = false;
+      } seen{pick.builder, std::numeric_limits<size_t>::max(), 0U, false};
+
+      const DeviceFeatureCollector seen_collector(
+          [](void* raw, DeviceFeatureBuilder builder, const void*)
+          {
+            auto* s = static_cast<SeenState*>(raw);
+            if (s->index++ < s->limit && builder == s->target)
+            {
+              s->seen = true;
+            }
+          },
+          &seen);
+      for (size_t j = 0U; j < i && !seen.seen; ++j)
+      {
+        seen.index = 0U;
+        classes_[j]->CollectDeviceFeatures(seen_collector);
+      }
+
+      if (!seen.seen && k > 0U)
+      {
+        seen.index = 0U;
+        seen.limit = k;
+        classes_[i]->CollectDeviceFeatures(seen_collector);
+      }
+
+      if (!seen.seen)
+      {
+        on_unique(pick.builder, user_data);
+      }
+    }
+  }
 }
 
 void DeviceComposition::BuildBos()
 {
-  const FeatureWalkResult expected = ForEachFeatureEmission(nullptr, nullptr);
   size_t unique_builders = 0U;
-  for (size_t idx = 0U; idx < expected.count; ++idx)
-  {
-    DeviceFeatureBuilder builder = nullptr;
-    if (IsFirstFeatureOccurrence(idx, expected, builder))
-    {
-      ++unique_builders;
-    }
-  }
-  REQUIRE(expected.count == 0U || unique_builders > 0U);
+  ForEachUniqueFeatureBuilder([](DeviceFeatureBuilder, void* raw)
+                              { ++(*static_cast<size_t*>(raw)); }, &unique_builders);
 
   size_t class_caps = 0U;
   for (size_t i = 0U; i < class_count_; ++i)
@@ -299,31 +270,36 @@ void DeviceComposition::BuildBos()
   }
 
   auto** caps = new BosCapability*[max_caps];
-  size_t bos_cap_count = 0U;
-  size_t bos_bytes = LibXR::USB::BOS_HEADER_SIZE + LibXR::USB::USB2_EXT_CAP_SIZE;
-
-  const BuildReplayGuard guard{this, expected.count, expected.fingerprint, false};
-  size_t built = 0U;
-  for (size_t idx = 0U; idx < expected.count; ++idx)
+  struct BuildState
   {
-    DeviceFeatureBuilder builder = nullptr;
-    if (IsFirstFeatureOccurrence(idx, expected, builder))
-    {
-      REQUIRE(built < unique_builders);
-      const DeviceFeatureBuildContext ctx(&DeviceComposition::StreamFeatureEntries,
-                                          &guard, builder, config_count_, composite_);
-      if (BosCapability* cap = builder(ctx))
-      {
-        const size_t cap_size = cap->GetMaxCapabilityDescriptorSize();
-        REQUIRE(cap_size <= std::numeric_limits<size_t>::max() - bos_bytes);
-        bos_bytes += cap_size;
-        REQUIRE(bos_cap_count < max_caps);
-        caps[bos_cap_count++] = cap;
-      }
-      ++built;
-    }
+    const DeviceComposition* self = nullptr;
+    BosCapability** caps = nullptr;
+    size_t max_caps = 0U;
+    size_t bos_cap_count = 0U;
+    size_t bos_bytes = LibXR::USB::BOS_HEADER_SIZE + LibXR::USB::USB2_EXT_CAP_SIZE;
+  } build{this, caps, max_caps, 0U,
+          LibXR::USB::BOS_HEADER_SIZE + LibXR::USB::USB2_EXT_CAP_SIZE};
+
+  if (unique_builders != 0U)
+  {
+    ForEachUniqueFeatureBuilder(
+        [](DeviceFeatureBuilder builder, void* raw)
+        {
+          auto* s = static_cast<BuildState*>(raw);
+          const DeviceFeatureBuildContext ctx(&DeviceComposition::StreamFeatureEntries,
+                                              s->self, builder, s->self->config_count_,
+                                              s->self->composite_);
+          if (BosCapability* cap = builder(ctx))
+          {
+            const size_t cap_size = cap->GetMaxCapabilityDescriptorSize();
+            REQUIRE(cap_size <= std::numeric_limits<size_t>::max() - s->bos_bytes);
+            s->bos_bytes += cap_size;
+            REQUIRE(s->bos_cap_count < s->max_caps);
+            s->caps[s->bos_cap_count++] = cap;
+          }
+        },
+        &build);
   }
-  REQUIRE(built == unique_builders);
 
   size_t class_added = 0U;
   for (size_t i = 0U; i < class_count_; ++i)
@@ -333,23 +309,23 @@ void DeviceComposition::BuildBos()
       if (BosCapability* cap = classes_[i]->GetBosCapability(j))
       {
         const size_t cap_size = cap->GetMaxCapabilityDescriptorSize();
-        REQUIRE(cap_size <= std::numeric_limits<size_t>::max() - bos_bytes);
-        bos_bytes += cap_size;
-        REQUIRE(bos_cap_count < max_caps);
-        caps[bos_cap_count++] = cap;
+        REQUIRE(cap_size <= std::numeric_limits<size_t>::max() - build.bos_bytes);
+        build.bos_bytes += cap_size;
+        REQUIRE(build.bos_cap_count < build.max_caps);
+        caps[build.bos_cap_count++] = cap;
         ++class_added;
       }
     }
   }
   REQUIRE(class_added == class_caps);
 
-  if (bos_cap_count == 0U)
+  if (build.bos_cap_count == 0U)
   {
     delete[] caps;
     return;
   }
 
-  bos_.Adopt(caps, bos_cap_count, bos_bytes);
+  bos_.Adopt(caps, build.bos_cap_count, build.bos_bytes);
 }
 
 ErrorCode DeviceComposition::SetConfiguration(uint8_t value, Speed speed, bool in_isr)

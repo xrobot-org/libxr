@@ -218,31 +218,23 @@ class DeviceComposition
     size_t count = 0;                 ///< 类个数 / Number of classes
   };
 
-  /// 特性遍历计数与 FNV-1a 指纹 / Feature emission walk count and FNV-1a fingerprint
-  struct FeatureWalkResult
-  {
-    size_t count = 0U;
-    uint32_t fingerprint = 0U;
-  };
-
   /// 设备级特性遍历回调 / Callback invoked for each collected device feature emission
   using FeatureEmissionCallback = void (*)(const DeviceFeatureEntry& entry,
-                                           DeviceFeatureBuilder builder, size_t index,
-                                           void* user_data);
+                                           DeviceFeatureBuilder builder, void* user_data);
 
   /// 按配置与接口号顺序遍历所有类贡献的特性条目 / Walk feature emissions by config
   /// and interface order
-  FeatureWalkResult ForEachFeatureEmission(FeatureEmissionCallback callback,
-                                           void* user_data) const;
+  void ForEachFeatureEmission(FeatureEmissionCallback callback, void* user_data) const;
 
-  /// 取第 target_index 个构建器并检查其此前是否未出现（不重入 CollectDeviceFeatures）
-  /// Resolve target_index builder and check if it has not appeared earlier (without
-  /// re-entering CollectDeviceFeatures)
-  bool IsFirstFeatureOccurrence(size_t target_index, const FeatureWalkResult& expected,
-                                DeviceFeatureBuilder& out_builder) const;
+  /// 按去重后的类表顺序遍历每个不重复的设备级特性构建器（不重入 CollectDeviceFeatures）
+  /// Walk each unique device-level feature builder across deduplicated classes
+  /// (non-reentrant)
+  void ForEachUniqueFeatureBuilder(void (*on_unique)(DeviceFeatureBuilder builder,
+                                                     void* user_data),
+                                   void* user_data) const;
 
-  /// 流式回放匹配 target 的条目（owner 为构造期重放校验上下文）/ Stream entries
-  /// matching target to visitor (owner points to the construction-time replay guard)
+  /// 流式回放匹配 target 的条目（owner 为 DeviceComposition 指针）/ Stream entries
+  /// matching target to visitor (owner points to the DeviceComposition)
   static void StreamFeatureEntries(const void* owner, DeviceFeatureBuilder target,
                                    DeviceFeatureBuildContext::EntryVisitor visitor,
                                    void* user_data);

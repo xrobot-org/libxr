@@ -27,8 +27,6 @@ struct EmitState
   size_t total = 0U;
   size_t offset = sizeof(MsOs20SetHeader);
   size_t config_offset = 0U;
-  size_t expected_count = 0U;
-  size_t emitted = 0U;
   uint8_t last_config = 0U;
   bool has_entry = false;
   bool device_level = false;
@@ -52,10 +50,6 @@ void CloseSubsetLength(uint8_t* out, size_t offset, size_t header_offset,
 
 void MeasureVisitor(const DeviceFeatureEntry& entry, void* user_data)
 {
-  if (entry.payload == nullptr)
-  {
-    return;
-  }
   auto* state = static_cast<MeasureState*>(user_data);
   const bool new_config =
       !state->has_entry || entry.configuration_index != state->last_config;
@@ -70,13 +64,7 @@ void MeasureVisitor(const DeviceFeatureEntry& entry, void* user_data)
 
 void EmitVisitor(const DeviceFeatureEntry& entry, void* user_data)
 {
-  if (entry.payload == nullptr)
-  {
-    return;
-  }
   auto* state = static_cast<EmitState*>(user_data);
-  REQUIRE(state->emitted < state->expected_count);
-
   const auto* guid = static_cast<const char*>(entry.payload);
   MsOs20FeatureCompatibleId compat;
   Property property;
@@ -86,7 +74,6 @@ void EmitVisitor(const DeviceFeatureEntry& entry, void* user_data)
   {
     CopyBytes(state->out, state->total, state->offset, &compat, sizeof(compat));
     CopyBytes(state->out, state->total, state->offset, &property, sizeof(property));
-    ++state->emitted;
     return;
   }
 
@@ -112,7 +99,6 @@ void EmitVisitor(const DeviceFeatureEntry& entry, void* user_data)
   CopyBytes(state->out, state->total, state->offset, &compat, sizeof(compat));
   CopyBytes(state->out, state->total, state->offset, &property, sizeof(property));
   CloseSubsetLength(state->out, state->offset, function_offset, sizeof(FunctionHeader));
-  ++state->emitted;
 }
 
 /**
@@ -139,7 +125,6 @@ BosCapability* BuildWinUsbFeature(const DeviceFeatureBuildContext& context)
   EmitState emit{};
   emit.out = out;
   emit.total = total;
-  emit.expected_count = measure.count;
   emit.device_level = device_level;
   context.ForEachEntry(&EmitVisitor, &emit);
 
@@ -147,7 +132,7 @@ BosCapability* BuildWinUsbFeature(const DeviceFeatureBuildContext& context)
   {
     CloseSubsetLength(emit.out, emit.offset, emit.config_offset, sizeof(ConfigHeader));
   }
-  REQUIRE(emit.emitted == measure.count && emit.offset == total);
+  REQUIRE(emit.offset == total);
 
   return new MsOs20BosCapability(ConstRawData{out, total});
 }
