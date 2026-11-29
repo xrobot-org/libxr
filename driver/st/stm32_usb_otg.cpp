@@ -1273,7 +1273,9 @@ void STM32USBOtgDevice::HandleSof(bool in_isr)
 
 STM32OtgEndpoint::STM32OtgEndpoint(STM32OtgController& controller, EPNumber number,
                                    Direction direction, size_t fifo_size, RawData buffer)
-    : Endpoint(number, direction, buffer), controller_(controller), fifo_size_(fifo_size)
+    : SingleEndpoint(number, direction, buffer),
+      controller_(controller),
+      fifo_size_(fifo_size)
 {
   const uint8_t num = EPNumberToInt8(number);
   REQUIRE(num < controller.endpoint_count_);

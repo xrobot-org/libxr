@@ -109,7 +109,7 @@ bool SieQuiet()
 }  // namespace
 
 CH32EndpointOtgHs::CH32EndpointOtgHs(EPNumber ep_num, Direction dir, RawData buffer)
-    : Endpoint(ep_num, dir, buffer), dma_base_(buffer.addr_)
+    : SingleEndpoint(ep_num, dir, buffer), dma_base_(buffer.addr_)
 {
   map_[EPNumberToInt8(ep_num)][static_cast<uint8_t>(dir)] = this;
 }

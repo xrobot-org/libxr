@@ -116,8 +116,8 @@ bool SieQuiet()
 
 CH32EndpointOtgFs::CH32EndpointOtgFs(EPNumber ep_num, Direction dir, RawData buffer,
                                      uint8_t* shared_block)
-    : Endpoint(ep_num, dir, buffer,
-               (shared_block == nullptr && ep_num != EPNumber::EP0) ? 2U : 1U),
+    : SingleEndpoint(ep_num, dir, buffer,
+                     (shared_block == nullptr && ep_num != EPNumber::EP0) ? 2U : 1U),
       block_dma_base_(shared_block != nullptr ? shared_block
                                               : static_cast<uint8_t*>(buffer.addr_)),
       single_direction_(shared_block == nullptr && ep_num != EPNumber::EP0)

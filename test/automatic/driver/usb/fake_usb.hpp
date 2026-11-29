@@ -47,6 +47,7 @@ using LibXR::USB::DeviceService;
 using LibXR::USB::Endpoint;
 using LibXR::USB::EndpointPool;
 using LibXR::USB::SetupPacket;
+using LibXR::USB::SingleEndpoint;
 using LibXR::USB::Speed;
 using LibXR::USB::USBSpec;
 using Direction = Endpoint::Direction;
@@ -107,7 +108,7 @@ struct alignas(64) AlignedMemory
 
 /// 记录后端调用、由测试决定完成的假端点 / Fake endpoint that records calls and lets tests
 /// control completion
-class FakeEp final : public Endpoint
+class FakeEp final : public SingleEndpoint
 {
  public:
   using Endpoint::StopOutcome;
@@ -123,7 +124,7 @@ class FakeEp final : public Endpoint
 
   /// slots：槽数，0 为核心默认 / slots: slot count, 0 for the core default
   FakeEp(EPNumber number, Direction direction, RawData memory, uint8_t slots = 0U)
-      : Endpoint(number, direction, memory, slots)
+      : SingleEndpoint(number, direction, memory, slots)
   {
     // 只有一个槽时硬件不直接读写槽（核心对单槽的要求）。
     // With one slot the hardware does not access the slot directly (what the core

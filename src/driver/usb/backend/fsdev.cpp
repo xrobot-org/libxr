@@ -71,7 +71,7 @@ constexpr unsigned IsoCountField(uint8_t buffer) { return buffer == 0U ? 1U : 3U
 FSDevEndpoint::FSDevEndpoint(FSDevDevice& device, EPNumber number, Direction direction,
                              RawData buffer, uint16_t pma_addr, size_t pma_size,
                              uint8_t slot_count)
-    : Endpoint(number, direction, buffer, slot_count),
+    : PipelinedEndpoint(number, direction, buffer, slot_count),
       device_(device),
       pma_addr_(pma_addr),
       pma_size_(pma_size)

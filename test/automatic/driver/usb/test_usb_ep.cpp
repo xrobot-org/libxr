@@ -45,6 +45,8 @@ using LibXR::ErrorCode;
 using LibXR::RawData;
 using LibXR::USB::DeviceService;
 using LibXR::USB::Endpoint;
+using LibXR::USB::PipelinedEndpoint;
+using LibXR::USB::SingleEndpoint;
 using LibXR::USB::Speed;
 using Completion = Endpoint::Completion;
 using Direction = Endpoint::Direction;
@@ -91,7 +93,7 @@ struct Seen
 };
 
 /// 记录调用并由测试决定完成的后端端点 / Backend endpoint that records calls
-class FakeEndpoint final : public Endpoint
+class FakeEndpoint final : public PipelinedEndpoint
 {
  public:
   using Endpoint::GetConfig;
@@ -100,7 +102,7 @@ class FakeEndpoint final : public Endpoint
   using Endpoint::StopOutcome;
 
   FakeEndpoint(EPNumber number, Direction avail, RawData memory, uint8_t slots = 0U)
-      : Endpoint(number, avail, memory, slots)
+      : PipelinedEndpoint(number, avail, memory, slots)
   {
   }
 
@@ -5050,11 +5052,461 @@ void CheckMostSlots()
   TEST_ASSERT(rec.seen.size() == Endpoint::MAX_SLOTS);
 }
 
+/// SingleEndpoint 单元测试假端点 / Minimal mock endpoint for SingleEndpoint tests
+class SingleMockEndpoint final : public SingleEndpoint
+{
+ public:
+  SingleMockEndpoint(EPNumber number, Direction avail, RawData memory, uint8_t slots = 2U)
+      : SingleEndpoint(number, avail, memory, slots)
+  {
+  }
+
+  void Report(bool in_isr, size_t actual, ErrorCode result = ErrorCode::OK)
+  {
+    OnHardwareComplete(in_isr, actual, result);
+  }
+
+  HwLimits limits{};
+  std::vector<size_t> starts;
+  size_t configure_calls = 0U;
+  size_t close_calls = 0U;
+  size_t stop_calls = 0U;
+  size_t stall_calls = 0U;
+  size_t clear_stall_calls = 0U;
+  std::vector<Hw> hw_trace;
+  bool reentrant_start = false;
+  size_t reentrant_actual = 0U;
+  ErrorCode reentrant_result = ErrorCode::OK;
+  bool fail_next_start = false;
+  StopOutcome next_stop{ErrorCode::ABORTED, 0U};
+
+ protected:
+  HwLimits HardwareLimits(Direction, Type) const override { return limits; }
+
+  void ConfigureHardware(const Config&) override
+  {
+    ++configure_calls;
+    hw_trace.push_back(Hw::CONFIGURE);
+  }
+
+  void CloseHardware(bool) override
+  {
+    ++close_calls;
+    hw_trace.push_back(Hw::CLOSE);
+  }
+
+  ErrorCode StartHardware(const HwRequest& req, bool in_isr) override
+  {
+    starts.push_back(req.length);
+    hw_trace.push_back(Hw::START);
+    if (fail_next_start)
+    {
+      fail_next_start = false;
+      return ErrorCode::FAILED;
+    }
+    if (reentrant_start)
+    {
+      reentrant_start = false;
+      OnHardwareComplete(in_isr, reentrant_actual, reentrant_result);
+    }
+    return ErrorCode::OK;
+  }
+
+  StopOutcome StopHardware(bool) override
+  {
+    ++stop_calls;
+    hw_trace.push_back(Hw::STOP);
+    return next_stop;
+  }
+
+  ErrorCode StallHardware(bool) override
+  {
+    ++stall_calls;
+    hw_trace.push_back(Hw::STALL);
+    return ErrorCode::OK;
+  }
+
+  ErrorCode ClearStallHardware(bool) override
+  {
+    ++clear_stall_calls;
+    hw_trace.push_back(Hw::CLEAR_STALL);
+    return ErrorCode::OK;
+  }
+};
+
+/// SingleEndpoint 测试设备服务 / Minimal DeviceService host for SingleEndpoint tests
+class SingleMockDevice final : public DeviceService
+{
+ public:
+  explicit SingleMockDevice(SingleMockEndpoint& ep) : ep_(ep)
+  {
+    SetDeviceHandler(Callback<uint32_t>::Create(
+        [](bool in_isr, SingleMockDevice* self, uint32_t events)
+        {
+          self->last_events |= events;
+          if ((events & STOP_FAILED_EVENT) != 0U && self->reset_on_fail)
+          {
+            self->CloseAllEndpoints(in_isr);
+          }
+          if ((events & JOB_EVENT) != 0U && self->job_)
+          {
+            auto fn = std::move(self->job_);
+            self->job_ = nullptr;
+            fn(in_isr);
+          }
+        },
+        this));
+    TEST_ASSERT(Register(ep_) == ErrorCode::OK);
+  }
+
+  void AsOwner(std::function<void(bool)> fn)
+  {
+    job_ = std::move(fn);
+    Request(JOB_EVENT, false);
+    TEST_ASSERT(!job_);
+  }
+
+  void Poll(bool in_isr) { RequestPoll(in_isr); }
+
+  uint32_t last_events = 0U;
+  bool reset_on_fail = false;
+
+ protected:
+  void ServiceHardware(bool in_isr) override
+  {
+    if (pending_report)
+    {
+      pending_report = false;
+      ep_.Report(in_isr, pending_actual, pending_result);
+    }
+  }
+  void MaskInterrupt() override {}
+  void UnmaskInterrupt() override {}
+  bool PendInterrupt() override { return false; }
+
+ public:
+  bool pending_report = false;
+  size_t pending_actual = 0U;
+  ErrorCode pending_result = ErrorCode::OK;
+
+ private:
+  static constexpr uint32_t JOB_EVENT = 1U;
+  SingleMockEndpoint& ep_;
+  std::function<void(bool)> job_;
+};
+
+void CheckSingleEndpointInAndOut()
+{
+  alignas(LibXR::HW_CACHE_LINE_SIZE) uint8_t buf[256] = {};
+  SingleMockEndpoint ep(Endpoint::EPNumber::EP1, Endpoint::Direction::BOTH,
+                        {buf, sizeof(buf)}, 2U);
+  SingleMockDevice dev(ep);
+  std::vector<Endpoint::Completion> done;
+  ep.SetOnComplete(Callback<const Endpoint::Completion&>::Create(
+      [](bool, std::vector<Endpoint::Completion>* out, const Endpoint::Completion& c)
+      { out->push_back(c); }, &done));
+
+  dev.AsOwner(
+      [&](bool in_isr)
+      {
+        dev.SetSpeed(Speed::FULL);
+        dev.SetStartGate(Gate::ALL);
+        TEST_ASSERT(ep.Configure({Endpoint::Direction::IN, Endpoint::Type::BULK, 64U},
+                                 in_isr) == ErrorCode::OK);
+      });
+
+  // 串行 IN 与单请求上限 / Serialized IN without pipelining (1 on hardware at once)
+  Endpoint::Slot s1;
+  Endpoint::Slot s2;
+  TEST_ASSERT(ep.AcquireSlot(s1) == ErrorCode::OK);
+  TEST_ASSERT(ep.AcquireSlot(s2) == ErrorCode::OK);
+  static_cast<uint8_t*>(s1.data.addr_)[0] = 0x11;
+  static_cast<uint8_t*>(s2.data.addr_)[0] = 0x22;
+  TEST_ASSERT(ep.Submit(s1, 4U, false, false) == ErrorCode::OK);
+  TEST_ASSERT(ep.Submit(s2, 5U, false, false) == ErrorCode::OK);
+  TEST_ASSERT(ep.starts.size() == 1U && ep.starts[0] == 4U);
+
+  dev.pending_report = true;
+  dev.pending_actual = 4U;
+  dev.pending_result = ErrorCode::OK;
+  dev.Poll(false);
+  TEST_ASSERT(done.size() == 1U && done[0].result == ErrorCode::OK &&
+              done[0].actual == 4U);
+  TEST_ASSERT(ep.starts.size() == 2U && ep.starts[1] == 5U);
+
+  dev.pending_report = true;
+  dev.pending_actual = 5U;
+  dev.Poll(false);
+  TEST_ASSERT(done.size() == 2U && done[1].actual == 5U);
+
+  // OUT 接收与交回槽 / OUT receive, lending slot and ReleaseSlot
+  done.clear();
+  ep.starts.clear();
+  dev.AsOwner(
+      [&](bool in_isr)
+      {
+        ep.Close(in_isr);
+        TEST_ASSERT(ep.Configure({Endpoint::Direction::OUT, Endpoint::Type::BULK, 64U},
+                                 in_isr) == ErrorCode::OK);
+      });
+  TEST_ASSERT(ep.Receive(64U, false) == ErrorCode::OK);
+  TEST_ASSERT(ep.Receive(64U, false) == ErrorCode::OK);
+  TEST_ASSERT(ep.starts.size() == 1U && ep.starts[0] == 64U);
+  dev.pending_report = true;
+  dev.pending_actual = 12U;
+  dev.pending_result = ErrorCode::OK;
+  dev.Poll(false);
+  TEST_ASSERT(done.size() == 1U && done[0].result == ErrorCode::OK &&
+              done[0].actual == 12U && done[0].slot.Valid());
+  TEST_ASSERT(ep.starts.size() == 2U);
+  TEST_ASSERT(ep.ReleaseSlot(done[0].slot) == ErrorCode::OK);
+}
+
+void CheckSingleEndpointZlpAndReentrant()
+{
+  alignas(LibXR::HW_CACHE_LINE_SIZE) uint8_t buf[256] = {};
+  SingleMockEndpoint ep(Endpoint::EPNumber::EP2, Endpoint::Direction::IN,
+                        {buf, sizeof(buf)}, 2U);
+  SingleMockDevice dev(ep);
+  std::vector<Endpoint::Completion> done;
+  ep.SetOnComplete(Callback<const Endpoint::Completion&>::Create(
+      [](bool, std::vector<Endpoint::Completion>* out, const Endpoint::Completion& c)
+      { out->push_back(c); }, &done));
+  dev.AsOwner(
+      [&](bool in_isr)
+      {
+        dev.SetSpeed(Speed::FULL);
+        dev.SetStartGate(Gate::ALL);
+        TEST_ASSERT(ep.Configure({Endpoint::Direction::IN, Endpoint::Type::BULK, 64U},
+                                 in_isr) == ErrorCode::OK);
+      });
+
+  // 正常 ZLP 完整流程：OWED -> DUE -> ON_WIRE / Normal ZLP flow
+  Endpoint::Slot slot;
+  TEST_ASSERT(ep.AcquireSlot(slot) == ErrorCode::OK);
+  TEST_ASSERT(ep.Submit(slot, 64U, true, false) == ErrorCode::OK);
+  TEST_ASSERT(ep.starts.size() == 1U && ep.starts[0] == 64U);
+  dev.pending_report = true;
+  dev.pending_actual = 64U;
+  dev.Poll(false);
+  TEST_ASSERT(done.empty() && ep.starts.size() == 2U && ep.starts[1] == 0U);
+  dev.pending_report = true;
+  dev.pending_actual = 0U;
+  dev.Poll(false);
+  TEST_ASSERT(done.size() == 1U && done[0].result == ErrorCode::OK &&
+              done[0].actual == 64U);
+
+  // StartHardware 同步重入完成 / Re-entrant completion inside StartHardware
+  done.clear();
+  ep.starts.clear();
+  ep.reentrant_start = true;
+  ep.reentrant_actual = 16U;
+  ep.reentrant_result = ErrorCode::OK;
+  TEST_ASSERT(ep.AcquireSlot(slot) == ErrorCode::OK);
+  TEST_ASSERT(ep.Submit(slot, 16U, false, false) == ErrorCode::OK);
+  TEST_ASSERT(done.size() == 1U && done[0].result == ErrorCode::OK &&
+              done[0].actual == 16U);
+
+  // Stop 在 OWED、DUE、ON_WIRE 三个阶段停止 ZLP / Stop ZLP at OWED, DUE, ON_WIRE
+  done.clear();
+  ep.stop_calls = 0U;
+  ep.next_stop = {ErrorCode::ABORTED, 10U};
+  TEST_ASSERT(ep.AcquireSlot(slot) == ErrorCode::OK);
+  TEST_ASSERT(ep.Submit(slot, 64U, true, false) == ErrorCode::OK);
+  dev.AsOwner([&](bool in_isr) { ep.Flush(in_isr); });
+  TEST_ASSERT(ep.stop_calls == 1U && done.size() == 1U &&
+              done[0].result == ErrorCode::ABORTED && done[0].actual == 10U);
+
+  done.clear();
+  ep.stop_calls = 0U;
+  TEST_ASSERT(ep.AcquireSlot(slot) == ErrorCode::OK);
+  TEST_ASSERT(ep.Submit(slot, 64U, true, false) == ErrorCode::OK);
+  // 数据在 gate=HOLD 下完成停在 DUE，不发 ZLP 时 Flush 不调用 StopHardware
+  // Complete data while gate=HOLD stops at DUE; Flush ends without StopHardware
+  dev.AsOwner(
+      [&](bool in_isr)
+      {
+        dev.SetStartGate(Gate::CLOSED);
+        ep.Report(in_isr, 64U, ErrorCode::OK);
+        ep.Flush(in_isr);
+      });
+  TEST_ASSERT(ep.stop_calls == 0U && done.size() == 1U &&
+              done[0].result == ErrorCode::ABORTED && done[0].actual == 64U);
+
+  for (const ErrorCode zlp_stop_res : {ErrorCode::OK, ErrorCode::ABORTED})
+  {
+    done.clear();
+    ep.stop_calls = 0U;
+    ep.next_stop = {zlp_stop_res, 0U};
+    dev.AsOwner([&](bool) { dev.SetStartGate(Gate::ALL); });
+    TEST_ASSERT(ep.AcquireSlot(slot) == ErrorCode::OK);
+    TEST_ASSERT(ep.Submit(slot, 64U, true, false) == ErrorCode::OK);
+    dev.pending_report = true;
+    dev.pending_actual = 64U;
+    dev.Poll(false);
+    TEST_ASSERT(ep.starts.back() == 0U);
+    dev.AsOwner([&](bool in_isr) { ep.Flush(in_isr); });
+    TEST_ASSERT(ep.stop_calls == 1U && done.size() == 1U &&
+                done[0].result == zlp_stop_res && done[0].actual == 64U);
+  }
+
+  // 首请求 StartHardware 失败：FAILED 回调、归还槽、后续排队请求继续启动
+  // First-request StartHardware failure: FAILED callback, slot freed, queued next starts
+  done.clear();
+  ep.starts.clear();
+  dev.AsOwner([&](bool) { dev.SetStartGate(Gate::CLOSED); });
+  Endpoint::Slot s1;
+  Endpoint::Slot s2;
+  TEST_ASSERT(ep.AcquireSlot(s1) == ErrorCode::OK);
+  TEST_ASSERT(ep.AcquireSlot(s2) == ErrorCode::OK);
+  TEST_ASSERT(ep.Submit(s1, 7U, false, false) == ErrorCode::OK);
+  TEST_ASSERT(ep.Submit(s2, 5U, false, false) == ErrorCode::OK);
+  ep.fail_next_start = true;
+  dev.AsOwner([&](bool) { dev.SetStartGate(Gate::ALL); });
+  TEST_ASSERT(done.size() == 1U && done[0].result == ErrorCode::FAILED &&
+              done[0].actual == 0U);
+  TEST_ASSERT(ep.starts.size() == 2U && ep.starts[0] == 7U && ep.starts[1] == 5U);
+  Endpoint::Slot reclaimed;
+  TEST_ASSERT(ep.AcquireSlot(reclaimed) == ErrorCode::OK);
+  TEST_ASSERT(ep.ReleaseSlot(reclaimed) == ErrorCode::OK);
+  dev.pending_report = true;
+  dev.pending_actual = 5U;
+  dev.pending_result = ErrorCode::OK;
+  dev.Poll(false);
+  TEST_ASSERT(done.size() == 2U && done[1].result == ErrorCode::OK &&
+              done[1].actual == 5U);
+
+  // 结尾 ZLP StartHardware 失败：保留已传数据长度 64 B 并报 FAILED
+  // Closing ZLP StartHardware failure preserves data_length_ (64 B) with FAILED
+  done.clear();
+  TEST_ASSERT(ep.AcquireSlot(slot) == ErrorCode::OK);
+  TEST_ASSERT(ep.Submit(slot, 64U, true, false) == ErrorCode::OK);
+  ep.fail_next_start = true;
+  dev.pending_report = true;
+  dev.pending_actual = 64U;
+  dev.pending_result = ErrorCode::OK;
+  dev.Poll(false);
+  TEST_ASSERT(done.size() == 1U && done[0].result == ErrorCode::FAILED &&
+              done[0].actual == 64U);
+}
+
+void CheckSingleEndpointPendingDeferredAndTimeout()
+{
+  for (const bool direct : {false, true})
+  {
+    alignas(LibXR::HW_CACHE_LINE_SIZE) uint8_t buf[256] = {};
+    SingleMockEndpoint ep(Endpoint::EPNumber::EP3, Endpoint::Direction::IN,
+                          {buf, sizeof(buf)}, direct ? 2U : 1U);
+    ep.limits.direct_memory = direct;
+    SingleMockDevice dev(ep);
+    std::vector<Endpoint::Completion> done;
+    ep.SetOnComplete(Callback<const Endpoint::Completion&>::Create(
+        [](bool, std::vector<Endpoint::Completion>* out, const Endpoint::Completion& c)
+        { out->push_back(c); }, &done));
+    dev.AsOwner(
+        [&](bool in_isr)
+        {
+          dev.SetSpeed(Speed::FULL);
+          dev.SetStartGate(Gate::ALL);
+          TEST_ASSERT(ep.Configure({Endpoint::Direction::IN, Endpoint::Type::BULK, 64U},
+                                   in_isr) == ErrorCode::OK);
+        });
+
+    Endpoint::Slot slot;
+    TEST_ASSERT(ep.AcquireSlot(slot) == ErrorCode::OK);
+    TEST_ASSERT(ep.Submit(slot, 8U, false, false) == ErrorCode::OK);
+
+    // PENDING 停止 + DEFER_CLOSE + 重新配置 + DEFER_CLEAR_STALL
+    // Pending stop + DEFER_CLOSE + reconfigure + DEFER_CLEAR_STALL
+    ep.next_stop = {ErrorCode::PENDING, 0U};
+    ep.hw_trace.clear();
+    dev.AsOwner(
+        [&](bool in_isr)
+        {
+          TEST_ASSERT(ep.Stall(in_isr) == ErrorCode::OK);
+          ep.Close(in_isr);
+          TEST_ASSERT(ep.Configure({Endpoint::Direction::IN, Endpoint::Type::BULK, 64U},
+                                   in_isr) == ErrorCode::OK);
+          TEST_ASSERT(ep.Stall(in_isr) == ErrorCode::OK);
+          TEST_ASSERT(ep.ClearStall(in_isr) == ErrorCode::OK);
+        });
+    TEST_ASSERT(done.size() == 1U && done[0].result == ErrorCode::ABORTED);
+    Endpoint::Slot probe;
+    TEST_ASSERT(ep.AcquireSlot(probe) == ErrorCode::OK);
+    if (direct)
+    {
+      // direct_memory=true 有 2 个槽：另一个空闲槽可借，但第 2 个槽仍在硬件停稳前保留
+      Endpoint::Slot second;
+      TEST_ASSERT(ep.AcquireSlot(second) == ErrorCode::BUSY);
+      TEST_ASSERT(ep.ReleaseSlot(probe) == ErrorCode::OK);
+    }
+    else
+    {
+      // direct_memory=false 仅 1 个槽，在停止返回时即放回，可立即再借
+      TEST_ASSERT(ep.ReleaseSlot(probe) == ErrorCode::OK);
+    }
+
+    dev.pending_report = true;
+    dev.pending_actual = 0U;
+    dev.pending_result = ErrorCode::ABORTED;
+    dev.Poll(false);
+    // StopEnded 后顺序执行 CLOSE -> CFG -> CLEAR_STALL
+    TEST_ASSERT(ep.hw_trace.size() >= 4U && ep.hw_trace[1] == Hw::CLOSE &&
+                ep.hw_trace[2] == Hw::CONFIGURE && ep.hw_trace[3] == Hw::CLEAR_STALL);
+
+    // 停止超时与 CloseAfterReset (ACTIVE 与 DISABLED 两条路径)
+    // Stop timeout & CloseAfterReset in both active and disabled states
+    for (const bool close_before_reset : {false, true})
+    {
+      done.clear();
+      dev.last_events = 0U;
+      dev.reset_on_fail = true;
+      ep.next_stop = {ErrorCode::PENDING, 0U};
+      TEST_ASSERT(ep.AcquireSlot(slot) == ErrorCode::OK);
+      TEST_ASSERT(ep.Submit(slot, 12U, false, false) == ErrorCode::OK);
+      dev.AsOwner(
+          [&](bool in_isr)
+          {
+            if (close_before_reset)
+            {
+              ep.Close(in_isr);
+            }
+            else
+            {
+              ep.Flush(in_isr);
+            }
+          });
+      ep.next_stop = {ErrorCode::ABORTED, 0U};
+      dev.pending_report = true;
+      dev.pending_actual = 0U;
+      dev.pending_result = ErrorCode::TIMEOUT;
+      dev.Poll(false);
+      TEST_ASSERT((dev.last_events & DeviceService::STOP_FAILED_EVENT) != 0U);
+      TEST_ASSERT(ep.GetState() == Endpoint::State::DISABLED);
+      dev.AsOwner(
+          [&](bool in_isr)
+          {
+            TEST_ASSERT(ep.Configure({Endpoint::Direction::IN, Endpoint::Type::BULK, 64U},
+                                     in_isr) == ErrorCode::OK);
+          });
+    }
+  }
+}
+
+void CheckSingleEndpoint()
+{
+  static_assert(sizeof(SingleEndpoint) < sizeof(PipelinedEndpoint));
+  CheckSingleEndpointInAndOut();
+  CheckSingleEndpointZlpAndReentrant();
+  CheckSingleEndpointPendingDeferredAndTimeout();
+}
+
 }  // namespace
 
 void test_usb_ep()
 {
   CheckConfigure();
+  CheckSingleEndpoint();
   for (const uint8_t limit :
        {uint8_t{1U}, uint8_t{2U}, uint8_t{3U}, uint8_t{4U}, uint8_t{9U}})
   {

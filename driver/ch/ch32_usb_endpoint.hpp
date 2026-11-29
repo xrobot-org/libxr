@@ -85,7 +85,7 @@ class CH32USBOtgHS;
  *       Measured (CH32V208): about 65,000 stops on each of two interfaces, 0 lost and 0
  *       repeated, longest pending stop 855 us.
  */
-class CH32EndpointOtgFs : public USB::Endpoint
+class CH32EndpointOtgFs : public USB::SingleEndpoint
 {
  public:
   /**
@@ -375,7 +375,7 @@ class CH32EndpointOtgFs : public USB::Endpoint
  *       Measured (CH32V307): about 250,000 stops, 0 lost and 0 repeated in both
  *       directions.
  */
-class CH32EndpointOtgHs : public USB::Endpoint
+class CH32EndpointOtgHs : public USB::SingleEndpoint
 {
  public:
   /**

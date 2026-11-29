@@ -644,7 +644,7 @@ uint8_t HPMUSBEndpoint::SlotsFor(EPNumber number, uint8_t slots)
 
 HPMUSBEndpoint::HPMUSBEndpoint(HPMUSBController& controller, EPNumber number,
                                Direction direction, const HPMUSBEndpointMemory& memory)
-    : Endpoint(number, direction, memory.memory, SlotsFor(number, memory.slots)),
+    : PipelinedEndpoint(number, direction, memory.memory, SlotsFor(number, memory.slots)),
       controller_(controller),
       slots_(SlotsFor(number, memory.slots))
 {

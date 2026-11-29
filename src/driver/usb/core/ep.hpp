@@ -304,6 +304,8 @@ class Endpoint
 
    private:
     friend class Endpoint;
+    friend class SingleEndpoint;
+    friend class PipelinedEndpoint;
     uint8_t index_ = EndpointSlots::NO_SLOT;  ///< 槽号 / Slot index
     uint32_t stamp_ = 0;                      ///< 借出戳 / Lend stamp
   };
@@ -989,69 +991,6 @@ class Endpoint
   }
 
   /**
-   * @brief 报告硬件上最早那个请求的完成，一次调用结束一个请求 / Report the hardware
-   *        completion of the earliest request on the hardware; one call ends one request
-   * @param in_isr 是否在中断中 / Whether in an ISR
-   * @param actual 已传输字节数 / Bytes moved
-   * @param result 普通完成：OK；FAILED 或 OUT_OF_RANGE：硬件错误，等时 IN 的 FAILED
-   *        也用于服务区间已过、主机没有取走（见类说明）；ABORTED：控制端点撤回的装入
-   *        （见 StartHardware）。停止结束的报告另可为 TIMEOUT（停止失败），ABORTED 表示
-   *        没有做完。核心断言只有这些。
-   *        A plain completion: OK; FAILED or OUT_OF_RANGE: a hardware error, FAILED of
-   *        an isochronous IN also standing for a service interval that passed without
-   *        the host taking the packet (see the class note); ABORTED: a control
-   *        endpoint's retracted load (see StartHardware). The report that ends a stop
-   *        may also be TIMEOUT (the stop failed), ABORTED meaning not finished. The core
-   *        asserts one of these.
-   * @note 仅 owner：在后端的硬件事件处理中（控制器中断里，或由持有 owner 的线程执行），
-   *       或在本端点的 StartHardware 之内；StopHardware 和其他后端函数内不调用。每次
-   *       StartHardware 启动的请求恰好结束一次：经本函数报告，或作为 StopHardware 的
-   *       返回值（PENDING 除外）；没有停止未结束、也没有在途请求时报告被忽略。
-   *       Owner only: from the backend's hardware event handling (in the controller
-   *       interrupt, or run by the thread that owns), or from inside this endpoint's
-   *       StartHardware; never from StopHardware or another backend function. Each
-   *       request started by StartHardware ends exactly once: reported through this
-   *       function or returned by StopHardware (PENDING excepted); a report with no
-   *       stop pending and nothing in flight is ignored. A report after TIMEOUT breaks
-   *       this contract: the core asserts and drops it.
-   * @note 停止未结束时（以 stop_ 判断），报告就是停止结束，即使被停的槽已在停止时放回：
-   *       请求已在停止时回调过，这里不再回调；仍留着的被停槽变空闲，推迟的硬件动作按
-   *       CloseHardware、ConfigureHardware、StallHardware 或 ClearStallHardware 的顺序
-   *       执行（见 ApplyDeferred）。TIMEOUT 时什么也不执行，经设备服务发布
-   *       STOP_FAILED_EVENT。
-   *       With a stop pending (judged by stop_) the report ends the stop, even if the
-   *       stopped slot was already given back at the stop: the request was called back
-   *       when it was stopped and gets no callback here; a stopped slot still held
-   *       becomes free and the deferred hardware steps run in the order CloseHardware,
-   *       ConfigureHardware, StallHardware or ClearStallHardware (see ApplyDeferred).
-   *       With TIMEOUT nothing runs and STOP_FAILED_EVENT is published through the
-   *       device service.
-   * @note 在硬件事件处理中调用时：交付完成（停止结束则不交付），然后只置本端点的待处理
-   *       位。下一个排队请求和结尾零长度包都不在这里启动，而在本轮或之后一轮的端点阶段
-   *       启动，总在本次 ServiceHardware 返回之后，那时本次状态读取里的 SETUP 都已报告、
-   *       已由设备核心处理；之后才锁存的 SETUP 由 StartHardware 的控制端点规则挡住。在
-   *       StartHardware 之内调用时只留存并立即返回，不调用后端函数和回调；StartHardware
-   *       返回后核心处理它，处理完才从引起这次调用的核心函数返回。
-   *       Called from the hardware event handling: the completion is delivered (none
-   *       when a stop ends), then only this endpoint's pending bit is set. Neither the
-   *       next queued request nor a closing zero-length packet starts here; both start
-   *       in the endpoint step of this or a later owner pass, always after this
-   *       ServiceHardware returns, when the SETUPs of this status read have been
-   *       reported and handled by the device core; a SETUP latched later is held off
-   *       by the control endpoint rule of StartHardware. Called from inside
-   *       StartHardware, it is
-   *       only held and returns at once, calling no backend function and no callback;
-   *       the core handles it after StartHardware returns and before the core function
-   *       that made the call returns.
-   * @note 顺序约定：后端向设备核心报告 SETUP 之前，必须先为这个控制端点上硬件已标记完成
-   *       的请求调用本函数，这些请求因此在 SETUP 之前交付。
-   *       Ordering contract: before a backend reports a SETUP to the device core, it
-   *       calls this for every request on that control endpoint the hardware has
-   *       flagged complete, so those are delivered before the SETUP.
-   */
-  void OnHardwareComplete(bool in_isr, size_t actual, ErrorCode result = ErrorCode::OK);
-
-  /**
    * @brief 硬件当前的配置 / Configuration the hardware has now
    * @note 最近一次 ConfigureHardware 的参数。停止未结束时可能与 GetDirection、GetType
    *       给出的新绑定不同；后端只读这一份。
@@ -1065,7 +1004,6 @@ class Endpoint
 
   /// @}
 
- private:
   friend class DeviceService;
   friend class EndpointPool;
 
@@ -1109,6 +1047,26 @@ class Endpoint
   /// the stop
   static constexpr uint8_t DEFER_CLEAR_STALL = 1U << 1U;
 
+  /// StopHardware 可返回的结果 / Outcomes StopHardware may return
+  static constexpr bool IsStopOutcome(ErrorCode result)
+  {
+    return result == ErrorCode::OK || result == ErrorCode::ABORTED ||
+           result == ErrorCode::FAILED || result == ErrorCode::OUT_OF_RANGE ||
+           result == ErrorCode::PENDING;
+  }
+
+  /// OnHardwareComplete 可收到的结果 / Results OnHardwareComplete may receive
+  static constexpr bool IsReportResult(ErrorCode result)
+  {
+    return result == ErrorCode::OK || result == ErrorCode::FAILED ||
+           result == ErrorCode::OUT_OF_RANGE || result == ErrorCode::ABORTED ||
+           result == ErrorCode::TIMEOUT;
+  }
+
+  /// 记录 Configure 选定的硬件并发请求上限 / Record the request limit chosen in
+  /// Configure
+  virtual void SetMaxRequests(uint8_t max_requests) = 0;
+
   /**
    * @brief 启动排队的请求 / Start queued requests
    * @note 只由设备服务在端点阶段、取走本端点的待处理位后调用。可以启动时（IDLE、设备
@@ -1125,79 +1083,16 @@ class Endpoint
    *       stop_ is not NONE (the stopped slot may have been given back already, so
    *       inflight_ alone does not tell).
    */
-  void StartNext(bool in_isr);
-
-  /**
-   * @brief 把在途的槽交给硬件 / Hand the in-flight slot to the hardware
-   * @param length 本次启动的长度；结尾零长度包为 0 / Length of this start; 0 for the
-   *        closing zero-length packet
-   * @note 在 in_backend_ 置位期间调用 StartHardware。启动失败时请求以 FAILED 完成；
-   *       期间留存的报告在返回前交给 HandleReport。
-   *       Calls StartHardware with in_backend_ set. A failed start completes the request
-   *       with FAILED; a report held meanwhile goes to HandleReport before this returns.
-   */
-  void StartInflight(bool in_isr, size_t length);
-
-  /**
-   * @brief 把 ahead_ 里最后记下的请求提前交给硬件 / Hand the request recorded last in
-   *        ahead_ to the hardware ahead of its turn
-   * @note 只由 StartNext 调用，这时硬件上已有在途请求。启动失败时只记下，FAILED 的回调
-   *       等它前面的请求都结束之后由 FinishInflight 交付。
-   *       Called by StartNext only, with a request already in flight on the hardware. A
-   *       failed start is only recorded; FinishInflight delivers the FAILED callback
-   *       once the requests before it have ended.
-   */
-  void StartAhead(bool in_isr);
-
-  /**
-   * @brief 处理在途请求的一次报告 / Handle one report of the in-flight request
-   * @note closing_ 为 OWED 且数据部分以 OK 完成时，closing_ 变为 DUE，请求留在途中，
-   *       零长度包由 StartNext 发；否则 FinishInflight，ON_WIRE 时以 data_length_ 作
-   *       actual。不调用 StartHardware；最后置本端点的待处理位。
-   *       When closing_ is OWED and the data part completed with OK, closing_ becomes
-   *       DUE and the request stays in flight, StartNext sending the closing packet;
-   *       otherwise FinishInflight, with data_length_ as the actual while ON_WIRE.
-   *       Calls no StartHardware; sets this endpoint's pending bit at the end.
-   */
-  void HandleReport(bool in_isr, ErrorCode result, size_t actual);
-
-  /**
-   * @brief 结束在途请求并交付完成 / End the in-flight request and deliver it
-   * @note OUT 且 OK 时槽借给接收者，否则变空闲。
-   *       For OUT with OK the slot is lent to the receiver, otherwise it becomes free.
-   */
-  void FinishInflight(bool in_isr, ErrorCode result, size_t actual);
+  virtual void StartNext(bool in_isr) = 0;
 
   /**
    * @brief Close、Flush、Stall 的共同部分 / Shared part of Close, Flush and Stall
+   * @param in_isr 是否在中断中 / Whether in an ISR
    * @param ending 调用者；CLOSE 时停用记账并使借出的槽作废（已停用时再做一次无影响）。
    *        The caller; CLOSE disables and marks lent slots stale (doing it again when
    *        already disabled changes nothing).
-   * @note 依次：(1) 排队请求移出队列；CLOSE 清掉 DEFER_CLEAR_STALL；STALL 置
-   *       STALLED。(2) 有请求在途、stop_ 为 NONE 且 closing_ 不是 DUE 时调用
-   *       StopHardware；DUE 时硬件上没有东西，按 ABORTED、actual 为 data_length_ 结束。
-   *       (3) 结果为 PENDING 时 stop_ 变 PENDING，CLOSE 记下 DEFER_CLOSE，direct_memory
-   *       为 false 的端点当场放回被停的槽、inflight_ 置空；已有停止未结束（stop_ 不为
-   *       NONE）时同样只记下；否则 CLOSE 调 CloseHardware，STALL 调 StallHardware，在途
-   *       请求的槽按结果结束。(4) 在途请求交付一次：按结果，或 PENDING 时为 ABORTED；
-   *       OUT 的 OK 和还欠结尾零长度包的 OK 改为 ABORTED，结尾零长度包在途时 actual 取
-   *       data_length_。(5) 排队请求各交付一次 ABORTED。回调都在端点自己的状态改完之后。
-   *       In order: (1) queued requests leave the queue; CLOSE clears
-   *       DEFER_CLEAR_STALL; STALL sets STALLED. (2) With a request in flight, stop_ NONE
-   *       and closing_ not DUE, StopHardware; with DUE nothing is on the hardware and
-   *       the request ends with ABORTED and data_length_ as actual. (3) On PENDING stop_
-   *       becomes PENDING, CLOSE records DEFER_CLOSE, and an endpoint whose
-   *       direct_memory is false gives the stopped slot back at once and clears
-   *       inflight_; with a stop already pending (stop_ not NONE) it only records too;
-   *       otherwise CLOSE calls CloseHardware, STALL calls
-   *       StallHardware and the in-flight slot ends from the outcome. (4) The in-flight
-   *       request is delivered once: from the outcome, or with ABORTED on PENDING; OK
-   *       becomes ABORTED for OUT and for a request still owing its closing zero-length
-   *       packet, and actual is data_length_ while that packet is on the wire. (5) One
-   *       ABORTED per queued request. All callbacks come after the endpoint's own state
-   *       is settled.
    */
-  void EndRequests(bool in_isr, Ending ending);
+  virtual void EndRequests(bool in_isr, Ending ending) = 0;
 
   /**
    * @brief 停止结束后执行推迟的硬件动作 / Run the deferred hardware steps after a stop
@@ -1225,17 +1120,10 @@ class Endpoint
 
   /**
    * @brief 控制器复位后结束停止并关闭 / End the stop and close after a controller reset
-   * @note 只由 DeviceService::CloseAllEndpoints 调用。stop_ 不为 NONE 时再调用一次
-   *       StopHardware（复位后立即返回，即使被停的槽已放回），仍留着的被停槽变空闲，
-   *       不回调，stop_ 回到 NONE，deferred_ 清零（推迟的动作都不再做）；然后同 Close，
-   *       CloseHardware 当场调用。
-   *       Called by DeviceService::CloseAllEndpoints only. With stop_ not NONE, calls
-   *       StopHardware once more (it returns at once after the reset, even if the
-   *       stopped slot was already given back), frees a stopped slot still held without
-   *       a callback, sets stop_ back to NONE and clears deferred_ (no deferred step
-   *       runs any more); then as Close, with CloseHardware in place.
+   * @note 只由 DeviceService::CloseAllEndpoints 调用。
+   *       Called by DeviceService::CloseAllEndpoints only.
    */
-  void CloseAfterReset(bool in_isr);
+  virtual void CloseAfterReset(bool in_isr) = 0;
 
   /// 调用完成回调；没有借出的槽时 slot 为 Slot{} / Run the completion callback; slot
   /// is Slot{} when no slot is lent
@@ -1293,6 +1181,7 @@ class Endpoint
 
   /// @name 配置：仅 owner 写 / Configuration: written by the owner only
   /// @{
+
   /// 当前绑定的配置，包长为选定值 / Configuration of the current binding, chosen size
   Config config_;
   /// 硬件当前的配置：ConfigureHardware 成功后写，GetConfig 读 / Configuration the
@@ -1330,60 +1219,6 @@ class Endpoint
    *       at the stop); the state may be any.
    */
   uint8_t inflight_ = NO_REQUEST;
-  /**
-   * @brief 一个提前交给硬件的请求 / One request handed to the hardware ahead of its turn
-   * @note 成员没有默认值，创建时要写全：EndRequests 每次调用都建一个这种数组，只用到
-   *       前面几个，带默认值的话整个数组每次都要初始化（F103 上每次约 16 µs）。
-   *       The members have no default values and are written in full on creation:
-   *       EndRequests builds an array of these on every call and uses only the first
-   *       few; with default values the whole array would be initialised every time
-   *       (about 16 µs per call on an F103).
-   */
-  struct Ahead
-  {
-    uint8_t index;  ///< 槽；没有时为 NO_SLOT / Slot, or NO_SLOT for none
-    size_t length;  ///< 请求长度 / Request length
-    bool owed;      ///< 之后还欠结尾零长度包 / A closing packet is owed after it
-    bool failed;    ///< StartHardware 返回了失败 / StartHardware returned a failure
-  };
-  /**
-   * @brief 排在在途请求之后、已提前交给硬件的请求的槽，按先后 / Slots of the requests
-   *        behind the one in flight that have been handed to the hardware ahead, in order
-   * @note StartNext 在末尾写入；在途请求结束时 FinishInflight 把最前面的一个顶上去成为
-   *       inflight_；EndRequests、停止结束的报告和 CloseAfterReset 清空。只在 inflight_
-   *       不为空时非空。欠着结尾零长度包的请求和没能进硬件的请求后面不再提前交，所以
-   *       这两种只会是最后一个。
-   *       StartNext appends; FinishInflight moves the first one up to inflight_ when the
-   *       request in flight ends; cleared by EndRequests, by the report that ends a stop
-   *       and by CloseAfterReset. Non-empty only while inflight_ is. Nothing is handed
-   *       ahead behind a request that owes its closing zero-length packet or one that
-   *       did not reach the hardware, so only the last entry can be either.
-   */
-  uint8_t ahead_[MAX_SLOTS - 1U] = {};
-  uint8_t ahead_count_ = 0U;  ///< ahead_ 里的个数 / Entries in ahead_
-  /// ahead_ 的最后一个没能进硬件（StartHardware 失败）/ The last entry of ahead_ did not
-  /// reach the hardware (StartHardware failed)
-  bool ahead_failed_ = false;
-  /// ahead_ 的第 position 个请求 / The request at position of ahead_
-  Ahead AheadAt(uint8_t position) const;
-  /// 取走 ahead_ 的第一个，返回它的槽；没有时返回 NO_REQUEST / Remove the first entry
-  /// of ahead_ and return its slot, or NO_REQUEST when there is none
-  uint8_t PopAhead();
-  /// 放回并清空 ahead_ 里的槽；keep_started 时只放回没能进硬件的那个 / Free and clear
-  /// the slots in ahead_; with keep_started only the one that did not reach the hardware
-  void FreeAhead(bool keep_started);
-  /**
-   * @brief inflight_ 是顶上来的、当初没能进硬件的请求，等 FinishInflight 以 FAILED 结束 /
-   *        inflight_ is a request that moved up and never reached the hardware;
-   *        FinishInflight ends it with FAILED
-   */
-  bool inflight_failed_ = false;
-  /// 硬件上同时最多几个请求：后端报的上限，控制端点为 1；Configure 写 / Requests on the
-  /// hardware at once: the backend's limit, 1 on a control endpoint; written by Configure
-  uint8_t max_requests_ = 1U;
-  /// 未结束的停止还欠几次报告；stop_ 为 PENDING 时非零 / Reports the pending stop still
-  /// owes; nonzero while stop_ is PENDING
-  uint8_t stop_reports_ = 0U;
   /**
    * @brief 在途请求的停止 / Stop of the in-flight request
    * @note “停止是否未结束”的判断一律看本成员，不看 inflight_：Configure、Close、Flush、
@@ -1423,11 +1258,121 @@ class Endpoint
   /// in_backend_ 期间收到的报告尚未处理 / A report received while in_backend_ is set
   /// awaits handling
   bool held_ = false;
-  size_t held_actual_ = 0;  ///< 留存报告的字节数 / Bytes of the held report
   ErrorCode held_result_ = ErrorCode::OK;  ///< 留存报告的结果 / Result of the held report
+  size_t held_actual_ = 0;  ///< 留存报告的字节数 / Bytes of the held report
   /// @}
 
   Callback<const Completion&> on_complete_;  ///< 完成回调 / Completion callback
+};
+
+/**
+ * @class SingleEndpoint
+ * @brief 硬件一次只挂一个在途请求的端点基类 / Base class for endpoints whose hardware
+ *        holds at most one request at a time
+ * @note 供 HwLimits::max_requests 恒为 1 的后端继承，不含多请求流水线状态与代码。
+ *       Inherited by backends whose HwLimits::max_requests is always 1; omits
+ *       multi-request pipelining state and logic.
+ */
+class SingleEndpoint : public Endpoint
+{
+ public:
+  using Endpoint::Endpoint;
+
+ protected:
+  /**
+   * @brief 报告硬件上在途请求的完成 / Report the hardware completion of the request on
+   *        the hardware
+   * @param in_isr 是否在中断中 / Whether in an ISR
+   * @param actual 已传输字节数 / Bytes moved
+   * @param result 完成结果，契约同 Endpoint / Completion result, same contract as
+   * Endpoint
+   */
+  void OnHardwareComplete(bool in_isr, size_t actual, ErrorCode result = ErrorCode::OK);
+
+ private:
+  /// 把在途的槽交给硬件 / Hand the in-flight slot to the hardware
+  void StartInflight(bool in_isr, size_t length);
+  /// 处理在途请求的一次报告 / Handle one report of the in-flight request
+  void HandleReport(bool in_isr, ErrorCode result, size_t actual);
+  /// 结束在途请求并交付完成 / End the in-flight request and deliver it
+  void FinishInflight(bool in_isr, ErrorCode result, size_t actual);
+
+  void SetMaxRequests(uint8_t max_requests) final;
+  void StartNext(bool in_isr) final;
+  void EndRequests(bool in_isr, Ending ending) final;
+  void CloseAfterReset(bool in_isr) final;
+};
+
+/**
+ * @class PipelinedEndpoint
+ * @brief 硬件可同时挂多个在途请求的端点基类 / Base class for endpoints whose hardware
+ *        can hold multiple requests at once
+ * @note 供 HwLimits::max_requests 可大于 1 的后端继承，维护提前下发到硬件的排队请求。
+ *       Inherited by backends whose HwLimits::max_requests can exceed 1; tracks queued
+ *       requests handed down to the hardware ahead of their turn.
+ */
+class PipelinedEndpoint : public Endpoint
+{
+ public:
+  using Endpoint::Endpoint;
+
+ protected:
+  /**
+   * @brief 报告硬件上最早那个请求的完成，一次调用结束一个请求 / Report the hardware
+   *        completion of the earliest request on the hardware; one call ends one request
+   * @param in_isr 是否在中断中 / Whether in an ISR
+   * @param actual 已传输字节数 / Bytes moved
+   * @param result 完成结果，契约同 Endpoint / Completion result, same contract as
+   * Endpoint
+   */
+  void OnHardwareComplete(bool in_isr, size_t actual, ErrorCode result = ErrorCode::OK);
+
+ private:
+  /// 一个提前交给硬件的请求 / One request handed to the hardware ahead of its turn
+  struct Ahead
+  {
+    uint8_t index;  ///< 槽；没有时为 NO_SLOT / Slot, or NO_SLOT for none
+    size_t length;  ///< 请求长度 / Request length
+    bool owed;      ///< 之后还欠结尾零长度包 / A closing packet is owed after it
+    bool failed;    ///< StartHardware 返回了失败 / StartHardware returned a failure
+  };
+
+  /// ahead_ 的第 position 个请求 / The request at position of ahead_
+  Ahead AheadAt(uint8_t position) const;
+  /// 取走 ahead_ 的第一个，返回它的槽；没有时返回 NO_REQUEST / Remove the first entry
+  /// of ahead_ and return its slot, or NO_REQUEST when there is none
+  uint8_t PopAhead();
+  /// 放回并清空 ahead_ 里的槽；keep_started 时只放回没能进硬件的那个 / Free and clear
+  /// the slots in ahead_; with keep_started only the one that did not reach the hardware
+  void FreeAhead(bool keep_started);
+  /// 把在途的槽交给硬件 / Hand the in-flight slot to the hardware
+  void StartInflight(bool in_isr, size_t length);
+  /// 把 ahead_ 里最后记下的请求提前交给硬件 / Hand the request recorded last in
+  /// ahead_ to the hardware ahead of its turn
+  void StartAhead(bool in_isr);
+  /// 处理在途请求的一次报告 / Handle one report of the in-flight request
+  void HandleReport(bool in_isr, ErrorCode result, size_t actual);
+  /// 结束在途请求并交付完成 / End the in-flight request and deliver it
+  void FinishInflight(bool in_isr, ErrorCode result, size_t actual);
+
+  void SetMaxRequests(uint8_t max_requests) final;
+  void StartNext(bool in_isr) final;
+  void EndRequests(bool in_isr, Ending ending) final;
+  void CloseAfterReset(bool in_isr) final;
+
+  /// 排在在途请求之后、已提前交给硬件的请求的槽，按先后 / Slots of requests behind the
+  /// one in flight handed down ahead, in order
+  uint8_t ahead_[MAX_SLOTS - 1U] = {};
+  uint8_t ahead_count_ = 0U;  ///< ahead_ 里的个数 / Entries in ahead_
+  /// ahead_ 的最后一个没能进硬件 / The last entry of ahead_ did not reach hardware
+  bool ahead_failed_ = false;
+  /// inflight_ 是顶上来的、当初没能进硬件的请求 / inflight_ moved up after failing
+  /// StartHardware
+  bool inflight_failed_ = false;
+  /// 硬件上同时最多几个请求 / Requests on the hardware at once
+  uint8_t max_requests_ = 1U;
+  /// 未结束的停止还欠几次报告 / Reports the pending stop still owes
+  uint8_t stop_reports_ = 0U;
 };
 
 }  // namespace LibXR::USB
