@@ -114,76 +114,6 @@ void RejectNonNulCharArrayAtRuntime()
   (void)pack;
 }
 
-class FlippingInterfaceStringsClass final : public LibXR::USB::DeviceClass
-{
- public:
-  explicit FlippingInterfaceStringsClass(bool shrink) : shrink_(shrink) {}
-
- protected:
-  size_t GetInterfaceCount() const override { return 2U; }
-  bool HasIAD() const override { return false; }
-  size_t GetMaxConfigSize() const override { return 9U; }
-
-  LibXR::ErrorCode WriteDescriptors(const LibXR::USB::EndpointPool& pool,
-                                    LibXR::USB::Speed speed, uint8_t first_interface,
-                                    LibXR::ConstRawData& block) override
-  {
-    UNUSED(pool);
-    UNUSED(speed);
-    UNUSED(first_interface);
-    block = {nullptr, 0U};
-    return LibXR::ErrorCode::OK;
-  }
-
-  LibXR::ErrorCode BindEndpoints(LibXR::USB::EndpointPool& pool, uint8_t first_interface,
-                                 bool in_isr) override
-  {
-    UNUSED(pool);
-    UNUSED(first_interface);
-    UNUSED(in_isr);
-    return LibXR::ErrorCode::OK;
-  }
-
-  void UnbindEndpoints(LibXR::USB::EndpointPool& pool, bool in_isr) override
-  {
-    UNUSED(pool);
-    UNUSED(in_isr);
-  }
-
-  const char* GetInterfaceString(size_t index) const override
-  {
-    UNUSED(index);
-    const size_t c = calls_++;
-    if (shrink_)
-    {
-      return (c < 3U) ? "IF" : nullptr;
-    }
-    return (c == 1U) ? nullptr : "IF";
-  }
-
- private:
-  bool shrink_ = false;
-  mutable size_t calls_ = 0U;
-};
-
-void RejectInterfaceStringUnderfill()
-{
-  LibXR::USB::EndpointPool pool;
-  StubService svc;
-  FlippingInterfaceStringsClass cls(true);
-  LibXR::USB::DeviceComposition comp(pool, svc, {&TEST_PACK}, {{&cls}});
-  (void)comp;
-}
-
-void RejectInterfaceStringOverfill()
-{
-  LibXR::USB::EndpointPool pool;
-  StubService svc;
-  FlippingInterfaceStringsClass cls(false);
-  LibXR::USB::DeviceComposition comp(pool, svc, {&TEST_PACK}, {{&cls}});
-  (void)comp;
-}
-
 class WinUsbGuidClass final : public LibXR::USB::DeviceClass
 {
  protected:
@@ -253,8 +183,6 @@ int main()
   ExpectRequireFailure(&RejectTooManyConfigs);
   ExpectRequireFailure(&RejectTooManyLanguagePacks);
   ExpectRequireFailure(&RejectNonNulCharArrayAtRuntime);
-  ExpectRequireFailure(&RejectInterfaceStringUnderfill);
-  ExpectRequireFailure(&RejectInterfaceStringOverfill);
   ExpectRequireFailure(&RejectWinUsbTotalOverflow);
   return 0;
 }

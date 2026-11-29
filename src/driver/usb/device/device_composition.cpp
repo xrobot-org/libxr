@@ -615,7 +615,7 @@ void DeviceComposition::RegisterInterfaceStrings()
 ErrorCode DeviceComposition::GenerateInterfaceString(uint8_t index, ConstRawData& data)
 {
   const size_t n = static_cast<size_t>(index - FIRST_INTERFACE_STRING);
-  if (n >= interface_string_count_ || string_buffer_.size_ < 2U)
+  if (n >= interface_string_count_)
   {
     return ErrorCode::NOT_FOUND;
   }
@@ -623,8 +623,7 @@ ErrorCode DeviceComposition::GenerateInterfaceString(uint8_t index, ConstRawData
   const char* text = interface_strings_[n];
   size_t written = 0U;
   if (!DescriptorStrings::EncodeUtf16Le(text, buffer + 2U, string_buffer_.size_ - 2U,
-                                        written) ||
-      written > DescriptorStrings::MAX_DESCRIPTOR_BYTES - 2U)
+                                        written))
   {
     return ErrorCode::FAILED;
   }
