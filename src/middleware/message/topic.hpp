@@ -445,20 +445,7 @@ class Topic
                                   bool multi_publisher = false)
   {
     CheckTopicPayload<Data>();
-    auto topic = Find(name, domain);
-    if (topic != nullptr)
-    {
-      RequireTypeContract(topic, TypeID::GetID<Data>(), sizeof(Data), alignof(Data));
-      if (multi_publisher)
-      {
-        RequireMultiPublisher(topic);
-      }
-    }
-    else
-    {
-      topic = CreateTopic<Data>(name, domain, multi_publisher).block_;
-    }
-    return topic;
+    return CreateTopic<Data>(name, domain, multi_publisher).block_;
   }
 
   /**

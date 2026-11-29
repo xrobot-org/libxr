@@ -310,6 +310,7 @@ class LockFreeList
 
     NodeType* const candidate = make_node();
     ASSERT(candidate != nullptr);
+    ASSERT(candidate->next_.load(std::memory_order_relaxed) == nullptr);
 
     struct CandidateGuard
     {

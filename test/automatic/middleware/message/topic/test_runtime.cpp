@@ -8,6 +8,7 @@
  */
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 #include "libxr.hpp"
@@ -46,6 +47,40 @@ struct WaitContext
   LibXR::ErrorCode result;
 };
 
+template <typename T>
+struct ASyncStorageLayoutProbe : LibXR::Topic::ASyncSubscriber<T>
+{
+  using Base = LibXR::Topic::ASyncSubscriber<T>;
+  using Base::COMBINED_STORAGE_SIZE;
+  using Base::PlaceCombinedStorage;
+};
+
+template <typename T>
+void TestASyncCombinedStorageLayoutFor()
+{
+  alignas(16) unsigned char
+      backing[ASyncStorageLayoutProbe<T>::COMBINED_STORAGE_SIZE + 16U]{};
+  constexpr size_t OFFSETS[] = {0U, 1U, 4U, 8U, 12U};
+  for (size_t offset : OFFSETS)
+  {
+    unsigned char* const raw_ptr = backing + offset;
+    const auto layout = ASyncStorageLayoutProbe<T>::PlaceCombinedStorage(
+        raw_ptr, ASyncStorageLayoutProbe<T>::COMBINED_STORAGE_SIZE);
+    TEST_ASSERT(layout.block_addr != nullptr);
+    TEST_ASSERT(layout.payload_addr != nullptr);
+    TEST_ASSERT(reinterpret_cast<uintptr_t>(layout.block_addr) %
+                    alignof(LibXR::Topic::ASyncBlock) ==
+                0U);
+    TEST_ASSERT(reinterpret_cast<uintptr_t>(layout.payload_addr) % alignof(T) == 0U);
+    auto* const block_ptr = static_cast<unsigned char*>(layout.block_addr);
+    auto* const payload_ptr = static_cast<unsigned char*>(layout.payload_addr);
+    TEST_ASSERT(block_ptr >= raw_ptr);
+    TEST_ASSERT(payload_ptr >= block_ptr + sizeof(LibXR::Topic::ASyncBlock));
+    TEST_ASSERT(payload_ptr + sizeof(T) <=
+                raw_ptr + ASyncStorageLayoutProbe<T>::COMBINED_STORAGE_SIZE);
+  }
+}
+
 void WaitForSyncSubscriber(WaitContext* ctx) { ctx->result = ctx->subscriber->Wait(200); }
 
 void TestASyncSubscriberFreshWait()
@@ -79,6 +114,13 @@ void TestASyncSubscriberFreshWait()
   TEST_ASSERT(suber.GetData() == value);
   TEST_ASSERT(static_cast<uint64_t>(suber.GetTimestamp()) == 7043);
   TEST_ASSERT(!suber.Available());
+
+  // 合并分配必须在 4 字节对齐内存池及超对齐 Data 下保持双对象对齐与边界安全。
+  // Combined allocation must keep both objects aligned and in-bounds on 4-byte aligned
+  // pools and over-aligned payloads.
+  TestASyncCombinedStorageLayoutFor<int>();
+  TestASyncCombinedStorageLayoutFor<uint64_t>();
+  TestASyncCombinedStorageLayoutFor<OverAlignedASyncPayload>();
 
   // 合并分配必须满足超对齐 Data，且默认构造抛异常时应回滚原始内存并保持未订阅状态。
   // Combined allocation must honor over-aligned Data and roll back raw storage if

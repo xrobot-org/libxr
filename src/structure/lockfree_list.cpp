@@ -21,6 +21,7 @@ LockFreeList::~LockFreeList()
 
 void LockFreeList::Add(BaseNode& data)
 {
+  ASSERT(data.next_.load(std::memory_order_relaxed) == nullptr);
   BaseNode* current_head = head_.next_.load(std::memory_order_acquire);
   do
   {

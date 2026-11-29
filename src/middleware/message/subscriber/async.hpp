@@ -97,32 +97,14 @@ class Topic::ASyncSubscriber
   {
     Topic::CheckSubscriberType<Data>(topic);
 
-    static_assert(alignof(ASyncBlock) <= alignof(std::max_align_t));
-    constexpr size_t EXTRA_ALIGN =
-        alignof(Data) > alignof(ASyncBlock) ? (alignof(Data) - 1U) : 0U;
-    constexpr size_t BASE_OFFSET =
-        alignof(Data) <= alignof(ASyncBlock)
-            ? ((sizeof(ASyncBlock) + alignof(Data) - 1U) & ~(alignof(Data) - 1U))
-            : sizeof(ASyncBlock);
-    static_assert(BASE_OFFSET <= std::numeric_limits<size_t>::max() - EXTRA_ALIGN,
-                  "LibXR::Topic::ASyncSubscriber alignment padding overflows size_t.");
-    static_assert(
-        sizeof(Data) <= std::numeric_limits<size_t>::max() - BASE_OFFSET - EXTRA_ALIGN,
-        "LibXR::Topic::ASyncSubscriber combined allocation overflows size_t.");
-    constexpr size_t TOTAL_SIZE = BASE_OFFSET + EXTRA_ALIGN + sizeof(Data);
-
-    void* const raw = ::operator new(TOTAL_SIZE);
-    void* cursor = static_cast<unsigned char*>(raw) + sizeof(ASyncBlock);
-    size_t space = TOTAL_SIZE - sizeof(ASyncBlock);
-    void* const payload_addr = std::align(alignof(Data), sizeof(Data), cursor, space);
-    REQUIRE(reinterpret_cast<uintptr_t>(raw) % alignof(ASyncBlock) == 0U &&
-            payload_addr != nullptr);
+    void* const raw = ::operator new(COMBINED_STORAGE_SIZE);
+    const CombinedStorageLayout layout = PlaceCombinedStorage(raw, COMBINED_STORAGE_SIZE);
 
     Data* payload = nullptr;
 #if defined(__cpp_exceptions)
     try
     {
-      payload = ::new (payload_addr) Data;
+      payload = ::new (layout.payload_addr) Data;
     }
     catch (...)
     {
@@ -130,12 +112,12 @@ class Topic::ASyncSubscriber
       throw;
     }
 #else
-    payload = ::new (payload_addr) Data;
+    payload = ::new (layout.payload_addr) Data;
 #endif
 
     static_assert(
         std::is_nothrow_constructible_v<ASyncBlock, void*, void (*)(void*, void*)>);
-    block_ = ::new (raw) ASyncBlock(payload, &Topic::CopyPayload<Data>);
+    block_ = ::new (layout.block_addr) ASyncBlock(payload, &Topic::CopyPayload<Data>);
     topic.block_->data_.subers.Add(*block_);
   }
 
@@ -238,5 +220,59 @@ class Topic::ASyncSubscriber
   }
 
   ASyncBlock* block_ = nullptr;  ///< 订阅者数据块 / Subscriber data block.
+
+ protected:
+  /**
+   * @struct CombinedStorageLayout
+   * @brief 单块合并存储中控制块与载荷对象的布局地址 / Placement addresses for the control
+   *        block and payload inside one combined allocation
+   */
+  struct CombinedStorageLayout
+  {
+    void* block_addr;    ///< 对齐后的控制块地址 / Aligned ASyncBlock storage address.
+    void* payload_addr;  ///< 对齐后的载荷地址 / Aligned Data payload address.
+  };
+
+  /// 控制块与载荷两者间的最大对齐要求 / Maximum alignment between control block and
+  /// payload.
+  static constexpr size_t COMBINED_STORAGE_MAX_ALIGN = alignof(Data) > alignof(ASyncBlock)
+                                                           ? alignof(Data)
+                                                           : alignof(ASyncBlock);
+
+  /// 适应任意原始基址与块间对齐所需的总填充上界 / Worst-case alignment padding budget for
+  /// arbitrary base alignment plus inter-object alignment.
+  static constexpr size_t COMBINED_STORAGE_PAD_BUDGET = COMBINED_STORAGE_MAX_ALIGN - 1U;
+
+  static_assert(sizeof(ASyncBlock) <=
+                    std::numeric_limits<size_t>::max() - COMBINED_STORAGE_PAD_BUDGET,
+                "LibXR::Topic::ASyncSubscriber alignment padding overflows size_t.");
+  static_assert(sizeof(Data) <= std::numeric_limits<size_t>::max() - sizeof(ASyncBlock) -
+                                    COMBINED_STORAGE_PAD_BUDGET,
+                "LibXR::Topic::ASyncSubscriber combined allocation overflows size_t.");
+
+  /// 单次合并分配请求的总字节数 / Total allocation byte count for combined storage.
+  static constexpr size_t COMBINED_STORAGE_SIZE =
+      sizeof(ASyncBlock) + COMBINED_STORAGE_PAD_BUDGET + sizeof(Data);
+
+  /**
+   * @brief 在已分配缓冲内依次计算 `ASyncBlock` 与 `Data` 的对齐落点 / Compute aligned
+   *        placement addresses for `ASyncBlock` and `Data` inside one raw buffer
+   * @param raw 原始缓冲首地址 / Raw buffer base pointer
+   * @param total_size 原始缓冲总字节数 / Total raw buffer size in bytes
+   * @return 计算得到的控制块与载荷布局 / Computed control-block and payload addresses
+   */
+  static CombinedStorageLayout PlaceCombinedStorage(void* raw, size_t total_size)
+  {
+    void* cursor = raw;
+    size_t space = total_size;
+    void* const block_addr =
+        std::align(alignof(ASyncBlock), sizeof(ASyncBlock), cursor, space);
+    REQUIRE(block_addr != nullptr);
+    cursor = static_cast<unsigned char*>(block_addr) + sizeof(ASyncBlock);
+    space -= sizeof(ASyncBlock);
+    void* const payload_addr = std::align(alignof(Data), sizeof(Data), cursor, space);
+    REQUIRE(payload_addr != nullptr);
+    return {block_addr, payload_addr};
+  }
 };
 }  // namespace LibXR
