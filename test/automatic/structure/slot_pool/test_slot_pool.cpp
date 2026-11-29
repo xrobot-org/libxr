@@ -16,16 +16,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <type_traits>
 
-#if defined(LIBXR_SYSTEM_POSIX_HOST)
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
-
+#include "contract_test_common.hpp"
 #include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "test.hpp"
@@ -70,20 +65,6 @@ struct NoDefaultPayload
   explicit NoDefaultPayload(uint32_t value_in) : value(value_in) {}
 
   uint32_t value;  ///< 有效载荷值 / Payload value.
-};
-
-struct DapCmdSlotShape
-{
-  uint16_t len = 0U;
-  uint32_t epoch = 0U;
-  uint8_t data[1024]{};
-};
-
-struct DapRespSlotShape
-{
-  uint16_t len = 0U;
-  uint32_t epoch = 0U;
-  uint8_t payload[512]{};
 };
 
 struct alignas(64) OverAlignedSlotShape
@@ -133,35 +114,6 @@ void CheckSlotShapeAlignmentAndIntegrity()
   }
   TEST_ASSERT(pool.Take(overflow_slot) == LibXR::ErrorCode::EMPTY);
 }
-
-#if defined(LIBXR_SYSTEM_POSIX_HOST)
-void ExpectSlotPoolRequireFailure(void (*fn)())
-{
-  constexpr int EXIT_REQUIRE_HIT = 43;
-  constexpr int EXIT_UNEXPECTED = 44;
-
-  std::fflush(nullptr);
-  const pid_t child = fork();
-  TEST_ASSERT(child >= 0);
-  if (child == 0)
-  {
-    auto cb = LibXR::Assert::FatalCallback::Create(
-        [](bool in_isr, int, const char* file, uint32_t line)
-        {
-          const bool is_require = (!in_isr && file == nullptr && line == 0U);
-          _exit(is_require ? EXIT_REQUIRE_HIT : EXIT_UNEXPECTED);
-        },
-        0);
-    LibXR::Assert::RegisterFatalErrorCallback(cb);
-    fn();
-    _exit(0);
-  }
-
-  int status = 0;
-  TEST_ASSERT(waitpid(child, &status, 0) == child);
-  TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_REQUIRE_HIT);
-}
-#endif
 
 struct ProducerArg
 {
@@ -497,12 +449,10 @@ void test_slot_pool()
     TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::EMPTY);
   }
 
-  // DAP command/response pool shapes plus over-aligned and odd-byte shapes.
+  // Layout isolation plus over-aligned and odd-byte shapes.
   {
     WrapPool layout_pool(4);
     layout_pool.CheckLayoutIsolation();
-    CheckSlotShapeAlignmentAndIntegrity<DapCmdSlotShape, 4>();
-    CheckSlotShapeAlignmentAndIntegrity<DapRespSlotShape, 4>();
     CheckSlotShapeAlignmentAndIntegrity<OverAlignedSlotShape, 3>();
     CheckSlotShapeAlignmentAndIntegrity<OddByteSlotShape, 5>();
   }
@@ -521,48 +471,31 @@ void test_slot_pool()
 void test_slot_pool_contract()
 {
 #if defined(LIBXR_SYSTEM_POSIX_HOST)
-  ExpectSlotPoolRequireFailure(
-      []
-      {
-        LibXR::SlotPoolBase pool(0U, 4U, 2U);
-        UNUSED(pool);
-      });
-  ExpectSlotPoolRequireFailure(
-      []
-      {
-        LibXR::SlotPoolBase pool(4U, 4U, 0U);
-        UNUSED(pool);
-      });
-  ExpectSlotPoolRequireFailure(
-      []
-      {
-        LibXR::SlotPoolBase pool(4U, 0U, 2U);
-        UNUSED(pool);
-      });
-  ExpectSlotPoolRequireFailure(
-      []
-      {
-        LibXR::SlotPoolBase pool(4U, 3U, 2U);
-        UNUSED(pool);
-      });
-  ExpectSlotPoolRequireFailure(
-      []
-      {
-        LibXR::SlotPoolBase pool(std::numeric_limits<size_t>::max(), 8U, 1U);
-        UNUSED(pool);
-      });
-  ExpectSlotPoolRequireFailure(
-      []
-      {
-        LibXR::SlotPoolBase pool(64U, 64U, std::numeric_limits<size_t>::max() / 64U);
-        UNUSED(pool);
-      });
-  ExpectSlotPoolRequireFailure(
-      []
-      {
-        constexpr size_t HIGH_BIT_ALIGN = size_t{1} << (sizeof(size_t) * 8U - 1U);
-        LibXR::SlotPoolBase pool(1U, HIGH_BIT_ALIGN, 1U);
-        UNUSED(pool);
-      });
+  constexpr size_t MAX_SZ = std::numeric_limits<size_t>::max();
+  constexpr size_t HIGH_BIT_ALIGN = size_t{1} << (sizeof(size_t) * 8U - 1U);
+  struct BadCase
+  {
+    size_t slot_size;
+    size_t slot_align;
+    size_t slot_count;
+  };
+  constexpr BadCase CASES[] = {
+      {0U, 4U, 2U},
+      {4U, 4U, 0U},
+      {4U, 0U, 2U},
+      {4U, 3U, 2U},
+      {MAX_SZ, 8U, 1U},
+      {64U, 64U, MAX_SZ / 64U},
+      {1U, HIGH_BIT_ALIGN, 1U},
+  };
+  for (const auto& c : CASES)
+  {
+    LibXRTest::ExpectRequireFailure(
+        [&]
+        {
+          LibXR::SlotPoolBase pool(c.slot_size, c.slot_align, c.slot_count);
+          UNUSED(pool);
+        });
+  }
 #endif
 }

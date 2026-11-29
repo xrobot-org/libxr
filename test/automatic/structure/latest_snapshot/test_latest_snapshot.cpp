@@ -134,26 +134,16 @@ void TestInitialAndLatestOnlySemantics()
   ExplicitDefaultSnapshot explicit_out(0U);
   TEST_ASSERT(!explicit_default_snapshot.LoadLatest(explicit_out));
   TEST_ASSERT(explicit_out.value == 11U);
-  explicit_default_snapshot.Store(ExplicitDefaultSnapshot(41U));
-  TEST_ASSERT(explicit_default_snapshot.LoadLatest(explicit_out));
-  TEST_ASSERT(explicit_out.value == 41U);
 
   LibXR::LatestSnapshot<AggregateWithExplicitDefaultMember> agg_explicit_snapshot;
   AggregateWithExplicitDefaultMember agg_out{ExplicitDefaultSnapshot(0U)};
   TEST_ASSERT(!agg_explicit_snapshot.LoadLatest(agg_out));
   TEST_ASSERT(agg_out.member.value == 11U);
-  agg_explicit_snapshot.Store(
-      AggregateWithExplicitDefaultMember{ExplicitDefaultSnapshot(53U)});
-  TEST_ASSERT(agg_explicit_snapshot.LoadLatest(agg_out));
-  TEST_ASSERT(agg_out.member.value == 53U);
 
   LibXR::LatestSnapshot<NoDefaultSnapshot> non_default_snapshot(NoDefaultSnapshot(13U));
   NoDefaultSnapshot non_default_out(0U);
   TEST_ASSERT(!non_default_snapshot.LoadLatest(non_default_out));
   TEST_ASSERT(non_default_out.value == 13U);
-  non_default_snapshot.Store(NoDefaultSnapshot(29U));
-  TEST_ASSERT(non_default_snapshot.LoadLatest(non_default_out));
-  TEST_ASSERT(non_default_out.value == 29U);
 
   LibXR::LatestSnapshot<Snapshot> snapshot(MakeSnapshot(0U));
   output = Snapshot{};

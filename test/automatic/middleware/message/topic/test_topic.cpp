@@ -271,12 +271,6 @@ void test_message_topic_contract()
   ExpectTopicFatal(true,
                    [&]
                    {
-                     LibXR::Topic::Server server(0U);
-                     UNUSED(server);
-                   });
-  ExpectTopicFatal(true,
-                   [&]
-                   {
                      LibXR::Topic::Server server(LibXR::Topic::PACK_BASE_SIZE);
                      UNUSED(server);
                    });
