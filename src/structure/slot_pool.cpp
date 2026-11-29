@@ -5,30 +5,59 @@
 
 namespace LibXR
 {
+namespace
+{
+using Word = std::atomic<uint32_t>;
+static_assert(std::is_trivially_destructible_v<Word>);
+
+constexpr size_t WORD_ALIGN = (alignof(Word) > LibXR::CONCURRENCY_ALIGNMENT)
+                                  ? alignof(Word)
+                                  : LibXR::CONCURRENCY_ALIGNMENT;
+static_assert(WORD_ALIGN > 0U && (WORD_ALIGN & (WORD_ALIGN - 1U)) == 0U);
+static_assert(alignof(std::max_align_t) > 0U &&
+              (alignof(std::max_align_t) & (alignof(std::max_align_t) - 1U)) == 0U);
+}  // namespace
+
 SlotPoolBase::SlotPoolBase(size_t slot_size, size_t slot_align, size_t slot_count)
     : slot_size_(slot_size),
       slot_count_(slot_count),
       slot_stride_(AlignUp(slot_size_, slot_align)),
-      alloc_align_(std::max(alignof(std::max_align_t), slot_align)),
+      alloc_align_(std::max({alignof(std::max_align_t), slot_align, WORD_ALIGN})),
       states_(nullptr),
       seqs_(nullptr),
       slots_(nullptr),
       publish_seq_(0),
       release_count_(0)
 {
-  ASSERT(slot_size_ > 0);
-  ASSERT(slot_count_ > 0);
-  ASSERT(slot_align > 0);
-  ASSERT(slot_count_ <= std::numeric_limits<size_t>::max() / slot_stride_);
-  ASSERT(slot_stride_ <= std::numeric_limits<size_t>::max() / slot_align);
+  constexpr size_t MAX_SIZE = std::numeric_limits<size_t>::max();
 
-  states_ = new (std::align_val_t(LibXR::CONCURRENCY_ALIGNMENT))
-      std::atomic<uint32_t>[slot_count_];
-  seqs_ = new (std::align_val_t(LibXR::CONCURRENCY_ALIGNMENT))
-      std::atomic<uint32_t>[slot_count_];
+  REQUIRE(slot_size_ > 0U);
+  REQUIRE(slot_count_ > 0U);
+  REQUIRE(slot_align > 0U);
+  REQUIRE((slot_align & (slot_align - 1U)) == 0U);
 
-  slots_ = static_cast<std::byte*>(
-      ::operator new[](slot_stride_ * slot_count_, std::align_val_t(alloc_align_)));
+  REQUIRE(slot_count_ <= MAX_SIZE / sizeof(Word));
+  const size_t words_bytes = slot_count_ * sizeof(Word);
+
+  const size_t seq_offset = AlignUp(words_bytes, WORD_ALIGN);
+  REQUIRE(seq_offset <= MAX_SIZE - words_bytes);
+  const size_t after_seqs = seq_offset + words_bytes;
+
+  const size_t slots_offset = AlignUp(after_seqs, slot_align);
+  REQUIRE(slot_count_ <= MAX_SIZE / slot_stride_);
+  const size_t slots_bytes = slot_stride_ * slot_count_;
+  REQUIRE(slots_offset <= MAX_SIZE - slots_bytes);
+  const size_t total = slots_offset + slots_bytes;
+
+  REQUIRE(alloc_align_ <= MAX_SIZE - sizeof(void*));
+  const size_t alloc_overhead = alloc_align_ + sizeof(void*);
+  REQUIRE(total <= MAX_SIZE - alloc_overhead);
+
+  void* const raw = ::operator new(total, std::align_val_t{alloc_align_});
+  auto* const bytes = ::new (raw) std::byte[total];
+  states_ = ::new (raw) Word[slot_count_];
+  seqs_ = ::new (static_cast<void*>(bytes + seq_offset)) Word[slot_count_];
+  slots_ = bytes + slots_offset;
 
   for (size_t index = 0; index < slot_count_; ++index)
   {
@@ -39,11 +68,7 @@ SlotPoolBase::SlotPoolBase(size_t slot_size, size_t slot_align, size_t slot_coun
 
 SlotPoolBase::~SlotPoolBase()
 {
-  ::operator delete[](slots_, std::align_val_t(alloc_align_));
-  // 与构造时显式对齐的 new[] 配对 / Pairs with the explicitly aligned new[] of
-  // the constructor.
-  ::operator delete[](states_, std::align_val_t(LibXR::CONCURRENCY_ALIGNMENT));
-  ::operator delete[](seqs_, std::align_val_t(LibXR::CONCURRENCY_ALIGNMENT));
+  ::operator delete(states_, std::align_val_t{alloc_align_});
 }
 
 ErrorCode SlotPoolBase::Acquire(size_t& index)
@@ -213,7 +238,9 @@ const void* SlotPoolBase::SlotPtr(size_t index) const
 
 size_t SlotPoolBase::AlignUp(size_t value, size_t align)
 {
-  ASSERT(value <= std::numeric_limits<size_t>::max() - (align - 1));
-  return ((value + align - 1) / align) * align;
+  REQUIRE(align > 0U);
+  REQUIRE((align & (align - 1U)) == 0U);
+  REQUIRE(value <= std::numeric_limits<size_t>::max() - (align - 1U));
+  return (value + (align - 1U)) & ~(align - 1U);
 }
 }  // namespace LibXR

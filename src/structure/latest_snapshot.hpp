@@ -44,6 +44,16 @@ class LatestSnapshot
 
  public:
   /**
+   * @brief 用默认构造的值初始化三个槽 / Construct all three slots with
+   *        value-initialized `T()`
+   */
+  LatestSnapshot() noexcept(std::is_nothrow_default_constructible_v<T>)
+    requires std::is_default_constructible_v<T>
+      : slots_{T(), T(), T()}
+  {
+  }
+
+  /**
    * @brief 用同一个初始值构造三个槽 / Construct all three slots with the same initial
    *        value
    *

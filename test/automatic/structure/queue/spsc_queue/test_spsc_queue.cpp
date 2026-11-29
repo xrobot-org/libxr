@@ -274,25 +274,31 @@ void test_spsc_queue()
     TEST_ASSERT(queue.Size() == 0);
     for (size_t index = 0; index < 3; ++index)
     {
-      TEST_ASSERT(queue.PushWithWriter(
-                      [&](uint32_t* slot, size_t count)
-                      {
-                        TEST_ASSERT(count == 1);
-                        slot[0] = static_cast<uint32_t>(write_cursor++);
-                        return LibXR::ErrorCode::OK;
-                      }) == LibXR::ErrorCode::OK);
+      TEST_ASSERT(
+          queue.ProduceWithWriter(1U,
+                                  [&](uint32_t* first, size_t first_size,
+                                      uint32_t* second, size_t second_size)
+                                  {
+                                    TEST_ASSERT(first_size == 1U && second == nullptr &&
+                                                second_size == 0U);
+                                    first[0] = static_cast<uint32_t>(write_cursor++);
+                                    return size_t{1U};
+                                  }) == 1U);
     }
 
     uint32_t expected_value = 100;
     for (size_t index = 0; index < 3; ++index)
     {
-      TEST_ASSERT(queue.PopWithReader(
-                      [&](const uint32_t* slot, size_t count)
-                      {
-                        TEST_ASSERT(count == 1);
-                        TEST_ASSERT(slot[0] == expected_value++);
-                        return LibXR::ErrorCode::OK;
-                      }) == LibXR::ErrorCode::OK);
+      TEST_ASSERT(queue.ConsumeWithReader(1U,
+                                          [&](const uint32_t* first, size_t first_size,
+                                              const uint32_t* second, size_t second_size)
+                                          {
+                                            TEST_ASSERT(first_size == 1U &&
+                                                        second == nullptr &&
+                                                        second_size == 0U);
+                                            TEST_ASSERT(first[0] == expected_value++);
+                                            return size_t{1U};
+                                          }) == 1U);
     }
     uint32_t value = 0;
     TEST_ASSERT(queue.Pop(value) == LibXR::ErrorCode::EMPTY);
@@ -340,48 +346,56 @@ void test_spsc_queue()
     TEST_ASSERT(queue.Pop(value) == LibXR::ErrorCode::EMPTY);
   }
 
-  // Callback failures must not commit partially produced or consumed elements.
+  // Zero-commit callbacks must not advance indices, and full queues skip the writer.
   {
     Queue queue(2);
     uint32_t value = 0;
     bool writer_called = false;
 
-    TEST_ASSERT(queue.PushWithWriter(
-                    [](uint32_t* slot, size_t count)
-                    {
-                      TEST_ASSERT(count == 1);
-                      slot[0] = 42;
-                      return LibXR::ErrorCode::FAILED;
-                    }) == LibXR::ErrorCode::FAILED);
+    TEST_ASSERT(
+        queue.ProduceWithWriter(
+            1U,
+            [](uint32_t* first, size_t first_size, uint32_t* second, size_t second_size)
+            {
+              TEST_ASSERT(first_size == 1U && second == nullptr && second_size == 0U);
+              first[0] = 42;
+              return size_t{0U};
+            }) == 0U);
     TEST_ASSERT(queue.Size() == 0);
 
     TEST_ASSERT(queue.Push(1) == LibXR::ErrorCode::OK);
     TEST_ASSERT(queue.Push(2) == LibXR::ErrorCode::OK);
-    TEST_ASSERT(queue.PushWithWriter(
-                    [&](uint32_t* slot, size_t count)
-                    {
-                      UNUSED(slot);
-                      UNUSED(count);
-                      writer_called = true;
-                      return LibXR::ErrorCode::OK;
-                    }) == LibXR::ErrorCode::FULL);
+    TEST_ASSERT(queue.ProduceWithWriter(1U,
+                                        [&](uint32_t* first, size_t first_size,
+                                            uint32_t* second, size_t second_size)
+                                        {
+                                          UNUSED(first);
+                                          UNUSED(first_size);
+                                          UNUSED(second);
+                                          UNUSED(second_size);
+                                          writer_called = true;
+                                          return size_t{0U};
+                                        }) == 0U);
     TEST_ASSERT(!writer_called);
     TEST_ASSERT(queue.Pop() == LibXR::ErrorCode::OK);
     TEST_ASSERT(queue.Pop() == LibXR::ErrorCode::OK);
 
     TEST_ASSERT(queue.Push(55) == LibXR::ErrorCode::OK);
-    TEST_ASSERT(queue.PopWithReader(
-                    [](const uint32_t* slot, size_t count)
-                    {
-                      TEST_ASSERT(count == 1);
-                      TEST_ASSERT(slot[0] == 55);
-                      return LibXR::ErrorCode::FAILED;
-                    }) == LibXR::ErrorCode::FAILED);
+    TEST_ASSERT(queue.ConsumeWithReader(1U,
+                                        [](const uint32_t* first, size_t first_size,
+                                           const uint32_t* second, size_t second_size)
+                                        {
+                                          TEST_ASSERT(first_size == 1U &&
+                                                      second == nullptr &&
+                                                      second_size == 0U);
+                                          TEST_ASSERT(first[0] == 55);
+                                          return size_t{0U};
+                                        }) == 0U);
     TEST_ASSERT(queue.Pop(value) == LibXR::ErrorCode::OK);
     TEST_ASSERT(value == 55);
   }
 
-  // Batched byte callbacks receive contiguous chunks even when the ring wraps.
+  // Batched byte callbacks receive two wrapped spans in one call across the ring end.
   {
     LibXR::SPSCQueue<uint8_t> byte_queue(6);
     uint8_t value = 0;
@@ -395,19 +409,26 @@ void test_spsc_queue()
     }
 
     uint8_t write_next = 20;
-    size_t write_chunks = 0;
-    TEST_ASSERT(byte_queue.PushWithWriter(4,
-                                          [&](uint8_t* chunk, size_t count)
-                                          {
-                                            TEST_ASSERT(count == 2);
-                                            ++write_chunks;
-                                            for (size_t index = 0; index < count; ++index)
-                                            {
-                                              chunk[index] = write_next++;
-                                            }
-                                            return LibXR::ErrorCode::OK;
-                                          }) == LibXR::ErrorCode::OK);
-    TEST_ASSERT(write_chunks == 2);
+    size_t write_calls = 0;
+    TEST_ASSERT(
+        byte_queue.ProduceWithWriter(
+            4U,
+            [&](uint8_t* first, size_t first_size, uint8_t* second, size_t second_size)
+            {
+              ++write_calls;
+              TEST_ASSERT(first != nullptr && first_size == 2U);
+              TEST_ASSERT(second != nullptr && second_size == 2U);
+              for (size_t index = 0; index < first_size; ++index)
+              {
+                first[index] = write_next++;
+              }
+              for (size_t index = 0; index < second_size; ++index)
+              {
+                second[index] = write_next++;
+              }
+              return first_size + second_size;
+            }) == 4U);
+    TEST_ASSERT(write_calls == 1U);
 
     const uint8_t expected_after_write[6] = {13, 14, 20, 21, 22, 23};
     uint8_t readback[6] = {};
@@ -429,21 +450,26 @@ void test_spsc_queue()
 
     const uint8_t expected_read_chunks[5] = {5, 6, 7, 8, 9};
     size_t read_cursor = 0;
-    size_t read_chunks = 0;
-    TEST_ASSERT(byte_queue.PopWithReader(
-                    5,
-                    [&](const uint8_t* chunk, size_t count)
+    size_t read_calls = 0;
+    TEST_ASSERT(byte_queue.ConsumeWithReader(
+                    5U,
+                    [&](const uint8_t* first, size_t first_size, const uint8_t* second,
+                        size_t second_size)
                     {
-                      TEST_ASSERT((read_chunks == 0 && count == 1) ||
-                                  (read_chunks == 1 && count == 4));
-                      for (size_t index = 0; index < count; ++index)
+                      ++read_calls;
+                      TEST_ASSERT(first != nullptr && first_size == 1U);
+                      TEST_ASSERT(second != nullptr && second_size == 4U);
+                      for (size_t index = 0; index < first_size; ++index)
                       {
-                        TEST_ASSERT(chunk[index] == expected_read_chunks[read_cursor++]);
+                        TEST_ASSERT(first[index] == expected_read_chunks[read_cursor++]);
                       }
-                      ++read_chunks;
-                      return LibXR::ErrorCode::OK;
-                    }) == LibXR::ErrorCode::OK);
-    TEST_ASSERT(read_chunks == 2);
+                      for (size_t index = 0; index < second_size; ++index)
+                      {
+                        TEST_ASSERT(second[index] == expected_read_chunks[read_cursor++]);
+                      }
+                      return first_size + second_size;
+                    }) == 5U);
+    TEST_ASSERT(read_calls == 1U);
     TEST_ASSERT(read_cursor == 5);
     TEST_ASSERT(byte_queue.Pop(value) == LibXR::ErrorCode::OK);
     TEST_ASSERT(value == 10);

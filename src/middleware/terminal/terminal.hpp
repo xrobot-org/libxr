@@ -32,6 +32,8 @@ template <size_t READ_BUFF_SIZE = 32, size_t MAX_LINE_SIZE = READ_BUFF_SIZE,
 class Terminal
 {
  private:
+  static_assert(MAX_HISTORY_NUMBER > 0, "Terminal requires MAX_HISTORY_NUMBER > 0");
+
   /**
    * @brief 单条历史命令存储 / Storage for one command history entry.
    */
@@ -109,8 +111,7 @@ class Terminal
         write_port_(write_port),
         write_stream_(write_port_, write_op_),
         ramfs_(ramfs),
-        current_dir_(current_dir ? current_dir : &ramfs_.root_),
-        history_(MAX_HISTORY_NUMBER)
+        current_dir_(current_dir ? current_dir : &ramfs_.root_)
   {
     ASSERT(read_port != nullptr);
     ASSERT(write_port != nullptr);
@@ -159,10 +160,13 @@ class Terminal
   size_t input_len_ = 0;           ///< 当前输入行有效字符数 / Current input line length
   char* arg_tab_[MAX_ARG_NUMBER];  ///< 命令参数列表 / Command argument list
   size_t arg_number_ = 0;          ///< 参数数量 / Number of arguments
-  Queue<HistoryLine> history_;     ///< 历史命令 / History of commands
-  int history_index_ = -1;         ///< 当前历史索引 / Current history index
-  bool linefeed_flag_ = false;     ///< CRLF 抑制标志 / CRLF suppression flag
-  char linefeed_char_ = '\0';      ///< 上一个换行字符 / Previous line feed character
+  std::array<HistoryLine, MAX_HISTORY_NUMBER>
+      history_{};                   ///< 历史命令环形缓冲区 / Command history ring buffer
+  size_t history_write_index_ = 0;  ///< 下一条历史命令写入槽位 / Next history write slot
+  size_t history_count_ = 0;    ///< 当前已保存的历史命令数 / Stored history entry count
+  int history_index_ = -1;      ///< 当前历史索引 / Current history index
+  bool linefeed_flag_ = false;  ///< CRLF 抑制标志 / CRLF suppression flag
+  char linefeed_char_ = '\0';   ///< 上一个换行字符 / Previous line feed character
   bool line_truncated_ =
       false;  ///< 当前输入行丢弃过超长字符 / Characters beyond MAX_LINE_SIZE were dropped
 

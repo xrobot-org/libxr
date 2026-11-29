@@ -41,8 +41,8 @@ class SlotPoolBase
    * @param slot_align 槽存储的对齐要求 / Alignment requirement of the slot storage
    * @param slot_count 槽总数 / Total number of slots
    *
-   * @note 仅构造时分配内存，运行期不再分配 / Allocates only at construction;
-   *       no allocation at run time.
+   * @note 仅构造时执行一次连续内存分配，运行期不再分配 / Allocates one contiguous
+   *       backing block at construction; no allocation at run time.
    */
   SlotPoolBase(size_t slot_size, size_t slot_align, size_t slot_count);
   /**
@@ -133,8 +133,8 @@ class SlotPoolBase
   const size_t slot_size_;    ///< 单个槽的字节数 / Byte size of one slot.
   const size_t slot_count_;   ///< 槽总数 / Total number of slots.
   const size_t slot_stride_;  ///< 相邻槽位之间的步长 / Byte stride between slots.
-  const size_t alloc_align_;  ///< 槽存储的分配对齐 / Allocation alignment of the slot
-                              ///< storage.
+  const size_t alloc_align_;  ///< 连续底盘存储的分配对齐 / Allocation alignment of the
+                              ///< single contiguous backing block.
   std::atomic<uint32_t>* states_;  ///< 每槽状态字 / Per-slot atomic state word.
   std::atomic<uint32_t>* seqs_;    ///< 每槽发布序号 / Per-slot publish sequence.
   std::byte* slots_;               ///< 槽存储缓冲区 / Byte buffer storing slots.
@@ -211,10 +211,19 @@ class SlotPool : public SlotPoolBase
    *        reading).
    * @param index 自己持有的槽位下标 / Slot index owned by the caller
    * @return 槽内数据的引用 / Reference to the slot data
+   * @note 槽存储仅分配原始字节；直接访问要求 `T` 及被访问子对象均为隐式生命周期类型
+   *       （如平凡/POD 载荷），否则调用方须确保目标槽上的 `T` 对象已开始生命周期。
+   *       Slot storage holds raw bytes only; direct access requires `T` and every
+   *       accessed subobject to be implicit-lifetime types (such as trivial/POD
+   *       payloads); otherwise a `T` object must already be alive in that slot before
+   *       calling `At()`.
    */
-  T& At(size_t index) { return *static_cast<T*>(SlotPtr(index)); }
+  T& At(size_t index) { return *std::launder(reinterpret_cast<T*>(SlotPtr(index))); }
   /// @brief 只读访问自己持有的槽 / Read-only access to an owned slot.
-  const T& At(size_t index) const { return *static_cast<const T*>(SlotPtr(index)); }
+  const T& At(size_t index) const
+  {
+    return *std::launder(reinterpret_cast<const T*>(SlotPtr(index)));
+  }
 
   /**
    * @brief 便捷入队：`Acquire` + 拷贝 + `Publish` / Convenient enqueue:

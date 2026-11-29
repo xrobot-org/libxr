@@ -36,14 +36,12 @@ void test_lockfree_list();
 void test_lpfilter();
 void test_kinematic();
 void test_latest_snapshot();
-void test_mpmc_queue();
 void test_object_pool();
 void test_operation();
 void test_linux_stdio_print();
 void test_message_packet();
 void test_message_topic();
 void test_message_topic_contract();
-void test_queue();
 void test_spsc_queue();
 void test_spsc_prefix();
 void test_serialized_service();
@@ -91,6 +89,7 @@ void test_linux_uart_reconnect();
 void test_linux_uart_partial_disconnect();
 void test_linux_uart_initial_open_recovery();
 void test_slot_pool();
+void test_slot_pool_contract();
 void test_usb_ep_slots();
 void test_usb_ep();
 void test_usb_ep_pool();
@@ -270,10 +269,8 @@ constexpr GroupedTestCase kMainTestCases[] = {
     {"utility_tests", {"lpfilter", &RunVoidEntry<test_lpfilter>, false}},
 
     {"data_structure_tests", {"rbt", &RunVoidEntry<test_rbt>, false}},
-    {"data_structure_tests", {"queue", &RunVoidEntry<test_queue>, false}},
     {"data_structure_tests", {"spsc_queue", &RunVoidEntry<test_spsc_queue>, false}},
     {"data_structure_tests", {"spsc_prefix", &RunVoidEntry<test_spsc_prefix>, false}},
-    {"data_structure_tests", {"mpmc_queue", &RunVoidEntry<test_mpmc_queue>, false}},
     {"data_structure_tests", {"object_pool", &RunVoidEntry<test_object_pool>, false}},
     {"data_structure_tests", {"lockfree_list", &RunVoidEntry<test_lockfree_list>, false}},
     {"data_structure_tests", {"double_buffer", &RunVoidEntry<test_double_buffer>, false}},
@@ -319,6 +316,8 @@ constexpr GroupedTestCase kMainTestCases[] = {
     {"system_tests", {"terminal_input", &RunVoidEntry<test_terminal_input>, true}},
     {"system_tests", {"terminal", &RunVoidEntry<test_terminal>, true}},
     {"data_structure_tests", {"slot_pool", &RunVoidEntry<test_slot_pool>, false}},
+    {"data_structure_tests",
+     {"slot_pool_contract", &RunVoidEntry<test_slot_pool_contract>, true, false}},
 };
 }  // namespace
 

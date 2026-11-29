@@ -91,6 +91,24 @@ void TestHistoryDisplayAndRestore()
   TEST_ASSERT(fixture.terminal.offset_ == 0);
   TEST_ASSERT(fixture.terminal.input_len_ == 5);
   TEST_ASSERT(std::strcmp(&fixture.terminal.input_line_[0], "alpha") == 0);
+
+  // 超过 MAX_HISTORY_NUMBER（默认 5）时应覆盖最旧项，并保持按最新到最旧逆序访问。
+  // Exceeding MAX_HISTORY_NUMBER (5) overwrites oldest entries while preserving
+  // newest-to-oldest indexing.
+  const char* extra[] = {"cmd3", "cmd4", "cmd5", "cmd6", "cmd7", "cmd8"};
+  for (const char* cmd : extra)
+  {
+    FillInputLine(fixture.terminal, cmd);
+    fixture.terminal.AddHistory();
+  }
+  const char* expected_newest_to_oldest[5] = {"cmd8", "cmd7", "cmd6", "cmd5", "cmd4"};
+  for (int i = 0; i < 5; ++i)
+  {
+    fixture.terminal.history_index_ = i;
+    fixture.terminal.ShowHistory();
+    TEST_ASSERT(fixture.FlushOutput() ==
+                std::string("\033[2K\rramfs:/$ ") + expected_newest_to_oldest[i]);
+  }
 }
 
 void TestMidLineDisplayEditing()

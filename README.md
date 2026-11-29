@@ -235,13 +235,14 @@ Each component is described in [Middleware](https://xrobot.work/en/docs/basic_co
 
 ## 🧮 数据结构与工具 / Data Structures and Utilities
 
-数据结构包括无锁链表（`LockFreeList`）、红黑树、队列（`Queue`、`SPSCQueue`、`MPMCQueue`）、对象池和
-双缓冲。工具包括 CRC8/16/32/64、周期值、PID 控制器、正逆运动学、位姿与姿态变换（`Position`、`EulerAngle`、
+数据结构包括无锁链表（`LockFreeList`）、红黑树、队列（`SPSCQueue`）、槽池（`SlotPool`）、
+最新值快照（`LatestSnapshot`）、对象池和双缓冲。工具包括 CRC8/16/32/64、周期值、PID 控制器、正逆运动学、位姿与姿态变换（`Position`、`EulerAngle`、
 `RotationMatrix`、`Quaternion`）、惯量和浮点编码。核心组件提供 `RawData`、回调、`Pipe`、格式化输出以及
 `ReadPort`/`WritePort` 读写端口。
 
-The data structures are a lock-free list (`LockFreeList`), a red-black tree, queues
-(`Queue`, `SPSCQueue`, `MPMCQueue`), object pools and double buffers. The utilities are CRC8/16/32/64,
+The data structures are a lock-free list (`LockFreeList`), a red-black tree, an SPSC queue
+(`SPSCQueue`), a slot pool (`SlotPool`), latest-value snapshots (`LatestSnapshot`), object
+pools and double buffers. The utilities are CRC8/16/32/64,
 cyclic values, a PID controller, forward and inverse kinematics, pose and attitude transforms
 (`Position`, `EulerAngle`, `RotationMatrix`, `Quaternion`), inertia and float encoding. The
 core provides `RawData`, callbacks, `Pipe`, formatted output and the `ReadPort`/`WritePort` I/O

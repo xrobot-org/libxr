@@ -15,6 +15,15 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <type_traits>
+
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "libxr.hpp"
 #include "libxr_def.hpp"
@@ -45,6 +54,97 @@ struct NoDefaultPayload
 
   uint32_t value;  ///< 有效载荷值 / Payload value.
 };
+
+struct DapCmdSlotShape
+{
+  uint16_t len = 0U;
+  uint32_t epoch = 0U;
+  uint8_t data[1024]{};
+};
+
+struct DapRespSlotShape
+{
+  uint16_t len = 0U;
+  uint32_t epoch = 0U;
+  uint8_t payload[512]{};
+};
+
+struct alignas(64) OverAlignedSlotShape
+{
+  uint64_t tag = 0U;
+  uint8_t bytes[56]{};
+};
+
+struct OddByteSlotShape
+{
+  uint8_t bytes[3]{};
+};
+
+template <typename SlotType, size_t Count>
+void CheckSlotShapeAlignmentAndIntegrity()
+{
+  static_assert(std::is_trivially_copyable_v<SlotType>);
+  LibXR::SlotPool<SlotType> pool(Count);
+  std::array<size_t, Count> claimed{};
+
+  for (size_t i = 0; i < Count; ++i)
+  {
+    TEST_ASSERT(pool.Acquire(claimed[i]) == LibXR::ErrorCode::OK);
+    auto* ptr = &pool.At(claimed[i]);
+    TEST_ASSERT(reinterpret_cast<uintptr_t>(ptr) % alignof(SlotType) == 0U);
+    std::memset(static_cast<void*>(ptr), static_cast<int>(0x20U + i), sizeof(SlotType));
+  }
+  size_t overflow_slot = 0;
+  TEST_ASSERT(pool.Acquire(overflow_slot) == LibXR::ErrorCode::FULL);
+
+  for (size_t i = 0; i < Count; ++i)
+  {
+    pool.Publish(claimed[i]);
+  }
+
+  for (size_t i = 0; i < Count; ++i)
+  {
+    size_t taken = 0;
+    TEST_ASSERT(pool.Take(taken) == LibXR::ErrorCode::OK);
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&pool.At(taken));
+    const uint8_t expected = static_cast<uint8_t>(0x20U + i);
+    for (size_t b = 0; b < sizeof(SlotType); ++b)
+    {
+      TEST_ASSERT(bytes[b] == expected);
+    }
+    pool.Release(taken);
+  }
+  TEST_ASSERT(pool.Take(overflow_slot) == LibXR::ErrorCode::EMPTY);
+}
+
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+void ExpectSlotPoolRequireFailure(void (*fn)())
+{
+  constexpr int EXIT_REQUIRE_HIT = 43;
+  constexpr int EXIT_UNEXPECTED = 44;
+
+  std::fflush(nullptr);
+  const pid_t child = fork();
+  TEST_ASSERT(child >= 0);
+  if (child == 0)
+  {
+    auto cb = LibXR::Assert::FatalCallback::Create(
+        [](bool in_isr, int, const char* file, uint32_t line)
+        {
+          const bool is_require = (!in_isr && file == nullptr && line == 0U);
+          _exit(is_require ? EXIT_REQUIRE_HIT : EXIT_UNEXPECTED);
+        },
+        0);
+    LibXR::Assert::RegisterFatalErrorCallback(cb);
+    fn();
+    _exit(0);
+  }
+
+  int status = 0;
+  TEST_ASSERT(waitpid(child, &status, 0) == child);
+  TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_REQUIRE_HIT);
+}
+#endif
 
 struct ProducerArg
 {
@@ -380,6 +480,14 @@ void test_slot_pool()
     TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::EMPTY);
   }
 
+  // DAP command/response pool shapes plus over-aligned and odd-byte shapes.
+  {
+    CheckSlotShapeAlignmentAndIntegrity<DapCmdSlotShape, 4>();
+    CheckSlotShapeAlignmentAndIntegrity<DapRespSlotShape, 4>();
+    CheckSlotShapeAlignmentAndIntegrity<OverAlignedSlotShape, 3>();
+    CheckSlotShapeAlignmentAndIntegrity<OddByteSlotShape, 5>();
+  }
+
   // Two producers and two consumers with the smallest legal capacity.
   {
     RunStress<2, 2, 5000>(2);
@@ -389,4 +497,53 @@ void test_slot_pool()
   {
     RunStress<4, 4, 2000>(64);
   }
+}
+
+void test_slot_pool_contract()
+{
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+  ExpectSlotPoolRequireFailure(
+      []
+      {
+        LibXR::SlotPoolBase pool(0U, 4U, 2U);
+        UNUSED(pool);
+      });
+  ExpectSlotPoolRequireFailure(
+      []
+      {
+        LibXR::SlotPoolBase pool(4U, 4U, 0U);
+        UNUSED(pool);
+      });
+  ExpectSlotPoolRequireFailure(
+      []
+      {
+        LibXR::SlotPoolBase pool(4U, 0U, 2U);
+        UNUSED(pool);
+      });
+  ExpectSlotPoolRequireFailure(
+      []
+      {
+        LibXR::SlotPoolBase pool(4U, 3U, 2U);
+        UNUSED(pool);
+      });
+  ExpectSlotPoolRequireFailure(
+      []
+      {
+        LibXR::SlotPoolBase pool(std::numeric_limits<size_t>::max(), 8U, 1U);
+        UNUSED(pool);
+      });
+  ExpectSlotPoolRequireFailure(
+      []
+      {
+        LibXR::SlotPoolBase pool(64U, 64U, std::numeric_limits<size_t>::max() / 64U);
+        UNUSED(pool);
+      });
+  ExpectSlotPoolRequireFailure(
+      []
+      {
+        constexpr size_t HIGH_BIT_ALIGN = size_t{1} << (sizeof(size_t) * 8U - 1U);
+        LibXR::SlotPoolBase pool(1U, HIGH_BIT_ALIGN, 1U);
+        UNUSED(pool);
+      });
+#endif
 }

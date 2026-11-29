@@ -67,6 +67,11 @@ class Topic::Server
    * @brief 在普通上下文里喂入一批新字节 / Feed one new byte batch in normal context
    * @param data 新收到的原始字节，长度不限 / Newly received raw bytes, of any length
    * @return 成功解析并发布的包数量 / Number of packets parsed and published
+   * @pre 调用方须串行调用同一 `Server` 实例的 `ParseData` / `ParseDataFromCallback`，
+   *      不得并发或重入（含在已注册 topic 回调中递归喂入）。
+   *      Callers must serialize `ParseData` / `ParseDataFromCallback` calls on the same
+   *      `Server` instance without concurrency or reentrancy (including re-entering from
+   *      a registered topic callback).
    */
   size_t ParseData(ConstRawData data);
 
@@ -75,6 +80,11 @@ class Topic::Server
    * @param data 新收到的原始字节，长度不限 / Newly received raw bytes, of any length
    * @param in_isr 当前是否位于 ISR / Whether the current path is in ISR context
    * @return 成功解析并发布的包数量 / Number of packets parsed and published
+   * @pre 调用方须串行调用同一 `Server` 实例的 `ParseData` / `ParseDataFromCallback`，
+   *      不得并发或重入（含在已注册 topic 回调中递归喂入）。
+   *      Callers must serialize `ParseData` / `ParseDataFromCallback` calls on the same
+   *      `Server` instance without concurrency or reentrancy (including re-entering from
+   *      a registered topic callback).
    */
   size_t ParseDataFromCallback(ConstRawData data, bool in_isr);
 
@@ -131,7 +141,7 @@ class Topic::Server
 
   RBTree<uint32_t> topic_map_;  ///< 从 topic 名称 CRC32 到 topic 句柄的映射 / Map from
                                 ///< topic-name CRC32 to topic handle.
-  QueueBase queue_;             ///< 输入字节 FIFO / Input byte FIFO.
+  SPSCQueueBase queue_;         ///< 输入字节 FIFO / Input byte FIFO.
   RawData parse_buff_;  ///< 当前包头和 payload 的暂存缓冲区 / Staging buffer holding the
                         ///< current header and payload.
 };

@@ -31,18 +31,15 @@ static size_t HistoryLineSize(const HistoryLine& line)
  *         Offset counted from the newest entry; 0 means the newest one
  * @return const HistoryLine& 对应的历史记录
  *         Reference to the requested history entry
- *
- * @note `Queue::operator[]` 支持负索引从尾部反向访问，但这里把这个细节包起来，
- *       避免调用点直接暴露 `history_[-index - 1]` 这种难读写法。
- *       `Queue::operator[]` supports negative indices to walk backward from
- *       the tail, but this helper hides that detail so call sites do not have
- *       to expose the hard-to-read `history_[-index - 1]` form directly.
  */
 const HistoryLine& HistoryFromNewest(int index_from_newest)
 {
   DEV_ASSERT(index_from_newest >= 0);
-  DEV_ASSERT(index_from_newest < static_cast<int>(history_.Size()));
-  return history_[-index_from_newest - 1];
+  DEV_ASSERT(index_from_newest < static_cast<int>(history_count_));
+  const size_t offset = static_cast<size_t>(index_from_newest) + 1;
+  const size_t slot =
+      (history_write_index_ + (MAX_HISTORY_NUMBER - offset)) % MAX_HISTORY_NUMBER;
+  return history_[slot];
 }
 
 /**
@@ -323,7 +320,7 @@ void CopyHistoryToInputLine()
  */
 void AddHistory()
 {
-  HistoryLine line{};
+  HistoryLine& line = history_[history_write_index_];
   const size_t line_size = LibXR::min(input_len_, MAX_LINE_SIZE);
   input_line_[line_size] = '\0';
   if (line_size > 0)
@@ -332,9 +329,9 @@ void AddHistory()
   }
   line[line_size] = '\0';
 
-  if (history_.EmptySize() == 0)
+  history_write_index_ = (history_write_index_ + 1) % MAX_HISTORY_NUMBER;
+  if (history_count_ < MAX_HISTORY_NUMBER)
   {
-    history_.Pop();
+    history_count_++;
   }
-  history_.Push(line);
 }
