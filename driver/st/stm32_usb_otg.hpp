@@ -74,7 +74,8 @@ class STM32OtgController : public USB::EndpointPool
   struct EPInConfig
   {
     RawData buffer;  ///< 该端点的槽内存 / Slot memory of the endpoint
-    /// TX FIFO 字节数，至少 8 且为 4 的倍数 / TX FIFO bytes, at least 8, a multiple of 4
+    /// TX FIFO 字节数，至少 64 且为 4 的倍数 / TX FIFO bytes, at least 64, a multiple of
+    /// 4
     size_t fifo_size;
   };
 

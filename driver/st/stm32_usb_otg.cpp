@@ -223,7 +223,7 @@ STM32OtgController::STM32OtgController(
   size_t fifo_bytes = rx_fifo_size;
   for (const auto& tx : tx_ep_cfgs)
   {
-    REQUIRE(tx.fifo_size >= 8U && tx.fifo_size % 4U == 0U);
+    REQUIRE(tx.fifo_size >= 64U && tx.fifo_size % 4U == 0U);
     fifo_bytes += tx.fifo_size;
   }
   REQUIRE(fifo_bytes <= total_fifo);
