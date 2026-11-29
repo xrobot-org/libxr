@@ -1,5 +1,7 @@
 #include "dfu_def.hpp"
 
+#include "winusb_msos20.hpp"
+
 using namespace LibXR::USB;
 using LibXR::ConstRawData;
 using LibXR::ErrorCode;
@@ -37,12 +39,10 @@ const char* DfuInterfaceClassBase::GetInterfaceString(size_t local_interface_ind
   return (local_interface_index == 0U) ? interface_string_ : nullptr;
 }
 
-const char* DfuInterfaceClassBase::GetWinUsbInterfaceGuid() const
+void DfuInterfaceClassBase::CollectDeviceFeatures(
+    const DeviceFeatureCollector& collector) const
 {
-  return (winusb_device_interface_guid_ != nullptr &&
-          winusb_device_interface_guid_[0] != '\0')
-             ? winusb_device_interface_guid_
-             : nullptr;
+  WinUsbMsOs20::ContributeInterfaceGuid(collector, winusb_device_interface_guid_);
 }
 
 size_t DfuInterfaceClassBase::GetBosCapabilityCount()

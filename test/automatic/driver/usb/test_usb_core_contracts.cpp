@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <type_traits>
 
 #include "desc_str.hpp"
 #include "device_class.hpp"
@@ -14,6 +15,16 @@
 #include "libxr_def.hpp"
 #include "test_assert.hpp"
 #include "usb_service.hpp"
+#include "winusb_msos20.hpp"
+
+static_assert(!std::is_copy_constructible_v<LibXR::USB::DeviceFeatureBuildContext> &&
+              !std::is_copy_assignable_v<LibXR::USB::DeviceFeatureBuildContext> &&
+              !std::is_move_constructible_v<LibXR::USB::DeviceFeatureBuildContext> &&
+              !std::is_move_assignable_v<LibXR::USB::DeviceFeatureBuildContext>);
+static_assert(!std::is_copy_constructible_v<LibXR::USB::DeviceFeatureCollector> &&
+              !std::is_copy_assignable_v<LibXR::USB::DeviceFeatureCollector> &&
+              !std::is_move_constructible_v<LibXR::USB::DeviceFeatureCollector> &&
+              !std::is_move_assignable_v<LibXR::USB::DeviceFeatureCollector>);
 
 namespace
 {
@@ -175,16 +186,6 @@ void RejectInterfaceStringOverfill()
 
 class WinUsbGuidClass final : public LibXR::USB::DeviceClass
 {
- public:
-  enum class Mode : uint8_t
-  {
-    ALWAYS,
-    SHRINK,
-    GROW,
-  };
-
-  explicit WinUsbGuidClass(Mode mode) : mode_(mode) {}
-
  protected:
   size_t GetInterfaceCount() const override { return 1U; }
   bool HasIAD() const override { return false; }
@@ -216,53 +217,20 @@ class WinUsbGuidClass final : public LibXR::USB::DeviceClass
     UNUSED(in_isr);
   }
 
-  const char* GetWinUsbInterfaceGuid() const override
+  void CollectDeviceFeatures(
+      const LibXR::USB::DeviceFeatureCollector& collector) const override
   {
     static constexpr const char* GUID = "{12345678-1234-1234-1234-1234567890AB}";
-    const size_t c = calls_++;
-    switch (mode_)
-    {
-      case Mode::ALWAYS:
-        return GUID;
-      case Mode::SHRINK:
-        return (c == 0U) ? GUID : nullptr;
-      case Mode::GROW:
-        return (c == 0U) ? nullptr : GUID;
-    }
-    return nullptr;
+    LibXR::USB::WinUsbMsOs20::ContributeInterfaceGuid(collector, GUID);
   }
-
- private:
-  Mode mode_;
-  mutable size_t calls_ = 0U;
 };
-
-void RejectWinUsbUnderfill()
-{
-  LibXR::USB::EndpointPool pool;
-  StubService svc;
-  WinUsbGuidClass a(WinUsbGuidClass::Mode::ALWAYS);
-  WinUsbGuidClass b(WinUsbGuidClass::Mode::SHRINK);
-  LibXR::USB::DeviceComposition comp(pool, svc, {&TEST_PACK}, {{&a, &b}});
-  (void)comp;
-}
-
-void RejectWinUsbOverfill()
-{
-  LibXR::USB::EndpointPool pool;
-  StubService svc;
-  WinUsbGuidClass a(WinUsbGuidClass::Mode::ALWAYS);
-  WinUsbGuidClass b(WinUsbGuidClass::Mode::GROW);
-  LibXR::USB::DeviceComposition comp(pool, svc, {&TEST_PACK}, {{&a, &b}});
-  (void)comp;
-}
 
 void RejectWinUsbTotalOverflow()
 {
   LibXR::USB::EndpointPool pool;
   StubService svc;
-  WinUsbGuidClass a(WinUsbGuidClass::Mode::ALWAYS);
-  WinUsbGuidClass b(WinUsbGuidClass::Mode::ALWAYS);
+  WinUsbGuidClass a;
+  WinUsbGuidClass b;
   const std::initializer_list<LibXR::USB::DeviceClass*> pair = {&a, &b};
   LibXR::USB::DeviceComposition comp(pool, svc, {&TEST_PACK}, {XR_REP_255(pair)});
   (void)comp;
@@ -287,8 +255,6 @@ int main()
   ExpectRequireFailure(&RejectNonNulCharArrayAtRuntime);
   ExpectRequireFailure(&RejectInterfaceStringUnderfill);
   ExpectRequireFailure(&RejectInterfaceStringOverfill);
-  ExpectRequireFailure(&RejectWinUsbUnderfill);
-  ExpectRequireFailure(&RejectWinUsbOverfill);
   ExpectRequireFailure(&RejectWinUsbTotalOverflow);
   return 0;
 }

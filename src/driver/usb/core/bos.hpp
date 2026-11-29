@@ -11,6 +11,8 @@
 
 namespace LibXR::USB
 {
+class DeviceComposition;
+
 /**
  * @brief BOS（Binary Object Store）描述符支持：能力收集、BOS 拼装、Vendor 请求分发
  *        BOS (Binary Object Store) support: capability collection, descriptor building,
@@ -137,6 +139,12 @@ class BosManager
 {
  public:
   /**
+   * @brief 默认构造函数（零堆分配空 BOS 状态）/ Default constructor (zero-alloc empty
+   * BOS)
+   */
+  BosManager() = default;
+
+  /**
    * @brief 构造函数 / Constructor
    *
    * @param buffer_size BOS 描述符缓冲区大小 / BOS buffer size
@@ -144,8 +152,9 @@ class BosManager
    */
   BosManager(size_t buffer_size, size_t cap_num)
       : cap_capacity_(cap_num),
-        caps_(new BosCapability*[cap_num]),
-        bos_buffer_({new uint8_t[buffer_size], buffer_size})
+        caps_(cap_num > 0U ? new BosCapability*[cap_num] : nullptr),
+        bos_buffer_(buffer_size > 0U ? RawData{new uint8_t[buffer_size], buffer_size}
+                                     : RawData{nullptr, 0U})
   {
   }
 
@@ -165,12 +174,12 @@ class BosManager
    */
   bool AddCapability(BosCapability* cap)
   {
-    DEV_ASSERT(bos_buffer_.addr_);
     if (cap == nullptr || count_ >= cap_capacity_)
     {
       return false;
     }
 
+    DEV_ASSERT(caps_ != nullptr);
     caps_[count_++] = cap;
     return true;
   }
@@ -188,15 +197,37 @@ class BosManager
    */
   ConstRawData GetBosDescriptor()
   {
+    static constexpr uint8_t DEFAULT_BOS[BOS_HEADER_SIZE + USB2_EXT_CAP_SIZE] = {
+        static_cast<uint8_t>(BOS_HEADER_SIZE),
+        DESCRIPTOR_TYPE_BOS,
+        static_cast<uint8_t>(BOS_HEADER_SIZE + USB2_EXT_CAP_SIZE),
+        0x00U,
+        0x01U,
+        static_cast<uint8_t>(USB2_EXT_CAP_SIZE),
+        DESCRIPTOR_TYPE_DEVICE_CAPABILITY,
+        DEV_CAPABILITY_TYPE_USB20EXT,
+        0x00U,
+        0x00U,
+        0x00U,
+        0x00U,
+    };
+
+    if (count_ == 0U)
+    {
+      if ((caps_ == nullptr && bos_buffer_.addr_ == nullptr && cap_capacity_ == 0U) ||
+          bos_buffer_.size_ >= sizeof(DEFAULT_BOS))
+      {
+        return {DEFAULT_BOS, sizeof(DEFAULT_BOS)};
+      }
+      return {nullptr, 0};
+    }
+
     if (bos_buffer_.addr_ == nullptr || bos_buffer_.size_ < BOS_HEADER_SIZE)
     {
       return {nullptr, 0};
     }
 
     auto buffer = reinterpret_cast<uint8_t*>(bos_buffer_.addr_);
-    static constexpr uint8_t USB2_EXT_CAP[USB2_EXT_CAP_SIZE] = {7,    0x10, 0x02, 0x00,
-                                                                0x00, 0x00, 0x00};
-
     bool has_usb2_ext = false;
     size_t offset = BOS_HEADER_SIZE;
     size_t active_caps = 0U;
@@ -237,12 +268,13 @@ class BosManager
 
     if (!has_usb2_ext)
     {
-      if (active_caps >= 0xFFU || sizeof(USB2_EXT_CAP) > bos_buffer_.size_ - offset)
+      if (active_caps >= 0xFFU || USB2_EXT_CAP_SIZE > bos_buffer_.size_ - offset)
       {
         return {nullptr, 0};
       }
-      LibXR::Memory::FastCopy(&buffer[offset], USB2_EXT_CAP, sizeof(USB2_EXT_CAP));
-      offset += sizeof(USB2_EXT_CAP);
+      LibXR::Memory::FastCopy(&buffer[offset], DEFAULT_BOS + BOS_HEADER_SIZE,
+                              USB2_EXT_CAP_SIZE);
+      offset += USB2_EXT_CAP_SIZE;
       ++active_caps;
     }
 
@@ -305,6 +337,21 @@ class BosManager
   }
 
  private:
+  friend class DeviceComposition;
+
+  /// 由组合层直接接管已收集的非空能力数组与缓冲大小 / Adopt populated capability
+  /// array and size BOS buffer from composition
+  void Adopt(BosCapability** caps, size_t count, size_t buffer_size)
+  {
+    REQUIRE(caps != nullptr && count > 0U && buffer_size > 0U);
+    REQUIRE(caps_ == nullptr && bos_buffer_.addr_ == nullptr && cap_capacity_ == 0U &&
+            count_ == 0U);
+    caps_ = caps;
+    cap_capacity_ = count;
+    count_ = count;
+    bos_buffer_ = {new uint8_t[buffer_size], buffer_size};
+  }
+
   size_t cap_capacity_ = 0;         ///< 能力指针容量 / Capability pointer capacity
   BosCapability** caps_ = nullptr;  ///< 能力指针表 / Capability pointer table
   size_t count_ = 0;                ///< 已注册能力数量 / Registered capability count
