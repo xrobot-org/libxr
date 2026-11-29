@@ -88,7 +88,30 @@ const char* CDCBase::GetInterfaceString(size_t local_interface_index) const
 ErrorCode CDCBase::WriteDescriptors(const EndpointPool& pool, Speed speed,
                                     uint8_t first_interface, ConstRawData& block)
 {
+  static constexpr auto CS_INTERFACE = static_cast<uint8_t>(DescriptorType::CS_INTERFACE);
+  static constexpr auto INTERFACE_TYPE = static_cast<uint8_t>(DescriptorType::INTERFACE);
+  // 静态模板预填常量描述符，只写随配置变化的端点与接口号 / Static template with fixed
+  // descriptors; only endpoint descriptors, interface indices and strings vary
+  static constexpr DescriptorBlock DESC_TEMPLATE{
+      {8U, static_cast<uint8_t>(DescriptorType::IAD), 0U, 2U, CLASS_COMM, SUBCLASS_ACM,
+       0U, 0U},
+      {9U, INTERFACE_TYPE, 0U, 0U, 1U, CLASS_COMM, SUBCLASS_ACM, 0U, 0U},
+      {5U, CS_INTERFACE, static_cast<uint8_t>(DescriptorSubtype::HEADER), 0x0110U},
+      // 不处理呼叫管理 / No call management
+      {5U, CS_INTERFACE, static_cast<uint8_t>(DescriptorSubtype::CALL_MANAGEMENT), 0x00U,
+       0U},
+      // 支持 SET/GET_LINE_CODING 和 SET_CONTROL_LINE_STATE / Supports SET/GET_LINE_CODING
+      // and SET_CONTROL_LINE_STATE
+      {4U, CS_INTERFACE, static_cast<uint8_t>(DescriptorSubtype::ACM), 0x02U},
+      {5U, CS_INTERFACE, static_cast<uint8_t>(DescriptorSubtype::UNION), 0U, 0U},
+      {},
+      {9U, INTERFACE_TYPE, 0U, 0U, 2U, CLASS_DATA, 0U, 0U, 0U},
+      {},
+      {},
+  };
+
   DescriptorBlock& d = desc_block_;
+  d = DESC_TEMPLATE;
   bool ok = WriteEndpointDescriptor(pool, speed, data_in_num_, DATA_IN_CONFIG, 0U,
                                     d.data_in_ep);
   ok = WriteEndpointDescriptor(pool, speed, data_out_num_, DATA_OUT_CONFIG, 0U,
@@ -104,27 +127,14 @@ ErrorCode CDCBase::WriteDescriptors(const EndpointPool& pool, Speed speed,
 
   const auto comm_itf = first_interface;
   const auto data_itf = static_cast<uint8_t>(first_interface + 1U);
-  const auto cs_interface = static_cast<uint8_t>(DescriptorType::CS_INTERFACE);
-  const auto interface = static_cast<uint8_t>(DescriptorType::INTERFACE);
-  d.iad = {8U,         static_cast<uint8_t>(DescriptorType::IAD),
-           comm_itf,   2U,
-           CLASS_COMM, SUBCLASS_ACM,
-           0U,         0U};
-  d.comm_intf = {9U,           interface, comm_itf,
-                 0U,           1U,        CLASS_COMM,
-                 SUBCLASS_ACM, 0U,        GetInterfaceStringIndex(0U)};
-  d.header = {5U, cs_interface, static_cast<uint8_t>(DescriptorSubtype::HEADER), 0x0110U};
-  // 不处理呼叫管理 / No call management
-  d.call_management = {5U, cs_interface,
-                       static_cast<uint8_t>(DescriptorSubtype::CALL_MANAGEMENT), 0x00U,
-                       data_itf};
-  // 支持 SET/GET_LINE_CODING 和 SET_CONTROL_LINE_STATE / Supports SET/GET_LINE_CODING
-  // and SET_CONTROL_LINE_STATE
-  d.acm = {4U, cs_interface, static_cast<uint8_t>(DescriptorSubtype::ACM), 0x02U};
-  d.union_desc = {5U, cs_interface, static_cast<uint8_t>(DescriptorSubtype::UNION),
-                  comm_itf, data_itf};
-  d.data_intf = {
-      9U, interface, data_itf, 0U, 2U, CLASS_DATA, 0U, 0U, GetInterfaceStringIndex(1U)};
+  d.iad.bFirstInterface = comm_itf;
+  d.comm_intf.bInterfaceNumber = comm_itf;
+  d.comm_intf.iInterface = GetInterfaceStringIndex(0U);
+  d.call_management.bDataInterface = data_itf;
+  d.union_desc.bMasterInterface = comm_itf;
+  d.union_desc.bSlaveInterface0 = data_itf;
+  d.data_intf.bInterfaceNumber = data_itf;
+  d.data_intf.iInterface = GetInterfaceStringIndex(1U);
   block = {&desc_block_, sizeof(desc_block_)};
   return ErrorCode::OK;
 }
@@ -207,7 +217,8 @@ ErrorCode CDCBase::OnControlRequest(bool in_isr, const SetupPacket& setup,
       }
       control_line_state_.store(setup.wValue, std::memory_order_release);
       (void)SendSerialState(in_isr);
-      on_set_control_line_state_.Run(in_isr, IsDtrSet(), IsRtsSet());
+      on_set_control_line_state_.Run(in_isr, (setup.wValue & CONTROL_LINE_DTR) != 0U,
+                                     (setup.wValue & CONTROL_LINE_RTS) != 0U);
       return ErrorCode::OK;
 
     case ClassRequest::SEND_BREAK:

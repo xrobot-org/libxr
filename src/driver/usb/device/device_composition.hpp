@@ -247,6 +247,11 @@ class DeviceComposition
   /// of the current configuration and record unconfigured
   void Unbind(bool in_isr);
 
+  /// 统计所有接口字符串所需的 UTF-16LE 最大负载字节数 / Max UTF-16LE payload across all
+  /// interface strings
+  static uint8_t MaxInterfaceStringBytes(
+      const std::initializer_list<const std::initializer_list<DeviceClass*>>& configs);
+
   /// 为每个类分配接口字符串号，构造时 / Assign interface string indices, at
   /// construction
   void RegisterInterfaceStrings();
@@ -263,16 +268,16 @@ class DeviceComposition
   DeviceClass** classes_ = nullptr;  ///< 去重后的类表 / Deduplicated class table
   size_t class_count_ = 0;           ///< 类个数 / Number of classes
   bool composite_ = false;           ///< 是否复合设备 / Whether composite
-  uint8_t bm_attributes_ = CFG_BUS_POWERED;   ///< 配置 bmAttributes / bmAttributes
-  uint8_t max_power_ = 50U;                   ///< 配置 bMaxPower / bMaxPower
-  DescriptorStrings strings_;                 ///< 字符串描述符 / String descriptors
+  uint8_t bm_attributes_ = CFG_BUS_POWERED;  ///< 配置 bmAttributes / bmAttributes
+  uint8_t max_power_ = 50U;                  ///< 配置 bMaxPower / bMaxPower
+  uint8_t interface_string_max_bytes_ =
+      0U;                      ///< 接口字符串最大字节数 / Interface string limit
+  DescriptorStrings strings_;  ///< 字符串描述符 / String descriptors
   const char** interface_strings_ = nullptr;  ///< 接口字符串表 / Interface strings
   size_t interface_string_count_ = 0;         ///< 接口字符串个数 / Their count
   /// 配置描述符缓冲，WriteConfigDescriptor 写 / Configuration descriptor buffer,
   /// written by WriteConfigDescriptor
   RawData config_buffer_{nullptr, 0};
-  /// 接口字符串描述符缓冲 / Interface string descriptor buffer
-  RawData string_buffer_{nullptr, 0};
   BosManager bos_{};  ///< BOS，能力集合固定 / The BOS, with a fixed capability set
   /// @}
 

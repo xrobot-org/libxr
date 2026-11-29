@@ -11,8 +11,7 @@ void DeviceService::OnControllerInterrupt()
   // Mask before publishing: once the owner sees the hardware event the mask is in
   // effect, so its unmask always comes after it.
   MaskInterrupt();
-  service_.Invoke(HARDWARE_EVENT, true,
-                  [this](uint32_t events, bool in_isr) { Serve(events, in_isr); });
+  InvokeServe(HARDWARE_EVENT, true);
 }
 
 void DeviceService::Request(uint32_t events, bool in_isr)
@@ -89,8 +88,7 @@ void DeviceService::RequestPoll(bool in_isr)
     return;
   }
   ASSERT(!in_isr);
-  service_.Invoke(POLL_EVENT, in_isr,
-                  [this](uint32_t taken, bool owner_isr) { Serve(taken, owner_isr); });
+  InvokeServe(POLL_EVENT, in_isr);
 }
 
 void DeviceService::Enter(uint32_t events, bool in_isr)
@@ -100,6 +98,11 @@ void DeviceService::Enter(uint32_t events, bool in_isr)
   {
     return;
   }
+  InvokeServe(events, in_isr);
+}
+
+void DeviceService::InvokeServe(uint32_t events, bool in_isr)
+{
   service_.Invoke(events, in_isr,
                   [this](uint32_t taken, bool owner_isr) { Serve(taken, owner_isr); });
 }

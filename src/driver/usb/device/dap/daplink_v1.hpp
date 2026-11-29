@@ -726,7 +726,7 @@ void DapLinkV1Class<SwdPort>::OnDataOutCompleteStatic(
   // The ring is sized for the most slots: the lent slots never exceed it. The entry is
   // written before it is published.
   const uint32_t head = self->lease_head_.load(std::memory_order_relaxed);
-  ASSERT(head - self->lease_tail_.load(std::memory_order_acquire) < LEASE_RING_SIZE);
+  DEV_ASSERT(head - self->lease_tail_.load(std::memory_order_acquire) < LEASE_RING_SIZE);
   self->lease_ring_[head % LEASE_RING_SIZE] = {
       completion.slot, self->data_out_, self->epoch_.load(std::memory_order_relaxed)};
   self->lease_head_.store(head + 1u, std::memory_order_release);

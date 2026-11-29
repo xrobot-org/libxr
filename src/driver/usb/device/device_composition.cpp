@@ -53,6 +53,31 @@ size_t ClassSlots(const ConfigList& configs)
 
 }  // namespace
 
+uint8_t DeviceComposition::MaxInterfaceStringBytes(const ConfigList& configs)
+{
+  size_t longest = 0U;
+  for (const auto& group : configs)
+  {
+    size_t config_interfaces = 0U;
+    for (DeviceClass* item : group)
+    {
+      const size_t itf_count = item->GetInterfaceCount();
+      REQUIRE(itf_count <= UINT8_MAX - config_interfaces);
+      config_interfaces += itf_count;
+      for (size_t i = 0U; i < itf_count; ++i)
+      {
+        if (const char* text = item->GetInterfaceString(i))
+        {
+          const size_t length = DescriptorStrings::CalcUTF16LELen(text);
+          longest = (length > longest) ? length : longest;
+        }
+      }
+    }
+  }
+  REQUIRE(longest <= DescriptorStrings::MAX_DESCRIPTOR_BYTES - 2U);
+  return static_cast<uint8_t>(longest);
+}
+
 DeviceComposition::DeviceComposition(
     EndpointPool& pool, DeviceService& service,
     const std::initializer_list<const DescriptorStrings::LanguagePack*>& languages,
@@ -64,7 +89,9 @@ DeviceComposition::DeviceComposition(
       classes_(new DeviceClass*[ClassSlots(configs)]),
       bm_attributes_(bm_attributes),
       max_power_(max_power),
-      strings_(languages, static_cast<const uint8_t*>(uid.addr_), uid.size_)
+      interface_string_max_bytes_(MaxInterfaceStringBytes(configs)),
+      strings_(languages, static_cast<const uint8_t*>(uid.addr_), uid.size_,
+               interface_string_max_bytes_)
 {
   // 整理配置表和去重的类表；给每个类写入服务指针。
   // Build the configuration tables and the deduplicated class table; give every class
@@ -588,9 +615,8 @@ void DeviceComposition::RegisterInterfaceStrings()
     return;
   }
   REQUIRE(interface_string_count_ <= 256U - FIRST_INTERFACE_STRING &&
-          longest <= DescriptorStrings::MAX_DESCRIPTOR_BYTES - 2U);
+          longest <= interface_string_max_bytes_);
   interface_strings_ = new const char*[interface_string_count_]();
-  string_buffer_ = {new uint8_t[longest + 2U], longest + 2U};
 
   size_t n = 0;
   for (size_t c = 0; c < class_count_; ++c)
@@ -619,10 +645,11 @@ ErrorCode DeviceComposition::GenerateInterfaceString(uint8_t index, ConstRawData
   {
     return ErrorCode::NOT_FOUND;
   }
-  auto* buffer = static_cast<uint8_t*>(string_buffer_.addr_);
+  auto* buffer = static_cast<uint8_t*>(strings_.buffer_.addr_);
+  buffer[0] = 0U;
   const char* text = interface_strings_[n];
   size_t written = 0U;
-  if (!DescriptorStrings::EncodeUtf16Le(text, buffer + 2U, string_buffer_.size_ - 2U,
+  if (!DescriptorStrings::EncodeUtf16Le(text, buffer + 2U, interface_string_max_bytes_,
                                         written))
   {
     return ErrorCode::FAILED;

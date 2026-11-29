@@ -272,6 +272,12 @@ class EndpointSlots
     uint8_t order = 0;
   };
 
+  /// ClearSlots 合并 Disable 和 DropQueued 的 CAS 循环 / Shared CAS loop of Disable &
+  /// DropQueued
+  uint8_t ClearSlots(bool disable);
+  /// FinishTo 合并 FinishFree 和 FinishLent 的 CAS 循环 / Shared CAS loop of
+  /// FinishFree & FinishLent
+  void FinishTo(uint8_t index, uint32_t next_state, bool require_enabled);
   /// 读槽状态 / Read a slot's state
   static uint32_t StateOf(uint32_t word, uint8_t index);
   /// 写槽状态 / Write a slot's state

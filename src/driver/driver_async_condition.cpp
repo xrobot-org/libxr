@@ -106,35 +106,37 @@ void DriverAsyncCondition::Tick(uint32_t elapsed_ms)
   {
     return;
   }
-  uint64_t counted = static_cast<uint64_t>(GetCount(state)) + elapsed_ms;
-  if (counted > MAX_COUNT)
-  {
-    counted = MAX_COUNT;
-  }
+  const uint32_t prev = GetCount(state);
+  const uint32_t counted =
+      (elapsed_ms >= MAX_COUNT - prev) ? MAX_COUNT : (prev + elapsed_ms);
   // 第一个节拍可能紧跟在 Start() 之后，却记满一个间隔，所以上下限各多等一个间隔。
   // The first tick may come right after Start() and still counts a whole interval, so
   // both limits wait one interval more.
   bool finished = false;
   ErrorCode result = ErrorCode::OK;
-  if (counted >= static_cast<uint64_t>(min_ms_) + elapsed_ms)
+  if (counted >= elapsed_ms)
   {
-    if (check_(arg_))
+    const uint32_t effective = counted - elapsed_ms;
+    if (effective >= min_ms_)
     {
-      finished = true;
-    }
-    else if (counted >= static_cast<uint64_t>(max_ms_) + elapsed_ms)
-    {
-      finished = true;
-      result = ErrorCode::TIMEOUT;
+      if (check_(arg_))
+      {
+        finished = true;
+      }
+      else if (effective >= max_ms_)
+      {
+        finished = true;
+        result = ErrorCode::TIMEOUT;
+      }
     }
   }
   if (!finished)
   {
     // 进行中的等待只由节拍修改。
     // Only the tick changes a running wait.
-    (void)state_.compare_exchange_strong(
-        state, MakeState(Phase::WAITING, static_cast<uint32_t>(counted)),
-        std::memory_order_acq_rel, std::memory_order_relaxed);
+    (void)state_.compare_exchange_strong(state, MakeState(Phase::WAITING, counted),
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_relaxed);
     return;
   }
   // 先回到 IDLE 再调用 done：done 可以对本对象再次调用 Start()。

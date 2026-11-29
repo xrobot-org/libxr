@@ -159,6 +159,12 @@ class DescriptorStrings
   static size_t CheckedLangCount(
       const std::initializer_list<const LanguagePack*>& lang_list);
 
+  /// 构造内部变体：预留至少 min_string_bytes 负载以与接口字符串共享缓冲
+  /// Internal constructor reserving at least min_string_bytes payload for shared
+  /// interface-string storage
+  DescriptorStrings(const std::initializer_list<const LanguagePack*>& lang_list,
+                    const uint8_t* uid, size_t uid_len, size_t min_string_bytes);
+
   /// 检查前 limit 字节内是否存在 '\\0' 终止符 / Check whether '\\0' appears within limit
   static constexpr bool HasNul(const char* text, size_t limit)
   {
