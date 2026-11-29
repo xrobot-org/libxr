@@ -2,6 +2,7 @@
 
 #include <cstring>
 
+#include "libxr_mem.hpp"
 #include "timebase.hpp"
 
 using namespace LibXR;

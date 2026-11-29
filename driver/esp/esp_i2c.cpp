@@ -9,6 +9,7 @@
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "libxr_def.hpp"
+#include "libxr_mem.hpp"
 #include "timebase.hpp"
 
 namespace LibXR

@@ -20,6 +20,7 @@
 #include "esp_rom_gpio.h"
 #include "hal/spi_hal.h"
 #include "libxr_def.hpp"
+#include "libxr_mem.hpp"
 #include "soc/spi_periph.h"
 #include "timebase.hpp"
 

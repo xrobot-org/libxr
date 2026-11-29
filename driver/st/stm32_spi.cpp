@@ -1,6 +1,7 @@
 #include "stm32_spi.hpp"
 
 #include "libxr_def.hpp"
+#include "libxr_mem.hpp"
 #include "stm32_dcache.hpp"
 
 #ifdef HAL_SPI_MODULE_ENABLED
