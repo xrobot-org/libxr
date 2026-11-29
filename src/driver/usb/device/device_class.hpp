@@ -54,7 +54,8 @@ class DeviceFeatureBuildContext
   /// 是否复合设备 / Whether the device is composite
   bool IsComposite() const { return composite_; }
 
-  /// 遍历属于当前构建器的全部特性条目 / Visit every entry matching this builder
+  /// 遍历属于当前构建器的全部特性条目（visitor 不得递归调用 ForEachEntry）
+  /// Visit every entry matching this builder (visitor must not re-enter ForEachEntry)
   void ForEachEntry(EntryVisitor visitor, void* user_data) const
   {
     if (visitor != nullptr && stream_ != nullptr)

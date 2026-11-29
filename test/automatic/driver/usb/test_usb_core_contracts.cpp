@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <type_traits>
 
 #include "desc_str.hpp"
 #include "device_class.hpp"
@@ -15,6 +16,15 @@
 #include "test_assert.hpp"
 #include "usb_service.hpp"
 #include "winusb_msos20.hpp"
+
+static_assert(!std::is_copy_constructible_v<LibXR::USB::DeviceFeatureBuildContext> &&
+              !std::is_copy_assignable_v<LibXR::USB::DeviceFeatureBuildContext> &&
+              !std::is_move_constructible_v<LibXR::USB::DeviceFeatureBuildContext> &&
+              !std::is_move_assignable_v<LibXR::USB::DeviceFeatureBuildContext>);
+static_assert(!std::is_copy_constructible_v<LibXR::USB::DeviceFeatureCollector> &&
+              !std::is_copy_assignable_v<LibXR::USB::DeviceFeatureCollector> &&
+              !std::is_move_constructible_v<LibXR::USB::DeviceFeatureCollector> &&
+              !std::is_move_assignable_v<LibXR::USB::DeviceFeatureCollector>);
 
 namespace
 {
