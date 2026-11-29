@@ -107,31 +107,27 @@ void DriverAsyncCondition::Tick(uint32_t elapsed_ms)
     return;
   }
   const uint32_t prev = GetCount(state);
-  const uint32_t counted =
-      (elapsed_ms >= MAX_COUNT - prev) ? MAX_COUNT : (prev + elapsed_ms);
   // 第一个节拍可能紧跟在 Start() 之后，却记满一个间隔，所以上下限各多等一个间隔。
   // The first tick may come right after Start() and still counts a whole interval, so
   // both limits wait one interval more.
   bool finished = false;
   ErrorCode result = ErrorCode::OK;
-  if (counted >= elapsed_ms)
+  if (prev >= min_ms_)
   {
-    const uint32_t effective = counted - elapsed_ms;
-    if (effective >= min_ms_)
+    if (check_(arg_))
     {
-      if (check_(arg_))
-      {
-        finished = true;
-      }
-      else if (effective >= max_ms_)
-      {
-        finished = true;
-        result = ErrorCode::TIMEOUT;
-      }
+      finished = true;
+    }
+    else if (prev >= max_ms_)
+    {
+      finished = true;
+      result = ErrorCode::TIMEOUT;
     }
   }
   if (!finished)
   {
+    const uint32_t counted =
+        (elapsed_ms >= MAX_COUNT - prev) ? MAX_COUNT : (prev + elapsed_ms);
     // 进行中的等待只由节拍修改。
     // Only the tick changes a running wait.
     (void)state_.compare_exchange_strong(state, MakeState(Phase::WAITING, counted),

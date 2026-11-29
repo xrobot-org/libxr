@@ -105,16 +105,12 @@ DeviceComposition::DeviceComposition(
     config.count = group.size();
     composite_ = composite_ || group.size() > 1U;
     size_t size = sizeof(DeviceClass::Header);
-    size_t config_interfaces = 0U;
     size_t n = 0;
     for (DeviceClass* item : group)
     {
       config.classes[n++] = item;
       const size_t max_size = item->GetMaxConfigSize();
       size = (max_size >= UINT16_MAX - size) ? UINT16_MAX : (size + max_size);
-      const size_t itf_count = item->GetInterfaceCount();
-      REQUIRE(itf_count <= UINT8_MAX - config_interfaces);
-      config_interfaces += itf_count;
       composite_ = composite_ || item->HasIAD();
       bool known = false;
       for (size_t i = 0; i < class_count_; ++i)
@@ -597,16 +593,13 @@ void DeviceComposition::Unbind(bool in_isr)
 
 void DeviceComposition::RegisterInterfaceStrings()
 {
-  size_t longest = 0;
   for (size_t c = 0; c < class_count_; ++c)
   {
     for (size_t i = 0; i < classes_[c]->GetInterfaceCount(); ++i)
     {
-      if (const char* text = classes_[c]->GetInterfaceString(i))
+      if (classes_[c]->GetInterfaceString(i) != nullptr)
       {
         ++interface_string_count_;
-        const size_t length = DescriptorStrings::CalcUTF16LELen(text);
-        longest = (length > longest) ? length : longest;
       }
     }
   }
@@ -614,8 +607,7 @@ void DeviceComposition::RegisterInterfaceStrings()
   {
     return;
   }
-  REQUIRE(interface_string_count_ <= 256U - FIRST_INTERFACE_STRING &&
-          longest <= interface_string_max_bytes_);
+  REQUIRE(interface_string_count_ <= 256U - FIRST_INTERFACE_STRING);
   interface_strings_ = new const char*[interface_string_count_]();
 
   size_t n = 0;

@@ -35,6 +35,20 @@ bool IsEndpointIndex(uint16_t index) { return (index & 0xff70U) == 0U; }
 /// 标准特性选择子 / Standard feature selectors
 constexpr uint16_t FEATURE_ENDPOINT_HALT = 0U;
 
+/// 复位控制端点状态：被 STALL 时清除挂起，否则刷新缓冲 / Reset control endpoint: clear
+/// stall when halted, otherwise flush
+void ResetControlEndpoint(LibXR::USB::Endpoint* ep, bool in_isr)
+{
+  if (ep->IsStalled())
+  {
+    (void)ep->ClearStall(in_isr);
+  }
+  else
+  {
+    ep->Flush(in_isr);
+  }
+}
+
 }  // namespace
 
 DeviceCore::DeviceCore(
@@ -100,17 +114,8 @@ void DeviceCore::OnSetup(bool in_isr, const SetupPacket& setup)
   // Flush 不离开 STALLED；上一个传输被拒绝时，清除 STALL 才能收发新传输。
   // Flush does not leave STALLED; after a refused transfer, clearing the halt is what
   // lets the new one move data.
-  for (Endpoint* ep : {pool_.GetEndpoint0In(), pool_.GetEndpoint0Out()})
-  {
-    if (ep->IsStalled())
-    {
-      (void)ep->ClearStall(in_isr);
-    }
-    else
-    {
-      ep->Flush(in_isr);
-    }
-  }
+  ResetControlEndpoint(pool_.GetEndpoint0In(), in_isr);
+  ResetControlEndpoint(pool_.GetEndpoint0Out(), in_isr);
   setup_ = setup;
   if (Dispatch(in_isr) != ErrorCode::OK)
   {
@@ -774,16 +779,6 @@ void DeviceCore::StatusIn(bool in_isr)
     (void)in0->ReleaseSlot(slot);
     StallTransfer(in_isr);
   }
-}
-
-DeviceClass* DeviceCore::ClearTransfer()
-{
-  DeviceClass* item = control_class_;
-  control_class_ = nullptr;
-  phase_ = Phase::IDLE;
-  in_data_ = {nullptr, 0};
-  transferred_ = 0U;
-  return item;
 }
 
 void DeviceCore::Finish(bool in_isr)
