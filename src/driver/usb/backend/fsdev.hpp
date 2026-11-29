@@ -613,8 +613,9 @@ class FSDevPool : public EndpointPool
    * @brief 布 PMA 并建全部端点 / Lay out the PMA and create every endpoint
    * @param device 端点所属设备（构造中）/ Device of the endpoints (under construction)
    * @param memory_map PMA 的形状 / Shape of the PMA
-   * @param rx_ep_cfgs OUT 端点，第 i 项是 EP i，EP0 必须有 / OUT endpoints, entry i is
-   *        EP i, EP0 mandatory
+   * @param rx_ep_cfgs OUT 端点，第 i 项是 EP i，EP0 必须有；不用的非 0 索引可传
+   *        `{{nullptr, 0}, 0}` 跳过 / OUT endpoints, entry i is EP i, EP0 mandatory;
+   * unused non-zero indices may pass `{{nullptr, 0}, 0}` to skip
    * @param tx_ep_cfgs IN 端点，规则同上 / IN endpoints, same rules
    * @param pma_limit PMA 可用字节，0 为全部 / Usable PMA bytes, 0 for all
    * @param slot_count 每个端点的槽数，0 为核心默认 / Slots per endpoint, 0 for default

@@ -3236,6 +3236,45 @@ void TestCdcEcho()
   TEST_ASSERT(wire == payload);
 }
 
+/// 稀疏 OUT 配置（跳过偶号通知端点）：两路 CDC 各自双向 BULK 共用奇数端点，无 EP_TYPE
+/// 冲突 / Sparse OUT configuration (skipping even notification endpoints): two CDCs share
+/// odd endpoints for BULK IN/OUT without EP_TYPE conflict
+void TestDualCdcSparseOut()
+{
+  using LibXR::ReadOperation;
+  using LibXR::WriteOperation;
+  using LibXR::USB::CDCUart;
+  Ctl::Reset();
+  Block ep0_out, ep0_in, ep1_out, ep1_in, ep2_in, ep3_out, ep3_in, ep4_in;
+  CDCUart cdc1(EPNumber::EP1, EPNumber::EP1, EPNumber::EP2, 256, 1024, 8);
+  CDCUart cdc2(EPNumber::EP3, EPNumber::EP3, EPNumber::EP4, 256, 1024, 8);
+  TestDevice device({{ep0_out.Raw(64), 64},
+                     {ep1_out.Raw(128), 64},
+                     {{nullptr, 0}, 0},
+                     {ep3_out.Raw(128), 64}},
+                    {{ep0_in.Raw(64), 64},
+                     {ep1_in.Raw(128), 64},
+                     {ep2_in.Raw(128), 16},
+                     {ep3_in.Raw(128), 64},
+                     {ep4_in.Raw(128), 16}},
+                    {{&cdc1, &cdc2}});
+  device.Init(false);
+  device.Start(false);
+  Ctl::BusReset();
+  Irq();
+  ControlNone(Make(0x00U, 9U, 1U, 0U, 0U));
+  TEST_ASSERT((Ctl::ep[1] & STAT_RX) == RX_VALID);
+  TEST_ASSERT((Ctl::ep[3] & STAT_RX) == RX_VALID);
+
+  SendOut(3, Pattern(64, 0x77));
+  Bytes got(64);
+  std::atomic<ReadOperation::OperationPollingStatus> status{
+      ReadOperation::OperationPollingStatus::READY};
+  ReadOperation read(status);
+  TEST_ASSERT(cdc2.Read({got.data(), got.size()}, read) == ErrorCode::OK);
+  TEST_ASSERT(got == Pattern(64, 0x77));
+}
+
 // ---------------------------------------------------------------------------
 // 总线事件 / Bus events
 // ---------------------------------------------------------------------------
@@ -3915,6 +3954,7 @@ void test_usb_fsdev()
   TestConfigure();
   TestBusEvents();
   TestCdcEcho();
+  TestDualCdcSparseOut();
   TestCloseNaks();
   TestNakCount();
   TestStopPending();
