@@ -19,6 +19,7 @@
 #include "semaphore.hpp"
 #include "structure/slot_pool.hpp"
 #include "timebase.hpp"
+#include "winusb_msos20.hpp"
 
 namespace LibXR::USB
 {
@@ -290,9 +291,10 @@ class DapLinkV2Class : public DeviceClass
   }
 
   /// 要 WinUSB 绑定：设备接口 GUID / WinUSB should bind: the device interface GUID
-  const char* GetWinUsbInterfaceGuid() const override
+  void CollectDeviceFeatures(const DeviceFeatureCollector& collector) const override
   {
-    return "{CDB3B5AD-293B-4663-AA36-1AAE46463776}";
+    WinUsbMsOs20::ContributeInterfaceGuid(collector,
+                                          "{CDB3B5AD-293B-4663-AA36-1AAE46463776}");
   }
 
   /**

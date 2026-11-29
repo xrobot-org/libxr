@@ -3,7 +3,6 @@
 #include <limits>
 
 #include "libxr_mem.hpp"
-#include "winusb_msos20.hpp"
 
 using namespace LibXR::USB;
 using LibXR::ConstRawData;
@@ -15,7 +14,6 @@ using LibXR::USB::CFG_SELF_POWERED;
 using LibXR::USB::DescriptorStrings;
 using LibXR::USB::DeviceDescriptor;
 using LibXR::USB::Speed;
-namespace WinUsb = LibXR::USB::WinUsbMsOs20;
 
 namespace
 {
@@ -41,91 +39,6 @@ size_t CheckedConfigCount(const ConfigList& configs)
   return configs.size();
 }
 
-// 遍历全部配置中去重后的非空设备类 / Visit each deduplicated non-null class across all
-// configurations
-template <typename Fn>
-void ForEachUniqueClass(const ConfigList& configs, Fn&& fn)
-{
-  size_t pos_g = 0U;
-  for (const auto& group : configs)
-  {
-    size_t pos_i = 0U;
-    for (DeviceClass* item : group)
-    {
-      if (item != nullptr)
-      {
-        bool seen = false;
-        size_t g_idx = 0U;
-        for (const auto& prev_group : configs)
-        {
-          if (g_idx > pos_g || seen)
-          {
-            break;
-          }
-          size_t i_idx = 0U;
-          for (DeviceClass* prev : prev_group)
-          {
-            if (g_idx == pos_g && i_idx >= pos_i)
-            {
-              break;
-            }
-            if (prev == item)
-            {
-              seen = true;
-              break;
-            }
-            ++i_idx;
-          }
-          ++g_idx;
-        }
-        if (!seen)
-        {
-          fn(*item);
-        }
-      }
-      ++pos_i;
-    }
-    ++pos_g;
-  }
-}
-
-// 计算去重后 BOS 描述符所需字节上限 / Compute BOS buffer upper bound over deduplicated
-// classes
-size_t BosBytesFor(const ConfigList& configs)
-{
-  size_t bytes = LibXR::USB::BOS_HEADER_SIZE + LibXR::USB::USB2_EXT_CAP_SIZE +
-                 sizeof(WinUsb::MsOs20PlatformCapability);
-  ForEachUniqueClass(
-      configs,
-      [&bytes](DeviceClass& item)
-      {
-        for (size_t i = 0U; i < item.GetBosCapabilityCount(); ++i)
-        {
-          if (BosCapability* cap = item.GetBosCapability(i))
-          {
-            const size_t cap_size = cap->GetMaxCapabilityDescriptorSize();
-            REQUIRE(cap_size <= std::numeric_limits<size_t>::max() - bytes);
-            bytes += cap_size;
-          }
-        }
-      });
-  return bytes;
-}
-
-// 计算去重后 BOS 能力槽位数 / Compute BOS capability slots over deduplicated classes
-size_t BosCapCountFor(const ConfigList& configs)
-{
-  size_t count = 1U;
-  ForEachUniqueClass(configs,
-                     [&count](DeviceClass& item)
-                     {
-                       const size_t cap_count = item.GetBosCapabilityCount();
-                       REQUIRE(cap_count <= std::numeric_limits<size_t>::max() - count);
-                       count += cap_count;
-                     });
-  return count;
-}
-
 /// 所有配置中的类指针总数（去重前）/ Number of class pointers over all configurations
 /// (before deduplication)
 size_t ClassSlots(const ConfigList& configs)
@@ -136,104 +49,6 @@ size_t ClassSlots(const ConfigList& configs)
     total += group.size();
   }
   return total;
-}
-
-/// 一个要 WinUSB 的功能 / One function that wants WinUSB
-struct WinUsbFunction
-{
-  uint8_t configuration_index;  ///< 从 0 起的配置序号 / Zero-based configuration index
-  uint8_t first_interface;      ///< 第一个接口号 / First interface number
-  const char* guid;             ///< 接口 GUID / Interface GUID
-};
-
-/**
- * @brief 由各功能写出 MS OS 2.0 描述符集 / Write the MS OS 2.0 descriptor set of the
- *        functions
- * @note 只有一个功能且不是复合设备时用设备级形式，否则每个配置一个配置子集、每个功能一个
- *       功能子集。内存只分配这一次。
- *       A single function on a non-composite device gets the device-level form;
- *       otherwise one configuration subset per configuration and one function subset
- *       per function. The memory is allocated this once.
- */
-ConstRawData BuildWinUsbSet(const WinUsbFunction* functions, size_t count,
-                            bool device_level)
-{
-  using Property =
-      WinUsb::DeviceInterfaceGuidsRegProperty<WinUsb::GUID_MULTI_SZ_UTF16_BYTES>;
-  constexpr size_t FEATURES =
-      sizeof(WinUsb::MsOs20FeatureCompatibleId) + sizeof(Property);
-  using ConfigHeader = WinUsb::MsOs20SubsetHeaderConfiguration;
-  using FunctionHeader = WinUsb::MsOs20SubsetHeaderFunction;
-
-  size_t total = sizeof(WinUsb::MsOs20SetHeader);
-  for (size_t i = 0; i < count; ++i)
-  {
-    const bool new_config = i == 0U || functions[i].configuration_index !=
-                                           functions[i - 1U].configuration_index;
-    const size_t entry = device_level ? FEATURES
-                                      : (new_config ? sizeof(ConfigHeader) : 0U) +
-                                            sizeof(FunctionHeader) + FEATURES;
-    REQUIRE(entry <= UINT16_MAX - total);
-    total += entry;
-  }
-
-  auto* out = new uint8_t[total];
-  size_t offset = 0;
-  auto put = [&](const void* source, size_t length)
-  {
-    LibXR::Memory::FastCopy(out + offset, source, length);
-    offset += length;
-  };
-  // 子集头的最后两个字节是它到集尾（或下一个同级子集）的长度。
-  // The last two bytes of a subset header are its length up to the next sibling.
-  auto close = [&](size_t header_offset, size_t header_size)
-  {
-    const auto length = static_cast<uint16_t>(offset - header_offset);
-    LibXR::Memory::FastCopy(out + header_offset + header_size - sizeof(length), &length,
-                            sizeof(length));
-  };
-
-  WinUsb::MsOs20SetHeader set;
-  set.wTotalLength = static_cast<uint16_t>(total);
-  put(&set, sizeof(set));
-  WinUsb::MsOs20FeatureCompatibleId compat;
-  Property property;
-  size_t config_offset = 0;
-  for (size_t i = 0; i < count; ++i)
-  {
-    property.Init(functions[i].guid);
-    if (device_level)
-    {
-      put(&compat, sizeof(compat));
-      put(&property, sizeof(property));
-      continue;
-    }
-    if (i == 0U ||
-        functions[i].configuration_index != functions[i - 1U].configuration_index)
-    {
-      if (i != 0U)
-      {
-        close(config_offset, sizeof(ConfigHeader));
-      }
-      config_offset = offset;
-      ConfigHeader config;
-      config.bConfigurationValue = functions[i].configuration_index;
-      put(&config, sizeof(config));
-    }
-    const size_t function_offset = offset;
-    FunctionHeader function;
-    function.bFirstInterface = functions[i].first_interface;
-    put(&function, sizeof(function));
-    put(&compat, sizeof(compat));
-    put(&property, sizeof(property));
-    close(function_offset, sizeof(FunctionHeader));
-  }
-  if (!device_level && count != 0U)
-  {
-    close(config_offset, sizeof(ConfigHeader));
-  }
-  ASSERT(offset == total);
-  return {out, total};
 }
 
 }  // namespace
@@ -249,11 +64,7 @@ DeviceComposition::DeviceComposition(
       classes_(new DeviceClass*[ClassSlots(configs)]),
       bm_attributes_(bm_attributes),
       max_power_(max_power),
-      strings_(languages, static_cast<const uint8_t*>(uid.addr_), uid.size_),
-      // BOS 的容量按去重后类的能力上界加一个 WinUSB 能力算；构造前已校验配置合法。
-      // The BOS is sized for deduplicated classes' upper-bound capabilities plus one
-      // WinUSB capability; inputs are validated before member initialization.
-      bos_(BosBytesFor(configs), BosCapCountFor(configs))
+      strings_(languages, static_cast<const uint8_t*>(uid.addr_), uid.size_)
 {
   // 整理配置表和去重的类表；给每个类写入服务指针。
   // Build the configuration tables and the deduplicated class table; give every class
@@ -294,56 +105,227 @@ DeviceComposition::DeviceComposition(
   config_buffer_ = {new uint8_t[largest], largest};
 
   RegisterInterfaceStrings();
+  BuildBos();
+}
 
-  // WinUSB：接口号按配置内累加，与 SetConfiguration 给类的一致。
-  // WinUSB: interface numbers accumulate within a configuration, as SetConfiguration
-  // gives them to the classes.
-  size_t functions = 0;
+void DeviceComposition::ForEachFeatureEmission(FeatureEmissionCallback callback,
+                                               void* user_data) const
+{
+  struct EmitCtx
+  {
+    FeatureEmissionCallback callback = nullptr;
+    void* user_data = nullptr;
+    DeviceFeatureEntry entry{};
+  } ctx{callback, user_data, {}};
+
+  auto emit = [](void* raw_ctx, DeviceFeatureBuilder builder, const void* payload)
+  {
+    auto* state = static_cast<EmitCtx*>(raw_ctx);
+    state->entry.payload = payload;
+    if (state->callback != nullptr)
+    {
+      state->callback(state->entry, builder, state->user_data);
+    }
+  };
+
+  const DeviceFeatureCollector collector(emit, &ctx);
   for (size_t c = 0; c < config_count_; ++c)
   {
+    ctx.entry.configuration_index = static_cast<uint8_t>(c);
+    size_t first_interface = 0U;
     for (size_t i = 0; i < configs_[c].count; ++i)
     {
-      functions +=
-          (configs_[c].classes[i]->GetWinUsbInterfaceGuid() != nullptr) ? 1U : 0U;
+      ctx.entry.first_interface = static_cast<uint8_t>(first_interface);
+      DeviceClass* item = configs_[c].classes[i];
+      item->CollectDeviceFeatures(collector);
+      first_interface += item->GetInterfaceCount();
     }
   }
-  if (functions != 0U)
+}
+
+void DeviceComposition::StreamFeatureEntries(
+    const void* owner, DeviceFeatureBuilder target,
+    DeviceFeatureBuildContext::EntryVisitor visitor, void* user_data)
+{
+  const auto* self = static_cast<const DeviceComposition*>(owner);
+  REQUIRE(self != nullptr);
+
+  struct StreamState
   {
-    auto* info = new WinUsbFunction[functions]();
-    size_t n = 0;
-    for (size_t c = 0; c < config_count_; ++c)
-    {
-      size_t first_interface = 0;
-      for (size_t i = 0; i < configs_[c].count; ++i)
+    DeviceFeatureBuilder target = nullptr;
+    DeviceFeatureBuildContext::EntryVisitor visitor = nullptr;
+    void* user_data = nullptr;
+  } state{target, visitor, user_data};
+
+  self->ForEachFeatureEmission(
+      [](const DeviceFeatureEntry& entry, DeviceFeatureBuilder builder, void* raw_state)
       {
-        DeviceClass* item = configs_[c].classes[i];
-        if (const char* guid = item->GetWinUsbInterfaceGuid())
+        auto* s = static_cast<StreamState*>(raw_state);
+        if (builder == s->target)
         {
-          REQUIRE(n < functions);
-          info[n++] = {static_cast<uint8_t>(c), static_cast<uint8_t>(first_interface),
-                       guid};
+          s->visitor(entry, s->user_data);
         }
-        first_interface += item->GetInterfaceCount();
+      },
+      &state);
+}
+
+void DeviceComposition::ForEachUniqueFeatureBuilder(
+    void (*on_unique)(DeviceFeatureBuilder builder, void* user_data),
+    void* user_data) const
+{
+  for (size_t i = 0U; i < class_count_; ++i)
+  {
+    size_t emission_count = 0U;
+    const DeviceFeatureCollector count_collector(
+        [](void* raw, DeviceFeatureBuilder, const void*)
+        { ++(*static_cast<size_t*>(raw)); }, &emission_count);
+    classes_[i]->CollectDeviceFeatures(count_collector);
+
+    for (size_t k = 0U; k < emission_count; ++k)
+    {
+      struct PickState
+      {
+        size_t target_index = 0U;
+        size_t index = 0U;
+        DeviceFeatureBuilder builder = nullptr;
+      } pick{k, 0U, nullptr};
+      const DeviceFeatureCollector pick_collector(
+          [](void* raw, DeviceFeatureBuilder builder, const void*)
+          {
+            auto* s = static_cast<PickState*>(raw);
+            if (s->index++ == s->target_index)
+            {
+              s->builder = builder;
+            }
+          },
+          &pick);
+      classes_[i]->CollectDeviceFeatures(pick_collector);
+      if (pick.builder == nullptr)
+      {
+        continue;
+      }
+
+      struct SeenState
+      {
+        DeviceFeatureBuilder target = nullptr;
+        size_t limit = 0U;
+        size_t index = 0U;
+        bool seen = false;
+      } seen{pick.builder, std::numeric_limits<size_t>::max(), 0U, false};
+
+      const DeviceFeatureCollector seen_collector(
+          [](void* raw, DeviceFeatureBuilder builder, const void*)
+          {
+            auto* s = static_cast<SeenState*>(raw);
+            if (s->index++ < s->limit && builder == s->target)
+            {
+              s->seen = true;
+            }
+          },
+          &seen);
+      for (size_t j = 0U; j < i && !seen.seen; ++j)
+      {
+        seen.index = 0U;
+        classes_[j]->CollectDeviceFeatures(seen_collector);
+      }
+
+      if (!seen.seen && k > 0U)
+      {
+        seen.index = 0U;
+        seen.limit = k;
+        classes_[i]->CollectDeviceFeatures(seen_collector);
+      }
+
+      if (!seen.seen)
+      {
+        on_unique(pick.builder, user_data);
       }
     }
-    REQUIRE(n == functions);
-    winusb_cap_ = new WinUsb::MsOs20BosCapability(BuildWinUsbSet(
-        info, functions, !composite_ && config_count_ == 1U && functions == 1U));
-    delete[] info;
-    const bool added = bos_.AddCapability(winusb_cap_);
-    REQUIRE(added);
   }
-  for (size_t i = 0; i < class_count_; ++i)
+}
+
+void DeviceComposition::BuildBos()
+{
+  size_t unique_builders = 0U;
+  ForEachUniqueFeatureBuilder([](DeviceFeatureBuilder, void* raw)
+                              { ++(*static_cast<size_t*>(raw)); }, &unique_builders);
+
+  size_t class_caps = 0U;
+  for (size_t i = 0U; i < class_count_; ++i)
   {
-    for (size_t j = 0; j < classes_[i]->GetBosCapabilityCount(); ++j)
+    for (size_t j = 0U; j < classes_[i]->GetBosCapabilityCount(); ++j)
+    {
+      if (classes_[i]->GetBosCapability(j) != nullptr)
+      {
+        REQUIRE(class_caps < std::numeric_limits<size_t>::max() - unique_builders);
+        ++class_caps;
+      }
+    }
+  }
+
+  const size_t max_caps = unique_builders + class_caps;
+  if (max_caps == 0U)
+  {
+    return;
+  }
+
+  auto** caps = new BosCapability*[max_caps];
+  struct BuildState
+  {
+    const DeviceComposition* self = nullptr;
+    BosCapability** caps = nullptr;
+    size_t max_caps = 0U;
+    size_t bos_cap_count = 0U;
+    size_t bos_bytes = LibXR::USB::BOS_HEADER_SIZE + LibXR::USB::USB2_EXT_CAP_SIZE;
+  } build{this, caps, max_caps, 0U,
+          LibXR::USB::BOS_HEADER_SIZE + LibXR::USB::USB2_EXT_CAP_SIZE};
+
+  if (unique_builders != 0U)
+  {
+    ForEachUniqueFeatureBuilder(
+        [](DeviceFeatureBuilder builder, void* raw)
+        {
+          auto* s = static_cast<BuildState*>(raw);
+          const DeviceFeatureBuildContext ctx(&DeviceComposition::StreamFeatureEntries,
+                                              s->self, builder, s->self->config_count_,
+                                              s->self->composite_);
+          if (BosCapability* cap = builder(ctx))
+          {
+            const size_t cap_size = cap->GetMaxCapabilityDescriptorSize();
+            REQUIRE(cap_size <= std::numeric_limits<size_t>::max() - s->bos_bytes);
+            s->bos_bytes += cap_size;
+            REQUIRE(s->bos_cap_count < s->max_caps);
+            s->caps[s->bos_cap_count++] = cap;
+          }
+        },
+        &build);
+  }
+
+  size_t class_added = 0U;
+  for (size_t i = 0U; i < class_count_; ++i)
+  {
+    for (size_t j = 0U; j < classes_[i]->GetBosCapabilityCount(); ++j)
     {
       if (BosCapability* cap = classes_[i]->GetBosCapability(j))
       {
-        const bool added = bos_.AddCapability(cap);
-        REQUIRE(added);
+        const size_t cap_size = cap->GetMaxCapabilityDescriptorSize();
+        REQUIRE(cap_size <= std::numeric_limits<size_t>::max() - build.bos_bytes);
+        build.bos_bytes += cap_size;
+        REQUIRE(build.bos_cap_count < build.max_caps);
+        caps[build.bos_cap_count++] = cap;
+        ++class_added;
       }
     }
   }
+  REQUIRE(class_added == class_caps);
+
+  if (build.bos_cap_count == 0U)
+  {
+    delete[] caps;
+    return;
+  }
+
+  bos_.Adopt(caps, build.bos_cap_count, build.bos_bytes);
 }
 
 ErrorCode DeviceComposition::SetConfiguration(uint8_t value, Speed speed, bool in_isr)
@@ -633,7 +615,7 @@ void DeviceComposition::RegisterInterfaceStrings()
 ErrorCode DeviceComposition::GenerateInterfaceString(uint8_t index, ConstRawData& data)
 {
   const size_t n = static_cast<size_t>(index - FIRST_INTERFACE_STRING);
-  if (n >= interface_string_count_ || string_buffer_.size_ < 2U)
+  if (n >= interface_string_count_)
   {
     return ErrorCode::NOT_FOUND;
   }
@@ -641,8 +623,7 @@ ErrorCode DeviceComposition::GenerateInterfaceString(uint8_t index, ConstRawData
   const char* text = interface_strings_[n];
   size_t written = 0U;
   if (!DescriptorStrings::EncodeUtf16Le(text, buffer + 2U, string_buffer_.size_ - 2U,
-                                        written) ||
-      written > DescriptorStrings::MAX_DESCRIPTOR_BYTES - 2U)
+                                        written))
   {
     return ErrorCode::FAILED;
   }

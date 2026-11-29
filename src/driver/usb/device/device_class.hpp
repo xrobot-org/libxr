@@ -20,6 +20,113 @@ class DeviceComposition;
 class DeviceCore;
 
 /**
+ * @brief 设备级特性收集条目 / One device-level feature entry collected during
+ *        DeviceComposition construction
+ */
+struct DeviceFeatureEntry
+{
+  uint8_t configuration_index = 0U;  ///< 从 0 起的配置序号 / Zero-based config index
+  uint8_t first_interface = 0U;      ///< 本类第一个接口号 / First interface of the class
+  const void* payload = nullptr;     ///< 特性负载指针 / Opaque feature payload
+};
+
+/**
+ * @brief 设备级特性构建上下文：向构建器按序流式回放匹配条目
+ *        Build context streaming matched feature entries to a builder
+ * @note 仅在本次 DeviceFeatureBuilder 同步调用期间有效，不得保存指针、引用或副本
+ *       供回调返回后使用。 / Valid only during the synchronous DeviceFeatureBuilder call;
+ *       do not keep a pointer, reference, or copy past return.
+ */
+class DeviceFeatureBuildContext
+{
+ public:
+  /// 特性条目访问回调类型 / Callback type invoked for each matched feature entry
+  using EntryVisitor = void (*)(const DeviceFeatureEntry& entry, void* user_data);
+
+  /// 不可复制：指向构造期栈上校验状态，仅回调期间有效 / Not copyable: refers to
+  /// stack state valid during the builder call only
+  DeviceFeatureBuildContext(const DeviceFeatureBuildContext&) = delete;
+  /// 不可复制赋值 / Not copy-assignable
+  DeviceFeatureBuildContext& operator=(const DeviceFeatureBuildContext&) = delete;
+
+  /// 设备配置总数 / Total number of configurations
+  uint8_t ConfigCount() const { return config_count_; }
+  /// 是否复合设备 / Whether the device is composite
+  bool IsComposite() const { return composite_; }
+
+  /// 遍历属于当前构建器的全部特性条目（visitor 不得递归调用 ForEachEntry）
+  /// Visit every entry matching this builder (visitor must not re-enter ForEachEntry)
+  void ForEachEntry(EntryVisitor visitor, void* user_data) const
+  {
+    if (visitor != nullptr && stream_ != nullptr)
+    {
+      stream_(owner_, builder_, visitor, user_data);
+    }
+  }
+
+ private:
+  using BuilderFn = BosCapability* (*)(const DeviceFeatureBuildContext& context);
+  using StreamFn = void (*)(const void* owner, BuilderFn builder, EntryVisitor visitor,
+                            void* user_data);
+
+  DeviceFeatureBuildContext(StreamFn stream, const void* owner, BuilderFn builder,
+                            uint8_t config_count, bool composite)
+      : stream_(stream),
+        owner_(owner),
+        builder_(builder),
+        config_count_(config_count),
+        composite_(composite)
+  {
+  }
+
+  StreamFn stream_ = nullptr;
+  const void* owner_ = nullptr;
+  BuilderFn builder_ = nullptr;
+  uint8_t config_count_ = 0U;
+  bool composite_ = false;
+
+  friend class DeviceComposition;
+};
+
+/// 设备级特性构建器指针（同一函数指针按特性合并多个类）/ Device-level feature builder
+using DeviceFeatureBuilder = BosCapability* (*)(const DeviceFeatureBuildContext& context);
+
+/**
+ * @brief 设备级特性收集器 / Collector passed to DeviceClass::CollectDeviceFeatures
+ * @note 仅在本次 CollectDeviceFeatures 同步调用期间有效，不得保存指针、引用或副本
+ *       供回调返回后使用。 / Valid only during the synchronous CollectDeviceFeatures
+ *       call; do not keep a pointer, reference, or copy past return.
+ */
+class DeviceFeatureCollector
+{
+ public:
+  /// 不可复制：指向收集期栈上状态，仅回调期间有效 / Not copyable: refers to stack
+  /// state valid during the collection call only
+  DeviceFeatureCollector(const DeviceFeatureCollector&) = delete;
+  /// 不可复制赋值 / Not copy-assignable
+  DeviceFeatureCollector& operator=(const DeviceFeatureCollector&) = delete;
+
+  /// 贡献一个特性构建器及条目负载 / Contribute one builder and payload
+  void Add(DeviceFeatureBuilder builder, const void* payload) const
+  {
+    if (emit_ != nullptr && builder != nullptr)
+    {
+      emit_(ctx_, builder, payload);
+    }
+  }
+
+ private:
+  using EmitFn = void (*)(void* ctx, DeviceFeatureBuilder builder, const void* payload);
+
+  DeviceFeatureCollector(EmitFn emit, void* ctx) : emit_(emit), ctx_(ctx) {}
+
+  EmitFn emit_ = nullptr;
+  void* ctx_ = nullptr;
+
+  friend class DeviceComposition;
+};
+
+/**
  * @class DeviceClass
  * @brief USB 设备类的基类 / Base class of a USB device class
  *
@@ -208,9 +315,23 @@ class DeviceClass : public BosCapabilityProvider
     return nullptr;
   }
 
-  /// 要 WinUSB 绑定时返回接口 GUID，否则 nullptr / The interface GUID when WinUSB
-  /// should bind, else nullptr
-  virtual const char* GetWinUsbInterfaceGuid() const { return nullptr; }
+  /**
+   * @brief 贡献设备级特性（如 WinUSB MS OS 2.0）；默认无 / Contribute device-level
+   *        features (such as WinUSB MS OS 2.0); none by default
+   * @note DeviceComposition 构造期间按顺序调用本函数，绝不在本函数执行期间同步重入。
+   *       每个 DeviceClass 贡献的特性绑定本类的起始接口号 `first_interface`（即每类
+   *       至多贡献一个 WinUSB 功能子集）。覆写实现须保持幂等且 `payload` 指针在构造
+   *       完成前有效。
+   *       Called sequentially during DeviceComposition construction, never synchronously
+   *       re-entered while active. Emissions bind to the class's base `first_interface`
+   *       (at most one WinUSB function subset per class). Overrides must be
+   *       deterministic, and payload pointers must remain valid until DeviceComposition
+   *       construction completes.
+   */
+  virtual void CollectDeviceFeatures(const DeviceFeatureCollector& collector) const
+  {
+    UNUSED(collector);
+  }
 
   /// 控制 OUT 数据阶段要的缓冲字节数；核心取所有类的最大值，至少 64 / Bytes of control
   /// OUT data stage this class needs; the core takes the maximum, at least 64

@@ -187,6 +187,7 @@ add_executable(
   ../../src/driver/usb/core/ep_slots.cpp
   ../../src/driver/usb/core/usb_service.cpp
   ../../src/driver/usb/device/device_class.cpp
+  ../../src/driver/usb/device/bos/winusb_msos20_feature.cpp
   ../../src/driver/usb/device/dfu/dfu_def.cpp
   ../../src/driver/usb/device/dfu/dfu_runtime.cpp
 )

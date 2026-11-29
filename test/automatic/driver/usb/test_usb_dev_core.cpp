@@ -31,6 +31,7 @@
 #include "fake_usb.hpp"
 #include "test_assert.hpp"
 #include "webusb.hpp"
+#include "winusb_msos20.hpp"
 
 // 分配计数：只在 g_counting 为真的线程上计数；假后端和测试类的记账用 NoCount 关掉它。
 // Allocation count: only on a thread whose g_counting is set; the fake backend's and
@@ -152,6 +153,9 @@ class TestClass final : public DeviceClass
   Bytes response;                         ///< REQ_IN 的应答 / Answer of REQ_IN
   /// 可选 BOS 能力 / Optional BOS capability
   LibXR::USB::BosCapability* bos_cap = nullptr;
+  /// 可选自定义设备特性 / Optional custom device feature
+  LibXR::USB::DeviceFeatureBuilder extra_builder = nullptr;
+  const void* extra_payload = nullptr;
   Bytes data_seen;  ///< OnControlData 收到的 / Seen by OnControlData
   std::vector<SetupPacket> requests;
   std::vector<SetupPacket> completes;
@@ -317,7 +321,19 @@ class TestClass final : public DeviceClass
   }
 
   const char* GetInterfaceString(size_t) const override { return name_; }
-  const char* GetWinUsbInterfaceGuid() const override { return guid; }
+  void CollectDeviceFeatures(
+      const LibXR::USB::DeviceFeatureCollector& collector) const override
+  {
+    TEST_ASSERT(!in_collect_features);
+    in_collect_features = true;
+    LibXR::USB::WinUsbMsOs20::ContributeInterfaceGuid(collector, guid);
+    if (extra_builder != nullptr)
+    {
+      collector.Add(extra_builder, extra_payload);
+    }
+    in_collect_features = false;
+  }
+  mutable bool in_collect_features = false;
   size_t GetControlReceiveCapacity() const override { return 128U; }
   size_t GetBosCapabilityCount() override { return bos_cap != nullptr ? 1U : 0U; }
   LibXR::USB::BosCapability* GetBosCapability(size_t index) override
@@ -1938,6 +1954,184 @@ void TestBosAndCompositionEdgeCases()
     Refused(dev, hw, Make(0x81U, 6U, 0x2100U, 0U, 8U));
     cls.bad_class_desc = {nullptr, 0U};
     TEST_ASSERT(ControlIn(dev, hw, Make(0x81U, 6U, 0x2100U, 0U, 8U)).empty());
+  }
+
+  // 15) BosManager 默认构造与无 BOS 设备均为零堆分配且返回 12 B 默认 BOS，
+  //     BosManager(0, 0) 与默认构造行为一致，BosManager(0, 1) 保留槽位但缓冲不足返回空。
+  // 15) BosManager() / (0, 0) and empty-BOS device perform zero allocations and return
+  //     the static 12 B DEFAULT_BOS while BosManager(0, 1) keeps slot dispatch.
+  {
+    const uint8_t ext[7] = {7U, 0x10U, 0x02U, 0U, 0U, 0U, 0U};
+    RawBosCap cap(ext, sizeof(ext));
+    const SetupPacket vendor_setup = Make(0xC0U, 0x55U, 0U, 0U, 8U);
+    LibXR::USB::BosVendorResult vres{};
+    const Bytes expected_default_bos = {5U,    0x0FU, 12U, 0U, 1U, 7U,
+                                        0x10U, 0x02U, 0U,  0U, 0U, 0U};
+
+    const bool prev_counting = g_counting;
+    g_allocations.store(0U, std::memory_order_relaxed);
+    g_counting = true;
+    LibXR::USB::BosManager default_mgr;
+    LibXR::USB::BosManager zero_mgr(0U, 0U);
+    const bool add_default = default_mgr.AddCapability(&cap);
+    const bool add_zero = zero_mgr.AddCapability(&cap);
+    const ConstRawData d_bos = default_mgr.GetBosDescriptor();
+    const ConstRawData z_bos = zero_mgr.GetBosDescriptor();
+    const ErrorCode d_vr = default_mgr.ProcessVendorRequest(false, &vendor_setup, vres);
+    const ErrorCode z_vr = zero_mgr.ProcessVendorRequest(false, &vendor_setup, vres);
+    g_counting = prev_counting;
+    const size_t allocs = g_allocations.load(std::memory_order_relaxed);
+
+    TEST_ASSERT(allocs == 0U && !add_default && !add_zero);
+    TEST_ASSERT(d_bos.size_ == 12U);
+    TEST_ASSERT(Bytes(static_cast<const uint8_t*>(d_bos.addr_),
+                      static_cast<const uint8_t*>(d_bos.addr_) + d_bos.size_) ==
+                expected_default_bos);
+    TEST_ASSERT(z_bos.size_ == 12U);
+    TEST_ASSERT(Bytes(static_cast<const uint8_t*>(z_bos.addr_),
+                      static_cast<const uint8_t*>(z_bos.addr_) + z_bos.size_) ==
+                expected_default_bos);
+    TEST_ASSERT(d_vr == ErrorCode::NOT_SUPPORT && z_vr == ErrorCode::NOT_SUPPORT);
+
+    struct VendorSlotCap final : public LibXR::USB::BosCapability
+    {
+      uint8_t blk[7] = {7U, 0x10U, 0x02U, 0U, 0U, 0U, 0U};
+      uint8_t reply[2] = {0x5AU, 0xA5U};
+
+      ConstRawData GetCapabilityDescriptor() const override { return {blk, sizeof(blk)}; }
+
+      ErrorCode OnVendorRequest(bool, const SetupPacket* setup,
+                                LibXR::USB::BosVendorResult& result) override
+      {
+        if (setup == nullptr || setup->bRequest != 0x55U)
+        {
+          return ErrorCode::NOT_SUPPORT;
+        }
+        result.handled = true;
+        result.in_data = {reply, sizeof(reply)};
+        return ErrorCode::OK;
+      }
+    } vendor_slot_cap;
+
+    g_allocations.store(0U, std::memory_order_relaxed);
+    g_counting = true;
+    LibXR::USB::BosManager zero_with_slot(0U, 1U);
+    g_counting = prev_counting;
+    const size_t zero_slot_allocs = g_allocations.load(std::memory_order_relaxed);
+    TEST_ASSERT(zero_slot_allocs == 1U);
+    TEST_ASSERT(zero_with_slot.GetBosDescriptor().addr_ == nullptr);
+    TEST_ASSERT(zero_with_slot.AddCapability(&vendor_slot_cap));
+    TEST_ASSERT(zero_with_slot.GetBosDescriptor().addr_ == nullptr);
+    TEST_ASSERT(zero_with_slot.ProcessVendorRequest(false, &vendor_setup, vres) ==
+                    ErrorCode::OK &&
+                vres.handled && vres.in_data.size_ == sizeof(vendor_slot_cap.reply));
+
+    Hw hw;
+    TestClass plain;
+    FakeUsb dev(hw, {{&plain}}, Speed::FULL, DeviceDescriptor::PacketSize0::SIZE_64,
+                USBSpec::USB_2_1);
+    dev.Init(false);
+    dev.Reset();
+    TEST_ASSERT(GetDescriptor(dev, hw, 15U, 0U, 255U) == expected_default_bos);
+    Refused(dev, hw, Make(0xC0U, 0x20U, 0U, 7U, 64U));
+
+    LibXR::USB::EndpointPool comp_pool;
+    LibXR::USB::DeviceComposition comp(comp_pool, dev, {&DEFAULT_LANGUAGE}, {{&plain}});
+    TEST_ASSERT(!comp.Bos().AddCapability(&cap));
+    const ConstRawData comp_bos = comp.Bos().GetBosDescriptor();
+    TEST_ASSERT(comp_bos.size_ == 12U);
+    TEST_ASSERT(Bytes(static_cast<const uint8_t*>(comp_bos.addr_),
+                      static_cast<const uint8_t*>(comp_bos.addr_) + comp_bos.size_) ==
+                expected_default_bos);
+  }
+
+  // 16) 多设备特性按构建器去重并按首现顺序早于类 BOS 能力注册，同时保留 Vendor 分发。
+  // 16) Multi-feature deduplication builds once per builder before class BOS caps.
+  {
+    struct CustomFeatureCap final : public LibXR::USB::BosCapability
+    {
+      uint8_t blk[8] = {8U, 0x10U, 0x05U, 0x77U, 1U, 2U, 3U, 4U};
+      uint8_t reply[3] = {0xAAU, 0xBBU, 0xCCU};
+      uint8_t seen_cfgs[4] = {};
+      uint8_t seen_itfs[4] = {};
+      uint8_t seen_vals[4] = {};
+      size_t count = 0U;
+      size_t builds = 0U;
+
+      ConstRawData GetCapabilityDescriptor() const override { return {blk, sizeof(blk)}; }
+
+      ErrorCode OnVendorRequest(bool, const SetupPacket* setup,
+                                LibXR::USB::BosVendorResult& result) override
+      {
+        if (setup == nullptr || setup->bRequest != 0x66U)
+        {
+          return ErrorCode::NOT_SUPPORT;
+        }
+        result.handled = true;
+        result.in_data = {reply, sizeof(reply)};
+        return ErrorCode::OK;
+      }
+    };
+
+    static CustomFeatureCap* g_custom_cap = nullptr;
+    CustomFeatureCap custom_cap{};
+    g_custom_cap = &custom_cap;
+
+    auto custom_builder =
+        [](const LibXR::USB::DeviceFeatureBuildContext& ctx) -> LibXR::USB::BosCapability*
+    {
+      NoCount quiet;
+      ++g_custom_cap->builds;
+      TEST_ASSERT(ctx.ConfigCount() == 2U && ctx.IsComposite());
+      g_custom_cap->count = 0U;
+      ctx.ForEachEntry(
+          [](const LibXR::USB::DeviceFeatureEntry& entry, void* raw)
+          {
+            auto* cap = static_cast<CustomFeatureCap*>(raw);
+            TEST_ASSERT(cap->count < 4U);
+            cap->seen_cfgs[cap->count] = entry.configuration_index;
+            cap->seen_itfs[cap->count] = entry.first_interface;
+            cap->seen_vals[cap->count] = *static_cast<const uint8_t*>(entry.payload);
+            ++cap->count;
+          },
+          g_custom_cap);
+      return g_custom_cap;
+    };
+
+    static const uint8_t payload1 = 0x11U;
+    static const uint8_t payload2 = 0x22U;
+    Hw hw;
+    LibXR::USB::WebUsb::WebUsbBosCapability webusb("https://example.com/multi");
+    TestClass c1(EPNumber::EP1, EPNumber::EP2);
+    TestClass c2(EPNumber::EP3, EPNumber::EP4);
+    c1.guid = "{01234567-89AB-CDEF-0123-456789ABCDEF}";
+    c1.extra_builder = custom_builder;
+    c1.extra_payload = &payload1;
+    c2.extra_builder = custom_builder;
+    c2.extra_payload = &payload2;
+    c2.bos_cap = &webusb;
+
+    FakeUsb dev(hw, {{&c1, &c2}, {&c1}}, Speed::FULL,
+                DeviceDescriptor::PacketSize0::SIZE_64, USBSpec::USB_2_1);
+    dev.Init(false);
+    dev.Reset();
+
+    TEST_ASSERT(custom_cap.builds == 1U && custom_cap.count == 3U);
+    TEST_ASSERT(custom_cap.seen_cfgs[0] == 0U && custom_cap.seen_itfs[0] == 0U &&
+                custom_cap.seen_vals[0] == 0x11U);
+    TEST_ASSERT(custom_cap.seen_cfgs[1] == 0U && custom_cap.seen_itfs[1] == 1U &&
+                custom_cap.seen_vals[1] == 0x22U);
+    TEST_ASSERT(custom_cap.seen_cfgs[2] == 1U && custom_cap.seen_itfs[2] == 0U &&
+                custom_cap.seen_vals[2] == 0x11U);
+
+    // BOS 顺序：[WinUSB 28 B] -> [Custom 8 B] -> [WebUSB 24 B] -> [USB2 Ext 7 B]
+    const Bytes bos = GetDescriptor(dev, hw, 15U, 0U, 255U);
+    TEST_ASSERT(bos.size() == 5U + 28U + 8U + 24U + 7U && bos[4] == 4U);
+    TEST_ASSERT(bos[5] == 28U && bos[33] == 8U && bos[36] == 0x77U && bos[41] == 24U);
+    const Bytes winusb_set = ControlIn(dev, hw, Make(0xC0U, bos[5 + 26], 0U, 7U, 0xFFU));
+    TEST_ASSERT(winusb_set.size() > 10U);
+    TEST_ASSERT((ControlIn(dev, hw, Make(0xC0U, 0x66U, 0U, 0U, 8U)) ==
+                 Bytes{0xAAU, 0xBBU, 0xCCU}));
   }
 }
 

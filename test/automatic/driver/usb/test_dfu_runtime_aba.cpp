@@ -1,7 +1,5 @@
-// DFU 运行时 DETACH 代数防 ABA 与截止时刻并发模型测试 / Tests for DfuRuntimeClass
-// generation-token ABA prevention and deadline release-acquire ordering.
-#include <atomic>
-#include <cstddef>
+// DFU 运行时 DETACH 代数防 ABA 与 GETSTATUS 剩余超时测试 / Tests for DfuRuntimeClass
+// generation-token ABA prevention and GETSTATUS remaining poll-timeout reporting.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
