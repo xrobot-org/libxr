@@ -35,45 +35,13 @@ volatile uint32_t* Dma(Endpoint::EPNumber ep)
   return &USBFSD->UEP0_DMA + Endpoint::EPNumberToInt8(ep);
 }
 
-/// 设 DMA 地址；硬件双缓冲不用 / Set the DMA address; the hardware double buffer is
-/// not used
-void SetDma(Endpoint::EPNumber ep, const void* value)
-{
-  *Dma(ep) = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(value));
-  switch (ep)
-  {
-    case Endpoint::EPNumber::EP1:
-      USBFSD->UEP4_1_MOD &= ~USBFS_UEP1_BUF_MOD;
-      break;
-    case Endpoint::EPNumber::EP2:
-      USBFSD->UEP2_3_MOD &= ~USBFS_UEP2_BUF_MOD;
-      break;
-    case Endpoint::EPNumber::EP3:
-      USBFSD->UEP2_3_MOD &= ~USBFS_UEP3_BUF_MOD;
-      break;
-    case Endpoint::EPNumber::EP4:
-      USBFSD->UEP4_1_MOD &= ~USBFS_UEP4_BUF_MOD;
-      break;
-    case Endpoint::EPNumber::EP5:
-      USBFSD->UEP5_6_MOD &= ~USBFS_UEP5_BUF_MOD;
-      break;
-    case Endpoint::EPNumber::EP6:
-      USBFSD->UEP5_6_MOD &= ~USBFS_UEP6_BUF_MOD;
-      break;
-    case Endpoint::EPNumber::EP7:
-      USBFSD->UEP7_MOD &= ~USBFS_UEP7_BUF_MOD;
-      break;
-    default:
-      break;
-  }
-}
-
 /// UEPn 的模式寄存器和位 / Mode register and bits of UEPn
 struct ModeBits
 {
   volatile uint8_t* reg;
   uint8_t tx_en;
   uint8_t rx_en;
+  uint8_t buf_mod;
 };
 
 ModeBits Mode(Endpoint::EPNumber ep)
@@ -81,21 +49,39 @@ ModeBits Mode(Endpoint::EPNumber ep)
   switch (ep)
   {
     case Endpoint::EPNumber::EP1:
-      return {&USBFSD->UEP4_1_MOD, USBFS_UEP1_TX_EN, USBFS_UEP1_RX_EN};
+      return {&USBFSD->UEP4_1_MOD, USBFS_UEP1_TX_EN, USBFS_UEP1_RX_EN,
+              USBFS_UEP1_BUF_MOD};
     case Endpoint::EPNumber::EP2:
-      return {&USBFSD->UEP2_3_MOD, USBFS_UEP2_TX_EN, USBFS_UEP2_RX_EN};
+      return {&USBFSD->UEP2_3_MOD, USBFS_UEP2_TX_EN, USBFS_UEP2_RX_EN,
+              USBFS_UEP2_BUF_MOD};
     case Endpoint::EPNumber::EP3:
-      return {&USBFSD->UEP2_3_MOD, USBFS_UEP3_TX_EN, USBFS_UEP3_RX_EN};
+      return {&USBFSD->UEP2_3_MOD, USBFS_UEP3_TX_EN, USBFS_UEP3_RX_EN,
+              USBFS_UEP3_BUF_MOD};
     case Endpoint::EPNumber::EP4:
-      return {&USBFSD->UEP4_1_MOD, USBFS_UEP4_TX_EN, USBFS_UEP4_RX_EN};
+      return {&USBFSD->UEP4_1_MOD, USBFS_UEP4_TX_EN, USBFS_UEP4_RX_EN,
+              USBFS_UEP4_BUF_MOD};
     case Endpoint::EPNumber::EP5:
-      return {&USBFSD->UEP5_6_MOD, USBFS_UEP5_TX_EN, USBFS_UEP5_RX_EN};
+      return {&USBFSD->UEP5_6_MOD, USBFS_UEP5_TX_EN, USBFS_UEP5_RX_EN,
+              USBFS_UEP5_BUF_MOD};
     case Endpoint::EPNumber::EP6:
-      return {&USBFSD->UEP5_6_MOD, USBFS_UEP6_TX_EN, USBFS_UEP6_RX_EN};
+      return {&USBFSD->UEP5_6_MOD, USBFS_UEP6_TX_EN, USBFS_UEP6_RX_EN,
+              USBFS_UEP6_BUF_MOD};
     case Endpoint::EPNumber::EP7:
-      return {&USBFSD->UEP7_MOD, USBFS_UEP7_TX_EN, USBFS_UEP7_RX_EN};
+      return {&USBFSD->UEP7_MOD, USBFS_UEP7_TX_EN, USBFS_UEP7_RX_EN, USBFS_UEP7_BUF_MOD};
     default:
-      return {nullptr, 0U, 0U};
+      return {nullptr, 0U, 0U, 0U};
+  }
+}
+
+/// 设 DMA 地址；硬件双缓冲不用 / Set the DMA address; the hardware double buffer is
+/// not used
+void SetDma(Endpoint::EPNumber ep, const void* value)
+{
+  *Dma(ep) = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(value));
+  const ModeBits mode = Mode(ep);
+  if (mode.reg != nullptr)
+  {
+    *mode.reg &= static_cast<uint8_t>(~mode.buf_mod);
   }
 }
 
@@ -213,6 +199,7 @@ void CH32EndpointOtgFs::ConfigureHardware(const Config& cfg)
   }
   SetDma(ep, block_dma_base_);
   transfer_active_ = false;
+  transfer_armed_ = 0U;
   transfer_requested_ = 0U;
   transfer_accumulated_ = 0U;
   transfer_cursor_ = nullptr;
@@ -236,6 +223,7 @@ void CH32EndpointOtgFs::CloseHardware(bool in_isr)
     Enable(GetNumber(), is_in, false);
   }
   transfer_active_ = false;
+  transfer_armed_ = 0U;
 }
 
 ErrorCode CH32EndpointOtgFs::StartHardware(const HwRequest& request, bool in_isr)
@@ -249,6 +237,7 @@ ErrorCode CH32EndpointOtgFs::StartHardware(const HwRequest& request, bool in_isr
   transfer_accumulated_ = 0U;
   transfer_cursor_ = request.data;
   transfer_remaining_ = 0U;
+  transfer_armed_ = 0U;
   transfer_active_ = true;
 
   // 共享块不能动 UEPn_DMA：硬件的 IN 区固定在基址 +64，改了会把发送区推到 +128，OUT
@@ -271,6 +260,7 @@ ErrorCode CH32EndpointOtgFs::StartHardware(const HwRequest& request, bool in_isr
     {
       std::memcpy(block_dma_base_ + SHARED_BLOCK_HALF, request.data, chunk);
     }
+    transfer_armed_ = static_cast<uint16_t>(chunk);
     transfer_remaining_ = request.length - chunk;
     transfer_cursor_ += chunk;
     SetTxLen(ep, chunk);
@@ -383,23 +373,10 @@ Endpoint::StopOutcome CH32EndpointOtgFs::SettleStop(const StopEvent& event)
   const size_t mps = GetConfig().max_packet_size;
   if (GetDirection() == Direction::IN)
   {
-    size_t chunk = mps;
-    if (transfer_remaining_ == 0U)
-    {
-      chunk = transfer_requested_ == 0U
-                  ? 0U
-                  : transfer_requested_ - (transfer_requested_ - 1U) / mps * mps;
-    }
-    size_t confirmed = transfer_requested_ - transfer_remaining_ - chunk;
-    if (mine)
-    {
-      confirmed += chunk;
-      if (transfer_remaining_ == 0U)
-      {
-        return {ErrorCode::OK, confirmed};
-      }
-    }
-    return {ErrorCode::ABORTED, confirmed};
+    const size_t confirmed = transfer_requested_ - transfer_remaining_ -
+                             (mine ? 0U : static_cast<size_t>(transfer_armed_));
+    return {(mine && transfer_remaining_ == 0U) ? ErrorCode::OK : ErrorCode::ABORTED,
+            confirmed};
   }
 
   // OUT：本端点的完成事件是已应答的整包（实测），必须计入；TOG_OK=0 是主机重发的旧包。
@@ -659,6 +636,7 @@ void CH32EndpointOtgFs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
         std::memmove(block_dma_base_ + SHARED_BLOCK_HALF, transfer_cursor_, chunk);
       }
       SetTxLen(ep, chunk);
+      transfer_armed_ = static_cast<uint16_t>(chunk);
       transfer_cursor_ += chunk;
       transfer_remaining_ -= chunk;
       SetResponse(iso ? USBFS_UEP_T_RES_NONE : USBFS_UEP_T_RES_ACK);
@@ -666,6 +644,7 @@ void CH32EndpointOtgFs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
     }
     SetResponse(USBFS_UEP_T_RES_NAK);
     transfer_active_ = false;
+    transfer_armed_ = 0U;
     OnHardwareComplete(in_isr, transfer_requested_);
     return;
   }

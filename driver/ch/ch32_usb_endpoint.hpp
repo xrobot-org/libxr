@@ -277,8 +277,9 @@ class CH32EndpointOtgFs : public USB::Endpoint
   /// @{
   /// 有请求挂在硬件上且尚未结束 / A request is on the hardware and not ended
   bool transfer_active_ = false;
-  size_t transfer_requested_ = 0;       ///< 请求字节数 / Bytes requested
-  size_t transfer_accumulated_ = 0;     ///< OUT 已收字节 / OUT bytes received
+  uint16_t transfer_armed_ = 0U;     ///< 当前挂包字节数 / Currently armed IN packet bytes
+  size_t transfer_requested_ = 0;    ///< 请求字节数 / Bytes requested
+  size_t transfer_accumulated_ = 0;  ///< OUT 已收字节 / OUT bytes received
   uint8_t* transfer_cursor_ = nullptr;  ///< 下一包在槽中的位置 / Next packet in the slot
   size_t transfer_remaining_ = 0;       ///< IN 尚未挂出的字节 / IN bytes not armed yet
   /// @}
@@ -631,14 +632,15 @@ class CH32EndpointOtgHs : public USB::Endpoint
   bool stopping_ = false;
   /// 写下 NAK 的时刻（µs），stopping_ 时有效 / Time the NAK was written (µs), valid
   /// while stopping_
-  uint64_t stop_us_ = 0;
+  uint32_t stop_us_ = 0U;
 
   /// @name 在途请求：仅 owner / Request in flight: owner only
   /// @{
   /// 有请求挂在硬件上且尚未结束 / A request is on the hardware and not ended
   bool transfer_active_ = false;
-  size_t transfer_requested_ = 0;       ///< 请求字节数 / Bytes requested
-  size_t transfer_accumulated_ = 0;     ///< OUT 已收字节 / OUT bytes received
+  uint16_t transfer_armed_ = 0U;     ///< 当前挂包字节数 / Currently armed IN packet bytes
+  size_t transfer_requested_ = 0;    ///< 请求字节数 / Bytes requested
+  size_t transfer_accumulated_ = 0;  ///< OUT 已收字节 / OUT bytes received
   uint8_t* transfer_cursor_ = nullptr;  ///< 下一包在槽中的位置 / Next packet in the slot
   size_t transfer_remaining_ = 0;       ///< IN 尚未挂出的字节 / IN bytes not armed yet
   /// IN：挂包时 TX_CTRL 的 toggle 位 / IN: the TX_CTRL toggle bits when armed

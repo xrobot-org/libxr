@@ -146,9 +146,9 @@ STM32OtgController::STM32OtgController(
     const std::initializer_list<EPInConfig>& tx_ep_cfgs)
     : core_(core), irqn_(irqn), endpoint_count_(endpoint_count), hw_(hw)
 {
-  REQUIRE(endpoint_count <= 16U);
-  REQUIRE(rx_ep_cfgs.size() > 0 && rx_ep_cfgs.size() <= endpoint_count);
-  REQUIRE(tx_ep_cfgs.size() > 0 && tx_ep_cfgs.size() <= endpoint_count);
+  REQUIRE(endpoint_count <= 16U && rx_ep_cfgs.size() > 0 &&
+          rx_ep_cfgs.size() <= endpoint_count && tx_ep_cfgs.size() > 0 &&
+          tx_ep_cfgs.size() <= endpoint_count);
   REQUIRE(rx_fifo_size % 4U == 0U && 64U * rx_ep_cfgs.size() <= rx_fifo_size);
   // RX FIFO 除了一个最大包及其状态字，还要容纳 SETUP（5 × 控制端点数 + 8）、每个 OUT
   // 端点的传输完成状态（2 × OUT 端点数，含 EP0）和全局 OUT NAK（1），单位为 32 位字
@@ -185,37 +185,37 @@ STM32OtgController::STM32OtgController(
   cfg.speed = USBD_FS_SPEED;
 #endif
   cfg.dma_enable = hw.dma ? 1U : 0U;
+  switch (hw.phy)
+  {
+    case Phy::EMBEDDED_FS:
 #if defined(USB_OTG_EMBEDDED_PHY)
-  if (hw.phy == Phy::EMBEDDED_FS)
-  {
-    cfg.phy_itface = USB_OTG_EMBEDDED_PHY;
-  }
+      cfg.phy_itface = USB_OTG_EMBEDDED_PHY;
 #else
-  REQUIRE(hw.phy != Phy::EMBEDDED_FS);
+      REQUIRE(false);
 #endif
+      break;
+    case Phy::ULPI:
 #if defined(USB_OTG_ULPI_PHY)
-  if (hw.phy == Phy::ULPI)
-  {
-    cfg.phy_itface = USB_OTG_ULPI_PHY;
-  }
+      cfg.phy_itface = USB_OTG_ULPI_PHY;
 #else
-  REQUIRE(hw.phy != Phy::ULPI);
+      REQUIRE(false);
 #endif
+      break;
+    case Phy::EMBEDDED_HS:
 #if defined(USB_OTG_HS_EMBEDDED_PHY)
-  if (hw.phy == Phy::EMBEDDED_HS)
-  {
-    cfg.phy_itface = USB_OTG_HS_EMBEDDED_PHY;
-  }
+      cfg.phy_itface = USB_OTG_HS_EMBEDDED_PHY;
 #else
-  REQUIRE(hw.phy != Phy::EMBEDDED_HS);
+      REQUIRE(false);
 #endif
+      break;
+  }
   cfg.vbus_sensing_enable = hw.vbus_sensing ? 1U : 0U;
   REQUIRE(USB_CoreInit(core_, cfg) == HAL_OK);
   // GSNPSID 紧跟在 CID 之后（偏移 0x40）；器件头文件没有这个成员，HAL 也这样读。
   // GSNPSID follows CID (offset 0x40); the device headers lack it, HAL reads it so too.
   core_id_ = *(reinterpret_cast<const volatile uint32_t*>(&core_->CID) + 1U);
-  REQUIRE(USB_SetCurrentMode(core_, USB_DEVICE_MODE) == HAL_OK);
-  REQUIRE(USB_DevInit(core_, cfg) == HAL_OK);
+  REQUIRE(USB_SetCurrentMode(core_, USB_DEVICE_MODE) == HAL_OK &&
+          USB_DevInit(core_, cfg) == HAL_OK);
   (void)USB_DevDisconnect(core_);
   core_->GINTMSK = 0U;
   core_->GINTSTS = 0xBFFFFFFFU;
@@ -228,25 +228,31 @@ STM32OtgController::STM32OtgController(
   }
   REQUIRE(fifo_bytes <= total_fifo);
 
+  auto add_ep = [&](Endpoint::EPNumber num, Endpoint::Direction dir, size_t fifo,
+                    RawData buf) -> STM32OtgEndpoint*
+  {
+    auto* ep = new STM32OtgEndpoint(*this, num, dir, fifo, buf);
+    if (num != Endpoint::EPNumber::EP0)
+    {
+      REQUIRE(Put(ep) == ErrorCode::OK);
+    }
+    return ep;
+  };
   auto rx = rx_ep_cfgs.begin();
   auto tx = tx_ep_cfgs.begin();
-  auto* ep0_out = new STM32OtgEndpoint(*this, Endpoint::EPNumber::EP0,
-                                       Endpoint::Direction::OUT, 0U, *rx);
-  auto* ep0_in = new STM32OtgEndpoint(*this, Endpoint::EPNumber::EP0,
-                                      Endpoint::Direction::IN, tx->fifo_size, tx->buffer);
-  SetEndpoint0(ep0_in, ep0_out);
+  SetEndpoint0(
+      add_ep(Endpoint::EPNumber::EP0, Endpoint::Direction::IN, tx->fifo_size, tx->buffer),
+      add_ep(Endpoint::EPNumber::EP0, Endpoint::Direction::OUT, 0U, *rx));
   auto number = Endpoint::EPNumber::EP1;
   for (++rx; rx != rx_ep_cfgs.end(); ++rx)
   {
-    REQUIRE(Put(new STM32OtgEndpoint(*this, number, Endpoint::Direction::OUT, 0U, *rx)) ==
-            ErrorCode::OK);
+    add_ep(number, Endpoint::Direction::OUT, 0U, *rx);
     number = Endpoint::NextEPNumber(number);
   }
   number = Endpoint::EPNumber::EP1;
   for (++tx; tx != tx_ep_cfgs.end(); ++tx)
   {
-    REQUIRE(Put(new STM32OtgEndpoint(*this, number, Endpoint::Direction::IN,
-                                     tx->fifo_size, tx->buffer)) == ErrorCode::OK);
+    add_ep(number, Endpoint::Direction::IN, tx->fifo_size, tx->buffer);
     number = Endpoint::NextEPNumber(number);
   }
   ProgramFifos(rx_fifo_size);

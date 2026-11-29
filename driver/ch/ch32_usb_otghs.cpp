@@ -1,5 +1,4 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-type-cstyle-cast,performance-no-int-to-ptr)
-#include <algorithm>
 #include <cstring>
 
 #include "ch32_usb_dev.hpp"
@@ -31,6 +30,11 @@ void ClearPendingOtgHsInterrupts()
     }
     USBHSD->INT_FG = flags;
   }
+}
+
+RawData At(const std::initializer_list<RawData>& list, size_t index)
+{
+  return index < list.size() ? list.begin()[index] : RawData{nullptr, 0U};
 }
 
 }  // namespace
@@ -83,26 +87,22 @@ USB::EndpointPool& CH32USBOtgHS::AddEndpoints(CH32USBOtgHS& self,
 {
   const size_t count = rx.size() > tx.size() ? rx.size() : tx.size();
   REQUIRE(count > 0U && count <= Ep::EP_OTG_HS_MAX_SIZE);
-  RawData rx_blocks[Ep::EP_OTG_HS_MAX_SIZE] = {};
-  RawData tx_blocks[Ep::EP_OTG_HS_MAX_SIZE] = {};
-  std::copy(rx.begin(), rx.end(), rx_blocks);
-  std::copy(tx.begin(), tx.end(), tx_blocks);
 
   // EP0 两个方向共用 UEP0_DMA，所以是同一块。 / EP0's two directions share UEP0_DMA,
   // hence one block.
-  REQUIRE(rx_blocks[0].addr_ != nullptr && rx_blocks[0].addr_ == tx_blocks[0].addr_ &&
-          rx_blocks[0].size_ >= 64U);
+  const RawData rx0 = At(rx, 0U);
+  const RawData tx0 = At(tx, 0U);
+  REQUIRE(rx0.addr_ != nullptr && rx0.addr_ == tx0.addr_ && rx0.size_ >= 64U);
   USB::EndpointPool& pool = self;
-  auto* out0 = new Ep(Endpoint::EPNumber::EP0, Endpoint::Direction::OUT, rx_blocks[0]);
-  auto* in0 = new Ep(Endpoint::EPNumber::EP0, Endpoint::Direction::IN, rx_blocks[0]);
+  auto* out0 = new Ep(Endpoint::EPNumber::EP0, Endpoint::Direction::OUT, rx0);
+  auto* in0 = new Ep(Endpoint::EPNumber::EP0, Endpoint::Direction::IN, rx0);
   pool.SetEndpoint0(in0, out0);
-  REQUIRE(self.Register(*out0) == ErrorCode::OK);
-  REQUIRE(self.Register(*in0) == ErrorCode::OK);
+  REQUIRE(self.Register(*out0) == ErrorCode::OK && self.Register(*in0) == ErrorCode::OK);
 
   Endpoint::EPNumber number = Endpoint::EPNumber::EP1;
   for (size_t i = 1U; i < count; ++i, number = Endpoint::NextEPNumber(number))
   {
-    const RawData blocks[2] = {rx_blocks[i], tx_blocks[i]};
+    const RawData blocks[2] = {At(rx, i), At(tx, i)};
     const Endpoint::Direction dirs[2] = {Endpoint::Direction::OUT,
                                          Endpoint::Direction::IN};
     for (size_t d = 0U; d < 2U; ++d)
@@ -113,8 +113,7 @@ USB::EndpointPool& CH32USBOtgHS::AddEndpoints(CH32USBOtgHS& self,
       }
       REQUIRE(blocks[d].size_ >= 64U);
       auto* ep = new Ep(number, dirs[d], blocks[d]);
-      REQUIRE(pool.Put(ep) == ErrorCode::OK);
-      REQUIRE(self.Register(*ep) == ErrorCode::OK);
+      REQUIRE(pool.Put(ep) == ErrorCode::OK && self.Register(*ep) == ErrorCode::OK);
     }
   }
   return pool;

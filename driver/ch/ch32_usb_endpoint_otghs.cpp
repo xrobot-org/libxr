@@ -28,7 +28,7 @@ constexpr uint8_t OUT_IDX = static_cast<uint8_t>(Endpoint::Direction::OUT);
  *       that ends with NAK and are followed by no event at all (measured on a CH32V307);
  *       they can only end by time.
  */
-constexpr uint64_t STOP_AGE_US = 1000U;
+constexpr uint32_t STOP_AGE_US = 1000U;
 
 static_assert(static_cast<uint32_t>(USBHS_UEP15_T_EN) ==
                   (static_cast<uint32_t>(USBHS_UEP0_T_EN) << 15U),
@@ -81,23 +81,13 @@ uint32_t Address(const void* pointer)
   return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pointer));
 }
 
-/// 设 DMA 地址；BUF_MOD 恒 0，两个槽由软件切换 / Set the DMA address; BUF_MOD stays
-/// 0, software switches between the two slots
-void SetDma(volatile uint32_t* dma, Endpoint::EPNumber ep, const void* buffer)
-{
-  *dma = Address(buffer);
-  USBHSD->BUF_MODE &= ~(1U << Endpoint::EPNumberToInt8(ep));
-}
+/// 设 DMA 地址；BUF_MODE 在 InitHardware 中统一清 0 / Set the DMA address; BUF_MODE is
+/// cleared once in InitHardware
+void SetDma(volatile uint32_t* dma, const void* buffer) { *dma = Address(buffer); }
 
-void EnableTx(Endpoint::EPNumber ep, bool on)
+void Enable(Endpoint::EPNumber ep, uint32_t base_bit, bool on)
 {
-  const uint32_t bit = USBHS_UEP0_T_EN << Endpoint::EPNumberToInt8(ep);
-  USBHSD->ENDP_CONFIG = on ? (USBHSD->ENDP_CONFIG | bit) : (USBHSD->ENDP_CONFIG & ~bit);
-}
-
-void EnableRx(Endpoint::EPNumber ep, bool on)
-{
-  const uint32_t bit = USBHS_UEP0_R_EN << Endpoint::EPNumberToInt8(ep);
+  const uint32_t bit = base_bit << Endpoint::EPNumberToInt8(ep);
   USBHSD->ENDP_CONFIG = on ? (USBHSD->ENDP_CONFIG | bit) : (USBHSD->ENDP_CONFIG & ~bit);
 }
 
@@ -126,6 +116,7 @@ CH32EndpointOtgHs::CH32EndpointOtgHs(EPNumber ep_num, Direction dir, RawData buf
 
 void CH32EndpointOtgHs::InitHardware()
 {
+  USBHSD->BUF_MODE = 0U;
   for (uint8_t i = 0U; i < EP_OTG_HS_MAX_SIZE; ++i)
   {
     const auto ep_num = static_cast<EPNumber>(i);
@@ -138,13 +129,13 @@ void CH32EndpointOtgHs::InitHardware()
       }
       if (static_cast<Direction>(d) == Direction::IN)
       {
-        SetDma(TxDma(ep_num), ep_num, ep->dma_base_);
+        SetDma(TxDma(ep_num), ep->dma_base_);
         SetTxLen(ep_num, 0U);
         *TxCtrl(ep_num) = USBHS_UEP_T_RES_NAK;
       }
       else
       {
-        SetDma(RxDma(ep_num), ep_num, ep->dma_base_);
+        SetDma(RxDma(ep_num), ep->dma_base_);
         *RxCtrl(ep_num) = USBHS_UEP_R_RES_NAK;
       }
     }
@@ -190,12 +181,12 @@ void CH32EndpointOtgHs::ConfigureHardware(const Config& cfg)
     // isochronous transactions are not held off by INT_BUSY, and changing ENDP_CONFIG at
     // the moment the host takes a packet leaves the SIE in a transmission that never
     // ends, see the class notes.
-    EnableTx(ep, true);
+    Enable(ep, USBHS_UEP0_T_EN, true);
     if (map_[n][OUT_IDX] == nullptr)
     {
-      EnableRx(ep, false);
+      Enable(ep, USBHS_UEP0_R_EN, false);
     }
-    SetDma(TxDma(ep), ep, SlotMemory().addr_);
+    SetDma(TxDma(ep), SlotMemory().addr_);
   }
   else
   {
@@ -208,15 +199,16 @@ void CH32EndpointOtgHs::ConfigureHardware(const Config& cfg)
     SetRxMaxLen(ep, cfg.max_packet_size);
     USBHSD->ENDP_TYPE = iso ? (USBHSD->ENDP_TYPE | (USBHS_UEP0_R_TYPE << n))
                             : (USBHSD->ENDP_TYPE & ~(USBHS_UEP0_R_TYPE << n));
-    EnableRx(ep, true);
+    Enable(ep, USBHS_UEP0_R_EN, true);
     if (map_[n][IN_IDX] == nullptr)
     {
-      EnableTx(ep, false);
+      Enable(ep, USBHS_UEP0_T_EN, false);
     }
-    SetDma(RxDma(ep), ep, SlotMemory().addr_);
+    SetDma(RxDma(ep), SlotMemory().addr_);
   }
 
   transfer_active_ = false;
+  transfer_armed_ = 0U;
   transfer_requested_ = 0U;
   transfer_accumulated_ = 0U;
   transfer_cursor_ = nullptr;
@@ -231,16 +223,17 @@ void CH32EndpointOtgHs::CloseHardware(bool in_isr)
   if (GetDirection() == Direction::IN)
   {
     *TxCtrl(GetNumber()) = USBHS_UEP_T_RES_NAK;
-    EnableTx(GetNumber(), false);
+    Enable(GetNumber(), USBHS_UEP0_T_EN, false);
     iso_in_ = false;
     iso_loaded_ = false;
   }
   else
   {
     *RxCtrl(GetNumber()) = USBHS_UEP_R_RES_NAK;
-    EnableRx(GetNumber(), false);
+    Enable(GetNumber(), USBHS_UEP0_R_EN, false);
   }
   transfer_active_ = false;
+  transfer_armed_ = 0U;
 }
 
 ErrorCode CH32EndpointOtgHs::StartHardware(const HwRequest& request, bool in_isr)
@@ -287,6 +280,7 @@ ErrorCode CH32EndpointOtgHs::StartHardware(const HwRequest& request, bool in_isr
   transfer_accumulated_ = 0U;
   transfer_cursor_ = request.data;
   transfer_remaining_ = 0U;
+  transfer_armed_ = 0U;
   transfer_active_ = true;
 
   if (is_in && iso)
@@ -310,9 +304,10 @@ ErrorCode CH32EndpointOtgHs::StartHardware(const HwRequest& request, bool in_isr
     // 槽就是 DMA 缓冲；超过一个包的请求按包长分包，余下由完成路径续发。
     // The slot is the DMA buffer; a request longer than one packet is split at the
     // packet size and the completion path sends the rest.
-    SetDma(TxDma(ep), ep, request.data);
+    SetDma(TxDma(ep), request.data);
     const size_t mps = GetConfig().max_packet_size;
     const size_t chunk = request.length > mps ? mps : request.length;
+    transfer_armed_ = static_cast<uint16_t>(chunk);
     transfer_remaining_ = request.length - chunk;
     transfer_cursor_ += chunk;
     SetTxLen(ep, chunk);
@@ -334,7 +329,7 @@ ErrorCode CH32EndpointOtgHs::StartHardware(const HwRequest& request, bool in_isr
   }
   else
   {
-    SetDma(RxDma(ep), ep, request.data);
+    SetDma(RxDma(ep), request.data);
     volatile uint8_t* ctrl = RxCtrl(ep);
     if (iso)
     {
@@ -526,31 +521,16 @@ Endpoint::StopOutcome CH32EndpointOtgHs::SettleStop(const StopEvent& event, bool
   }
   if (GetDirection() == Direction::IN)
   {
-    // 挂着的包：只有最后一包可能短于包长。 / The armed packet: only the last one can be
-    // shorter than the packet size.
-    size_t chunk = mps;
-    if (transfer_remaining_ == 0U)
-    {
-      chunk = transfer_requested_ == 0U
-                  ? 0U
-                  : transfer_requested_ - (transfer_requested_ - 1U) / mps * mps;
-    }
-    size_t confirmed = transfer_requested_ - transfer_remaining_ - chunk;
     const bool auto_tog = !is_ep0 && !iso;
     const bool acked = (mine && in_acked) || (auto_tog && InPacketAcked());
     if (auto_tog && acked)
     {
       RepairLostToggle();
     }
-    if (acked)
-    {
-      confirmed += chunk;
-      if (transfer_remaining_ == 0U)
-      {
-        return {ErrorCode::OK, confirmed};
-      }
-    }
-    return {ErrorCode::ABORTED, confirmed};
+    const size_t confirmed = transfer_requested_ - transfer_remaining_ -
+                             (acked ? 0U : static_cast<size_t>(transfer_armed_));
+    return {(acked && transfer_remaining_ == 0U) ? ErrorCode::OK : ErrorCode::ABORTED,
+            confirmed};
   }
 
   // OUT：本端点的完成事件是已应答、已写进槽的整包（实测），必须计入。
@@ -591,7 +571,7 @@ void CH32EndpointOtgHs::BeginPending()
     return;
   }
   stopping_ = true;
-  stop_us_ = static_cast<uint64_t>(Timebase::GetMicroseconds());
+  stop_us_ = static_cast<uint32_t>(Timebase::GetMicroseconds());
   ++pending_stops_;
   // 等待已在运行时返回 BUSY：它结束后的那一轮也会查到这个停止。
   // BUSY while the wait already runs: the pass after it ends checks this stop as well.
@@ -649,12 +629,13 @@ void CH32EndpointOtgHs::AgeStops(bool in_isr)
   {
     return;
   }
-  const uint64_t now = static_cast<uint64_t>(Timebase::GetMicroseconds());
+  const uint32_t now = static_cast<uint32_t>(Timebase::GetMicroseconds());
   for (auto& pair : map_)
   {
     for (CH32EndpointOtgHs* ep : pair)
     {
-      if (ep != nullptr && ep->stopping_ && now - ep->stop_us_ >= STOP_AGE_US)
+      if (ep != nullptr && ep->stopping_ &&
+          static_cast<uint32_t>(now - ep->stop_us_) >= STOP_AGE_US)
       {
         ep->FinishStop(in_isr, ep->SettleStop({}, false));
       }
@@ -927,8 +908,9 @@ void CH32EndpointOtgHs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
     if (transfer_remaining_ > 0U)
     {
       const size_t chunk = transfer_remaining_ > mps ? mps : transfer_remaining_;
-      SetDma(TxDma(ep), ep, transfer_cursor_);
+      SetDma(TxDma(ep), transfer_cursor_);
       SetTxLen(ep, chunk);
+      transfer_armed_ = static_cast<uint16_t>(chunk);
       transfer_cursor_ += chunk;
       transfer_remaining_ -= chunk;
       SetResponse(USBHS_UEP_T_RES_ACK);
@@ -937,6 +919,7 @@ void CH32EndpointOtgHs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
     }
     SetResponse(USBHS_UEP_T_RES_NAK);
     transfer_active_ = false;
+    transfer_armed_ = 0U;
     OnHardwareComplete(in_isr, transfer_requested_);
     return;
   }
