@@ -8,6 +8,11 @@
 #include "usb/core/bos.hpp"
 #include "usb/core/core.hpp"
 
+namespace LibXR::USB
+{
+class DeviceFeatureCollector;
+}
+
 namespace LibXR::USB::WinUsbMsOs20
 {
 
@@ -421,6 +426,9 @@ class MsOs20BosCapability final : public LibXR::USB::BosCapability
     return LibXR::ConstRawData(&platform_cap_, sizeof(platform_cap_));
   }
 
+  /// 返回 MS OS 2.0 平台能力描述符最大字节数 / Return maximum capability bytes
+  size_t GetMaxCapabilityDescriptorSize() const override { return sizeof(platform_cap_); }
+
   ErrorCode OnVendorRequest(bool /*in_isr*/, const SetupPacket* setup,
                             LibXR::USB::BosVendorResult& result) override
   {
@@ -525,5 +533,16 @@ class MsOs20BosCapability final : public LibXR::USB::BosCapability
   // BOS Platform Capability descriptor block.
   MsOs20PlatformCapability platform_cap_{};
 };
+
+/**
+ * @brief 向设备特性收集器注册一个接口的 WinUSB GUID（按需拉入 MS OS 2.0 构建代码）
+ *        Register one interface's WinUSB GUID with a device feature collector
+ *        (pulls MS OS 2.0 builder code into the link only when called).
+ * @param collector 设备特性收集器 / Device feature collector
+ * @param guid 接口 GUID 字符串；nullptr 或空串不贡献 / Interface GUID string; nullptr or
+ *        empty contributes nothing
+ */
+void ContributeInterfaceGuid(const LibXR::USB::DeviceFeatureCollector& collector,
+                             const char* guid);
 
 }  // namespace LibXR::USB::WinUsbMsOs20

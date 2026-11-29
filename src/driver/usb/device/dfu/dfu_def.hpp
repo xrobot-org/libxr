@@ -155,7 +155,7 @@ class DfuInterfaceClassBase : public DeviceClass
   bool HasIAD() const override { return false; }
   size_t GetMaxConfigSize() const override { return sizeof(desc_block_); }
   const char* GetInterfaceString(size_t local_interface_index) const override;
-  const char* GetWinUsbInterfaceGuid() const override;
+  void CollectDeviceFeatures(const DeviceFeatureCollector& collector) const override;
   size_t GetBosCapabilityCount() override;
   BosCapability* GetBosCapability(size_t index) override;
 

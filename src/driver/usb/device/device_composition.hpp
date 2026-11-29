@@ -145,12 +145,12 @@ class DeviceComposition
 
   /**
    * @brief 设备的 BOS / The device's BOS
-   * @note 能力集合在构造时由全部类（与配置无关）和 WinUSB 能力组成，之后不变。调用者：
-   *       设备核心，GET_DESCRIPTOR(BOS) 和设备为接收者的厂商请求。
+   * @note 能力集合在构造时由全部类（与配置无关）和设备级特性（如 WinUSB）组成，之后
+   *       不变。调用者：设备核心，GET_DESCRIPTOR(BOS) 和设备为接收者的厂商请求。
    *       The capability set is made at construction from every class (whatever the
-   *       configuration) plus the WinUSB capability and does not change afterwards.
-   *       Caller: the device core on GET_DESCRIPTOR(BOS) and on vendor requests whose
-   *       recipient is the device.
+   *       configuration) plus device-level features (such as WinUSB) and does not
+   *       change afterwards. Caller: the device core on GET_DESCRIPTOR(BOS) and on
+   *       vendor requests whose recipient is the device.
    */
   BosManager& Bos() { return bos_; }
 
@@ -218,6 +218,42 @@ class DeviceComposition
     size_t count = 0;                 ///< 类个数 / Number of classes
   };
 
+  /// 特性遍历计数与 FNV-1a 指纹 / Feature emission walk count and FNV-1a fingerprint
+  struct FeatureWalkResult
+  {
+    size_t count = 0U;
+    uint32_t fingerprint = 0U;
+  };
+
+  /// 设备级特性遍历回调 / Callback invoked for each collected device feature emission
+  using FeatureEmissionCallback = void (*)(const DeviceFeatureEntry& entry,
+                                           DeviceFeatureBuilder builder, size_t index,
+                                           void* user_data);
+
+  /// 按配置与接口号顺序遍历所有类贡献的特性条目 / Walk feature emissions by config
+  /// and interface order
+  FeatureWalkResult ForEachFeatureEmission(FeatureEmissionCallback callback,
+                                           void* user_data) const;
+
+  /// 取第 target_index 个构建器并检查其此前是否未出现（不重入 CollectDeviceFeatures）
+  /// Resolve target_index builder and check if it has not appeared earlier (without
+  /// re-entering CollectDeviceFeatures)
+  bool IsFirstFeatureOccurrence(size_t target_index, const FeatureWalkResult& expected,
+                                DeviceFeatureBuilder& out_builder) const;
+
+  /// 流式回放匹配 target 的条目（owner 为构造期重放校验上下文）/ Stream entries
+  /// matching target to visitor (owner points to the construction-time replay guard)
+  static void StreamFeatureEntries(const void* owner, DeviceFeatureBuilder target,
+                                   DeviceFeatureBuildContext::EntryVisitor visitor,
+                                   void* user_data);
+
+  /// 收集并按构建器去重创建设备级 BOS 能力 / Collect and build deduplicated feature caps
+  void CollectAndBuildFeatures();
+
+  /// 按真实能力数量和大小初始化 BOS（无能力时零堆分配）/ Size and populate BOS (zero
+  /// allocations when empty)
+  void BuildBos();
+
   /// 当前配置的每个类 UnbindEndpoints，记为未配置 / UnbindEndpoints on every class
   /// of the current configuration and record unconfigured
   void Unbind(bool in_isr);
@@ -248,10 +284,11 @@ class DeviceComposition
   RawData config_buffer_{nullptr, 0};
   /// 接口字符串描述符缓冲 / Interface string descriptor buffer
   RawData string_buffer_{nullptr, 0};
-  /// 由类的 GUID 生成的 WinUSB 能力；没有类要时为 nullptr / WinUSB capability made
-  /// from the classes' GUIDs; nullptr when no class wants it
-  BosCapability* winusb_cap_ = nullptr;
-  BosManager bos_;  ///< BOS，能力集合固定 / The BOS, with a fixed capability set
+  /// 设备级特性生成的 BOS 能力表；无特性时为空 / Device-level feature BOS capabilities
+  BosCapability** feature_caps_ = nullptr;
+  size_t feature_cap_count_ =
+      0U;             ///< 设备级特性能力数量 / Number of feature capabilities
+  BosManager bos_{};  ///< BOS，能力集合固定 / The BOS, with a fixed capability set
   /// @}
 
   /**
