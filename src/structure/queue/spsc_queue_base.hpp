@@ -37,7 +37,9 @@ class alignas(LibXR::CONCURRENCY_ALIGNMENT) SPSCQueueBase
    * @brief 构造 SPSC 字节队列内核并指定元素对齐 / Construct the SPSC byte-queue core
    *        with explicit element alignment
    * @param element_size 单个 payload 的字节数 / Byte size of one payload
-   * @param element_align 单个 payload 的对齐要求 / Alignment requirement of one payload
+   * @param element_align 单个 payload 的对齐要求（须为 2 的幂且不超过
+   *        `alignof(std::max_align_t)`）/ Alignment requirement of one payload (must be a
+   *        power of two and at most `alignof(std::max_align_t)`)
    * @param capacity 队列容量 / Queue capacity
    */
   SPSCQueueBase(size_t element_size, size_t element_align, size_t capacity);
@@ -264,10 +266,8 @@ class alignas(LibXR::CONCURRENCY_ALIGNMENT) SPSCQueueBase
   SPSCQueueBase(SPSCQueueBase&&) = delete;
   SPSCQueueBase& operator=(SPSCQueueBase&&) = delete;
 
-  const size_t element_size_;  ///< 单个 payload 的字节数 / Byte size of one payload.
-  const size_t capacity_;      ///< 队列容量 / Queue capacity.
-  const size_t payload_alloc_align_;  ///< 整体分配对齐 / Allocation alignment for the
-                                      ///< payload buffer.
+  const size_t element_size_;    ///< 单个 payload 的字节数 / Byte size of one payload.
+  const size_t capacity_;        ///< 队列容量 / Queue capacity.
   const size_t payload_stride_;  ///< 相邻 payload 槽位之间的步长 / Byte stride between
                                  ///< adjacent payload slots.
   std::byte* payloads_;          ///< payload 字节缓冲区 / Byte buffer storing payloads.

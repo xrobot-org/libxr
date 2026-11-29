@@ -195,6 +195,9 @@ template <typename T>
 class SlotPool : public SlotPoolBase
 {
  public:
+  static_assert(std::is_trivially_copyable_v<T>,
+                "SlotPool requires a trivially copyable type");
+
   /**
    * @brief 构造槽池 / Construct one slot pool.
    * @param slot_count 槽总数 / Total number of slots
@@ -211,12 +214,11 @@ class SlotPool : public SlotPoolBase
    *        reading).
    * @param index 自己持有的槽位下标 / Slot index owned by the caller
    * @return 槽内数据的引用 / Reference to the slot data
-   * @note 槽存储仅分配原始字节；直接访问要求 `T` 及被访问子对象均为隐式生命周期类型
-   *       （如平凡/POD 载荷），否则调用方须确保目标槽上的 `T` 对象已开始生命周期。
-   *       Slot storage holds raw bytes only; direct access requires `T` and every
-   *       accessed subobject to be implicit-lifetime types (such as trivial/POD
-   *       payloads); otherwise a `T` object must already be alive in that slot before
-   *       calling `At()`.
+   * @note 槽存储仅分配原始字节；`SlotPool<T>` 要求 `T` 为平凡可拷贝且隐式生命周期
+   *       的载荷类型，不调用构造或析构函数。
+   *       Slot storage holds raw bytes only; `SlotPool<T>` requires a trivially
+   *       copyable, implicit-lifetime payload `T` and never runs constructors or
+   *       destructors.
    */
   T& At(size_t index) { return *std::launder(reinterpret_cast<T*>(SlotPtr(index))); }
   /// @brief 只读访问自己持有的槽 / Read-only access to an owned slot.
@@ -236,8 +238,6 @@ class SlotPool : public SlotPoolBase
    */
   ErrorCode Put(const T& value)
   {
-    static_assert(std::is_trivially_copyable_v<T>,
-                  "SlotPool::Put requires a trivially copyable type");
     size_t index = INVALID_INDEX;
     const ErrorCode ec = Acquire(index);
     if (ec != ErrorCode::OK)
@@ -260,8 +260,6 @@ class SlotPool : public SlotPoolBase
    */
   ErrorCode Get(T& value)
   {
-    static_assert(std::is_trivially_copyable_v<T>,
-                  "SlotPool::Get requires a trivially copyable type");
     size_t index = INVALID_INDEX;
     const ErrorCode ec = Take(index);
     if (ec != ErrorCode::OK)

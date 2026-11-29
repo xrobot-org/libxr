@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "../packet/packet.hpp"
 #include "crc.hpp"
@@ -13,7 +14,11 @@ namespace
 {
 size_t ValidateServerBufferLength(size_t buffer_length)
 {
-  REQUIRE(buffer_length > Topic::PACK_BASE_SIZE);
+  static_assert(LibXR::CACHE_LINE_SIZE <=
+                std::numeric_limits<size_t>::max() - sizeof(void*));
+  REQUIRE(buffer_length > Topic::PACK_BASE_SIZE &&
+          buffer_length <= std::numeric_limits<size_t>::max() - LibXR::CACHE_LINE_SIZE -
+                               sizeof(void*));
   return buffer_length;
 }
 }  // namespace

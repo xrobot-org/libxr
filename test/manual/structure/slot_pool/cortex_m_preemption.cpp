@@ -19,15 +19,15 @@
 #include "libxr_mem.hpp"
 #include "slot_pool.hpp"
 
-alignas(16) static unsigned char arena[2048];
+alignas(64) static unsigned char arena[2048];
 static size_t arena_used;
 void* operator new(size_t size, std::align_val_t alignment)
 {
-  auto align = static_cast<size_t>(alignment);
-  arena_used = (arena_used + align - 1) & ~(align - 1);
-  void* p = arena + arena_used;
-  arena_used += size;
-  return p;
+  const auto align = static_cast<size_t>(alignment);
+  const auto base = reinterpret_cast<uintptr_t>(arena);
+  const uintptr_t aligned = (base + arena_used + align - 1U) & ~(align - 1U);
+  arena_used = static_cast<size_t>(aligned - base) + size;
+  return reinterpret_cast<void*>(aligned);
 }
 void operator delete(void*) noexcept {}
 void operator delete(void*, size_t) noexcept {}
@@ -84,7 +84,7 @@ class WrapSlotPool : public LibXR::SlotPool<uint32_t>
   }
 };
 
-alignas(8) static unsigned char pool_storage[sizeof(WrapSlotPool)];
+alignas(WrapSlotPool) static unsigned char pool_storage[sizeof(WrapSlotPool)];
 static WrapSlotPool* pool;
 static size_t low_index;
 

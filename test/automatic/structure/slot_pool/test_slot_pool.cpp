@@ -11,6 +11,7 @@
  * is asserted online by the multi-producer, single-consumer case.
  */
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -45,6 +46,22 @@ class WrapPool : public LibXR::SlotPool<uint32_t>
   void PrimePublishSeq(uint32_t value)
   {
     publish_seq_.store(value, std::memory_order_relaxed);
+  }
+
+  /// 校验状态、序号与载荷三段按并发对齐隔离 / Verify states, seqs and slots separation.
+  void CheckLayoutIsolation() const
+  {
+    const auto states_addr = reinterpret_cast<uintptr_t>(states_);
+    const auto seqs_addr = reinterpret_cast<uintptr_t>(seqs_);
+    const auto slots_addr = reinterpret_cast<uintptr_t>(slots_);
+    const size_t min_region =
+        std::max(slot_count_ * sizeof(uint32_t), LibXR::CONCURRENCY_ALIGNMENT);
+    TEST_ASSERT(seqs_addr > states_addr);
+    TEST_ASSERT(slots_addr > seqs_addr);
+    TEST_ASSERT(seqs_addr - states_addr >= min_region);
+    TEST_ASSERT(slots_addr - seqs_addr >= min_region);
+    TEST_ASSERT(seqs_addr % LibXR::CONCURRENCY_ALIGNMENT == 0U);
+    TEST_ASSERT(slots_addr % LibXR::CONCURRENCY_ALIGNMENT == 0U);
   }
 };
 
@@ -482,6 +499,8 @@ void test_slot_pool()
 
   // DAP command/response pool shapes plus over-aligned and odd-byte shapes.
   {
+    WrapPool layout_pool(4);
+    layout_pool.CheckLayoutIsolation();
     CheckSlotShapeAlignmentAndIntegrity<DapCmdSlotShape, 4>();
     CheckSlotShapeAlignmentAndIntegrity<DapRespSlotShape, 4>();
     CheckSlotShapeAlignmentAndIntegrity<OverAlignedSlotShape, 3>();

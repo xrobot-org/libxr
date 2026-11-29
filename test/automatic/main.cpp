@@ -43,6 +43,7 @@ void test_message_packet();
 void test_message_topic();
 void test_message_topic_contract();
 void test_spsc_queue();
+void test_spsc_queue_contract();
 void test_spsc_prefix();
 void test_serialized_service();
 void test_rbt();
@@ -270,6 +271,8 @@ constexpr GroupedTestCase kMainTestCases[] = {
 
     {"data_structure_tests", {"rbt", &RunVoidEntry<test_rbt>, false}},
     {"data_structure_tests", {"spsc_queue", &RunVoidEntry<test_spsc_queue>, false}},
+    {"data_structure_tests",
+     {"spsc_queue_contract", &RunVoidEntry<test_spsc_queue_contract>, true, false}},
     {"data_structure_tests", {"spsc_prefix", &RunVoidEntry<test_spsc_prefix>, false}},
     {"data_structure_tests", {"object_pool", &RunVoidEntry<test_object_pool>, false}},
     {"data_structure_tests", {"lockfree_list", &RunVoidEntry<test_lockfree_list>, false}},

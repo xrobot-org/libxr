@@ -11,8 +11,15 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <limits>
 #include <type_traits>
+
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "libxr.hpp"
 #include "libxr_def.hpp"
@@ -506,4 +513,92 @@ void test_spsc_queue()
     TEST_ASSERT(queue.Pop(value) == LibXR::ErrorCode::EMPTY);
     TEST_ASSERT(queue.Size() == 0);
   }
+}
+
+void test_spsc_queue_contract()
+{
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+  auto expect_require = [](void (*fn)())
+  {
+    constexpr int EXIT_REQUIRE_HIT = 45;
+    constexpr int EXIT_UNEXPECTED = 46;
+
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    TEST_ASSERT(child >= 0);
+    if (child == 0)
+    {
+      auto cb = LibXR::Assert::FatalCallback::Create(
+          [](bool in_isr, int, const char* file, uint32_t line)
+          {
+            const bool is_require = (!in_isr && file == nullptr && line == 0U);
+            _exit(is_require ? EXIT_REQUIRE_HIT : EXIT_UNEXPECTED);
+          },
+          0);
+      LibXR::Assert::RegisterFatalErrorCallback(cb);
+      fn();
+      _exit(0);
+    }
+
+    int status = 0;
+    TEST_ASSERT(waitpid(child, &status, 0) == child);
+    TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_REQUIRE_HIT);
+  };
+
+  expect_require(
+      []
+      {
+        LibXR::SPSCQueueBase queue(0U, 4U);
+        UNUSED(queue);
+      });
+  expect_require(
+      []
+      {
+        LibXR::SPSCQueueBase queue(4U, 0U);
+        UNUSED(queue);
+      });
+  expect_require(
+      []
+      {
+        LibXR::SPSCQueueBase queue(4U, 0U, 2U);
+        UNUSED(queue);
+      });
+  expect_require(
+      []
+      {
+        LibXR::SPSCQueueBase queue(4U, 3U, 2U);
+        UNUSED(queue);
+      });
+  expect_require(
+      []
+      {
+        LibXR::SPSCQueueBase queue(32U, alignof(std::max_align_t) * 2U, 2U);
+        UNUSED(queue);
+      });
+  expect_require(
+      []
+      {
+        LibXR::SPSCQueueBase queue(std::numeric_limits<size_t>::max(), 2U, 1U);
+        UNUSED(queue);
+      });
+  expect_require(
+      []
+      {
+        LibXR::SPSCQueueBase queue(1U, std::numeric_limits<size_t>::max());
+        UNUSED(queue);
+      });
+  expect_require(
+      []
+      {
+        LibXR::SPSCQueueBase queue(8U, 8U, std::numeric_limits<size_t>::max() / 8U);
+        UNUSED(queue);
+      });
+  expect_require(
+      []
+      {
+        LibXR::SPSCQueueBase queue(
+            1U, std::numeric_limits<size_t>::max() - alignof(std::max_align_t));
+        UNUSED(queue);
+      });
+#endif
 }

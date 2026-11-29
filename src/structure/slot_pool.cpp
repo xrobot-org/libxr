@@ -43,7 +43,7 @@ SlotPoolBase::SlotPoolBase(size_t slot_size, size_t slot_align, size_t slot_coun
   REQUIRE(seq_offset <= MAX_SIZE - words_bytes);
   const size_t after_seqs = seq_offset + words_bytes;
 
-  const size_t slots_offset = AlignUp(after_seqs, slot_align);
+  const size_t slots_offset = AlignUp(after_seqs, std::max(slot_align, WORD_ALIGN));
   REQUIRE(slot_count_ <= MAX_SIZE / slot_stride_);
   const size_t slots_bytes = slot_stride_ * slot_count_;
   REQUIRE(slots_offset <= MAX_SIZE - slots_bytes);
@@ -55,9 +55,10 @@ SlotPoolBase::SlotPoolBase(size_t slot_size, size_t slot_align, size_t slot_coun
 
   void* const raw = ::operator new(total, std::align_val_t{alloc_align_});
   auto* const bytes = ::new (raw) std::byte[total];
+  void* const seq_raw = bytes + seq_offset;
+  slots_ = ::new (bytes + slots_offset) std::byte[slots_bytes];
   states_ = ::new (raw) Word[slot_count_];
-  seqs_ = ::new (static_cast<void*>(bytes + seq_offset)) Word[slot_count_];
-  slots_ = bytes + slots_offset;
+  seqs_ = ::new (seq_raw) Word[slot_count_];
 
   for (size_t index = 0; index < slot_count_; ++index)
   {

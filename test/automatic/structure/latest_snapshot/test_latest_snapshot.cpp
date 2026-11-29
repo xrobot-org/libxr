@@ -65,11 +65,27 @@ struct AggregateWithExplicitDefaultMember
   ExplicitDefaultSnapshot member;
 };
 
+struct ThrowingDefaultSnapshot
+{
+  ThrowingDefaultSnapshot() noexcept(false) : value(17U) {}
+  explicit ThrowingDefaultSnapshot(uint32_t value_in) noexcept : value(value_in) {}
+  uint32_t value;
+};
+
 static_assert(std::is_default_constructible_v<LibXR::LatestSnapshot<Snapshot>>);
+static_assert(std::is_nothrow_default_constructible_v<LibXR::LatestSnapshot<Snapshot>>);
 static_assert(
     std::is_default_constructible_v<LibXR::LatestSnapshot<ExplicitDefaultSnapshot>>);
+static_assert(std::is_nothrow_default_constructible_v<
+              LibXR::LatestSnapshot<ExplicitDefaultSnapshot>>);
 static_assert(std::is_default_constructible_v<
               LibXR::LatestSnapshot<AggregateWithExplicitDefaultMember>>);
+static_assert(std::is_nothrow_default_constructible_v<
+              LibXR::LatestSnapshot<AggregateWithExplicitDefaultMember>>);
+static_assert(
+    std::is_default_constructible_v<LibXR::LatestSnapshot<ThrowingDefaultSnapshot>>);
+static_assert(!std::is_nothrow_default_constructible_v<
+              LibXR::LatestSnapshot<ThrowingDefaultSnapshot>>);
 static_assert(!std::is_default_constructible_v<LibXR::LatestSnapshot<NoDefaultSnapshot>>);
 
 Snapshot MakeSnapshot(uint32_t sequence)

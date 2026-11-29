@@ -10,50 +10,30 @@ namespace LibXR
 {
 namespace
 {
-size_t AlignUpChecked(size_t size, size_t align)
-{
-  DEV_ASSERT(align > 0);
-  DEV_ASSERT((align & (align - 1)) == 0);
-  ASSERT(size <= std::numeric_limits<size_t>::max() - (align - 1));
-  return ((size + align - 1) / align) * align;
-}
+constexpr size_t PAYLOAD_ALLOC_ALIGN = alignof(std::max_align_t);
+static_assert(PAYLOAD_ALLOC_ALIGN > 0U &&
+              (PAYLOAD_ALLOC_ALIGN & (PAYLOAD_ALLOC_ALIGN - 1U)) == 0U);
+static_assert(PAYLOAD_ALLOC_ALIGN <= std::numeric_limits<size_t>::max() - sizeof(void*));
+constexpr size_t ALLOC_OVERHEAD = PAYLOAD_ALLOC_ALIGN + sizeof(void*);
 
 size_t ComputeStride(size_t element_size, size_t element_align)
 {
-  ASSERT(element_size > 0);
-  ASSERT(element_align > 0);
-  ASSERT((element_align & (element_align - 1)) == 0);
-  return AlignUpChecked(element_size, element_align);
-}
-
-size_t MultiplyChecked(size_t lhs, size_t rhs)
-{
-  if (lhs == 0 || rhs == 0)
-  {
-    return 0;
-  }
-
-  ASSERT(lhs <= std::numeric_limits<size_t>::max() / rhs);
-  return lhs * rhs;
+  REQUIRE(element_size > 0U && element_align > 0U &&
+          (element_align & (element_align - 1U)) == 0U &&
+          element_align <= PAYLOAD_ALLOC_ALIGN &&
+          element_size <= std::numeric_limits<size_t>::max() - (element_align - 1U));
+  return (element_size + (element_align - 1U)) & ~(element_align - 1U);
 }
 }  // namespace
 
 SPSCQueueBase::SPSCQueueBase(size_t element_size, size_t capacity)
-    : element_size_(element_size),
-      capacity_(capacity),
-      payload_alloc_align_(alignof(std::max_align_t)),
-      payload_stride_(ComputeStride(element_size, alignof(std::byte))),
-      payloads_(nullptr),
-      head_(0),
-      tail_(0)
+    : SPSCQueueBase(element_size, alignof(std::byte), capacity)
 {
-  InitStorage();
 }
 
 SPSCQueueBase::SPSCQueueBase(size_t element_size, size_t element_align, size_t capacity)
     : element_size_(element_size),
       capacity_(capacity),
-      payload_alloc_align_(alignof(std::max_align_t)),
       payload_stride_(ComputeStride(element_size, element_align)),
       payloads_(nullptr),
       head_(0),
@@ -64,20 +44,19 @@ SPSCQueueBase::SPSCQueueBase(size_t element_size, size_t element_align, size_t c
 
 void SPSCQueueBase::InitStorage()
 {
-  static_assert(alignof(std::max_align_t) > 0 &&
-                (alignof(std::max_align_t) & (alignof(std::max_align_t) - 1)) == 0);
-  ASSERT(element_size_ > 0);
-  ASSERT(capacity_ > 0);
-  ASSERT(capacity_ <= std::numeric_limits<size_t>::max() - 1);
+  constexpr size_t MAX_SIZE = std::numeric_limits<size_t>::max();
+  REQUIRE(capacity_ > 0U && capacity_ <= MAX_SIZE - 1U);
 
-  const size_t payload_bytes = MultiplyChecked(payload_stride_, RingCapacity());
-  payloads_ = static_cast<std::byte*>(
-      ::operator new[](payload_bytes, std::align_val_t(payload_alloc_align_)));
+  const size_t ring_capacity = RingCapacity();
+  REQUIRE(payload_stride_ <= (MAX_SIZE - ALLOC_OVERHEAD) / ring_capacity);
+  const size_t payload_bytes = payload_stride_ * ring_capacity;
+  void* const raw = ::operator new(payload_bytes, std::align_val_t{PAYLOAD_ALLOC_ALIGN});
+  payloads_ = ::new (raw) std::byte[payload_bytes];
 }
 
 SPSCQueueBase::~SPSCQueueBase()
 {
-  ::operator delete[](payloads_, std::align_val_t(payload_alloc_align_));
+  ::operator delete(payloads_, std::align_val_t{PAYLOAD_ALLOC_ALIGN});
 }
 
 ErrorCode SPSCQueueBase::PushBytes(const void* value)
