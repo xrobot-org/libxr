@@ -237,9 +237,10 @@ STM32OtgController::STM32OtgController(
   };
   auto rx = rx_ep_cfgs.begin();
   auto tx = tx_ep_cfgs.begin();
-  SetEndpoint0(
-      add_ep(Endpoint::EPNumber::EP0, Endpoint::Direction::IN, tx->fifo_size, tx->buffer),
-      add_ep(Endpoint::EPNumber::EP0, Endpoint::Direction::OUT, 0U, *rx));
+  auto* ep0_out = add_ep(Endpoint::EPNumber::EP0, Endpoint::Direction::OUT, 0U, *rx);
+  auto* ep0_in =
+      add_ep(Endpoint::EPNumber::EP0, Endpoint::Direction::IN, tx->fifo_size, tx->buffer);
+  SetEndpoint0(ep0_in, ep0_out);
   auto number = Endpoint::EPNumber::EP1;
   for (++rx; rx != rx_ep_cfgs.end(); ++rx)
   {
