@@ -3242,7 +3242,6 @@ void TestCdcEcho()
 void TestDualCdcSparseOut()
 {
   using LibXR::ReadOperation;
-  using LibXR::WriteOperation;
   using LibXR::USB::CDCUart;
   Ctl::Reset();
   Block ep0_out, ep0_in, ep1_out, ep1_in, ep2_in, ep3_out, ep3_in, ep4_in;
