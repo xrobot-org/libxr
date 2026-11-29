@@ -1,4 +1,5 @@
 #include "device_class.hpp"
+#include "libxr_mem.hpp"
 #include "winusb_msos20.hpp"
 
 namespace LibXR::USB::WinUsbMsOs20

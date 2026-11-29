@@ -1,5 +1,7 @@
 #include "stm32_canfd.hpp"
 
+#include "libxr_mem.hpp"
+
 #ifdef HAL_FDCAN_MODULE_ENABLED
 
 using namespace LibXR;

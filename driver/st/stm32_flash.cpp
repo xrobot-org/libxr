@@ -1,5 +1,7 @@
 #include "stm32_flash.hpp"
 
+#include "libxr_mem.hpp"
+
 #ifdef HAL_FLASH_MODULE_ENABLED
 
 using namespace LibXR;

@@ -5,6 +5,7 @@
 
 #include "ch32_dma.hpp"
 #include "ch32_gpio.hpp"
+#include "libxr_mem.hpp"
 
 using namespace LibXR;
 

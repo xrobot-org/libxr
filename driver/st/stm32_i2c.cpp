@@ -1,5 +1,6 @@
 #include "stm32_i2c.hpp"
 
+#include "libxr_mem.hpp"
 #include "stm32_dcache.hpp"
 #include "stm32_i2c_timing.hpp"
 #if defined(STM32F7)
