@@ -109,10 +109,6 @@ LibXR::ErrorCode DescriptorStrings::GenerateString(Index index, uint16_t lang)
     return LibXR::ErrorCode::NOT_FOUND;
   }
 
-  if (buffer_.size_ < 2U)
-  {
-    return LibXR::ErrorCode::FAILED;
-  }
   buffer[0] = 0U;
 
   if (index == Index::SERIAL_NUMBER_STRING && serial_uid_ != nullptr)
@@ -125,16 +121,11 @@ LibXR::ErrorCode DescriptorStrings::GenerateString(Index index, uint16_t lang)
     const char* const serial_prefix = pack->strings[IDX];
     const size_t prefix_utf16_len = pack->string_lens[IDX];
     const size_t uid_utf16_len = serial_uid_len_ * 4U;
-    if (uid_utf16_len > buffer_.size_ - 2U ||
-        prefix_utf16_len > buffer_.size_ - 2U - uid_utf16_len)
+    if (prefix_utf16_len > buffer_.size_ - 2U - uid_utf16_len)
     {
       return LibXR::ErrorCode::FAILED;
     }
     const size_t total_len = prefix_utf16_len + uid_utf16_len + 2U;
-    if (total_len > MAX_DESCRIPTOR_BYTES)
-    {
-      return LibXR::ErrorCode::FAILED;
-    }
 
     uint8_t* out = buffer + 2;
     size_t written = 0U;
@@ -169,7 +160,7 @@ LibXR::ErrorCode DescriptorStrings::GenerateString(Index index, uint16_t lang)
   const size_t expected_len = string_list_[ans]->string_lens[index_num - 1];
   size_t written = 0U;
   if (!EncodeUtf16Le(str, buffer + 2, buffer_.size_ - 2U, written) ||
-      written != expected_len || written > MAX_DESCRIPTOR_BYTES - 2U)
+      written != expected_len)
   {
     return LibXR::ErrorCode::FAILED;
   }
