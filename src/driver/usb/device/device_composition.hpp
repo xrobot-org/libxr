@@ -247,11 +247,8 @@ class DeviceComposition
                                    DeviceFeatureBuildContext::EntryVisitor visitor,
                                    void* user_data);
 
-  /// 收集并按构建器去重创建设备级 BOS 能力 / Collect and build deduplicated feature caps
-  void CollectAndBuildFeatures();
-
-  /// 按真实能力数量和大小初始化 BOS（无能力时零堆分配）/ Size and populate BOS (zero
-  /// allocations when empty)
+  /// 按真实能力数量和大小构建并接管 BOS（无能力时零堆分配）/ Collect features and
+  /// class BOS caps, then adopt storage (zero allocations when empty)
   void BuildBos();
 
   /// 当前配置的每个类 UnbindEndpoints，记为未配置 / UnbindEndpoints on every class
@@ -284,10 +281,6 @@ class DeviceComposition
   RawData config_buffer_{nullptr, 0};
   /// 接口字符串描述符缓冲 / Interface string descriptor buffer
   RawData string_buffer_{nullptr, 0};
-  /// 设备级特性生成的 BOS 能力表；无特性时为空 / Device-level feature BOS capabilities
-  BosCapability** feature_caps_ = nullptr;
-  size_t feature_cap_count_ =
-      0U;             ///< 设备级特性能力数量 / Number of feature capabilities
   BosManager bos_{};  ///< BOS，能力集合固定 / The BOS, with a fixed capability set
   /// @}
 

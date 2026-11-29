@@ -133,7 +133,6 @@ DeviceComposition::DeviceComposition(
   config_buffer_ = {new uint8_t[largest], largest};
 
   RegisterInterfaceStrings();
-  CollectAndBuildFeatures();
   BuildBos();
 }
 
@@ -266,14 +265,9 @@ void DeviceComposition::StreamFeatureEntries(
           walk.fingerprint == guard->expected_fingerprint);
 }
 
-void DeviceComposition::CollectAndBuildFeatures()
+void DeviceComposition::BuildBos()
 {
   const FeatureWalkResult expected = ForEachFeatureEmission(nullptr, nullptr);
-  if (expected.count == 0U)
-  {
-    return;
-  }
-
   size_t unique_builders = 0U;
   for (size_t idx = 0U; idx < expected.count; ++idx)
   {
@@ -283,10 +277,30 @@ void DeviceComposition::CollectAndBuildFeatures()
       ++unique_builders;
     }
   }
-  REQUIRE(unique_builders > 0U);
+  REQUIRE(expected.count == 0U || unique_builders > 0U);
 
-  feature_cap_count_ = unique_builders;
-  feature_caps_ = new BosCapability*[feature_cap_count_]();
+  size_t class_caps = 0U;
+  for (size_t i = 0U; i < class_count_; ++i)
+  {
+    for (size_t j = 0U; j < classes_[i]->GetBosCapabilityCount(); ++j)
+    {
+      if (classes_[i]->GetBosCapability(j) != nullptr)
+      {
+        REQUIRE(class_caps < std::numeric_limits<size_t>::max() - unique_builders);
+        ++class_caps;
+      }
+    }
+  }
+
+  const size_t max_caps = unique_builders + class_caps;
+  if (max_caps == 0U)
+  {
+    return;
+  }
+
+  auto** caps = new BosCapability*[max_caps];
+  size_t bos_cap_count = 0U;
+  size_t bos_bytes = LibXR::USB::BOS_HEADER_SIZE + LibXR::USB::USB2_EXT_CAP_SIZE;
 
   const BuildReplayGuard guard{this, expected.count, expected.fingerprint, false};
   size_t built = 0U;
@@ -295,31 +309,23 @@ void DeviceComposition::CollectAndBuildFeatures()
     DeviceFeatureBuilder builder = nullptr;
     if (IsFirstFeatureOccurrence(idx, expected, builder))
     {
-      REQUIRE(built < feature_cap_count_);
+      REQUIRE(built < unique_builders);
       const DeviceFeatureBuildContext ctx(&DeviceComposition::StreamFeatureEntries,
                                           &guard, builder, config_count_, composite_);
-      feature_caps_[built++] = builder(ctx);
+      if (BosCapability* cap = builder(ctx))
+      {
+        const size_t cap_size = cap->GetMaxCapabilityDescriptorSize();
+        REQUIRE(cap_size <= std::numeric_limits<size_t>::max() - bos_bytes);
+        bos_bytes += cap_size;
+        REQUIRE(bos_cap_count < max_caps);
+        caps[bos_cap_count++] = cap;
+      }
+      ++built;
     }
   }
-  REQUIRE(built == feature_cap_count_);
-}
+  REQUIRE(built == unique_builders);
 
-void DeviceComposition::BuildBos()
-{
-  size_t bos_cap_count = 0U;
-  size_t bos_bytes = LibXR::USB::BOS_HEADER_SIZE + LibXR::USB::USB2_EXT_CAP_SIZE;
-
-  for (size_t i = 0U; i < feature_cap_count_; ++i)
-  {
-    if (BosCapability* cap = feature_caps_[i])
-    {
-      const size_t cap_size = cap->GetMaxCapabilityDescriptorSize();
-      REQUIRE(cap_size <= std::numeric_limits<size_t>::max() - bos_bytes);
-      bos_bytes += cap_size;
-      ++bos_cap_count;
-    }
-  }
-
+  size_t class_added = 0U;
   for (size_t i = 0U; i < class_count_; ++i)
   {
     for (size_t j = 0U; j < classes_[i]->GetBosCapabilityCount(); ++j)
@@ -329,36 +335,21 @@ void DeviceComposition::BuildBos()
         const size_t cap_size = cap->GetMaxCapabilityDescriptorSize();
         REQUIRE(cap_size <= std::numeric_limits<size_t>::max() - bos_bytes);
         bos_bytes += cap_size;
-        ++bos_cap_count;
+        REQUIRE(bos_cap_count < max_caps);
+        caps[bos_cap_count++] = cap;
+        ++class_added;
       }
     }
   }
+  REQUIRE(class_added == class_caps);
 
   if (bos_cap_count == 0U)
   {
+    delete[] caps;
     return;
   }
 
-  bos_.Allocate(bos_bytes, bos_cap_count);
-  for (size_t i = 0U; i < feature_cap_count_; ++i)
-  {
-    if (BosCapability* cap = feature_caps_[i])
-    {
-      const bool added = bos_.AddCapability(cap);
-      REQUIRE(added);
-    }
-  }
-  for (size_t i = 0U; i < class_count_; ++i)
-  {
-    for (size_t j = 0U; j < classes_[i]->GetBosCapabilityCount(); ++j)
-    {
-      if (BosCapability* cap = classes_[i]->GetBosCapability(j))
-      {
-        const bool added = bos_.AddCapability(cap);
-        REQUIRE(added);
-      }
-    }
-  }
+  bos_.Adopt(caps, bos_cap_count, bos_bytes);
 }
 
 ErrorCode DeviceComposition::SetConfiguration(uint8_t value, Speed speed, bool in_isr)

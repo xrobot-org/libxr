@@ -2010,7 +2010,12 @@ void TestBosAndCompositionEdgeCases()
       }
     } vendor_slot_cap;
 
+    g_allocations.store(0U, std::memory_order_relaxed);
+    g_counting = true;
     LibXR::USB::BosManager zero_with_slot(0U, 1U);
+    g_counting = prev_counting;
+    const size_t zero_slot_allocs = g_allocations.load(std::memory_order_relaxed);
+    TEST_ASSERT(zero_slot_allocs == 1U);
     TEST_ASSERT(zero_with_slot.GetBosDescriptor().addr_ == nullptr);
     TEST_ASSERT(zero_with_slot.AddCapability(&vendor_slot_cap));
     TEST_ASSERT(zero_with_slot.GetBosDescriptor().addr_ == nullptr);

@@ -341,22 +341,18 @@ class BosManager
  private:
   friend class DeviceComposition;
 
-  /// 由组合层在存在至少一项 BOS 能力时分配槽位与缓冲 / Allocated by composition only
-  /// when at least one BOS capability exists
-  void Allocate(size_t buffer_size, size_t cap_num)
+  /// 由组合层直接接管已收集的非空能力数组与缓冲大小 / Adopt populated capability
+  /// array and size BOS buffer from composition
+  void Adopt(BosCapability** caps, size_t count, size_t buffer_size)
   {
+    REQUIRE(caps != nullptr && count > 0U && buffer_size > 0U);
     REQUIRE(caps_ == nullptr && bos_buffer_.addr_ == nullptr && cap_capacity_ == 0U &&
             count_ == 0U);
     static_default_ = false;
-    cap_capacity_ = cap_num;
-    if (cap_num > 0U)
-    {
-      caps_ = new BosCapability*[cap_num];
-    }
-    if (buffer_size > 0U)
-    {
-      bos_buffer_ = {new uint8_t[buffer_size], buffer_size};
-    }
+    caps_ = caps;
+    cap_capacity_ = count;
+    count_ = count;
+    bos_buffer_ = {new uint8_t[buffer_size], buffer_size};
   }
 
   size_t cap_capacity_ = 0;         ///< 能力指针容量 / Capability pointer capacity

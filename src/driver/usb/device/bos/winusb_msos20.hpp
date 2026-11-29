@@ -535,9 +535,11 @@ class MsOs20BosCapability final : public LibXR::USB::BosCapability
 };
 
 /**
- * @brief 向设备特性收集器注册一个接口的 WinUSB GUID（按需拉入 MS OS 2.0 构建代码）
- *        Register one interface's WinUSB GUID with a device feature collector
- *        (pulls MS OS 2.0 builder code into the link only when called).
+ * @brief 向设备特性收集器注册本类的 WinUSB GUID（绑定本类 `first_interface`，按需拉入
+ *        MS OS 2.0 构建代码）/ Register this class's WinUSB GUID (bound to its
+ *        `first_interface`; pulls MS OS 2.0 builder code into the link only when called).
+ * @note 每个 `DeviceClass` 实例至多贡献一个 WinUSB 功能子集。 / At most one WinUSB
+ *       function subset per `DeviceClass` instance.
  * @param collector 设备特性收集器 / Device feature collector
  * @param guid 接口 GUID 字符串；nullptr 或空串不贡献 / Interface GUID string; nullptr or
  *        empty contributes nothing

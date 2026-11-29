@@ -220,7 +220,7 @@ class WinUsbGuidClass final : public LibXR::USB::DeviceClass
     GROW,
     STREAM_SHRINK,
     STREAM_GROW,
-    REPLAY_DROP,
+    REPLAY_PAYLOAD_CHANGE,
     SWAP_FIRST,
     SWAP_SECOND,
     SHORT_SCAN_FLIP,
@@ -265,6 +265,7 @@ class WinUsbGuidClass final : public LibXR::USB::DeviceClass
       const LibXR::USB::DeviceFeatureCollector& collector) const override
   {
     static constexpr const char* GUID = "{12345678-1234-1234-1234-1234567890AB}";
+    static constexpr const char* GUID_ALT = "{00000000-0000-0000-0000-000000000001}";
     static constexpr uint8_t PAYLOAD = 0x5AU;
     const size_t c = calls_++;
     const char* selected = nullptr;
@@ -291,9 +292,9 @@ class WinUsbGuidClass final : public LibXR::USB::DeviceClass
         }
         selected = GUID;
         break;
-      case Mode::REPLAY_DROP:
-        // c==5,6: Measure/Emit replay drop -> StreamFeatureEntries fingerprint mismatch
-        selected = (c == 5U || c == 6U) ? nullptr : GUID;
+      case Mode::REPLAY_PAYLOAD_CHANGE:
+        // c==5,6: replay emits GUID_ALT (same count=2, hits fingerprint mismatch branch)
+        selected = (c == 5U || c == 6U) ? GUID_ALT : GUID;
         break;
       case Mode::SWAP_FIRST:
         // c<=3: Pass0+PassA [A,B]; c>=4: PassB [B,A]
@@ -383,12 +384,12 @@ void RejectFeatureBuilderSwap()
   (void)comp;
 }
 
-void RejectFeatureTransientDropInReplay()
+void RejectFeatureReplayPayloadChange()
 {
   LibXR::USB::EndpointPool pool;
   StubService svc;
   WinUsbGuidClass a(WinUsbGuidClass::Mode::ALWAYS);
-  WinUsbGuidClass b(WinUsbGuidClass::Mode::REPLAY_DROP);
+  WinUsbGuidClass b(WinUsbGuidClass::Mode::REPLAY_PAYLOAD_CHANGE);
   LibXR::USB::DeviceComposition comp(pool, svc, {&TEST_PACK}, {{&a, &b}});
   (void)comp;
 }
@@ -437,7 +438,7 @@ int main()
   ExpectRequireFailure(&RejectWinUsbStreamUnderfill);
   ExpectRequireFailure(&RejectWinUsbStreamOverfill);
   ExpectRequireFailure(&RejectFeatureBuilderSwap);
-  ExpectRequireFailure(&RejectFeatureTransientDropInReplay);
+  ExpectRequireFailure(&RejectFeatureReplayPayloadChange);
   ExpectRequireFailure(&RejectFeatureShortScanMismatch);
   ExpectRequireFailure(&RejectRecursiveForEachEntry);
   return 0;
