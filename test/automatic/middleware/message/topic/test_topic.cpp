@@ -317,18 +317,18 @@ void test_message_topic()
 
 void test_message_topic_contract()
 {
-  // 默认域在隐式启用前不得因显式 Domain("libxr_def_domain") 而对无参 Find 提前可见；
-  // 启用后两者共享同一域节点。
-  // The default domain must stay invisible to Topic::Find(name, nullptr) before first
-  // implicit activation even if Domain("libxr_def_domain") already ran, and must share
-  // the same DomainNode once activated.
+  // 默认域在编译期静态初始化且对无参 Find 与显式 Domain("libxr_def_domain") 立即共享
+  // 同一静态域节点。
+  // The static default domain shares the exact same DomainNode immediately between
+  // implicit default lookups and explicit Domain("libxr_def_domain").
   TEST_ASSERT(LibXR::Topic::Find("def_vis_early_tp") == nullptr);
   auto explicit_def = LibXR::Topic::Domain("libxr_def_domain");
+  TEST_ASSERT(
+      explicit_def.node_->key ==
+      LibXR::CRC32::Calculate("libxr_def_domain", sizeof("libxr_def_domain") - 1));
   auto early_tp = LibXR::Topic::CreateTopic<int>("def_vis_early_tp", &explicit_def);
   TEST_ASSERT(LibXR::Topic::Find("def_vis_early_tp", &explicit_def) ==
               static_cast<LibXR::Topic::TopicHandle>(early_tp));
-  TEST_ASSERT(LibXR::Topic::Find("def_vis_early_tp") == nullptr);
-  (void)LibXR::Topic::CreateTopic<int>("def_vis_trigger_tp");
   TEST_ASSERT(LibXR::Topic::Find("def_vis_early_tp") ==
               static_cast<LibXR::Topic::TopicHandle>(early_tp));
   // 同名 topic 的类型或发布者约定冲突，以及订阅者和回调的类型不符，在 Debug 和 Release
@@ -381,7 +381,6 @@ void test_message_topic_contract()
                                                  LibXR::CACHE_LINE_SIZE);
                      UNUSED(server);
                    });
-#ifdef LIBXR_DEBUG_BUILD
   ExpectTopicFatal(
       true,
       [&]
@@ -393,5 +392,4 @@ void test_message_topic_contract()
         srv.Register(tp1);
         srv.Register(tp2);
       });
-#endif
 }

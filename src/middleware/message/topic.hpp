@@ -212,16 +212,18 @@ class Topic
     explicit constexpr DomainNode(uint32_t domain_crc32) noexcept : key(domain_crc32) {}
 
     /**
-     * @brief 析构函数，断言节点不再挂接于全局域链中 / Destructor asserting the node is
-     *        unlinked
+     * @brief 域节点采用默认析构（全局域表节点常驻内存） /
+     *        Defaulted destructor (global domain nodes remain resident for process
+     *        lifetime)
      */
-    ~DomainNode() { ASSERT(next_.load(std::memory_order_relaxed) == nullptr); }
+    ~DomainNode() = default;
 
     std::atomic<DomainNode*> next_{
-        nullptr};         ///< 全局域链后继指针 / Next domain node in global registry.
-    uint32_t key = 0;     ///< 域名称 CRC32 键 / CRC32 key of the domain name.
-    LockFreeList topics;  ///< 该域内的无锁 topic 链表 / Lock-free list of topics in this
-                          ///< domain.
+        nullptr};      ///< 全局域链后继指针 / Next domain node in global registry.
+    uint32_t key = 0;  ///< 域名称 CRC32 键 / CRC32 key of the domain name.
+    std::atomic<LockFreeList::BaseNode*> topics_head_{
+        nullptr};  ///< 该域内的无锁 topic 链头 / Lock-free head pointer of topics in this
+                   ///< domain.
   };
 
   /**
@@ -372,23 +374,20 @@ class Topic
    *       If a topic with this name exists with a different type contract, or was
    *       created for a single publisher while multi_publisher is requested, a fatal
    *       error is raised in every build type.
-   * @note 顺序初始化不触发释放；若多线程并发首次创建同名 topic，竞争失败的候选节点及其
-   *       附属资源会通过 `delete` 回收，要求底层分配器支持释放（如 FreeRTOS `heap_1` 仅
-   *       支持顺序或互异键初始化；若在 `heap_1` 下于默认域并发创建不同名 topic，也须先
-   *       顺序初始化默认域 `libxr_def_domain`，否则并发首次触发 `EnsureDefaultDomain()`
-   *       时败选域节点会调用 `vPortFree`）。在 ThreadX 下，单发布者 topic
-   * 可用于静态构造、 `tx_application_define` 及调度启动后；`multi_publisher = true`
-   * 会创建 OS 互斥 量，仅允许在 `tx_application_define` 或调度启动后调用。 Sequential
-   * initialization never frees memory; concurrent first-time creation of an identical
-   * topic name reclaims the losing candidate via `delete`, requiring a free-capable
-   * allocator (e.g. FreeRTOS `heap_1` supports sequential or distinct-topic
-   * initialization only; when using `heap_1`, initialize the default domain
-   * `libxr_def_domain` sequentially before creating distinct-name topics concurrently so
-   * `EnsureDefaultDomain()` never races into `vPortFree`). Under ThreadX,
-   * single-publisher topics may be created in static constructors,
-   *       `tx_application_define`, or post-scheduler context, whereas `multi_publisher =
-   *       true` creates an OS mutex and requires `tx_application_define` or
-   *       post-scheduler context.
+   * @note 默认域采用编译期静态初始化，零堆分配。命名域与顺序创建 topic 均不触发释放；
+   *       若多线程并发首次创建同名 topic，竞争失败的候选节点及其附属资源会通过
+   *       `delete` 回收，要求底层分配器支持释放（如 FreeRTOS `heap_1` 仅支持顺序或互异
+   *       键初始化）。在 ThreadX 下，单发布者 topic 可用于静态构造、
+   *       `tx_application_define` 及调度启动后；`multi_publisher = true` 会创建 OS 互斥
+   *       量，仅允许在 `tx_application_define` 或调度启动后调用。
+   *       The default domain is statically initialized with zero heap allocation. Named
+   *       domains and sequential topic creation never free memory; concurrent first-time
+   *       creation of an identical topic name reclaims the losing candidate via `delete`,
+   *       requiring a free-capable allocator (e.g. FreeRTOS `heap_1` supports sequential
+   *       or distinct-topic initialization only). Under ThreadX, single-publisher topics
+   *       may be created in static constructors, `tx_application_define`, or
+   * post-scheduler context, whereas `multi_publisher = true` creates an OS mutex and
+   * requires `tx_application_define` or post-scheduler context.
    */
   Topic(const char* name, TypeID::ID payload_type_id, size_t payload_size,
         size_t payload_alignment, Domain* domain = nullptr, bool multi_publisher = false);
@@ -649,12 +648,6 @@ class Topic
  private:
   TopicHandle block_ = nullptr;  ///< 当前 topic 视图绑定的状态块 / Runtime state block
                                  ///< bound to the current topic view.
-
-  /**
-   * @brief 确保默认域节点已创建 / Ensure the default domain node exists
-   * @return 默认域节点指针 / Default domain node pointer
-   */
-  static DomainNode* EnsureDefaultDomain();
 
   /**
    * @brief 校验 server 侧字节发布前提 / Check the preconditions of one server-side byte

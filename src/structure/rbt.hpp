@@ -289,15 +289,13 @@ class RBTree
    * user-defined function).
    * @tparam Data 存储的数据类型 / Type of data stored in the node.
    * @tparam Func 用户定义的操作函数 / User-defined function to apply.
-   * @tparam LimitMode 结构大小检查模式 / Size limit check mode.
    * @param func 作用于每个节点的函数 / Function applied to each node.
    * @return 操作结果，成功返回 `ErrorCode::OK`
    *         Operation result: `ErrorCode::OK` on success.
    */
-  template <typename Data, typename Func, SizeLimitMode LimitMode = SizeLimitMode::MORE>
+  template <typename Data, typename Func>
   ErrorCode Foreach(Func func)
   {
-    UNUSED(LimitMode);
     mutex_.Lock();
     ErrorCode result = RbtreeForeach<Data>(root_, func);
     mutex_.Unlock();

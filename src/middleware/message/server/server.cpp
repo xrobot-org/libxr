@@ -46,11 +46,7 @@ void Topic::Server::Register(TopicHandle topic)
       { return node.data_->data_.crc32 == key; },
       [topic]() { return new LockFreeList::Node<TopicHandle>(topic); });
 
-  if (winner->data_ != topic)
-  {
-    ASSERT(false);
-    return;
-  }
+  REQUIRE(winner->data_ == topic);
 }
 
 size_t Topic::Server::ParseData(ConstRawData data)

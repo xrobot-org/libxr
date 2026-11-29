@@ -62,11 +62,9 @@ class Topic::Server
    *       `CACHE_LINE_SIZE` alignment during construction; registration also
    *       asserts that the topic's `payload_alignment <= CACHE_LINE_SIZE`.
    * @note 重复注册同一 `TopicHandle` 为幂等无操作；若注册另一个 wire CRC32 碰撞的不同
-   *       `TopicHandle`，保留先注册者，在调试构建触发 `ASSERT(false)`，并在所有构建类型
-   *       下拒绝本次注册。
+   *       `TopicHandle`，在所有构建类型中触发致命错误。
    *       Re-registering the identical `TopicHandle` is an idempotent no-op; registering
-   *       a distinct `TopicHandle` with a colliding wire CRC32 keeps the first-published
-   *       winner, triggers `ASSERT(false)` in debug builds, and rejects the duplicate in
+   *       a distinct `TopicHandle` with a colliding wire CRC32 raises a fatal error in
    *       every build type.
    */
   void Register(TopicHandle topic);

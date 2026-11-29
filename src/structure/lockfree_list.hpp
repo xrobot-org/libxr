@@ -196,8 +196,6 @@ class LockFreeList
    *             The type of stored data.
    * @tparam Func 回调函数类型。
    *              The callback function type.
-   * @tparam LimitMode 保留的源码兼容模板参数（无运行时开销）。
-   *                   Retained source-compatibility template parameter (no-op).
    * @param func 需要应用于每个节点数据的回调函数。
    *             The callback function to be applied to each node's data.
    * @return 返回 `ErrorCode`，指示操作是否成功。
@@ -207,10 +205,9 @@ class LockFreeList
    * list are homogeneous `Node<Data>` instances; heterogeneous intrusive lists (e.g.
    * `Topic` subscriber lists) must use `ForeachNode` with tag dispatch.
    */
-  template <typename Data, typename Func, SizeLimitMode LimitMode = SizeLimitMode::MORE>
+  template <typename Data, typename Func>
   ErrorCode Foreach(Func func) const
   {
-    UNUSED(LimitMode);
     return ForeachNode([&](BaseNode& node)
                        { return func(static_cast<Node<Data>&>(node).data_); });
   }

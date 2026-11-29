@@ -62,6 +62,11 @@ struct Topic::ASyncBlock : public Topic::SuberBlock
 template <typename Data>
 class Topic::ASyncSubscriber
 {
+  static_assert(
+      !requires { Data::operator new(sizeof(Data)); },
+      "LibXR::Topic::ASyncSubscriber does not support Data with a class-specific "
+      "operator new.");
+
  public:
   /**
    * @brief 通过主题名称构造异步订阅者 / Construct an asynchronous subscriber by topic
@@ -70,11 +75,6 @@ class Topic::ASyncSubscriber
    * @param domain 可选的域指针 / Optional domain pointer
    * @note 包含初始化期动态内存分配，订阅者应长期存在 / Contains initialization-time
    * dynamic allocation; subscribers are expected to be long-lived
-   * @note 本地接收对象与订阅块合并在一次全局 `::operator new` 分配中构造，不调用类专属
-   *       `Data::operator new` /
-   *       The local receive object and subscriber block are constructed inside one
-   *       combined global `::operator new` allocation; class-specific `Data::operator
-   *       new` is not used
    */
   ASyncSubscriber(const char* name, Domain* domain = nullptr)
       : ASyncSubscriber(Topic(WaitTopic(name, UINT32_MAX, domain)))
@@ -87,11 +87,6 @@ class Topic::ASyncSubscriber
    * @param topic 订阅的主题 / Subscribed topic
    * @note 包含初始化期动态内存分配，订阅者应长期存在 / Contains initialization-time
    * dynamic allocation; subscribers are expected to be long-lived
-   * @note 本地接收对象与订阅块合并在一次全局 `::operator new` 分配中构造，不调用类专属
-   *       `Data::operator new` /
-   *       The local receive object and subscriber block are constructed inside one
-   *       combined global `::operator new` allocation; class-specific `Data::operator
-   *       new` is not used
    */
   ASyncSubscriber(Topic topic)
   {
