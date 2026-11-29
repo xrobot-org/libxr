@@ -120,6 +120,25 @@ void TestPacketHeaderAndServerParse()
   TEST_ASSERT(rx_value == value2);
   TEST_ASSERT(TimestampUs(cb_timestamp) == TimestampUs(timestamp2));
 
+  // 先用噪声把满容量 Server
+  // 的读写指针推到非零偏移，再分段喂入跨环尾的完整包并紧接第二包。 Advance the
+  // exact-capacity server's ring pointers to a non-zero offset with noise, then feed a
+  // split packet that wraps across the ring end followed by a second packet.
+  const uint8_t noise[5] = {0x01, 0x02, 0x03, 0x04, 0x05};
+  TEST_ASSERT(exact_size_server.ParseData(LibXR::ConstRawData(noise, sizeof(noise))) ==
+              0);
+  const auto* packed_bytes = reinterpret_cast<const uint8_t*>(&packed_data);
+  const size_t first_half = PACKET_SIZE - 2;
+  TEST_ASSERT(
+      exact_size_server.ParseData(LibXR::ConstRawData(packed_bytes, first_half)) == 0);
+  std::vector<uint8_t> tail_and_next(packed_bytes + first_half,
+                                     packed_bytes + PACKET_SIZE);
+  tail_and_next.insert(tail_and_next.end(), packed_bytes, packed_bytes + PACKET_SIZE);
+  rx_value = -1.0;
+  TEST_ASSERT(exact_size_server.ParseData(
+                  LibXR::ConstRawData(tail_and_next.data(), tail_and_next.size())) == 2);
+  TEST_ASSERT(rx_value == value2);
+
   const double raw_value = 72.72;
   const LibXR::MicrosecondTimestamp raw_timestamp(6006);
   uint8_t raw_packet[PACKET_SIZE] = {};

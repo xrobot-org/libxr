@@ -11,11 +11,16 @@
  * is asserted online by the multi-producer, single-consumer case.
  */
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <type_traits>
 
+#include "contract_test_common.hpp"
 #include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "test.hpp"
@@ -37,6 +42,22 @@ class WrapPool : public LibXR::SlotPool<uint32_t>
   {
     publish_seq_.store(value, std::memory_order_relaxed);
   }
+
+  /// 校验状态、序号与载荷三段按并发对齐隔离 / Verify states, seqs and slots separation.
+  void CheckLayoutIsolation() const
+  {
+    const auto states_addr = reinterpret_cast<uintptr_t>(states_);
+    const auto seqs_addr = reinterpret_cast<uintptr_t>(seqs_);
+    const auto slots_addr = reinterpret_cast<uintptr_t>(slots_);
+    const size_t min_region =
+        std::max(slot_count_ * sizeof(uint32_t), LibXR::CONCURRENCY_ALIGNMENT);
+    TEST_ASSERT(seqs_addr > states_addr);
+    TEST_ASSERT(slots_addr > seqs_addr);
+    TEST_ASSERT(seqs_addr - states_addr >= min_region);
+    TEST_ASSERT(slots_addr - seqs_addr >= min_region);
+    TEST_ASSERT(seqs_addr % LibXR::CONCURRENCY_ALIGNMENT == 0U);
+    TEST_ASSERT(slots_addr % LibXR::CONCURRENCY_ALIGNMENT == 0U);
+  }
 };
 
 struct NoDefaultPayload
@@ -45,6 +66,54 @@ struct NoDefaultPayload
 
   uint32_t value;  ///< 有效载荷值 / Payload value.
 };
+
+struct alignas(64) OverAlignedSlotShape
+{
+  uint64_t tag = 0U;
+  uint8_t bytes[56]{};
+};
+
+struct OddByteSlotShape
+{
+  uint8_t bytes[3]{};
+};
+
+template <typename SlotType, size_t Count>
+void CheckSlotShapeAlignmentAndIntegrity()
+{
+  static_assert(std::is_trivially_copyable_v<SlotType>);
+  LibXR::SlotPool<SlotType> pool(Count);
+  std::array<size_t, Count> claimed{};
+
+  for (size_t i = 0; i < Count; ++i)
+  {
+    TEST_ASSERT(pool.Acquire(claimed[i]) == LibXR::ErrorCode::OK);
+    auto* ptr = &pool.At(claimed[i]);
+    TEST_ASSERT(reinterpret_cast<uintptr_t>(ptr) % alignof(SlotType) == 0U);
+    std::memset(static_cast<void*>(ptr), static_cast<int>(0x20U + i), sizeof(SlotType));
+  }
+  size_t overflow_slot = 0;
+  TEST_ASSERT(pool.Acquire(overflow_slot) == LibXR::ErrorCode::FULL);
+
+  for (size_t i = 0; i < Count; ++i)
+  {
+    pool.Publish(claimed[i]);
+  }
+
+  for (size_t i = 0; i < Count; ++i)
+  {
+    size_t taken = 0;
+    TEST_ASSERT(pool.Take(taken) == LibXR::ErrorCode::OK);
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&pool.At(taken));
+    const uint8_t expected = static_cast<uint8_t>(0x20U + i);
+    for (size_t b = 0; b < sizeof(SlotType); ++b)
+    {
+      TEST_ASSERT(bytes[b] == expected);
+    }
+    pool.Release(taken);
+  }
+  TEST_ASSERT(pool.Take(overflow_slot) == LibXR::ErrorCode::EMPTY);
+}
 
 struct ProducerArg
 {
@@ -380,6 +449,14 @@ void test_slot_pool()
     TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::EMPTY);
   }
 
+  // Layout isolation plus over-aligned and odd-byte shapes.
+  {
+    WrapPool layout_pool(4);
+    layout_pool.CheckLayoutIsolation();
+    CheckSlotShapeAlignmentAndIntegrity<OverAlignedSlotShape, 3>();
+    CheckSlotShapeAlignmentAndIntegrity<OddByteSlotShape, 5>();
+  }
+
   // Two producers and two consumers with the smallest legal capacity.
   {
     RunStress<2, 2, 5000>(2);
@@ -389,4 +466,36 @@ void test_slot_pool()
   {
     RunStress<4, 4, 2000>(64);
   }
+}
+
+void test_slot_pool_contract()
+{
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+  constexpr size_t MAX_SZ = std::numeric_limits<size_t>::max();
+  constexpr size_t HIGH_BIT_ALIGN = size_t{1} << (sizeof(size_t) * 8U - 1U);
+  struct BadCase
+  {
+    size_t slot_size;
+    size_t slot_align;
+    size_t slot_count;
+  };
+  constexpr BadCase CASES[] = {
+      {0U, 4U, 2U},
+      {4U, 4U, 0U},
+      {4U, 0U, 2U},
+      {4U, 3U, 2U},
+      {MAX_SZ, 8U, 1U},
+      {64U, 64U, MAX_SZ / 64U},
+      {1U, HIGH_BIT_ALIGN, 1U},
+  };
+  for (const auto& c : CASES)
+  {
+    LibXRTest::ExpectRequireFailure(
+        [&]
+        {
+          LibXR::SlotPoolBase pool(c.slot_size, c.slot_align, c.slot_count);
+          UNUSED(pool);
+        });
+  }
+#endif
 }

@@ -51,7 +51,7 @@ void HandleAnsiCharacter(char data)
     switch (data)
     {
       case 'A':
-        if (history_index_ < int(history_.Size()) - 1)
+        if (history_index_ < static_cast<int>(history_count_) - 1)
         {
           history_index_++;
           ShowHistory();

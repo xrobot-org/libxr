@@ -10,7 +10,7 @@ from unicorn.arm_const import UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC, UC_AR
 
 ROOT = Path(__file__).resolve().parents[4]
 HARNESS = Path(__file__).with_name('cortex_m_preemption.cpp')
-parser = argparse.ArgumentParser(description='Run Cortex-M SlotPool preemption regression using real ARM instructions. Same scenario runs the origin/dev MPMC queue as the failing comparison.')
+parser = argparse.ArgumentParser(description='Run Cortex-M SlotPool preemption regression using real ARM instructions.')
 parser.add_argument('--compiler', required=True, help='Path to an Arm Cortex-M C++20 compiler')
 parser.add_argument('--output-dir', type=Path, help='Directory for compiled ARM ELF files and results.json')
 arguments = parser.parse_args()
@@ -24,8 +24,6 @@ FUNCTIONS = (
     'SpLowAcquire', 'SpLowWrite', 'SpLowPublish', 'SpLowTake', 'SpLowRead', 'SpLowRelease',
     'SpLowPut', 'SpLowGet', 'SpHighPut', 'SpHighGet', 'SpHighGetThenPut',
     'SpHighPutThenDrain3', 'SpHighDrain2',
-    'MpmcInit2Full', 'MpmcInit4TwoPublished', 'MpmcLowPop', 'MpmcLowPush', 'MpmcHighPop',
-    'MpmcHighPush', 'MpmcHighPopThenPush', 'MpmcHighPushThenDrain3',
 )
 
 
@@ -36,9 +34,8 @@ def build(mode):
             '-O0' if mode == 'debug' else '-O2',
             '-DLIBXR_SINGLE_CORE=1', '-DLIBXR_SYSTEM_freertos=True',
             '-DLIBXR_DEBUG_BUILD', '-DLIBXR_DEV_ASSERT_BUILD',
-            f'-I{ROOT}/src/core', f'-I{ROOT}/src/structure', f'-I{ROOT}/src/structure/queue',
+            f'-I{ROOT}/src/core', f'-I{ROOT}/src/structure',
             str(HARNESS), str(ROOT / 'src/structure/slot_pool.cpp'),
-            str(ROOT / 'src/structure/queue/mpmc_queue_base.cpp'),
             '-Wl,--gc-sections', '-Wl,-e,SpInit2Empty', '-Wl,-Ttext,0x10000',
             '-Wl,-Tdata,0x20000000']
     for function in FUNCTIONS:
@@ -242,8 +239,7 @@ def slotpool_preemption_cases(target):
                   drain=[target.read('sp_drain_status', 2, signed=True), target.read('sp_drain_value', 2)])
     assert result['drain'] == [[0, -13], [9, 0]], result['drain']
 
-    # Same scenario as mpmc_false_empty_hides_published: three published items
-    # with one push in flight must all drain.
+    # Three published items with one push in flight must all drain.
     target.call('SpInit4TwoPublished')
     target.write('sp_low_value', 1002)
     target.write('sp_high_put_value', 1003)
@@ -253,27 +249,6 @@ def slotpool_preemption_cases(target):
                   drain_status=target.read('sp_drain_status', 3, signed=True),
                   drain_value=target.read('sp_drain_value', 3))
     assert result['drain_status'] == [0, 0, 0] and result['drain_value'] == [1000, 1001, 1003], result
-
-
-def mpmc_comparison_cases(target):
-    # Same scenario as sp_interrupted_get_not_blocking: MPMC returns a false
-    # FULL when the interrupt's Push wraps onto the interrupted Pop cell.
-    target.call('MpmcInit2Full')
-    target.run_preempted('MpmcLowPop', 'MpmcHighPopThenPush')
-    result = dict(test='mpmc_false_full_on_interrupted_pop', high_pop=target.read('mpmc_high_status', 1, signed=True),
-                  high_push=target.read('mpmc_high_status', 2, signed=True)[1])
-    assert result['high_pop'] == 0 and result['high_push'] == -14, result
-
-    # Same scenario as sp_interrupted_put_hides_nothing: MPMC hides the later
-    # published item behind the interrupted push cell.
-    target.call('MpmcInit4TwoPublished')
-    target.write('mpmc_low_value', 1002)
-    target.write('mpmc_high_value', 1003)
-    target.run_preempted('MpmcLowPush', 'MpmcHighPushThenDrain3')
-    result = dict(test='mpmc_false_empty_hides_published', push=target.read('mpmc_high_status', 2, signed=True)[1],
-                  drain_status=target.read('mpmc_high_status', 5, signed=True)[2:],
-                  drain_value=target.read('mpmc_drain_value', 3))
-    assert result['drain_status'] == [0, 0, -13], result
 
 
 results = []
@@ -288,10 +263,6 @@ for mode in ('debug', 'release'):
     target = Target(elf)
     slotpool_preemption_cases(target)
     results.append(dict(mode=mode, variant='slotpool', test='preempted_put_get', status='PASS'))
-
-    target = Target(elf)
-    mpmc_comparison_cases(target)
-    results.append(dict(mode=mode, variant='mpmc', test='false_full_and_false_empty', status='PASS (fails as expected: baseline MPMC)'))
 
 print(json.dumps(dict(status='PASS', cases=len(results), output_dir=str(WORK), results=results), indent=2))
 (WORK / 'results.json').write_text(json.dumps(dict(status='PASS', cases=len(results), results=results), indent=2) + '\n')

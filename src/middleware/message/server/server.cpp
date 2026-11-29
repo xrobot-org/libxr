@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "../packet/packet.hpp"
 #include "crc.hpp"
@@ -9,11 +10,23 @@
 
 using namespace LibXR;
 
+namespace
+{
+size_t ValidateServerBufferLength(size_t buffer_length)
+{
+  static_assert(LibXR::CACHE_LINE_SIZE <=
+                std::numeric_limits<size_t>::max() - sizeof(void*));
+  REQUIRE(buffer_length > Topic::PACK_BASE_SIZE &&
+          buffer_length <= std::numeric_limits<size_t>::max() - LibXR::CACHE_LINE_SIZE -
+                               sizeof(void*));
+  return buffer_length;
+}
+}  // namespace
+
 Topic::Server::Server(size_t buffer_length)
     : topic_map_([](const uint32_t& a, const uint32_t& b) { return (a > b) - (a < b); }),
-      queue_(1, buffer_length)
+      queue_(1, ValidateServerBufferLength(buffer_length))
 {
-  ASSERT(buffer_length > PACK_BASE_SIZE);
   parse_buff_.size_ = buffer_length;
   parse_buff_.addr_ =
       new (std::align_val_t(LibXR::CACHE_LINE_SIZE)) uint8_t[parse_buff_.size_];

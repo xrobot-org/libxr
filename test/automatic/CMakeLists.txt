@@ -314,8 +314,6 @@ add_executable(
   structure/latest_snapshot/test_latest_snapshot.cpp
   structure/lockfree_list/test_lockfree_list.cpp
   structure/object_pool/test_object_pool.cpp
-  structure/queue/mpmc_queue/test_mpmc_queue.cpp
-  structure/queue/queue/test_queue.cpp
   structure/queue/spsc_queue/test_spsc_prefix.cpp
   structure/queue/spsc_queue/test_spsc_queue.cpp
   structure/rbt/test_rbt.cpp

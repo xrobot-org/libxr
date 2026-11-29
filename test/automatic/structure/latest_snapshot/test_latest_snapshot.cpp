@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <thread>
+#include <type_traits>
 
 #include "latest_snapshot.hpp"
 #include "test.hpp"
@@ -46,6 +47,47 @@ struct Snapshot
   uint32_t payload[16]{};
 };
 
+struct NoDefaultSnapshot
+{
+  explicit NoDefaultSnapshot(uint32_t value_in) : value(value_in) {}
+  uint32_t value;
+};
+
+struct ExplicitDefaultSnapshot
+{
+  explicit ExplicitDefaultSnapshot() = default;
+  explicit ExplicitDefaultSnapshot(uint32_t value_in) : value(value_in) {}
+  uint32_t value = 11U;
+};
+
+struct AggregateWithExplicitDefaultMember
+{
+  ExplicitDefaultSnapshot member;
+};
+
+struct ThrowingDefaultSnapshot
+{
+  ThrowingDefaultSnapshot() noexcept(false) : value(17U) {}
+  explicit ThrowingDefaultSnapshot(uint32_t value_in) noexcept : value(value_in) {}
+  uint32_t value;
+};
+
+static_assert(std::is_default_constructible_v<LibXR::LatestSnapshot<Snapshot>>);
+static_assert(std::is_nothrow_default_constructible_v<LibXR::LatestSnapshot<Snapshot>>);
+static_assert(
+    std::is_default_constructible_v<LibXR::LatestSnapshot<ExplicitDefaultSnapshot>>);
+static_assert(std::is_nothrow_default_constructible_v<
+              LibXR::LatestSnapshot<ExplicitDefaultSnapshot>>);
+static_assert(std::is_default_constructible_v<
+              LibXR::LatestSnapshot<AggregateWithExplicitDefaultMember>>);
+static_assert(std::is_nothrow_default_constructible_v<
+              LibXR::LatestSnapshot<AggregateWithExplicitDefaultMember>>);
+static_assert(
+    std::is_default_constructible_v<LibXR::LatestSnapshot<ThrowingDefaultSnapshot>>);
+static_assert(!std::is_nothrow_default_constructible_v<
+              LibXR::LatestSnapshot<ThrowingDefaultSnapshot>>);
+static_assert(!std::is_default_constructible_v<LibXR::LatestSnapshot<NoDefaultSnapshot>>);
+
 Snapshot MakeSnapshot(uint32_t sequence)
 {
   Snapshot value{};
@@ -76,8 +118,35 @@ bool IsValid(const Snapshot& value)
 
 void TestInitialAndLatestOnlySemantics()
 {
-  LibXR::LatestSnapshot<Snapshot> snapshot(MakeSnapshot(0U));
+  LibXR::LatestSnapshot<Snapshot> default_snapshot;
   Snapshot output{};
+  output.sequence = 99U;
+  output.inverse = 99U;
+  TEST_ASSERT(!default_snapshot.LoadLatest(output));
+  TEST_ASSERT(IsValid(output));
+  TEST_ASSERT(output.sequence == 0U);
+  default_snapshot.Store(MakeSnapshot(7U));
+  TEST_ASSERT(default_snapshot.LoadLatest(output));
+  TEST_ASSERT(IsValid(output));
+  TEST_ASSERT(output.sequence == 7U);
+
+  LibXR::LatestSnapshot<ExplicitDefaultSnapshot> explicit_default_snapshot;
+  ExplicitDefaultSnapshot explicit_out(0U);
+  TEST_ASSERT(!explicit_default_snapshot.LoadLatest(explicit_out));
+  TEST_ASSERT(explicit_out.value == 11U);
+
+  LibXR::LatestSnapshot<AggregateWithExplicitDefaultMember> agg_explicit_snapshot;
+  AggregateWithExplicitDefaultMember agg_out{ExplicitDefaultSnapshot(0U)};
+  TEST_ASSERT(!agg_explicit_snapshot.LoadLatest(agg_out));
+  TEST_ASSERT(agg_out.member.value == 11U);
+
+  LibXR::LatestSnapshot<NoDefaultSnapshot> non_default_snapshot(NoDefaultSnapshot(13U));
+  NoDefaultSnapshot non_default_out(0U);
+  TEST_ASSERT(!non_default_snapshot.LoadLatest(non_default_out));
+  TEST_ASSERT(non_default_out.value == 13U);
+
+  LibXR::LatestSnapshot<Snapshot> snapshot(MakeSnapshot(0U));
+  output = Snapshot{};
 
   TEST_ASSERT(!snapshot.LoadLatest(output));
   TEST_ASSERT(IsValid(output));

@@ -41,8 +41,8 @@ class SlotPoolBase
    * @param slot_align 槽存储的对齐要求 / Alignment requirement of the slot storage
    * @param slot_count 槽总数 / Total number of slots
    *
-   * @note 仅构造时分配内存，运行期不再分配 / Allocates only at construction;
-   *       no allocation at run time.
+   * @note 仅构造时执行一次连续内存分配，运行期不再分配 / Allocates one contiguous
+   *       backing block at construction; no allocation at run time.
    */
   SlotPoolBase(size_t slot_size, size_t slot_align, size_t slot_count);
   /**
@@ -133,8 +133,8 @@ class SlotPoolBase
   const size_t slot_size_;    ///< 单个槽的字节数 / Byte size of one slot.
   const size_t slot_count_;   ///< 槽总数 / Total number of slots.
   const size_t slot_stride_;  ///< 相邻槽位之间的步长 / Byte stride between slots.
-  const size_t alloc_align_;  ///< 槽存储的分配对齐 / Allocation alignment of the slot
-                              ///< storage.
+  const size_t alloc_align_;  ///< 连续底盘存储的分配对齐 / Allocation alignment of the
+                              ///< single contiguous backing block.
   std::atomic<uint32_t>* states_;  ///< 每槽状态字 / Per-slot atomic state word.
   std::atomic<uint32_t>* seqs_;    ///< 每槽发布序号 / Per-slot publish sequence.
   std::byte* slots_;               ///< 槽存储缓冲区 / Byte buffer storing slots.
@@ -195,6 +195,9 @@ template <typename T>
 class SlotPool : public SlotPoolBase
 {
  public:
+  static_assert(std::is_trivially_copyable_v<T>,
+                "SlotPool requires a trivially copyable type");
+
   /**
    * @brief 构造槽池 / Construct one slot pool.
    * @param slot_count 槽总数 / Total number of slots
@@ -211,10 +214,18 @@ class SlotPool : public SlotPoolBase
    *        reading).
    * @param index 自己持有的槽位下标 / Slot index owned by the caller
    * @return 槽内数据的引用 / Reference to the slot data
+   * @note 槽存储仅分配原始字节；`SlotPool<T>` 要求 `T` 为平凡可拷贝且隐式生命周期
+   *       的载荷类型，不调用构造或析构函数。
+   *       Slot storage holds raw bytes only; `SlotPool<T>` requires a trivially
+   *       copyable, implicit-lifetime payload `T` and never runs constructors or
+   *       destructors.
    */
-  T& At(size_t index) { return *static_cast<T*>(SlotPtr(index)); }
+  T& At(size_t index) { return *std::launder(reinterpret_cast<T*>(SlotPtr(index))); }
   /// @brief 只读访问自己持有的槽 / Read-only access to an owned slot.
-  const T& At(size_t index) const { return *static_cast<const T*>(SlotPtr(index)); }
+  const T& At(size_t index) const
+  {
+    return *std::launder(reinterpret_cast<const T*>(SlotPtr(index)));
+  }
 
   /**
    * @brief 便捷入队：`Acquire` + 拷贝 + `Publish` / Convenient enqueue:
@@ -227,8 +238,6 @@ class SlotPool : public SlotPoolBase
    */
   ErrorCode Put(const T& value)
   {
-    static_assert(std::is_trivially_copyable_v<T>,
-                  "SlotPool::Put requires a trivially copyable type");
     size_t index = INVALID_INDEX;
     const ErrorCode ec = Acquire(index);
     if (ec != ErrorCode::OK)
@@ -251,8 +260,6 @@ class SlotPool : public SlotPoolBase
    */
   ErrorCode Get(T& value)
   {
-    static_assert(std::is_trivially_copyable_v<T>,
-                  "SlotPool::Get requires a trivially copyable type");
     size_t index = INVALID_INDEX;
     const ErrorCode ec = Take(index);
     if (ec != ErrorCode::OK)

@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 
 #include "libxr.hpp"
 #include "libxr_def.hpp"
@@ -267,4 +268,17 @@ void test_message_topic_contract()
   ExpectTopicFatal(
       true,
       [&] { (void)LibXR::Topic::FindOrCreate<double>("contract_tp", &domain, true); });
+  ExpectTopicFatal(true,
+                   [&]
+                   {
+                     LibXR::Topic::Server server(LibXR::Topic::PACK_BASE_SIZE);
+                     UNUSED(server);
+                   });
+  ExpectTopicFatal(true,
+                   [&]
+                   {
+                     LibXR::Topic::Server server(std::numeric_limits<size_t>::max() -
+                                                 LibXR::CACHE_LINE_SIZE);
+                     UNUSED(server);
+                   });
 }
