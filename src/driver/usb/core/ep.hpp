@@ -1257,6 +1257,8 @@ class Endpoint
    *       a class writing its descriptors with it, before any bind.
    */
   uint16_t PacketSizeFor(const Config& cfg, Speed speed) const;
+  /// 用已知 hw 算包长（供 Configure 和 PacketSizeFor 共用）/ Compute packet size from hw
+  uint16_t PacketSizeWith(const Config& cfg, Speed speed, const HwLimits& hw) const;
   /**
    * @brief 某个配置在某个速度下会得到的“一个服务区间最多几个包”/ Packets in one
    *        service interval a configuration gets at a speed
@@ -1267,6 +1269,9 @@ class Endpoint
    *       Called and used as PacketSizeFor; Configure uses the same computation.
    */
   uint8_t PacketsPerIntervalFor(const Config& cfg, Speed speed) const;
+  /// 用已知 packet 和 hw 算一个服务区间包数 / Compute interval packets from packet & hw
+  uint8_t PacketsPerIntervalWith(const Config& cfg, Speed speed, size_t packet,
+                                 const HwLimits& hw) const;
   /// 请求 owner 为本端点启动排队请求 / Ask the owner to start this endpoint's queue
   void NotifyOwner(bool in_isr);
   /// 槽 index 的内存，长度为 size / Memory of slot index, size bytes long

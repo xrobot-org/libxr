@@ -188,10 +188,12 @@ class DetachTimer
   /// 计时对象正在等 defer 的重试（只在节拍上下文读写）/ The condition is waiting for a
   /// retry of defer (read and written in the tick context only)
   bool retry_ = false;
+#ifdef LIBXR_DEBUG_BUILD
   /// 计时开始时的 TickCount() 和 Timebase 毫秒，检测用 / TickCount() and Timebase ms at
   /// the start of the count, for the check
   uint32_t tick_at_halt_ = 0U;
   uint32_t ms_at_halt_ = 0U;
+#endif
   /// 计时对象，只在 ATTACHED → DETACHING 时 Start / The counting condition, started
   /// only on ATTACHED -> DETACHING
   DriverAsyncCondition condition_;

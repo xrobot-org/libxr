@@ -62,32 +62,29 @@ size_t SpeedLimit(Endpoint::Type type, Speed speed)
   return 0U;
 }
 
-/// 包长对类型和速度是否合法 / Whether a packet size is legal for the type and speed
-bool IsLegalPacket(Endpoint::Type type, Speed speed, size_t packet)
+/// 不超过 room 的最大合法包长，0 表示没有 / Largest legal size up to room, 0 if none
+size_t LargestLegal(Endpoint::Type type, Speed speed, size_t room)
 {
   const size_t limit = SpeedLimit(type, speed);
-  if (packet == 0U || packet > limit)
+  const size_t packet = std::min(room, limit);
+  if (packet == 0U)
   {
-    return false;
+    return 0U;
   }
   if (type == Endpoint::Type::CONTROL || type == Endpoint::Type::BULK)
   {
     // 控制和批量只有固定几个值：全速 8、16、32、64，其余速度只有上限本身。
     // Control and bulk allow a few values only: 8, 16, 32 or 64 at full speed, the
     // limit itself at the other speeds.
-    return packet == limit ||
-           (speed == Speed::FULL && (packet == 8U || packet == 16U || packet == 32U));
-  }
-  return true;
-}
-
-/// 不超过 room 的最大合法包长，0 表示没有 / Largest legal size up to room, 0 if none
-size_t LargestLegal(Endpoint::Type type, Speed speed, size_t room)
-{
-  size_t packet = std::min(room, SpeedLimit(type, speed));
-  while (packet != 0U && !IsLegalPacket(type, speed, packet))
-  {
-    --packet;
+    if (packet == limit)
+    {
+      return limit;
+    }
+    if (speed != Speed::FULL || packet < 8U)
+    {
+      return 0U;
+    }
+    return packet >= 32U ? 32U : (packet >= 16U ? 16U : 8U);
   }
   return packet;
 }
@@ -247,13 +244,13 @@ ErrorCode Endpoint::Configure(const Config& cfg, bool in_isr)
   {
     return ErrorCode::ARG_ERR;
   }
-  const uint16_t packet = PacketSizeFor(cfg, speed);
+  const HwLimits hw = HardwareLimits(cfg.direction, cfg.type);
+  const uint16_t packet = PacketSizeWith(cfg, speed, hw);
   if (packet == 0U)
   {
     return ErrorCode::NO_BUFF;
   }
-  const uint8_t interval = PacketsPerIntervalFor(cfg, speed);
-  const HwLimits hw = HardwareLimits(cfg.direction, cfg.type);
+  const uint8_t interval = PacketsPerIntervalWith(cfg, speed, packet, hw);
 
   Config chosen = cfg;
   chosen.max_packet_size = packet;
@@ -850,13 +847,9 @@ void Endpoint::Deliver(bool in_isr, ErrorCode result, size_t actual, const Slot&
   on_complete_.Run(in_isr, Completion{result, actual, slot});
 }
 
-uint16_t Endpoint::PacketSizeFor(const Config& cfg, Speed speed) const
+uint16_t Endpoint::PacketSizeWith(const Config& cfg, Speed speed,
+                                  const HwLimits& hw) const
 {
-  if (!DirectionFits(avail_direction_, cfg.direction))
-  {
-    return 0U;
-  }
-  const HwLimits hw = HardwareLimits(cfg.direction, cfg.type);
   ASSERT(hw.max_packets >= 1U && hw.max_bytes >= hw.max_packet_size);
   // 硬件直接读写槽时，被停的槽留到停止结束：非控制端点只有一个槽就会无槽可用。
   // Where the hardware accesses the slot directly the stopped slot is kept until the
@@ -871,14 +864,18 @@ uint16_t Endpoint::PacketSizeFor(const Config& cfg, Speed speed) const
   return static_cast<uint16_t>(LargestLegal(cfg.type, speed, room));
 }
 
-uint8_t Endpoint::PacketsPerIntervalFor(const Config& cfg, Speed speed) const
+uint16_t Endpoint::PacketSizeFor(const Config& cfg, Speed speed) const
 {
-  const size_t packet = PacketSizeFor(cfg, speed);
-  if (packet == 0U)
+  if (!DirectionFits(avail_direction_, cfg.direction))
   {
     return 0U;
   }
-  const HwLimits hw = HardwareLimits(cfg.direction, cfg.type);
+  return PacketSizeWith(cfg, speed, HardwareLimits(cfg.direction, cfg.type));
+}
+
+uint8_t Endpoint::PacketsPerIntervalWith(const Config& cfg, Speed speed, size_t packet,
+                                         const HwLimits& hw) const
+{
   ASSERT(hw.max_packets_per_interval >= 1U);
   // 包数上限为 0 时 room 为 0，结果也是 0。
   // A count bound of 0 makes room 0, and the result 0 as well.
@@ -892,6 +889,17 @@ uint8_t Endpoint::PacketsPerIntervalFor(const Config& cfg, Speed speed) const
     room = std::min({room, slot_size_ / packet, hw.max_packets, hw.max_bytes / packet});
   }
   return LargestInterval(speed, packet, room);
+}
+
+uint8_t Endpoint::PacketsPerIntervalFor(const Config& cfg, Speed speed) const
+{
+  if (!DirectionFits(avail_direction_, cfg.direction))
+  {
+    return 0U;
+  }
+  const HwLimits hw = HardwareLimits(cfg.direction, cfg.type);
+  const size_t packet = PacketSizeWith(cfg, speed, hw);
+  return (packet == 0U) ? 0U : PacketsPerIntervalWith(cfg, speed, packet, hw);
 }
 
 void Endpoint::NotifyOwner(bool in_isr) { pool_->RequestEndpoint(pending_bit_, in_isr); }

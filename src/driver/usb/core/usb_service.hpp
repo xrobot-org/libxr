@@ -326,6 +326,9 @@ class DeviceService
    */
   void Enter(uint32_t events, bool in_isr);
 
+  /// 触发 SerializedService::Invoke 并转交 Serve / Invoke SerializedService and run Serve
+  void InvokeServe(uint32_t events, bool in_isr);
+
   /**
    * @brief owner 的一轮 / One owner pass
    * @param events 本轮取到的事件位 / Event bits taken for this pass

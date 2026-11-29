@@ -487,6 +487,17 @@ class DeviceCore
   /// 发状态 IN（零长度包）/ Send the status IN (a zero-length packet)
   void StatusIn(bool in_isr);
 
+  /// 清空传输状态并取走原类指针 / Clear transfer state and return owning class
+  inline DeviceClass* ClearTransfer()
+  {
+    DeviceClass* item = control_class_;
+    control_class_ = nullptr;
+    phase_ = Phase::IDLE;
+    in_data_ = {nullptr, 0};
+    transferred_ = 0U;
+    return item;
+  }
+
   /// 传输正常结束：阶段回到空闲，类 OnControlComplete，OnControlReady / Normal end:
   /// phase back to idle, class OnControlComplete, OnControlReady
   void Finish(bool in_isr);

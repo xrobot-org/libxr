@@ -54,14 +54,14 @@ void EndpointSlots::Enable(bool sending)
                                         std::memory_order_relaxed));
 }
 
-uint8_t EndpointSlots::Disable()
+uint8_t EndpointSlots::ClearSlots(bool disable)
 {
   uint32_t old = word_.load(std::memory_order_relaxed);
   uint32_t next;
   uint8_t freed;
   do
   {
-    next = old & ~ENABLED_BIT;
+    next = disable ? (old & ~ENABLED_BIT) : old;
     freed = 0U;
     for (uint8_t i = 0U; i < slot_count_; ++i)
     {
@@ -71,7 +71,7 @@ uint8_t EndpointSlots::Disable()
         next = WithState(next, i, FREE);
         ++freed;
       }
-      else if (state == LENT)
+      else if (disable && state == LENT)
       {
         next = WithState(next, i, STALE);
       }
@@ -81,27 +81,9 @@ uint8_t EndpointSlots::Disable()
   return freed;
 }
 
-uint8_t EndpointSlots::DropQueued()
-{
-  uint32_t old = word_.load(std::memory_order_relaxed);
-  uint32_t next;
-  uint8_t freed;
-  do
-  {
-    next = old;
-    freed = 0U;
-    for (uint8_t i = 0U; i < slot_count_; ++i)
-    {
-      if (StateOf(old, i) == QUEUED)
-      {
-        next = WithState(next, i, FREE);
-        ++freed;
-      }
-    }
-  } while (!word_.compare_exchange_weak(old, next, std::memory_order_acq_rel,
-                                        std::memory_order_relaxed));
-  return freed;
-}
+uint8_t EndpointSlots::Disable() { return ClearSlots(true); }
+
+uint8_t EndpointSlots::DropQueued() { return ClearSlots(false); }
 
 LibXR::ErrorCode EndpointSlots::LendForSending(Lend& lend)
 {
@@ -253,27 +235,23 @@ EndpointSlots::Queued EndpointSlots::TakeNext()
   return {pick, records_[pick].request};
 }
 
-void EndpointSlots::FinishFree(uint8_t index)
+void EndpointSlots::FinishTo(uint8_t index, uint32_t next_state, bool require_enabled)
 {
   uint32_t old = word_.load(std::memory_order_relaxed);
   do
   {
     ASSERT(index < slot_count_ && StateOf(old, index) == IN_FLIGHT);
-  } while (!word_.compare_exchange_weak(old, WithState(old, index, FREE),
+    ASSERT(!require_enabled || (old & ENABLED_BIT) != 0U);
+  } while (!word_.compare_exchange_weak(old, WithState(old, index, next_state),
                                         std::memory_order_acq_rel,
                                         std::memory_order_relaxed));
 }
 
+void EndpointSlots::FinishFree(uint8_t index) { FinishTo(index, FREE, false); }
+
 uint32_t EndpointSlots::FinishLent(uint8_t index)
 {
-  uint32_t old = word_.load(std::memory_order_relaxed);
-  do
-  {
-    ASSERT(index < slot_count_ && StateOf(old, index) == IN_FLIGHT);
-    ASSERT((old & ENABLED_BIT) != 0U);
-  } while (!word_.compare_exchange_weak(old, WithState(old, index, LENT),
-                                        std::memory_order_acq_rel,
-                                        std::memory_order_relaxed));
+  FinishTo(index, LENT, true);
   // 上一次借出结束时戳已经推进过，所以现在的戳只属于这一次借出。
   // The stamp advanced when the previous lend ended, so the current one belongs to this
   // lend alone.
@@ -285,8 +263,8 @@ EndpointSlots::Request EndpointSlots::RequestOf(uint8_t index) const
   // 在途的槽只有 owner 能改变，它的记录在下一次借出并排队之前不变。
   // Only the owner changes an in-flight slot, and its record stays as it is until the
   // slot is lent and queued again.
-  ASSERT(index < slot_count_ &&
-         StateOf(word_.load(std::memory_order_relaxed), index) == IN_FLIGHT);
+  DEV_ASSERT(index < slot_count_ &&
+             StateOf(word_.load(std::memory_order_relaxed), index) == IN_FLIGHT);
   return records_[index].request;
 }
 

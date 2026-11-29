@@ -488,7 +488,7 @@ void FSDevEndpoint::ConfigureHardware(const Config& cfg)
   // HeldInReset); the reset handling that follows configures the endpoint again, so
   // this is no failure.
   const bool written = SetStat(IsIn() ? FSDEV_STAT_TX_NAK : FSDEV_STAT_RX_NAK);
-  ASSERT(written || HeldInReset());
+  DEV_ASSERT(written || HeldInReset());
   UNUSED(written);
 }
 

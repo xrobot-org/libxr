@@ -1158,7 +1158,7 @@ void ESP32USBEndpoint::CloseHardware(bool in_isr)
   // Windows host on the same IP in an STM32H723).
   auto* dev = Dwc();
   EpRegs* regs = IsIn() ? InEp(num) : OutEp(num);
-  ASSERT((regs->ctl & CTL_EPENA) == 0U);
+  DEV_ASSERT((regs->ctl & CTL_EPENA) == 0U);
   dev->daintmsk_reg.val &= ~(IsIn() ? (1UL << num) : ((1UL << num) << 16U));
   regs->ctl = (regs->ctl & CTL_KEEP) | CTL_SNAK;
 }

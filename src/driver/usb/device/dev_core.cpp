@@ -35,6 +35,20 @@ bool IsEndpointIndex(uint16_t index) { return (index & 0xff70U) == 0U; }
 /// 标准特性选择子 / Standard feature selectors
 constexpr uint16_t FEATURE_ENDPOINT_HALT = 0U;
 
+/// 复位控制端点状态：被 STALL 时清除挂起，否则刷新缓冲 / Reset control endpoint: clear
+/// stall when halted, otherwise flush
+void ResetControlEndpoint(LibXR::USB::Endpoint* ep, bool in_isr)
+{
+  if (ep->IsStalled())
+  {
+    (void)ep->ClearStall(in_isr);
+  }
+  else
+  {
+    ep->Flush(in_isr);
+  }
+}
+
 }  // namespace
 
 DeviceCore::DeviceCore(
@@ -54,7 +68,9 @@ DeviceCore::DeviceCore(
   ASSERT(speed == Speed::FULL || speed == Speed::HIGH);
   ASSERT(packet == 8U || packet == 16U || packet == 32U || packet == 64U);
   ASSERT(speed != Speed::HIGH || packet == 64U);
-  ASSERT(pool_.GetEndpoint0In() != nullptr && pool_.GetEndpoint0Out() != nullptr);
+  Endpoint* in0 = pool_.GetEndpoint0In();
+  Endpoint* out0 = pool_.GetEndpoint0Out();
+  ASSERT(in0 != nullptr && out0 != nullptr);
 
   const size_t capacity = composition_.ControlReceiveCapacity();
   control_buffer_ = {new uint8_t[capacity], capacity};
@@ -62,10 +78,10 @@ DeviceCore::DeviceCore(
 
   // EP0 的回调在这里设一次，之后每次 Configure 都沿用。
   // EP0's callbacks are set here once; every later Configure keeps them.
-  pool_.GetEndpoint0In()->SetOnComplete(Callback<const Endpoint::Completion&>::Create(
+  in0->SetOnComplete(Callback<const Endpoint::Completion&>::Create(
       [](bool in_isr, DeviceCore* self, const Endpoint::Completion& completion)
       { self->InComplete(in_isr, completion); }, this));
-  pool_.GetEndpoint0Out()->SetOnComplete(Callback<const Endpoint::Completion&>::Create(
+  out0->SetOnComplete(Callback<const Endpoint::Completion&>::Create(
       [](bool in_isr, DeviceCore* self, const Endpoint::Completion& completion)
       { self->OutComplete(in_isr, completion); }, this));
   service_.SetDeviceHandler(
@@ -95,27 +111,11 @@ void DeviceCore::OnSetup(bool in_isr, const SetupPacket& setup)
   // The old transfer ends here: back to idle first, so the old requests a flush hands
   // back are not taken for the current transfer.
   AbortTransfer(in_isr);
-  Endpoint* in0 = pool_.GetEndpoint0In();
-  Endpoint* out0 = pool_.GetEndpoint0Out();
   // Flush 不离开 STALLED；上一个传输被拒绝时，清除 STALL 才能收发新传输。
   // Flush does not leave STALLED; after a refused transfer, clearing the halt is what
   // lets the new one move data.
-  if (in0->IsStalled())
-  {
-    (void)in0->ClearStall(in_isr);
-  }
-  else
-  {
-    in0->Flush(in_isr);
-  }
-  if (out0->IsStalled())
-  {
-    (void)out0->ClearStall(in_isr);
-  }
-  else
-  {
-    out0->Flush(in_isr);
-  }
+  ResetControlEndpoint(pool_.GetEndpoint0In(), in_isr);
+  ResetControlEndpoint(pool_.GetEndpoint0Out(), in_isr);
   setup_ = setup;
   if (Dispatch(in_isr) != ErrorCode::OK)
   {
@@ -783,12 +783,7 @@ void DeviceCore::StatusIn(bool in_isr)
 
 void DeviceCore::Finish(bool in_isr)
 {
-  DeviceClass* item = control_class_;
-  control_class_ = nullptr;
-  phase_ = Phase::IDLE;
-  in_data_ = {nullptr, 0};
-  transferred_ = 0U;
-  if (item != nullptr)
+  if (DeviceClass* item = ClearTransfer())
   {
     item->OnControlComplete(in_isr, setup_);
   }
@@ -804,12 +799,7 @@ void DeviceCore::StallTransfer(bool in_isr)
 
 void DeviceCore::AbortTransfer(bool in_isr)
 {
-  DeviceClass* item = control_class_;
-  control_class_ = nullptr;
-  phase_ = Phase::IDLE;
-  in_data_ = {nullptr, 0};
-  transferred_ = 0U;
-  if (item != nullptr)
+  if (DeviceClass* item = ClearTransfer())
   {
     item->OnControlAbort(in_isr, setup_);
   }

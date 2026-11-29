@@ -12,15 +12,23 @@ size_t DescriptorStrings::CheckedLangCount(
 DescriptorStrings::DescriptorStrings(
     const std::initializer_list<const LanguagePack*>& lang_list, const uint8_t* uid,
     size_t uid_len)
+    : DescriptorStrings(lang_list, uid, uid_len, 0U)
+{
+}
+
+DescriptorStrings::DescriptorStrings(
+    const std::initializer_list<const LanguagePack*>& lang_list, const uint8_t* uid,
+    size_t uid_len, size_t min_string_bytes)
     : LANG_NUM(CheckedLangCount(lang_list)),
       header_(new uint16_t[LANG_NUM + 1]),
       land_id_(header_ + 1),
       string_list_(new const LanguagePack*[LANG_NUM])
 {
   REQUIRE(uid != nullptr || uid_len == 0U);
+  REQUIRE(min_string_bytes <= MAX_DESCRIPTOR_BYTES - 2U);
 
   auto lang = lang_list.begin();
-  size_t max_str_len = 0U;
+  size_t max_str_len = min_string_bytes;
 
   // 每个字节 -> 2 个 HEX 字符 -> 每字符 2 字节 UTF-16LE => 每字节 4 字节 UTF-16LE。
   // Each UID byte expands to 2 hex digits (4 bytes in UTF-16LE).
@@ -111,60 +119,44 @@ LibXR::ErrorCode DescriptorStrings::GenerateString(Index index, uint16_t lang)
 
   buffer[0] = 0U;
 
-  if (index == Index::SERIAL_NUMBER_STRING && serial_uid_ != nullptr)
+  // 序列号带 UID 时渲染为 配置前缀 + UID 十六进制；与普通字符串共用同一编码与容量检查。
+  // Serial with UID = prefix + UTF-16LE hex pairs; shares the same encoding & guard path.
+  const LanguagePack* pack = string_list_[ans];
+  const size_t entry_idx = index_num - 1U;
+  const char* const str = pack->strings[entry_idx];
+  const size_t expected_len = pack->string_lens[entry_idx];
+  const bool with_uid = (index == Index::SERIAL_NUMBER_STRING && serial_uid_ != nullptr);
+  const size_t uid_utf16_len = with_uid ? (serial_uid_len_ * 4U) : 0U;
+  if (expected_len > buffer_.size_ - 2U - uid_utf16_len)
   {
-    // 序列号字符串 = 配置前缀 + UID 的 UTF-16LE 十六进制表示。
-    // Serial string = configured prefix + UID rendered as UTF-16LE hex pairs.
-    const LanguagePack* pack = string_list_[ans];
-    constexpr size_t IDX = static_cast<size_t>(Index::SERIAL_NUMBER_STRING) - 1;
+    return LibXR::ErrorCode::FAILED;
+  }
 
-    const char* const serial_prefix = pack->strings[IDX];
-    const size_t prefix_utf16_len = pack->string_lens[IDX];
-    const size_t uid_utf16_len = serial_uid_len_ * 4U;
-    if (prefix_utf16_len > buffer_.size_ - 2U - uid_utf16_len)
-    {
-      return LibXR::ErrorCode::FAILED;
-    }
-    const size_t total_len = prefix_utf16_len + uid_utf16_len + 2U;
+  uint8_t* out = buffer + 2U;
+  size_t written = 0U;
+  if (!EncodeUtf16Le(str, out, buffer_.size_ - 2U - uid_utf16_len, written) ||
+      written != expected_len)
+  {
+    return LibXR::ErrorCode::FAILED;
+  }
+  out += written;
 
-    uint8_t* out = buffer + 2;
-    size_t written = 0U;
-    if (!EncodeUtf16Le(serial_prefix, out, buffer_.size_ - 2U - uid_utf16_len, written) ||
-        written != prefix_utf16_len)
-    {
-      return LibXR::ErrorCode::FAILED;
-    }
-    out += written;
-
+  if (with_uid)
+  {
     static constexpr char HEX[16] = {'0', '1', '2', '3', '4', '5', '6', '7',
                                      '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'};
 
     for (size_t i = 0; i < serial_uid_len_; ++i)
     {
-      uint8_t b = serial_uid_[i];
-      char hi = HEX[(b >> 4) & 0x0F];
-      char lo = HEX[b & 0x0F];
-
-      *out++ = static_cast<uint8_t>(hi);
+      const uint8_t b = serial_uid_[i];
+      *out++ = static_cast<uint8_t>(HEX[(b >> 4) & 0x0F]);
       *out++ = 0x00;
-      *out++ = static_cast<uint8_t>(lo);
+      *out++ = static_cast<uint8_t>(HEX[b & 0x0F]);
       *out++ = 0x00;
     }
-
-    buffer[0] = static_cast<uint8_t>(total_len);
-    buffer[1] = 0x03;
-    return LibXR::ErrorCode::OK;
   }
 
-  const char* str = string_list_[ans]->strings[index_num - 1];
-  const size_t expected_len = string_list_[ans]->string_lens[index_num - 1];
-  size_t written = 0U;
-  if (!EncodeUtf16Le(str, buffer + 2, buffer_.size_ - 2U, written) ||
-      written != expected_len)
-  {
-    return LibXR::ErrorCode::FAILED;
-  }
-  buffer[0] = static_cast<uint8_t>(written + 2U);
+  buffer[0] = static_cast<uint8_t>(expected_len + uid_utf16_len + 2U);
   buffer[1] = 0x03;
   return LibXR::ErrorCode::OK;
 }

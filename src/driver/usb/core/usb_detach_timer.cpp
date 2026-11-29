@@ -1,7 +1,9 @@
 #include "usb_detach_timer.hpp"
 
 #include "libxr_assert.hpp"
+#ifdef LIBXR_DEBUG_BUILD
 #include "timebase.hpp"
+#endif
 
 namespace LibXR::USB
 {
@@ -10,11 +12,13 @@ namespace
 {
 /// defer 失败后重试的间隔（毫秒）/ Retry interval after a failed defer (ms)
 constexpr uint32_t DEFER_RETRY_MS = 1U;
+#ifdef LIBXR_DEBUG_BUILD
 /// 没有节拍的检测：Timebase 过了 detach_ms 的这么多倍而节拍没动 / Missing-tick check:
 /// this many times detach_ms passed on Timebase while the tick did not move
 constexpr uint32_t NO_TICK_FACTOR = 3U;
 
 uint32_t NowMs() { return static_cast<uint32_t>(Timebase::GetMilliseconds()); }
+#endif
 }  // namespace
 
 DetachTimer::DetachTimer(DeviceService& service, uint32_t detach_ms)
@@ -47,11 +51,13 @@ DetachTimer::HaltResult DetachTimer::OnHalted(bool attach_wanted)
     {
       case State::ATTACHED:
       {
+#ifdef LIBXR_DEBUG_BUILD
         // 先记下检测用的起点，再进入计时状态；计时对象此时一定空闲（只在这里启动）。
         // Record the check's starting point first, then enter counting; the condition
         // is idle here for sure (it is started only here).
         tick_at_halt_ = DriverAsyncCondition::TickCount();
         ms_at_halt_ = NowMs();
+#endif
         if (!state_.compare_exchange_weak(state, counting, std::memory_order_acq_rel,
                                           std::memory_order_acquire))
         {
@@ -114,6 +120,7 @@ bool DetachTimer::WantAttach()
       case State::DETACHING:
       case State::DETACHING_WANTED:
       {
+#ifdef LIBXR_DEBUG_BUILD
         // 没有节拍的检测：Timebase 显示早该结束而节拍一次也没来。时间戳回退只会让差值
         // 变小，只会漏报。
         // Missing-tick check: Timebase shows the count should have ended long ago while
@@ -123,6 +130,7 @@ bool DetachTimer::WantAttach()
         ASSERT(elapsed < NO_TICK_FACTOR * detach_ms_ ||
                DriverAsyncCondition::TickCount() != tick_at_halt_);
         UNUSED(elapsed);
+#endif
         if (state == State::DETACHING_WANTED ||
             state_.compare_exchange_weak(state, State::DETACHING_WANTED,
                                          std::memory_order_acq_rel,
