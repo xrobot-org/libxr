@@ -1,5 +1,4 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-type-cstyle-cast,performance-no-int-to-ptr)
-#include <algorithm>
 #include <cstring>
 
 #include "ch32_usb_dev.hpp"
@@ -56,6 +55,16 @@ void ClearPendingOtgFsInterrupts()
   }
 }
 
+RawData At(const std::initializer_list<RawData>& list, size_t index)
+{
+  return index < list.size() ? list.begin()[index] : RawData{nullptr, 0U};
+}
+
+void AddEp(USB::EndpointPool& pool, CH32USBOtgFS& self, Ep* ep)
+{
+  REQUIRE(pool.Put(ep) == ErrorCode::OK && self.Register(*ep) == ErrorCode::OK);
+}
+
 }  // namespace
 
 // NOLINTNEXTLINE(readability-identifier-naming)
@@ -87,29 +96,25 @@ USB::EndpointPool& CH32USBOtgFS::AddEndpoints(CH32USBOtgFS& self,
 {
   const size_t count = rx.size() > tx.size() ? rx.size() : tx.size();
   REQUIRE(count > 0U && count <= Ep::EP_OTG_FS_MAX_SIZE);
-  RawData rx_blocks[Ep::EP_OTG_FS_MAX_SIZE] = {};
-  RawData tx_blocks[Ep::EP_OTG_FS_MAX_SIZE] = {};
-  std::copy(rx.begin(), rx.end(), rx_blocks);
-  std::copy(tx.begin(), tx.end(), tx_blocks);
 
   // EP0 两个方向共用一块（手册 p.355）。 / EP0's two directions share one block (manual
   // p.355).
-  REQUIRE(rx_blocks[0].addr_ != nullptr && rx_blocks[0].addr_ == tx_blocks[0].addr_ &&
-          rx_blocks[0].size_ >= 64U);
+  const RawData rx0 = At(rx, 0U);
+  const RawData tx0 = At(tx, 0U);
+  REQUIRE(rx0.addr_ != nullptr && rx0.addr_ == tx0.addr_ && rx0.size_ >= 64U);
   USB::EndpointPool& pool = self;
-  auto* out0 =
-      new Ep(Endpoint::EPNumber::EP0, Endpoint::Direction::OUT, rx_blocks[0], nullptr);
-  auto* in0 =
-      new Ep(Endpoint::EPNumber::EP0, Endpoint::Direction::IN, rx_blocks[0], nullptr);
+  auto* out0 = new Ep(Endpoint::EPNumber::EP0, Endpoint::Direction::OUT, rx0, nullptr);
+  auto* in0 = new Ep(Endpoint::EPNumber::EP0, Endpoint::Direction::IN, rx0, nullptr);
   pool.SetEndpoint0(in0, out0);
-  REQUIRE(self.Register(*out0) == ErrorCode::OK);
-  REQUIRE(self.Register(*in0) == ErrorCode::OK);
+  REQUIRE(self.Register(*out0) == ErrorCode::OK && self.Register(*in0) == ErrorCode::OK);
 
   Endpoint::EPNumber number = Endpoint::EPNumber::EP1;
   for (size_t i = 1U; i < count; ++i, number = Endpoint::NextEPNumber(number))
   {
-    const bool has_rx = rx_blocks[i].addr_ != nullptr;
-    const bool has_tx = tx_blocks[i].addr_ != nullptr;
+    const RawData rx_cfg = At(rx, i);
+    const RawData tx_cfg = At(tx, i);
+    const bool has_rx = rx_cfg.addr_ != nullptr;
+    const bool has_tx = tx_cfg.addr_ != nullptr;
     if (has_rx && has_tx)
     {
       // 共享（单 bank）：硬件的接收区 64 字节，发送区固定在其后 +64（手册表 23-4
@@ -120,28 +125,24 @@ USB::EndpointPool& CH32USBOtgFS::AddEndpoints(CH32USBOtgFS& self,
       // blocks must be adjacent and together are the 128 bytes the hardware accesses.
       // The slots are allocated once here, 64 bytes per direction, and the CPU copies
       // packet by packet between a slot and those 128 bytes.
-      REQUIRE(tx_blocks[i].addr_ == static_cast<uint8_t*>(rx_blocks[i].addr_) + 64U);
-      REQUIRE(rx_blocks[i].size_ >= 64U && tx_blocks[i].size_ >= 64U);
-      auto* block = static_cast<uint8_t*>(rx_blocks[i].addr_);
-      auto* out =
-          new Ep(number, Endpoint::Direction::OUT,
-                 RawData(AllocateSlot(SHARED_SLOT_SIZE), SHARED_SLOT_SIZE), block);
-      auto* in = new Ep(number, Endpoint::Direction::IN,
-                        RawData(AllocateSlot(SHARED_SLOT_SIZE), SHARED_SLOT_SIZE), block);
-      REQUIRE(pool.Put(out) == ErrorCode::OK && pool.Put(in) == ErrorCode::OK);
-      REQUIRE(self.Register(*out) == ErrorCode::OK &&
-              self.Register(*in) == ErrorCode::OK);
+      REQUIRE(tx_cfg.addr_ == static_cast<uint8_t*>(rx_cfg.addr_) + 64U);
+      REQUIRE(rx_cfg.size_ >= 64U && tx_cfg.size_ >= 64U);
+      auto* block = static_cast<uint8_t*>(rx_cfg.addr_);
+      AddEp(pool, self,
+            new Ep(number, Endpoint::Direction::OUT,
+                   RawData(AllocateSlot(SHARED_SLOT_SIZE), SHARED_SLOT_SIZE), block));
+      AddEp(pool, self,
+            new Ep(number, Endpoint::Direction::IN,
+                   RawData(AllocateSlot(SHARED_SLOT_SIZE), SHARED_SLOT_SIZE), block));
     }
     else if (has_rx || has_tx)
     {
       // 单向：两个槽各占块的一半。 / Single direction: two slots of half the block each.
-      const RawData block = has_rx ? rx_blocks[i] : tx_blocks[i];
+      const RawData block = has_rx ? rx_cfg : tx_cfg;
       REQUIRE(block.size_ >= 128U);
-      auto* ep =
-          new Ep(number, has_rx ? Endpoint::Direction::OUT : Endpoint::Direction::IN,
-                 block, nullptr);
-      REQUIRE(pool.Put(ep) == ErrorCode::OK);
-      REQUIRE(self.Register(*ep) == ErrorCode::OK);
+      AddEp(pool, self,
+            new Ep(number, has_rx ? Endpoint::Direction::OUT : Endpoint::Direction::IN,
+                   block, nullptr));
     }
   }
   return pool;
