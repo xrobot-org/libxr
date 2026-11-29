@@ -502,7 +502,6 @@ Endpoint::StopOutcome CH32EndpointOtgHs::SettleStop(const StopEvent& event, bool
   const EPNumber ep = GetNumber();
   const bool is_ep0 = ep == EPNumber::EP0;
   const bool iso = GetConfig().type == Type::ISOCHRONOUS;
-  const size_t mps = GetConfig().max_packet_size;
   if (iso_in_)
   {
     // 装上的包已发出（toggle 已变）：寄存器留给 OnIsoInSent 在这次发送之后改写。没发出：
@@ -557,6 +556,7 @@ Endpoint::StopOutcome CH32EndpointOtgHs::SettleStop(const StopEvent& event, bool
     }
     if (tog_ok)
     {
+      const size_t mps = GetConfig().max_packet_size;
       transfer_accumulated_ += rx_len;
       done = transfer_accumulated_ >= transfer_requested_ || rx_len < mps || iso;
     }

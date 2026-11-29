@@ -118,9 +118,9 @@ CH32EndpointOtgFs::CH32EndpointOtgFs(EPNumber ep_num, Direction dir, RawData buf
                                      uint8_t* shared_block)
     : Endpoint(ep_num, dir, buffer,
                (shared_block == nullptr && ep_num != EPNumber::EP0) ? 2U : 1U),
-      single_direction_(shared_block == nullptr && ep_num != EPNumber::EP0),
       block_dma_base_(shared_block != nullptr ? shared_block
-                                              : static_cast<uint8_t*>(buffer.addr_))
+                                              : static_cast<uint8_t*>(buffer.addr_)),
+      single_direction_(shared_block == nullptr && ep_num != EPNumber::EP0)
 {
   map_[EPNumberToInt8(ep_num)][static_cast<uint8_t>(dir)] = this;
 }
@@ -370,7 +370,6 @@ Endpoint::StopOutcome CH32EndpointOtgFs::SettleStop(const StopEvent& event)
   const bool tog_ok = event.tog_ok;
   const bool is_ep0 = GetNumber() == EPNumber::EP0;
   const bool iso = GetConfig().type == Type::ISOCHRONOUS;
-  const size_t mps = GetConfig().max_packet_size;
   if (GetDirection() == Direction::IN)
   {
     const size_t confirmed = transfer_requested_ - transfer_remaining_ -
@@ -392,6 +391,7 @@ Endpoint::StopOutcome CH32EndpointOtgFs::SettleStop(const StopEvent& event)
     {
       tog_ = !tog_;
     }
+    const size_t mps = GetConfig().max_packet_size;
     const size_t room = transfer_requested_ - transfer_accumulated_;
     const size_t taken = size > room ? room : size;
     transfer_accumulated_ += taken;

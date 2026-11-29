@@ -187,26 +187,23 @@ STM32OtgController::STM32OtgController(
   cfg.dma_enable = hw.dma ? 1U : 0U;
   switch (hw.phy)
   {
-    case Phy::EMBEDDED_FS:
 #if defined(USB_OTG_EMBEDDED_PHY)
+    case Phy::EMBEDDED_FS:
       cfg.phy_itface = USB_OTG_EMBEDDED_PHY;
-#else
-      REQUIRE(false);
-#endif
       break;
-    case Phy::ULPI:
+#endif
 #if defined(USB_OTG_ULPI_PHY)
+    case Phy::ULPI:
       cfg.phy_itface = USB_OTG_ULPI_PHY;
-#else
-      REQUIRE(false);
-#endif
       break;
-    case Phy::EMBEDDED_HS:
-#if defined(USB_OTG_HS_EMBEDDED_PHY)
-      cfg.phy_itface = USB_OTG_HS_EMBEDDED_PHY;
-#else
-      REQUIRE(false);
 #endif
+#if defined(USB_OTG_HS_EMBEDDED_PHY)
+    case Phy::EMBEDDED_HS:
+      cfg.phy_itface = USB_OTG_HS_EMBEDDED_PHY;
+      break;
+#endif
+    default:
+      REQUIRE(false);
       break;
   }
   cfg.vbus_sensing_enable = hw.vbus_sensing ? 1U : 0U;

@@ -245,12 +245,12 @@ class CH32EndpointOtgFs : public USB::Endpoint
   /// 停止未结束的端点数；仅 owner / Endpoints whose stop is pending; owner only
   static inline uint8_t pending_stops_ = 0U;
 
-  /// 该端点号只有一个方向；构造时固定 / Only this direction exists; fixed at
-  /// construction
-  const bool single_direction_;
   /// 构造时的块基址；共享时 UEPn_DMA 固定在这里 / Block base given at construction;
   /// UEPn_DMA stays here when shared
   uint8_t* const block_dma_base_;
+  /// 该端点号只有一个方向；构造时固定 / Only this direction exists; fixed at
+  /// construction
+  const bool single_direction_;
 
   /// 停止已写下、硬件还没有停稳 / The stop was issued and the hardware is not
   /// quiescent yet
