@@ -753,7 +753,7 @@ ErrorCode UAC1MicrophoneQ<CHANNELS, BITS_PER_SAMPLE>::BindEndpoints(
   // succeeded, so the framing is feasible.
   Timing t;
   const bool feasible = TimingFor(block_speed_, t);
-  ASSERT(feasible);
+  ASSERT_FROM_CALLBACK(feasible, in_isr);
   UNUSED(feasible);
   const ErrorCode result = BindEndpoint(pool, iso_in_num_, IsoConfig(t),
                                         desc_block_.iso_ep.wMaxPacketSize, in_isr, ep_);

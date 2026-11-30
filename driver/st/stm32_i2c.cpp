@@ -775,7 +775,7 @@ ErrorCode STM32I2C::Write(uint16_t slave_addr, ConstRawData write_data,
 ErrorCode STM32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
                             ReadOperation& op, MemAddrLength mem_addr_size, bool in_isr)
 {
-  ASSERT(read_data.size_ <= dma_buff_.size_);
+  ASSERT_FROM_CALLBACK(read_data.size_ <= dma_buff_.size_, in_isr);
 
   if (i2c_handle_->State != HAL_I2C_STATE_READY)
   {
@@ -843,7 +843,7 @@ ErrorCode STM32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
                              ConstRawData write_data, WriteOperation& op,
                              MemAddrLength mem_addr_size, bool in_isr)
 {
-  ASSERT(write_data.size_ <= dma_buff_.size_);
+  ASSERT_FROM_CALLBACK(write_data.size_ <= dma_buff_.size_, in_isr);
 
   if (i2c_handle_->State != HAL_I2C_STATE_READY)
   {

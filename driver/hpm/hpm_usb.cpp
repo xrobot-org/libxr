@@ -164,8 +164,9 @@ HPMUSBController::HPMUSBController(
   {
     if (rx->memory.addr_ != nullptr)
     {
-      REQUIRE(Put(new HPMUSBEndpoint(*this, number, Endpoint::Direction::OUT, *rx)) ==
-              ErrorCode::OK);
+      const ErrorCode put_result =
+          Put(new HPMUSBEndpoint(*this, number, Endpoint::Direction::OUT, *rx));
+      REQUIRE(put_result == ErrorCode::OK);
     }
     number = Endpoint::NextEPNumber(number);
   }
@@ -174,8 +175,9 @@ HPMUSBController::HPMUSBController(
   {
     if (tx->memory.addr_ != nullptr)
     {
-      REQUIRE(Put(new HPMUSBEndpoint(*this, number, Endpoint::Direction::IN, *tx)) ==
-              ErrorCode::OK);
+      const ErrorCode put_result =
+          Put(new HPMUSBEndpoint(*this, number, Endpoint::Direction::IN, *tx));
+      REQUIRE(put_result == ErrorCode::OK);
     }
     number = Endpoint::NextEPNumber(number);
   }
@@ -256,11 +258,13 @@ HPMUSBDevice::HPMUSBDevice(USB_Type* regs, uint32_t irq, bool high_speed,
   {
     if (in_[i] != nullptr)
     {
-      REQUIRE(Register(*in_[i]) == ErrorCode::OK);
+      const ErrorCode reg_result = Register(*in_[i]);
+      REQUIRE(reg_result == ErrorCode::OK);
     }
     if (out_[i] != nullptr)
     {
-      REQUIRE(Register(*out_[i]) == ErrorCode::OK);
+      const ErrorCode reg_result = Register(*out_[i]);
+      REQUIRE(reg_result == ErrorCode::OK);
     }
   }
   intc_m_disable_irq(irq_);

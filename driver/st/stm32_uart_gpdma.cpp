@@ -187,9 +187,9 @@ bool STM32GpdmaUartAdapter::LaunchStop(DMA_HandleTypeDef* dma_handle,
                                        AbortCallback callback,
                                        [[maybe_unused]] bool in_isr)
 {
-  ASSERT(dma_handle != nullptr);
-  ASSERT(dma_handle->Parent == state_.uart_handle_);
-  ASSERT(callback != nullptr);
+  ASSERT_FROM_CALLBACK(dma_handle != nullptr, in_isr);
+  ASSERT_FROM_CALLBACK(dma_handle->Parent == state_.uart_handle_, in_isr);
+  ASSERT_FROM_CALLBACK(callback != nullptr, in_isr);
 
   const auto abort_is_joinable = [&]()
   {

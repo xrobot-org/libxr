@@ -1105,7 +1105,7 @@ ErrorCode ESP32I2C::Write(uint16_t slave_addr, ConstRawData write_data,
     }
     if (op.type == WriteOperation::OperationType::BLOCK)
     {
-      ASSERT(!in_isr);
+      ASSERT_FROM_CALLBACK(!in_isr, in_isr);
       return block_wait_.Wait(op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
@@ -1163,7 +1163,7 @@ ErrorCode ESP32I2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& 
     }
     if (op.type == ReadOperation::OperationType::BLOCK)
     {
-      ASSERT(!in_isr);
+      ASSERT_FROM_CALLBACK(!in_isr, in_isr);
       return block_wait_.Wait(op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
@@ -1232,7 +1232,7 @@ ErrorCode ESP32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
     }
     if (op.type == WriteOperation::OperationType::BLOCK)
     {
-      ASSERT(!in_isr);
+      ASSERT_FROM_CALLBACK(!in_isr, in_isr);
       return block_wait_.Wait(op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
@@ -1326,7 +1326,7 @@ ErrorCode ESP32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read
     }
     if (op.type == ReadOperation::OperationType::BLOCK)
     {
-      ASSERT(!in_isr);
+      ASSERT_FROM_CALLBACK(!in_isr, in_isr);
       return block_wait_.Wait(op.data.sem_info.timeout);
     }
     return ErrorCode::OK;

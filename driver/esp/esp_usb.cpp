@@ -291,13 +291,15 @@ ESP32USBController::ESP32USBController(const std::initializer_list<EPConfig>& ep
       REQUIRE(cfg->in_fifo_bytes >= 64U && cfg->in_fifo_bytes % 4U == 0U);
       tx_fifo_words_[num] = static_cast<uint32_t>(cfg->in_fifo_bytes / 4U);
       tx_words += tx_fifo_words_[num];
-      REQUIRE(Put(new ESP32USBEndpoint(*this, number, Endpoint::Direction::IN,
-                                       in_memory)) == ErrorCode::OK);
+      const ErrorCode put_result =
+          Put(new ESP32USBEndpoint(*this, number, Endpoint::Direction::IN, in_memory));
+      REQUIRE(put_result == ErrorCode::OK);
     }
     if (has_out)
     {
-      REQUIRE(Put(new ESP32USBEndpoint(*this, number, Endpoint::Direction::OUT,
-                                       out_memory)) == ErrorCode::OK);
+      const ErrorCode put_result =
+          Put(new ESP32USBEndpoint(*this, number, Endpoint::Direction::OUT, out_memory));
+      REQUIRE(put_result == ErrorCode::OK);
     }
   }
   // ROM 留下的 USB 栈先拆掉，再接管 core；内部 PHY 打开后 core 才有时钟。

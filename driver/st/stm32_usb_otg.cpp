@@ -231,7 +231,8 @@ STM32OtgController::STM32OtgController(
     auto* ep = new STM32OtgEndpoint(*this, num, dir, fifo, buf);
     if (num != Endpoint::EPNumber::EP0)
     {
-      REQUIRE(Put(ep) == ErrorCode::OK);
+      const ErrorCode put_result = Put(ep);
+      REQUIRE(put_result == ErrorCode::OK);
     }
     return ep;
   };
@@ -441,11 +442,13 @@ STM32USBOtgDevice::STM32USBOtgDevice(
   {
     if (in_[i] != nullptr)
     {
-      REQUIRE(Register(*in_[i]) == ErrorCode::OK);
+      const ErrorCode reg_result = Register(*in_[i]);
+      REQUIRE(reg_result == ErrorCode::OK);
     }
     if (out_[i] != nullptr)
     {
-      REQUIRE(Register(*out_[i]) == ErrorCode::OK);
+      const ErrorCode reg_result = Register(*out_[i]);
+      REQUIRE(reg_result == ErrorCode::OK);
     }
   }
   devices_[index_] = this;

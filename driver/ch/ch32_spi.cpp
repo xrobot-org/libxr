@@ -327,8 +327,8 @@ ErrorCode CH32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
   RawData rx = GetRxBuffer();
   RawData tx = GetTxBuffer();
 
-  ASSERT(rx.size_ >= NEED);
-  ASSERT(tx.size_ >= NEED);
+  ASSERT_FROM_CALLBACK(rx.size_ >= NEED, in_isr);
+  ASSERT_FROM_CALLBACK(tx.size_ >= NEED, in_isr);
 
   if (NEED > dma_enable_min_size_)
   {
@@ -480,7 +480,7 @@ ErrorCode CH32SPI::MemWrite(uint16_t reg, ConstRawData write_data, OperationRW& 
   RawData tx = GetTxBuffer();
   (void)rx;  // RX 仅用于丢弃
 
-  ASSERT(tx.size_ >= N + 1);
+  ASSERT_FROM_CALLBACK(tx.size_ >= N + 1, in_isr);
 
   const uint32_t TOTAL = N + 1;
 

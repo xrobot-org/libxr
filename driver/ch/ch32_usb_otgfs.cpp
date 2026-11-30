@@ -62,7 +62,10 @@ RawData At(const std::initializer_list<RawData>& list, size_t index)
 
 void AddEp(USB::EndpointPool& pool, CH32USBOtgFS& self, Ep* ep)
 {
-  REQUIRE(pool.Put(ep) == ErrorCode::OK && self.Register(*ep) == ErrorCode::OK);
+  const ErrorCode put_result = pool.Put(ep);
+  REQUIRE(put_result == ErrorCode::OK);
+  const ErrorCode reg_result = self.Register(*ep);
+  REQUIRE(reg_result == ErrorCode::OK);
 }
 
 }  // namespace
@@ -106,7 +109,10 @@ USB::EndpointPool& CH32USBOtgFS::AddEndpoints(CH32USBOtgFS& self,
   auto* out0 = new Ep(Endpoint::EPNumber::EP0, Endpoint::Direction::OUT, rx0, nullptr);
   auto* in0 = new Ep(Endpoint::EPNumber::EP0, Endpoint::Direction::IN, rx0, nullptr);
   pool.SetEndpoint0(in0, out0);
-  REQUIRE(self.Register(*out0) == ErrorCode::OK && self.Register(*in0) == ErrorCode::OK);
+  const ErrorCode out0_result = self.Register(*out0);
+  REQUIRE(out0_result == ErrorCode::OK);
+  const ErrorCode in0_result = self.Register(*in0);
+  REQUIRE(in0_result == ErrorCode::OK);
 
   Endpoint::EPNumber number = Endpoint::EPNumber::EP1;
   for (size_t i = 1U; i < count; ++i, number = Endpoint::NextEPNumber(number))

@@ -761,7 +761,8 @@ LinuxCANFD::LinuxCANFD(const std::string& interface_name,
 
   REQUIRE(ValidateConfiguration(fd_config, false) == ErrorCode::OK);
   WaitForInterface();
-  REQUIRE(ApplyLinkConfig(fd_config, false) == ErrorCode::OK);
+  const ErrorCode config_result = ApplyLinkConfig(fd_config, false);
+  REQUIRE(config_result == ErrorCode::OK);
   StartRuntime();
 }
 
@@ -777,7 +778,8 @@ LinuxCANFD::LinuxCANFD(const std::string& interface_name,
   ValidateInterfaceName();
   REQUIRE(ValidateConfiguration(config, true) == ErrorCode::OK);
   WaitForInterface();
-  REQUIRE(ApplyLinkConfig(config, true) == ErrorCode::OK);
+  const ErrorCode config_result = ApplyLinkConfig(config, true);
+  REQUIRE(config_result == ErrorCode::OK);
   StartRuntime();
 }
 

@@ -104,11 +104,11 @@ ErrorCode STM32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
 
   if (rx.size_ > 0)
   {
-    ASSERT(need_write <= rx.size_);
+    ASSERT_FROM_CALLBACK(need_write <= rx.size_, in_isr);
   }
   if (tx.size_ > 0)
   {
-    ASSERT(need_write <= tx.size_);
+    ASSERT_FROM_CALLBACK(need_write <= tx.size_, in_isr);
   }
 
   if (spi_handle_->State != HAL_SPI_STATE_READY)
@@ -440,7 +440,7 @@ ErrorCode STM32SPI::MemWrite(uint16_t reg, ConstRawData write_data, OperationRW&
   }
 
   RawData tx = GetTxBuffer();
-  ASSERT(tx.size_ >= need_write + 1);
+  ASSERT_FROM_CALLBACK(tx.size_ >= need_write + 1, in_isr);
 
   if (need_write + 1 > dma_enable_min_size_)
   {

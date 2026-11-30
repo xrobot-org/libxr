@@ -602,7 +602,7 @@ ErrorCode CH32I2C::Write(uint16_t slave_addr, ConstRawData write_data, WriteOper
     return ErrorCode::OK;
   }
 
-  ASSERT(write_data.size_ <= dma_buff_.size_);
+  ASSERT_FROM_CALLBACK(write_data.size_ <= dma_buff_.size_, in_isr);
   if (DmaBusy())
   {
     return ErrorCode::BUSY;
@@ -665,7 +665,7 @@ ErrorCode CH32I2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& o
     return ErrorCode::OK;
   }
 
-  ASSERT(read_data.size_ <= dma_buff_.size_);
+  ASSERT_FROM_CALLBACK(read_data.size_ <= dma_buff_.size_, in_isr);
   if (DmaBusy())
   {
     return ErrorCode::BUSY;
@@ -725,7 +725,7 @@ ErrorCode CH32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
     return ErrorCode::OK;
   }
 
-  ASSERT(write_data.size_ <= dma_buff_.size_);
+  ASSERT_FROM_CALLBACK(write_data.size_ <= dma_buff_.size_, in_isr);
   if (DmaBusy())
   {
     return ErrorCode::BUSY;
@@ -797,7 +797,7 @@ ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_
     return ErrorCode::OK;
   }
 
-  ASSERT(read_data.size_ <= dma_buff_.size_);
+  ASSERT_FROM_CALLBACK(read_data.size_ <= dma_buff_.size_, in_isr);
   if (DmaBusy())
   {
     return ErrorCode::BUSY;

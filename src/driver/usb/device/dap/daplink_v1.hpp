@@ -711,7 +711,7 @@ void DapLinkV1Class<SwdPort>::OnDataOutCompleteStatic(
     // 未绑定时 OUT 只会以 ABORTED 结束，不借出槽（见 Endpoint::Close）。
     // While unbound an OUT only ends with ABORTED and lends no slot (see
     // Endpoint::Close).
-    ASSERT(!completion.slot.Valid());
+    ASSERT_FROM_CALLBACK(!completion.slot.Valid(), in_isr);
     return;
   }
   if (completion.result != ErrorCode::OK)
@@ -726,7 +726,8 @@ void DapLinkV1Class<SwdPort>::OnDataOutCompleteStatic(
   // The ring is sized for the most slots: the lent slots never exceed it. The entry is
   // written before it is published.
   const uint32_t head = self->lease_head_.load(std::memory_order_relaxed);
-  DEV_ASSERT(head - self->lease_tail_.load(std::memory_order_acquire) < LEASE_RING_SIZE);
+  DEV_ASSERT_FROM_CALLBACK(
+      head - self->lease_tail_.load(std::memory_order_acquire) < LEASE_RING_SIZE, in_isr);
   self->lease_ring_[head % LEASE_RING_SIZE] = {
       completion.slot, self->data_out_, self->epoch_.load(std::memory_order_relaxed)};
   self->lease_head_.store(head + 1u, std::memory_order_release);

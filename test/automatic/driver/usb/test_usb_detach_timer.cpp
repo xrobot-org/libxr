@@ -16,11 +16,11 @@
 #include <unistd.h>
 
 #include <chrono>
-#include <csignal>
 #include <cstdio>
 #include <thread>
 
 #include "driver_async_condition.hpp"
+#include "fatal_hook.hpp"
 #include "libxr_assert.hpp"
 #include "test_assert.hpp"
 #include "usb/core/usb_detach_timer.hpp"
@@ -101,26 +101,12 @@ bool EndsFatally(Func&& func)
   TEST_ASSERT(child >= 0);
   if (child == 0)
   {
-    auto cb = LibXR::Assert::FatalCallback::Create(
-        [](bool, int code, const char*, uint32_t) { _exit(code); }, FATAL_EXIT);
-    LibXR::Assert::RegisterFatalErrorCallback(cb);
-    // in_isr == true 的断言会经由 FatalErrorLoop 的空指针解引用直接触发 SIGSEGV，
-    // 而不调用
-    // FatalCallback；在测试子进程将其收敛为同退出码，同时保留父进程对信号终止的兜底判定。
-    // Assertions with in_isr == true fault directly via null dereference in
-    // FatalErrorLoop without invoking FatalCallback; normalize SIGSEGV in the child
-    // while keeping a parent signal check as fallback.
-    std::signal(SIGSEGV, [](int) { _exit(FATAL_EXIT); });
+    LibXR::TestFatalHook::ArmExitOnFatal(FATAL_EXIT);
     func();
     _exit(0);
   }
   int status = 0;
   TEST_ASSERT(waitpid(child, &status, 0) == child);
-  if (WIFSIGNALED(status))
-  {
-    TEST_ASSERT(WTERMSIG(status) == SIGSEGV);
-    return true;
-  }
   TEST_ASSERT(WIFEXITED(status));
   TEST_ASSERT(WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == FATAL_EXIT);
   return WEXITSTATUS(status) == FATAL_EXIT;

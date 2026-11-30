@@ -65,7 +65,7 @@ void LibXR::PlatformInit()
             }
 
             const size_t offered = queue.AvailableSize();
-            const size_t accepted = queue.PopWithWriter(
+            [[maybe_unused]] const size_t accepted = queue.PopWithWriter(
                 offered,
                 [](const uint8_t* first, size_t first_size, const uint8_t* second,
                    size_t second_size) -> size_t

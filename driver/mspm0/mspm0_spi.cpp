@@ -526,7 +526,7 @@ ErrorCode MSPM0SPI::MemWrite(uint16_t reg, ConstRawData write_data, OperationRW&
   }
 
   RawData tx = GetTxBuffer();
-  ASSERT(tx.size_ >= (NEED_WRITE + 1));
+  ASSERT_FROM_CALLBACK(tx.size_ >= (NEED_WRITE + 1), in_isr);
 
   auto* tx_bytes = static_cast<uint8_t*>(tx.addr_);
   tx_bytes[0] = static_cast<uint8_t>(reg & 0x7F);
