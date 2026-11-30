@@ -49,17 +49,21 @@ const Eigen::MatrixBase<Derived>& AsMatrixBase(const Eigen::MatrixBase<Derived>&
  *        vector scalar and fixed dimensions.
  */
 template <typename Expr, typename TargetVec>
-concept FixedVectorExpression = requires(const std::remove_cvref_t<Expr>& expr) {
-  { Detail::AsMatrixBase(expr) };
-} && requires(const std::remove_cvref_t<Expr>& expr) {
-  requires std::is_same_v<
-      typename std::remove_cvref_t<decltype(Detail::AsMatrixBase(expr))>::Scalar,
-      typename TargetVec::Scalar>;
-  requires(std::remove_cvref_t<decltype(Detail::AsMatrixBase(expr))>::RowsAtCompileTime ==
-           TargetVec::RowsAtCompileTime);
-  requires(std::remove_cvref_t<decltype(Detail::AsMatrixBase(expr))>::ColsAtCompileTime ==
-           TargetVec::ColsAtCompileTime);
-} && std::constructible_from<TargetVec, Expr>;
+concept FixedVectorExpression =
+    std::is_class_v<std::remove_cvref_t<Expr>> &&
+    requires(const std::remove_cvref_t<Expr>& expr) {
+      { Detail::AsMatrixBase(expr) };
+    } && requires(const std::remove_cvref_t<Expr>& expr) {
+      requires std::is_same_v<
+          typename std::remove_cvref_t<decltype(Detail::AsMatrixBase(expr))>::Scalar,
+          typename TargetVec::Scalar>;
+      requires(
+          std::remove_cvref_t<decltype(Detail::AsMatrixBase(expr))>::RowsAtCompileTime ==
+          TargetVec::RowsAtCompileTime);
+      requires(
+          std::remove_cvref_t<decltype(Detail::AsMatrixBase(expr))>::ColsAtCompileTime ==
+          TargetVec::ColsAtCompileTime);
+    } && std::constructible_from<TargetVec, Expr>;
 
 /**
  * @brief 约束可调用对象支持直接函数调用语法且返回兼容固定维度向量表达式。
@@ -240,9 +244,11 @@ class EKF
    *        Construct an EKF with initial state vector and covariance matrix.
    *
    * 调用方须保证 `x0` 与 `P0` 有限，且 `P0` 为对称半正定（PSD）协方差矩阵；
-   * 构造函数以半值加转置消除轻微浮点非对称，调试期通过 `ASSERT` 检查有限性。
+   * 构造函数对严格下三角元素取均值对称化（保持对角元原样不动），调试期通过 `ASSERT`
+   * 检查有限性。
    * Caller must pass finite `x0` and finite symmetric PSD `P0`; covariance is
-   * symmetrized via half-scaled transpose sum and checked for finiteness via `ASSERT`.
+   * symmetrized across strictly lower-triangular pairs (preserving diagonal entries)
+   * and checked for finiteness via `ASSERT`.
    *
    * @param x0 初始状态向量 / Initial state vector.
    * @param P0 初始状态协方差矩阵（有限、对称半正定）/ Initial state covariance matrix

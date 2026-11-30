@@ -3,11 +3,13 @@
  * @brief 独立单 TU EKF 零动态内存分配测试 / Standalone single-TU EKF zero-malloc
  * tests.
  *
- * 在独立可执行目标中统一定义 EIGEN_RUNTIME_NO_MALLOC 并用 TEST_ASSERT 覆写
- * eigen_assert，保证 Debug 与 Release (-DNDEBUG) 下均可生效且无跨 TU ODR 冲突。
- * Defines EIGEN_RUNTIME_NO_MALLOC and overrides eigen_assert with TEST_ASSERT in an
- * isolated single-TU binary so allocation checks stay active in both Debug and Release
- * (-DNDEBUG) builds without cross-TU ODR violations.
+ * 在独立可执行目标中统一定义 EIGEN_RUNTIME_NO_MALLOC 并覆写 eigen_assert，
+ * 保证 Debug 与 Release (-DNDEBUG) 下均可生效且无跨 TU ODR 冲突；
+ * 子进程负向校验通过受控 _exit 状态码确认预期断言触发，避免核心转储噪声。
+ * Defines EIGEN_RUNTIME_NO_MALLOC and overrides eigen_assert in an isolated single-TU
+ * binary so allocation checks stay active in both Debug and Release (-DNDEBUG) builds
+ * without cross-TU ODR violations; negative child checks assert expected _exit codes
+ * cleanly without core-dump noise.
  */
 
 #ifndef EIGEN_RUNTIME_NO_MALLOC
@@ -16,18 +18,41 @@
 
 #include "test_assert.hpp"
 
-#undef eigen_assert
-#define eigen_assert(x) TEST_ASSERT(x)
-
 #if defined(LIBXR_SYSTEM_POSIX_HOST)
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include <cerrno>
+
+namespace
+{
+constexpr int EXIT_EIGEN_ASSERT = 42;
+constexpr int EXIT_CTOR_ASSERT = 43;
+bool g_expect_eigen_assert_exit = false;
+bool g_expect_ctor_assert_exit = false;
+}  // namespace
+
+#undef eigen_assert
+#define eigen_assert(x)               \
+  do                                  \
+  {                                   \
+    if (!(x))                         \
+    {                                 \
+      if (g_expect_eigen_assert_exit) \
+      {                               \
+        _exit(EXIT_EIGEN_ASSERT);     \
+      }                               \
+      TEST_ASSERT(x);                 \
+    }                                 \
+  } while (0)
+#else
+#undef eigen_assert
+#define eigen_assert(x) TEST_ASSERT(x)
 #endif
 
 #include <Eigen/Cholesky>
 #include <Eigen/Core>
 #include <cmath>
-#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -36,7 +61,16 @@
 #include "ekf.hpp"
 
 extern "C" void libxr_fatal_error(const char*, uint32_t, bool) { std::abort(); }
-extern "C" void libxr_fatal_error_and_print(const char*, uint32_t, bool) { std::abort(); }
+extern "C" void libxr_fatal_error_and_print(const char*, uint32_t, bool)
+{
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+  if (g_expect_ctor_assert_exit)
+  {
+    _exit(EXIT_CTOR_ASSERT);
+  }
+#endif
+  std::abort();
+}
 
 namespace
 {
@@ -156,7 +190,7 @@ void RunAllNoMallocForScalar()
 }
 
 #if defined(LIBXR_SYSTEM_POSIX_HOST)
-void ExpectChildAborts(void (*fn)())
+void ExpectChildExitCode(void (*fn)(), int expected_code)
 {
   std::fflush(nullptr);
   const pid_t child = fork();
@@ -167,13 +201,19 @@ void ExpectChildAborts(void (*fn)())
     _exit(0);
   }
   int status = 0;
-  const pid_t waited = waitpid(child, &status, 0);
+  pid_t waited;
+  do
+  {
+    waited = waitpid(child, &status, 0);
+  } while (waited == -1 && errno == EINTR);
   TEST_ASSERT(waited == child);
-  TEST_ASSERT(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+  TEST_ASSERT(WIFEXITED(status));
+  TEST_ASSERT(WEXITSTATUS(status) == expected_code);
 }
 
 void TriggerDynamicEigenAllocation()
 {
+  g_expect_eigen_assert_exit = true;
   NoMallocGuard guard;
   Eigen::VectorXd dynamic_vec(4);
   dynamic_vec.setOnes();
@@ -185,6 +225,7 @@ void TriggerDynamicEigenAllocation()
 void TriggerNonFiniteCtorAssert()
 {
   using Filter = LibXR::EKF<2, double>;
+  g_expect_ctor_assert_exit = true;
   typename Filter::StateVector bad_x = Filter::StateVector::Zero();
   bad_x(0) = std::numeric_limits<double>::quiet_NaN();
   Filter ekf(bad_x, Filter::StateCovariance::Identity());
@@ -198,9 +239,9 @@ void TriggerNonFiniteCtorAssert()
 int main()
 {
 #if defined(LIBXR_SYSTEM_POSIX_HOST)
-  ExpectChildAborts(&TriggerDynamicEigenAllocation);
+  ExpectChildExitCode(&TriggerDynamicEigenAllocation, EXIT_EIGEN_ASSERT);
 #if defined(LIBXR_DEBUG_BUILD)
-  ExpectChildAborts(&TriggerNonFiniteCtorAssert);
+  ExpectChildExitCode(&TriggerNonFiniteCtorAssert, EXIT_CTOR_ASSERT);
 #endif
 #endif
 

@@ -149,6 +149,7 @@ using DynamicVecFn2 =
     Eigen::Matrix<double, Eigen::Dynamic, 1> (*)(const Eigen::Matrix<double, 2, 1>&);
 using BadScalarFn2 = Eigen::Matrix<float, 2, 1> (*)(const Eigen::Matrix<double, 2, 1>&);
 using NonEigenFn2 = int (*)(const Eigen::Matrix<double, 2, 1>&);
+using VoidFn2 = void (*)(const Eigen::Matrix<double, 2, 1>&);
 using FakeVectorMetaFn = FakeVectorMeta (*)(const Eigen::Matrix<double, 2, 1>&);
 using DerivedVec3Fn = DerivedVec3<double> (*)(const Eigen::Matrix<double, 3, 1>&);
 using WrongMeasObsFn =
@@ -167,6 +168,7 @@ static_assert(!CanPredictWith<DoubleFilter2, WrongDimFn2>);
 static_assert(!CanPredictWith<DoubleFilter2, DynamicVecFn2>);
 static_assert(!CanPredictWith<DoubleFilter2, BadScalarFn2>);
 static_assert(!CanPredictWith<DoubleFilter2, NonEigenFn2>);
+static_assert(!CanPredictWith<DoubleFilter2, VoidFn2>);
 static_assert(!CanPredictWith<DoubleFilter2, FakeVectorMetaFn>);
 static_assert(CanPredictWith<DoubleFilter3, DerivedVec3Fn>);
 static_assert(CanUpdateObsWith<DoubleFilter3, 3, DerivedVec3Fn>);
