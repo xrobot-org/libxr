@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <type_traits>
 
 #include "libxr_def.hpp"
 #include "libxr_rw.hpp"
@@ -16,8 +17,10 @@ constexpr uint32_t INIT_UNINIT = 0U;
 constexpr uint32_t INIT_IN_PROGRESS = 1U;
 constexpr uint32_t INIT_READY = 2U;
 constinit std::atomic<uint32_t> init_state{INIT_UNINIT};
+constinit Topic log_topic{};  ///< 日志发布主题 / Log publish topic
 
-static Topic log_topic;  ///< 日志发布主题 / Log publish topic
+static_assert(std::is_trivially_destructible_v<Topic>);
+static_assert(std::is_trivially_destructible_v<decltype(log_topic)>);
 
 /**
  * @brief 将日志级别映射到终端颜色前缀
@@ -148,7 +151,7 @@ void Logger::Init()
 
   while (init_state.load(std::memory_order_acquire) != INIT_READY)
   {
-    Thread::Yield();
+    Thread::Sleep(1);
   }
 }
 

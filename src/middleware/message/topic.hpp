@@ -378,7 +378,7 @@ class Topic
   /**
    * @brief 构造一个空 topic 视图 / Construct one empty topic view
    */
-  Topic();
+  constexpr Topic() noexcept = default;
 
   /**
    * @brief 用显式类型契约构造或查找一个 topic / Construct or look up one topic with

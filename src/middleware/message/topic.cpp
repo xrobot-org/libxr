@@ -115,8 +115,6 @@ Topic::Domain::Domain(const char* name)
   node_ = FindOrAddDomainNode(name);
 }
 
-Topic::Topic() {}
-
 Topic::Topic(const char* name, TypeID::ID payload_type_id, size_t payload_size,
              size_t payload_alignment, Domain* domain, bool multi_publisher)
 {
