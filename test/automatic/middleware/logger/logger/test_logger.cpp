@@ -7,9 +7,12 @@
  * endings.
  */
 
+#include <atomic>
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #include "libxr.hpp"
 #include "libxr_def.hpp"
@@ -67,6 +70,47 @@ void test_logger()
   // pointers. The case runs without PlatformInit, so no STDIO worker logs meanwhile.
   LibXR::STDIO::write_ = &output.GetWritePort();
   LibXR::STDIO::write_stream_ = nullptr;
+
+  // 验证首次并发打日志仅初始化一次 /xr/log，不触发 FindOrAdd 碰撞且不重复注册回调。
+  // Verify concurrent first-time logging initializes /xr/log once with no duplicate
+  // OnLogMessage callback registration.
+  {
+    constexpr uint32_t THREADS = 4U;
+    std::atomic<uint32_t> ready{0U};
+    std::atomic<uint32_t> start{0U};
+    std::vector<std::thread> workers;
+    workers.reserve(THREADS);
+    for (uint32_t i = 0; i < THREADS; ++i)
+    {
+      workers.emplace_back(
+          [i, &ready, &start]()
+          {
+            ready.fetch_add(1U, std::memory_order_release);
+            while (start.load(std::memory_order_acquire) == 0U)
+            {
+              std::this_thread::yield();
+            }
+            LibXR::Logger::Publish<"race_log_{}">(LibXR::LogLevel::XR_LOG_LEVEL_ERROR,
+                                                  "logger_race.cpp", 100U + i, i);
+          });
+    }
+    while (ready.load(std::memory_order_acquire) != THREADS)
+    {
+      std::this_thread::yield();
+    }
+    start.store(1U, std::memory_order_release);
+    for (auto& w : workers)
+    {
+      w.join();
+    }
+
+    const auto race_text = ReadPipeText(output);
+    TEST_ASSERT(CountSubstring(race_text, "\r\n") == THREADS);
+    for (uint32_t i = 0; i < THREADS; ++i)
+    {
+      TEST_ASSERT(CountSubstring(race_text, "race_log_" + std::to_string(i)) == 1U);
+    }
+  }
 
   LibXR::Logger::Publish<"brace {}">(LibXR::LogLevel::XR_LOG_LEVEL_ERROR,
                                      "logger_test.cpp", 123, 7);

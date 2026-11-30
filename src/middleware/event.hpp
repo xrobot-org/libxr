@@ -42,12 +42,14 @@ class Event
    * @param cb    事件触发时执行的回调函数。
    *              The callback function to be executed when the event occurs.
    *
-   * @note 包含动态内存分配；若多线程并发首次注册同一
-   * `event`，竞争失败的事件节点会被释放， 要求底层分配器支持 `delete`（`heap_1`
-   * 仅支持顺序或互异事件 ID 初始化）。 Contains dynamic memory allocation; concurrent
-   * first-time registration of the same `event` frees the losing event entry node and
-   * requires a free-capable allocator (`heap_1` supports sequential or distinct event-ID
-   * initialization only).
+   * @note 包含动态内存分配且只分配不释放（永不调用 `delete`）；支持顺序或多线程并发注册
+   *       互异事件 ID 及对已注册事件 ID 并发注册回调，禁止多线程并发首次注册同一未注册的
+   *       `event`（触发 `REQUIRE(false)`）。
+   *       Contains dynamic memory allocation and is allocate-only (never calls
+   *       `delete`): sequential reuse, concurrent registration of distinct event IDs, and
+   *       concurrent callback registration on already-registered event IDs are supported,
+   *       while concurrent first-time registration of an identical unregistered `event`
+   *       is forbidden (`REQUIRE(false)`).
    */
   void Register(uint32_t event, const Callback& cb);
 
@@ -83,11 +85,18 @@ class Event
    * @param event 要查询的事件 ID / The event ID to search.
    * @return 回调链表指针，如果未注册则主动创建。
    *         The callback list pointer; created if not yet registered.
-   * @note 当前 Event 只支持“查找或创建”回调链表，不提供删除或替换某个事件链表的接口；
-   *       因此在 Event 对象存活期间，这个函数返回的链表指针保持稳定。
-   *       The current Event API only supports finding or creating a callback list; it
-   *       does not provide any way to remove or replace one event's list, so the
-   *       returned pointer stays stable for the lifetime of the Event object.
+   * @note 包含动态内存分配且只分配不释放（永不调用 `delete`）：当前 Event 只支持“查找或
+   *       创建”回调链表，不提供删除或替换某个事件链表的接口；因此在 Event 对象存活期间，
+   *       这个函数返回的链表指针保持稳定。禁止多线程对同一尚未注册的事件 ID 并发首次
+   *       调用 `GetList()` / `Register()` / `Bind()`（触发 `REQUIRE(false)`）；顺序复用、
+   *       互异事件 ID 并发注册及对已建事件并发注册回调均受支持。
+   *       Contains dynamic memory allocation and is allocate-only (never calls `delete`):
+   *       the current Event API only supports finding or creating a callback list with no
+   *       removal or replacement, so the returned pointer stays stable for the lifetime
+   *       of the Event object. Concurrent first-time `GetList()` / `Register()` /
+   * `Bind()` on an identical unregistered event ID is forbidden (`REQUIRE(false)`), while
+   *       sequential reuse, concurrent distinct-ID registration, and concurrent callback
+   *       registration on already-registered event IDs are supported.
    */
   CallbackList GetList(uint32_t event);
 
@@ -99,8 +108,12 @@ class Event
    * @param source_event  源事件实例中的事件 ID / The source event ID.
    * @param target_event  当前实例中的目标事件 ID / The target event ID in this instance.
    *
-   * @note 包含动态内存分配。
-   *       Contains dynamic memory allocation.
+   * @note 包含动态内存分配且只分配不释放（永不调用 `delete`）；`source_event` 与
+   *       `target_event` 均禁止多线程对同一尚未注册的事件 ID 并发首次注册或绑定
+   *       （触发 `REQUIRE(false)`）。
+   *       Contains dynamic memory allocation and is allocate-only (never calls `delete`);
+   *       both `source_event` and `target_event` forbid concurrent first-time
+   *       registration/binding of an identical unregistered event ID (`REQUIRE(false)`).
    * @note 当前实现会在绑定时预先拿到目标事件的回调链表指针，因此后续 callback-safe
    *       触发路径不需要再为这个绑定做惰性查找或分配。
    *       The current implementation acquires the target event's callback-list pointer

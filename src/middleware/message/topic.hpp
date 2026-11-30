@@ -91,11 +91,6 @@ class Topic
           bool multi_publisher);
 
     /**
-     * @brief 析构状态块并释放可选互斥量 / Destroy the state block and optional mutex
-     */
-    ~Block();
-
-    /**
      * @brief 禁止拷贝构造状态块 / Copying a topic runtime state block is disabled
      */
     Block(const Block&) = delete;
@@ -264,16 +259,16 @@ class Topic
     /**
      * @brief 构造或复用一个 topic 域 / Construct or reuse one topic domain
      * @param name 域名称 / Domain name
-     * @note 顺序初始化不触发释放；若多线程并发首次创建同名域，竞争失败的候选节点会通过
-     *       `delete` 回收，要求底层分配器支持释放（如 FreeRTOS `heap_1` 仅支持顺序或
-     *       互异域初始化）。该路径无互斥量，在 ThreadX 下可用于静态构造、
-     *       `tx_application_define` 及调度启动后（前提是堆分配器已就绪）。
-     *       Sequential initialization never frees memory; concurrent first-time creation
-     *       of the same domain name reclaims the losing candidate via `delete`, requiring
-     *       a free-capable allocator (e.g. FreeRTOS `heap_1` supports sequential or
-     *       distinct-domain initialization only). Because no OS mutex is used, ThreadX
-     *       callers may invoke this in static constructors, `tx_application_define`, or
-     *       post-scheduler context once heap allocation is available.
+     * @note 只分配不释放；支持单线程重复构造同名域、多线程并发创建互异域及并发查找，禁止
+     *       多线程并发首次创建尚未注册的同名域（触发
+     * `REQUIRE(false)`）。该路径无互斥量，在 ThreadX
+     * 下可用于静态构造、`tx_application_define` 及调度启动后（前提是堆分配器 已就绪）。
+     *       Allocate-only (never frees memory); sequential reuse, concurrent
+     * distinct-domain creation, and concurrent lookup are supported, while concurrent
+     * first-time creation of an identical unregistered domain name is forbidden
+     *       (`REQUIRE(false)`). Because no OS mutex is used, ThreadX callers may invoke
+     * this in static constructors, `tx_application_define`, or post-scheduler context
+     * once heap allocation is available.
      */
     Domain(const char* name);
 
@@ -383,7 +378,7 @@ class Topic
   /**
    * @brief 构造一个空 topic 视图 / Construct one empty topic view
    */
-  Topic();
+  constexpr Topic() noexcept = default;
 
   /**
    * @brief 用显式类型契约构造或查找一个 topic / Construct or look up one topic with
@@ -402,20 +397,20 @@ class Topic
    *       If a topic with this name exists with a different type contract, or was
    *       created for a single publisher while multi_publisher is requested, a fatal
    *       error is raised in every build type.
-   * @note 默认域采用编译期静态初始化，零堆分配。命名域与顺序创建 topic 均不触发释放；
-   *       若多线程并发首次创建同名 topic，竞争失败的候选节点及其附属资源会通过
-   *       `delete` 回收，要求底层分配器支持释放（如 FreeRTOS `heap_1` 仅支持顺序或互异
-   *       键初始化）。在 ThreadX 下，单发布者 topic 可用于静态构造、
-   *       `tx_application_define` 及调度启动后；`multi_publisher = true` 会创建 OS 互斥
-   *       量，仅允许在 `tx_application_define` 或调度启动后调用。
-   *       The default domain is statically initialized with zero heap allocation. Named
-   *       domains and sequential topic creation never free memory; concurrent first-time
-   *       creation of an identical topic name reclaims the losing candidate via `delete`,
-   *       requiring a free-capable allocator (e.g. FreeRTOS `heap_1` supports sequential
-   *       or distinct-topic initialization only). Under ThreadX, single-publisher topics
-   *       may be created in static constructors, `tx_application_define`, or
-   * post-scheduler context, whereas `multi_publisher = true` creates an OS mutex and
-   * requires `tx_application_define` or post-scheduler context.
+   * @note 默认域采用编译期静态初始化，零堆分配。全路径只分配不释放；支持单线程重复创建
+   *       同名 topic、多线程并发创建互异 topic 以及对已建 topic 并发
+   * `Find()`/`WaitTopic()`， 禁止多线程并发首次创建尚未注册的同名 topic（触发
+   * `REQUIRE(false)`）。在 ThreadX 下，单发布者 topic
+   * 可用于静态构造、`tx_application_define` 及调度启动后； `multi_publisher = true`
+   * 会创建 OS 互斥量，仅允许在 `tx_application_define` 或调度启动后调用。 The default
+   * domain is statically initialized with zero heap allocation. All paths are
+   * allocate-only (never free memory): sequential reuse, concurrent distinct-topic
+   * creation, and concurrent `Find()`/`WaitTopic()` on existing topics are supported,
+   * while concurrent first-time creation of an identical unregistered topic name is
+   * forbidden (`REQUIRE(false)`). Under ThreadX, single-publisher topics may be created
+   * in static constructors, `tx_application_define`, or post-scheduler context, whereas
+   * `multi_publisher = true` creates an OS mutex and requires `tx_application_define` or
+   *       post-scheduler context.
    */
   Topic(const char* name, TypeID::ID payload_type_id, size_t payload_size,
         size_t payload_alignment, Domain* domain = nullptr, bool multi_publisher = false);
@@ -429,6 +424,13 @@ class Topic
    * @param multi_publisher 是否允许多发布者串行化 / Whether to allow serialized
    *        multi-publisher use
    * @return 对应的 topic 视图 / Topic view of the requested topic
+   * @note 继承 `Topic(...)` 构造函数的只分配不释放契约：禁止多线程对同一未注册名称并发
+   *       首次创建（触发 `REQUIRE(false)`），已有 topic 的类型契约/多发布者冲突也在所有
+   *       构建类型中触发致命错误。
+   *       Inherits `Topic(...)`'s allocate-only contract: concurrent first-time creation
+   *       of an identical unregistered name is forbidden (`REQUIRE(false)`), and type
+   *       or `multi_publisher` contract mismatches raise a fatal error in every build
+   *       type.
    */
   template <typename Data>
   static Topic CreateTopic(const char* name, Domain* domain = nullptr,
@@ -463,9 +465,16 @@ class Topic
    * @param multi_publisher 是否允许多发布者串行化 / Whether to allow serialized
    *        multi-publisher use
    * @return topic 句柄 / Topic handle
-   * @note 已有 topic 的冲突检查与构造函数相同，在所有构建类型中生效。
-   *       Conflicts with an existing topic are checked as in the constructor, in every
-   *       build type.
+   * @note 继承 `Topic(...)` 构造函数的只分配不释放与冲突检查契约：禁止多线程对同一未注册
+   *       topic 名称并发首次调用 `FindOrCreate()`（触发 `REQUIRE(false)`），仅顺序复用、
+   *       互异 topic 并发创建及对已建 topic 并发查找受支持；已有 topic 的冲突检查也在所有
+   *       构建类型中生效。
+   *       Inherits `Topic(...)`'s allocate-only and conflict-check contract: concurrent
+   *       first-time `FindOrCreate()` on an identical unregistered topic name is
+   * forbidden
+   *       (`REQUIRE(false)`); sequential reuse, concurrent distinct-topic creation, and
+   *       concurrent lookup of existing topics are supported, and contract conflicts
+   *       with an existing topic are checked in every build type.
    */
   template <typename Data>
   static TopicHandle FindOrCreate(const char* name, Domain* domain = nullptr,

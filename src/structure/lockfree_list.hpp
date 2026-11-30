@@ -289,23 +289,22 @@ class LockFreeList
    * @param head 链头原子指针 / Atomic head pointer.
    * @param sentinel 链尾哨兵地址 / Sentinel pointer terminating the chain.
    * @param pred 键匹配谓词 / Key-matching predicate.
-   * @param make_node 初次扫描未命中时通过普通 `new` 构造的候选节点 / Factory called once
-   *        on initial miss returning a `delete`-compatible node.
+   * @param make_node 初次扫描未命中时构造候选节点的工厂 / Factory called once on initial
+   *        miss returning a non-null unlinked candidate node.
    * @return 已存在或新发布的唯一胜出节点 / Existing or newly published winning node.
    *
-   * @pre 调用方不得绕过 `FindOrAdd*` 用普通 `Add`
+   * @pre 只分配不释放（永不调用 `delete`）：调用方不得绕过 `FindOrAdd*` 用普通 `Add`
    *      插入同键节点；链表中每个可达节点均须可安全静态转换为 `NodeType`
    *      并在操作期间保持存活；`pred` 以 `const NodeType&` 只读检查节点且不抛异常；
-   *      `make_node` 须返回非空、未入链且可用 `delete` 销毁的候选节点；若多线程并发首次
-   *      注册同一键，竞争失败分支会调用 `delete` 回收候选节点，底层分配器须支持释放
-   *      （例如 FreeRTOS `heap_1` 仅支持顺序或互异键初始化）。
-   *      Callers must not bypass `FindOrAdd*` with plain `Add` for the same key; every
-   *      reachable node must be statically convertible to `NodeType` and stay alive for
-   *      the duration of the call; `pred` inspects `const NodeType&` read-only without
-   *      throwing; `make_node` must return a non-null unlinked `delete`-compatible node;
-   *      losing candidates on concurrent identical-key registration are reclaimed via
-   *      `delete`, requiring a free-capable allocator (e.g. FreeRTOS `heap_1` supports
-   *      sequential or distinct-key initialization only).
+   *      `make_node` 须返回非空且未入链的候选节点；禁止多线程对同一未注册键并发首次创建
+   *      （触发 `REQUIRE(false)`）；单线程重复调用、并发注册互异键及并发只读 `Find`
+   * 均受支持。 Allocate-only (never calls `delete`): callers must not bypass `FindOrAdd*`
+   * with plain `Add` for the same key; every reachable node must be statically
+   * convertible to `NodeType` and stay alive for the duration of the call; `pred`
+   * inspects `const NodeType&` read-only without throwing; `make_node` must return a
+   * non-null unlinked node; concurrent first-time creation of the same unregistered key
+   * is forbidden (`REQUIRE(false)`), while sequential reuse, concurrent distinct-key
+   *      creation, and concurrent read-only `Find` are supported.
    */
   template <typename NodeType, typename LinkNode, typename Pred, typename Factory>
   static NodeType* FindOrAddFromHead(std::atomic<LinkNode*>& head, LinkNode* sentinel,
@@ -342,8 +341,10 @@ class LockFreeList
         auto* typed = static_cast<NodeType*>(pos);
         if (pred(static_cast<const NodeType&>(*typed)))
         {
-          candidate->next_.store(nullptr, std::memory_order_relaxed);
-          delete candidate;
+          // 同键禁止多线程并发首次创建：触发致命契约错误，不释放也不入链。
+          // Concurrent first-time creation of the same key is forbidden: fail fatally
+          // without freeing or linking the duplicate candidate.
+          REQUIRE(false);
           return typed;
         }
       }
@@ -403,9 +404,9 @@ class LockFreeList
   }
 
   /**
-   * @brief 在当前链表中无锁查找或头插唯一键节点（使用 `delete` 回收失败候选）。
-   *        Lock-free unique-key lookup or head-insertion freeing losing candidates via
-   *        `delete`.
+   * @brief 在当前链表中无锁查找或头插唯一键节点（只分配不释放）。
+   *        Lock-free unique-key lookup or head-insertion (allocate-only, never calls
+   *        `delete`).
    *
    * @tparam NodeType 派生自 `BaseNode` 的具体节点类型 / Concrete node type derived from
    *         `BaseNode`.
@@ -415,12 +416,12 @@ class LockFreeList
    * @param make_node 初次未命中时构造候选节点 / Factory called once on initial miss.
    * @return 已存在或新发布的唯一胜出节点 / Existing or newly published winning node.
    * @pre 遵守 `FindOrAddFromHead` 全部前置条件（同键不混用 `Add`、可达节点为 `NodeType`
-   *      且全程存活、`make_node` 返回非空未入链节点、默认 `delete` 析构器不抛异常、并发
-   *      同键注册需可释放分配器）。
+   *      且全程存活、`make_node` 返回非空未入链节点、禁止对同一未注册键并发首次创建，违者
+   *      触发 `REQUIRE(false)`）。
    *      Follows all `FindOrAddFromHead` preconditions (no plain `Add` for the same key,
    *      reachable nodes are `NodeType` staying alive during the call, non-null unlinked
-   *      candidate from `make_node`, non-throwing `delete`, free-capable allocator for
-   *      concurrent identical-key registration).
+   *      candidate from `make_node`, no concurrent first-time creation of an identical
+   *      unregistered key or `REQUIRE(false)` fires).
    */
   template <typename NodeType, typename Pred, typename Factory>
   NodeType* FindOrAdd(Pred&& pred, Factory&& make_node)

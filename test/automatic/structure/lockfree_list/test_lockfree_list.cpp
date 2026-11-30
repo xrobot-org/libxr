@@ -7,8 +7,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 
+#include "contract_test_common.hpp"
 #include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "test.hpp"
@@ -31,21 +33,9 @@ struct TaggedNode : public LibXR::LockFreeList::BaseNode
 
 struct KeyNode : public LibXR::LockFreeList::BaseNode
 {
-  explicit KeyNode(uint32_t k, std::atomic<uint32_t>* owned_counter = nullptr) noexcept
-      : key(k), owned_resource(owned_counter)
-  {
-  }
-
-  ~KeyNode()
-  {
-    if (owned_resource != nullptr)
-    {
-      owned_resource->fetch_add(1U, std::memory_order_relaxed);
-    }
-  }
+  explicit KeyNode(uint32_t k) noexcept : key(k) {}
 
   uint32_t key = 0;
-  std::atomic<uint32_t>* owned_resource = nullptr;
 };
 
 void TestBasicTraversalAndFind()
@@ -115,10 +105,9 @@ void TestFindOrAddIdempotentAndConcurrent()
 {
   KeyNode* first = nullptr;
   constexpr uint32_t NUM_THREADS = 4U;
-  constexpr uint32_t NUM_KEYS = 16U;
-  KeyNode* results[NUM_THREADS][NUM_KEYS]{};
-  std::atomic<uint32_t> delete_count{0U};
-  std::atomic<uint32_t> destroyed{0U};
+  constexpr uint32_t KEYS_PER_THREAD = 8U;
+  constexpr uint32_t TOTAL_KEYS = NUM_THREADS * KEYS_PER_THREAD;
+  KeyNode* results[NUM_THREADS][KEYS_PER_THREAD]{};
 
   {
     LibXR::LockFreeList list;
@@ -128,23 +117,22 @@ void TestFindOrAddIdempotentAndConcurrent()
                                     [&]()
                                     {
                                       ++alloc_count;
-                                      return new KeyNode(7U, &delete_count);
+                                      return new KeyNode(7U);
                                     });
     auto* second = list.FindOrAdd<KeyNode>([](const KeyNode& n) { return n.key == 7U; },
                                            [&]()
                                            {
                                              ++alloc_count;
-                                             return new KeyNode(7U, &delete_count);
+                                             return new KeyNode(7U);
                                            });
     TEST_ASSERT(first != nullptr && second == first);
-    TEST_ASSERT(alloc_count == 1U && delete_count.load(std::memory_order_relaxed) == 0U);
+    TEST_ASSERT(alloc_count == 1U);
     TEST_ASSERT(list.Find<KeyNode>([](const KeyNode& n) { return n.key == 7U; }) ==
                 first);
     TEST_ASSERT(list.Size() == 1U);
 
-    // 并发竞争相同与不同键值，确认每键唯一胜出者及失败候选与附属资源完整销毁。
-    // Race threads on identical and distinct keys, checking unique winners and full
-    // cleanup of losing candidates plus owned resources.
+    // 多线程并发插入互异键，并在同步后校验所有键均可无锁查到。
+    // Race threads on disjoint keys and verify all keys are visible via Find after join.
     LibXR::LockFreeList race_list;
     std::atomic<uint32_t> ready{0U};
     std::atomic<uint32_t> start{0U};
@@ -157,7 +145,6 @@ void TestFindOrAddIdempotentAndConcurrent()
       std::atomic<uint32_t>* ready;
       std::atomic<uint32_t>* start;
       std::atomic<uint32_t>* created;
-      std::atomic<uint32_t>* destroyed;
       KeyNode** row;
     };
 
@@ -165,8 +152,7 @@ void TestFindOrAddIdempotentAndConcurrent()
     LibXR::Thread threads[NUM_THREADS];
     for (uint32_t t = 0; t < NUM_THREADS; ++t)
     {
-      ctxs[t] =
-          WorkerCtx{t, &race_list, &ready, &start, &created, &destroyed, results[t]};
+      ctxs[t] = WorkerCtx{t, &race_list, &ready, &start, &created, results[t]};
       threads[t].Create<WorkerCtx*>(
           &ctxs[t],
           [](WorkerCtx* ctx)
@@ -176,15 +162,15 @@ void TestFindOrAddIdempotentAndConcurrent()
             {
               LibXR::Thread::Yield();
             }
-            for (uint32_t i = 0; i < NUM_KEYS; ++i)
+            for (uint32_t i = 0; i < KEYS_PER_THREAD; ++i)
             {
-              const uint32_t k = (i + ctx->tid) % NUM_KEYS;
-              ctx->row[k] = ctx->list->FindOrAdd<KeyNode>(
+              const uint32_t k = ctx->tid * KEYS_PER_THREAD + i;
+              ctx->row[i] = ctx->list->FindOrAdd<KeyNode>(
                   [k](const KeyNode& node) { return node.key == k; },
                   [ctx, k]()
                   {
                     ctx->created->fetch_add(1U, std::memory_order_relaxed);
-                    return new KeyNode(k, ctx->destroyed);
+                    return new KeyNode(k);
                   });
             }
           },
@@ -201,79 +187,29 @@ void TestFindOrAddIdempotentAndConcurrent()
       TEST_ASSERT(th.Join() == LibXR::ErrorCode::OK);
     }
 
-    TEST_ASSERT(race_list.Size() == NUM_KEYS);
-    TEST_ASSERT(created.load(std::memory_order_relaxed) ==
-                NUM_KEYS + destroyed.load(std::memory_order_relaxed));
-    for (uint32_t k = 0; k < NUM_KEYS; ++k)
+    TEST_ASSERT(race_list.Size() == TOTAL_KEYS);
+    TEST_ASSERT(created.load(std::memory_order_relaxed) == TOTAL_KEYS);
+    for (uint32_t t = 0; t < NUM_THREADS; ++t)
     {
-      KeyNode* winner = results[0][k];
-      TEST_ASSERT(winner != nullptr && winner->key == k);
-      for (uint32_t t = 1; t < NUM_THREADS; ++t)
+      for (uint32_t i = 0; i < KEYS_PER_THREAD; ++i)
       {
-        TEST_ASSERT(results[t][k] == winner);
+        const uint32_t k = t * KEYS_PER_THREAD + i;
+        KeyNode* node = results[t][i];
+        TEST_ASSERT(node != nullptr && node->key == k);
+        TEST_ASSERT(race_list.Find<KeyNode>([k](const KeyNode& n)
+                                            { return n.key == k; }) == node);
       }
-      TEST_ASSERT(race_list.Find<KeyNode>([k](const KeyNode& n) { return n.key == k; }) ==
-                  winner);
     }
   }
 
   delete first;
-  for (uint32_t k = 0; k < NUM_KEYS; ++k)
+  for (uint32_t t = 0; t < NUM_THREADS; ++t)
   {
-    delete results[0][k];
-  }
-}
-
-void TestDeterministicCollisionCleanup()
-{
-  // 强制两线程在构造同键候选后于屏障汇合再竞争 CAS，确保真正进入失败清理路径。
-  // Force both threads to allocate candidates for the same key before racing CAS so
-  // losing-candidate cleanup deterministically executes at least once.
-  KeyNode* winners[2]{};
-  std::atomic<uint32_t> made_barrier{0U};
-  std::atomic<uint32_t> created{0U};
-  std::atomic<uint32_t> destroyed{0U};
-  {
-    LibXR::LockFreeList collision_list;
-    struct CollisionCtx
+    for (uint32_t i = 0; i < KEYS_PER_THREAD; ++i)
     {
-      LibXR::LockFreeList* list;
-      std::atomic<uint32_t>* barrier;
-      std::atomic<uint32_t>* created;
-      std::atomic<uint32_t>* destroyed;
-      KeyNode** out;
-    };
-    CollisionCtx c0{&collision_list, &made_barrier, &created, &destroyed, &winners[0]};
-    CollisionCtx c1{&collision_list, &made_barrier, &created, &destroyed, &winners[1]};
-    LibXR::Thread t0;
-    LibXR::Thread t1;
-    auto worker = [](CollisionCtx* ctx)
-    {
-      *ctx->out = ctx->list->FindOrAdd<KeyNode>(
-          [](const KeyNode& n) { return n.key == 99U; },
-          [ctx]()
-          {
-            ctx->created->fetch_add(1U, std::memory_order_relaxed);
-            ctx->barrier->fetch_add(1U, std::memory_order_release);
-            while (ctx->barrier->load(std::memory_order_acquire) < 2U)
-            {
-              LibXR::Thread::Yield();
-            }
-            return new KeyNode(99U, ctx->destroyed);
-          });
-    };
-    t0.Create<CollisionCtx*>(&c0, worker, "lf_col0", 4096,
-                             LibXR::Thread::Priority::MEDIUM);
-    t1.Create<CollisionCtx*>(&c1, worker, "lf_col1", 4096,
-                             LibXR::Thread::Priority::MEDIUM);
-    TEST_ASSERT(t0.Join() == LibXR::ErrorCode::OK);
-    TEST_ASSERT(t1.Join() == LibXR::ErrorCode::OK);
-    TEST_ASSERT(collision_list.Size() == 1U);
-    TEST_ASSERT(winners[0] != nullptr && winners[0] == winners[1]);
-    TEST_ASSERT(created.load(std::memory_order_relaxed) == 2U);
-    TEST_ASSERT(destroyed.load(std::memory_order_relaxed) == 1U);
+      delete results[t][i];
+    }
   }
-  delete winners[0];
 }
 }  // namespace
 
@@ -281,6 +217,51 @@ void test_lockfree_list()
 {
   TestBasicTraversalAndFind();
   TestFindOrAddIdempotentAndConcurrent();
-  TestDeterministicCollisionCleanup();
   std::fprintf(stderr, "lockfree_list: traversal=3, early_stop=2, find_or_add=ok\n");
+}
+
+void test_lockfree_list_contract()
+{
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+  // 强制两线程同时首次创建同一未注册键并在 CAS 前屏障汇合，确认碰撞触发 REQUIRE(false)。
+  // Force two threads to concurrently create the same unregistered key across a barrier
+  // so losing CAS deterministically triggers REQUIRE(false) without calling delete.
+  LibXRTest::ExpectRequireFailure(
+      []
+      {
+        LibXR::LockFreeList collision_list;
+        std::atomic<uint32_t> made_barrier{0U};
+        KeyNode* winners[2]{};
+        struct CollisionCtx
+        {
+          LibXR::LockFreeList* list;
+          std::atomic<uint32_t>* barrier;
+          KeyNode** out;
+        };
+        CollisionCtx c0{&collision_list, &made_barrier, &winners[0]};
+        CollisionCtx c1{&collision_list, &made_barrier, &winners[1]};
+        LibXR::Thread t0;
+        LibXR::Thread t1;
+        auto worker = [](CollisionCtx* ctx)
+        {
+          *ctx->out = ctx->list->FindOrAdd<KeyNode>(
+              [](const KeyNode& n) { return n.key == 99U; },
+              [ctx]()
+              {
+                ctx->barrier->fetch_add(1U, std::memory_order_release);
+                while (ctx->barrier->load(std::memory_order_acquire) != 2U)
+                {
+                  LibXR::Thread::Yield();
+                }
+                return new KeyNode(99U);
+              });
+        };
+        t0.Create<CollisionCtx*>(&c0, worker, "lf_col0", 4096,
+                                 LibXR::Thread::Priority::MEDIUM);
+        t1.Create<CollisionCtx*>(&c1, worker, "lf_col1", 4096,
+                                 LibXR::Thread::Priority::MEDIUM);
+        (void)t0.Join();
+        (void)t1.Join();
+      });
+#endif
 }

@@ -49,8 +49,6 @@ Topic::Block::Block(TypeID::ID type_id, uint32_t size, uint32_t alignment,
 {
 }
 
-Topic::Block::~Block() { delete mutex; }
-
 void Topic::Lock(Topic::TopicHandle topic)
 {
   if (topic->mutex)
@@ -116,8 +114,6 @@ Topic::Domain::Domain(const char* name)
   ASSERT(name != nullptr);
   node_ = FindOrAddDomainNode(name);
 }
-
-Topic::Topic() {}
 
 Topic::Topic(const char* name, TypeID::ID payload_type_id, size_t payload_size,
              size_t payload_alignment, Domain* domain, bool multi_publisher)
