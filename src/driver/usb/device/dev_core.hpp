@@ -56,14 +56,16 @@ namespace LibXR::USB
  *       in the order STOP_FAILED_EVENT, ENABLE_EVENT, SERVICE_EVENT; then endpoint
  *       starts.
  * @note 后端在一次状态读取中同时看到的事件按此顺序报告：总线复位、端点完成（EP0 的在
- *       SETUP 之前，见 Endpoint::OnHardwareComplete）、SETUP、挂起和恢复、断开。挂起和
+ *       SETUP 之前，见 SingleEndpoint::OnHardwareComplete /
+ *       PipelinedEndpoint::OnHardwareComplete）、SETUP、挂起和恢复、断开。挂起和
  *       恢复同时出现时，最后报告的那个与硬件此刻的状态一致。断开总是最后报告：拔出、重新
  *       插上和主机的复位都落在同一次读取里时（owner 晚到超过主机接入后的等待，至少约
  *       100 ms），先报的复位初始化了设备，随后的断开又把它 Deinitialize，直到主机下一次
  *       复位（枚举重试）才恢复。目前报告断开的后端只有 STM32 OTG。
  *       Events the backend sees in one status read are reported in this order: bus
  *       reset, endpoint completions (EP0 ones before the SETUP, see
- *       Endpoint::OnHardwareComplete), SETUP, suspend and resume, disconnect. When
+ *       SingleEndpoint::OnHardwareComplete / PipelinedEndpoint::OnHardwareComplete),
+ *       SETUP, suspend and resume, disconnect. When
  *       suspend and resume appear together, the one reported last agrees with the state
  *       of the hardware at that moment. Disconnect is always reported last: when an
  *       unplug, a replug and the host's reset all fall into one read (the owner later
@@ -225,13 +227,15 @@ class DeviceCore
    *       counts as a failed dispatch: the transfer is refused (StallTransfer) and the
    *       host retries; the core does not wait.
    * @note 旧传输排队的应答不会发给新传输：同一次读取里的 SETUP 在任何启动之前处理
-   *       （报告只置待处理位，见 Endpoint::OnHardwareComplete）；之后才锁存的 SETUP 由
+   *       （报告只置待处理位，见 SingleEndpoint::OnHardwareComplete /
+   *       PipelinedEndpoint::OnHardwareComplete）；之后才锁存的 SETUP 由
    *       控制端点的 StartHardware 挡住（锁存未报告的 SETUP 时撤回，见
    *       Endpoint::StartHardware）。被挡住的旧应答以 FAILED 或 ABORTED 结束，核心
    *       忽略它。
    *       A queued reply of the old transfer never goes to the new one: a SETUP of
    *       the same status read is handled before any start (a report only sets the
-   *       pending bit, see Endpoint::OnHardwareComplete); a SETUP latched later is held
+   *       pending bit, see SingleEndpoint::OnHardwareComplete /
+   *       PipelinedEndpoint::OnHardwareComplete); a SETUP latched later is held
    *       off by the control endpoint's StartHardware (the load is retracted while an
    *       unreported SETUP is latched, see Endpoint::StartHardware). The old reply so
    *       held off ends with FAILED or ABORTED, which the core ignores.

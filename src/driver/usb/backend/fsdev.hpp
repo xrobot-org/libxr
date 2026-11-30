@@ -258,7 +258,7 @@ class FSDevDevice;
  *       11 is left unchanged with its requests armed (isochronous has no data toggle,
  *       DTOG only selects the buffer, and changing it would reorder two armed requests).
  */
-class FSDevEndpoint : public Endpoint
+class FSDevEndpoint : public PipelinedEndpoint
 {
  public:
   /**

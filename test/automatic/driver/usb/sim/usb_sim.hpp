@@ -195,7 +195,7 @@ class Controller;
  * @brief 仿真端点：硬件上最多 max_requests 个请求，主机按包推进 / Simulated endpoint:
  *        up to max_requests requests on the hardware, advanced by the host per packet
  */
-class SimEndpoint : public Endpoint
+class SimEndpoint : public PipelinedEndpoint
 {
  public:
   SimEndpoint(Controller& controller, EPNumber number, Direction direction,
@@ -565,7 +565,7 @@ class BackendScope
 inline SimEndpoint::SimEndpoint(Controller& controller, EPNumber number,
                                 Direction direction, RawData memory,
                                 const EndpointSpec& spec)
-    : Endpoint(number, direction, memory, spec.slot_count),
+    : PipelinedEndpoint(number, direction, memory, spec.slot_count),
       controller_(controller),
       spec_(spec),
       in_(direction == Direction::IN)

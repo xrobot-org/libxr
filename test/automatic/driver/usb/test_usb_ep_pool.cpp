@@ -28,6 +28,7 @@ using LibXR::RawData;
 using LibXR::USB::DeviceService;
 using LibXR::USB::Endpoint;
 using LibXR::USB::EndpointPool;
+using LibXR::USB::SingleEndpoint;
 using LibXR::USB::Speed;
 using Config = Endpoint::Config;
 using Direction = Endpoint::Direction;
@@ -45,13 +46,13 @@ struct alignas(64) Memory
 
 /// 只计数配置和上限查询的后端端点 / Backend endpoint that counts configures and limit
 /// queries
-class PoolEndpoint final : public Endpoint
+class PoolEndpoint final : public SingleEndpoint
 {
  public:
   using Endpoint::HwLimits;
 
   PoolEndpoint(EPNumber number, Direction avail, RawData memory, uint8_t slots = 0U)
-      : Endpoint(number, avail, memory, slots)
+      : SingleEndpoint(number, avail, memory, slots)
   {
   }
 

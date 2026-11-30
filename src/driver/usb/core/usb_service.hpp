@@ -302,6 +302,8 @@ class DeviceService
 
  private:
   friend class Endpoint;
+  friend class SingleEndpoint;
+  friend class PipelinedEndpoint;
   friend class DetachTimer;
 
   /// SerializedService 中的硬件事件位 / Hardware event bit in the SerializedService

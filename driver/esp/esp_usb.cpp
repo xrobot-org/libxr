@@ -1055,7 +1055,7 @@ void ESP32USBDevice::HandleIsoIncomplete(bool in_isr)
 
 ESP32USBEndpoint::ESP32USBEndpoint(ESP32USBController& controller, EPNumber number,
                                    Direction direction, RawData buffer)
-    : Endpoint(number, direction, buffer), controller_(controller)
+    : SingleEndpoint(number, direction, buffer), controller_(controller)
 {
   // 槽就是 DMA 的目标（EP0 OUT 除外），必须是内部 DMA 可达 RAM。内部 RAM 不经数据
   // cache，所以不做 cache 同步。

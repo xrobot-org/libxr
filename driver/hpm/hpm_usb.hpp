@@ -552,7 +552,7 @@ class HPMUSBDevice : public HPMUSBController,
  *       0 lost with owner passes of up to 195 us (4.9 % lost under the same load with
  *       one request).
  */
-class HPMUSBEndpoint : public USB::Endpoint
+class HPMUSBEndpoint : public USB::PipelinedEndpoint
 {
  public:
   /// 与总线无关的寄存器握手最多读这么多次 / Register reads a bus-independent handshake

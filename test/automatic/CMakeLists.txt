@@ -183,6 +183,7 @@ add_executable(
   driver/usb/test_dfu_runtime_aba.cpp
   ../../src/core/libxr_mem_o3.cpp
   ../../src/driver/usb/core/ep.cpp
+  ../../src/driver/usb/core/ep_single.cpp
   ../../src/driver/usb/core/ep_pool.cpp
   ../../src/driver/usb/core/ep_slots.cpp
   ../../src/driver/usb/core/usb_service.cpp

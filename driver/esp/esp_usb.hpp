@@ -446,7 +446,7 @@ class ESP32USBDevice : public ESP32USBController,
  *       A lost quiescence event was not seen on the S3 and this backend makes no second
  *       request. The other two kinds did not show in the measurements.
  */
-class ESP32USBEndpoint : public USB::Endpoint
+class ESP32USBEndpoint : public USB::SingleEndpoint
 {
  public:
   /// 与总线无关的寄存器握手最多读这么多次 / Register reads a bus-independent

@@ -456,7 +456,7 @@ class STM32USBOtgDevice : public STM32OtgController,
  *       stop of an IN affects that endpoint only.
  *       The other two kinds did not show in the measurements.
  */
-class STM32OtgEndpoint : public USB::Endpoint
+class STM32OtgEndpoint : public USB::SingleEndpoint
 {
  public:
   /// 与总线无关的寄存器握手最多读这么多次 / Register reads a bus-independent handshake
