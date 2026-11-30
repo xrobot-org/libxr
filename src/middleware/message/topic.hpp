@@ -10,13 +10,13 @@
 #include "libxr_time.hpp"
 #include "libxr_type.hpp"
 #include "lockfree_list.hpp"
-#include "mutex.hpp"
 #include "queue.hpp"
 #include "semaphore.hpp"
 #include "thread.hpp"
 
 namespace LibXR
 {
+class Mutex;
 /**
  * @brief topic 可承载 payload 的类型约束 / Type constraint for payloads carried by one
  *        topic
@@ -95,17 +95,29 @@ class Topic
      */
     ~Block();
 
-    std::atomic<LockState>
-        busy;             ///< 发布路径串行化状态 / Publish-path serialization state.
+    /**
+     * @brief 禁止拷贝构造状态块 / Copying a topic runtime state block is disabled
+     */
+    Block(const Block&) = delete;
+
+    /**
+     * @brief 禁止拷贝赋值状态块 / Copy assignment of a topic runtime state block is
+     *        disabled
+     * @return 当前状态块引用 / Reference to this state block
+     */
+    Block& operator=(const Block&) = delete;
+
     LockFreeList subers;  ///< 已挂接订阅者链表 / List of attached subscribers.
     TypeID::ID
-        payload_type_id;    ///< 精确 payload 类型标识 / Exact payload type identifier.
+        payload_type_id;  ///< 精确 payload 类型标识 / Exact payload type identifier.
+    Mutex* mutex;  ///< 多发布者主题使用的互斥量 / Mutex used by multi-publisher topics.
+    std::atomic<LockState>
+        busy;               ///< 发布路径串行化状态 / Publish-path serialization state.
     uint32_t payload_size;  ///< 该 topic 固定 payload 字节数 / Fixed payload size in
                             ///< bytes of this topic.
     uint32_t payload_alignment;  ///< 该 topic payload 所需对齐 / Required payload
                                  ///< alignment of this topic.
     uint32_t crc32;              ///< 主题名 CRC32 键 / CRC32 key of the topic name.
-    Mutex* mutex;  ///< 多发布者主题使用的互斥量 / Mutex used by multi-publisher topics.
   };
 
 #ifndef __DOXYGEN__

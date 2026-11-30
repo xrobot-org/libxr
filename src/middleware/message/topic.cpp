@@ -42,12 +42,12 @@ Topic::DomainNode* FindOrAddDomainNode(const char* name)
 
 Topic::Block::Block(TypeID::ID type_id, uint32_t size, uint32_t alignment,
                     uint32_t key_crc32, bool multi_publisher)
-    : busy(multi_publisher ? LockState::USE_MUTEX : LockState::UNLOCKED),
-      payload_type_id(type_id),
+    : payload_type_id(type_id),
+      mutex(multi_publisher ? new Mutex() : nullptr),
+      busy(multi_publisher ? LockState::USE_MUTEX : LockState::UNLOCKED),
       payload_size(size),
       payload_alignment(alignment),
-      crc32(key_crc32),
-      mutex(multi_publisher ? new Mutex() : nullptr)
+      crc32(key_crc32)
 {
 }
 
@@ -129,6 +129,11 @@ Topic::Topic(const char* name, TypeID::ID payload_type_id, size_t payload_size,
   ASSERT(payload_size != 0);
   ASSERT(payload_alignment != 0);
   ASSERT((payload_alignment & (payload_alignment - 1)) == 0);
+  if constexpr (sizeof(size_t) > sizeof(uint32_t))
+  {
+    REQUIRE(payload_size <= UINT32_MAX);
+    REQUIRE(payload_alignment <= UINT32_MAX);
+  }
 
   DomainNode* const domain_node =
       (domain != nullptr) ? domain->node_ : &default_domain_node;
