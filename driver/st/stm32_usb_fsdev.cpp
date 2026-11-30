@@ -50,11 +50,6 @@ constexpr uint8_t PMA_WORD_STRIDE =
 #endif
     ;
 
-FSDevDevice::MemoryMap ControllerMemoryMap()
-{
-  return {USB_BASE, USB_BASE + 0x400U, LIBXR_STM32_USB_PMA_SIZE, PMA_WORD_STRIDE, 2U};
-}
-
 #else  // defined(USB_DRD_FS)
 
 USB_DRD_TypeDef* Regs() { return USB_DRD_FS; }
@@ -65,12 +60,6 @@ constexpr uint32_t RX_BD_BLSIZE = 0x80000000UL;
 #if !defined(USB_DRD_PMAADDR)
 #error "USB_DRD_PMAADDR is not defined by the device header of this USB_DRD_FS part."
 #endif
-
-FSDevDevice::MemoryMap ControllerMemoryMap()
-{
-  return {reinterpret_cast<uintptr_t>(Regs()), USB_DRD_PMAADDR, LIBXR_STM32_USB_PMA_SIZE,
-          1U, 4U};
-}
 
 uint32_t EncodeRxCount(uint16_t mps)
 {
@@ -96,6 +85,16 @@ volatile uint32_t* Bd(uintptr_t packet_memory, uint8_t num, bool rx)
 
 }  // namespace
 
+USB::FSDevDevice::MemoryMap STM32USBDeviceDevFs::ControllerMemoryMap()
+{
+#if !defined(USB_DRD_FS)
+  return {USB_BASE, USB_BASE + 0x400U, LIBXR_STM32_USB_PMA_SIZE, PMA_WORD_STRIDE, 2U};
+#else
+  return {reinterpret_cast<uintptr_t>(Regs()), USB_DRD_PMAADDR, LIBXR_STM32_USB_PMA_SIZE,
+          1U, 4U};
+#endif
+}
+
 STM32USBDeviceDevFs::STM32USBDeviceDevFs(
     const std::initializer_list<EPConfig>& rx_ep_cfgs,
     const std::initializer_list<EPConfig>& tx_ep_cfgs,
@@ -106,6 +105,11 @@ STM32USBDeviceDevFs::STM32USBDeviceDevFs(
     ConstRawData uid, size_t pma_limit, uint8_t slot_count)
     : USB::FSDevDevice(ControllerMemoryMap(), rx_ep_cfgs, tx_ep_cfgs, packet_size, vid,
                        pid, bcd, languages, configs, uid, pma_limit, slot_count)
+{
+  InitPlatform();
+}
+
+void STM32USBDeviceDevFs::InitPlatform()
 {
 #if defined(USB_DRD_FS)
   // CHEPnR 高 16 位的 ERR/NAK/DEVADDR/LSEP 写 1 保持（HAL 的 USB_CHEP_REG_MASK）。

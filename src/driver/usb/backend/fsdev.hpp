@@ -19,8 +19,10 @@
  * 槽内存。寄存器只在设备服务的 owner 中访问（ServiceHardware 和端点的后端函数），例外
  * 只有 Dispatch 里、owner 之外的几步：EP0 的快速确认，状态 OUT 的晚放行，以及等状态包
  * 期间把其他端点的完成先记下（见 FSDevDevice::EnableEp0FastAck、EnableEp0LateStatus）。
- * 本后端不进临界区，也不关全部中断。等时端点用同号两个方向的 PMA 做双缓冲，见
- * FSDevEndpoint 的类说明。
+ * 本后端不进临界区，也不关全部中断。非等时端点（FSDevEndpoint，继承
+ * SingleEndpoint）硬件每次只挂一个请求；等时端点（FSDevIsoEndpoint，继承
+ * PipelinedEndpoint，由 FSDevIso 标签启用）用同号两个方向的 PMA 做双缓冲，见
+ * FSDevEndpointCore 与 FSDevIsoEndpoint 的类说明。
  * The hardware has one PMA packet buffer per endpoint and direction, and the CPU copies
  * packet by packet between the slot and the PMA; the hardware never touches slot
  * memory. Registers are accessed only in the device service's owner (ServiceHardware
@@ -28,9 +30,11 @@
  * outside the owner: the fast acknowledgement of EP0, the late release of the status
  * OUT, and latching the other endpoints' completions while the status packet is awaited
  * (see FSDevDevice::EnableEp0FastAck and EnableEp0LateStatus). This backend takes no
- * critical section and never disables all interrupts. An isochronous endpoint uses the
- * PMA of both directions of its number as a double buffer, see the class notes of
- * FSDevEndpoint.
+ * critical section and never disables all interrupts. By default (FSDevEndpoint, deriving
+ * from SingleEndpoint) endpoints hold one request on the hardware at a time; with the
+ * FSDevIso opt-in tag (FSDevIsoEndpoint, deriving from PipelinedEndpoint), an isochronous
+ * endpoint uses the PMA of both directions of its number as a double buffer, see the
+ * class notes of FSDevEndpointCore and FSDevIsoEndpoint.
  *
  * 平台的设备类派生 FSDevDevice：构造时给出寄存器块和 PMA 的地址，打开时钟后调用
  * InitController；实现 Connect、MaskInterrupt、UnmaskInterrupt，可选
@@ -72,9 +76,9 @@ constexpr uint32_t FSDEV_EP_STAT_TX = 0x0030U;  ///< 发送状态 / Transmit sta
 constexpr uint32_t FSDEV_EP_ADDR = 0x000FU;     ///< 端点地址 / Endpoint address
 /**
  * @brief 没有端点使用的地址 / An address no endpoint uses
- * @note 改写 STAT 的片刻里端点停在这里，见 FSDevEndpoint::SetStat。
+ * @note 改写 STAT 的片刻里端点停在这里，见 FSDevEndpointCore::SetStat。
  *       An endpoint is parked here for the moment its STAT is rewritten, see
- *       FSDevEndpoint::SetStat.
+ *       FSDevEndpointCore::SetStat.
  */
 constexpr uint32_t FSDEV_EP_PARK_ADDR = 0x000FU;
 /// 经典型写 EPnR 时写 1 保持的位 / Bits a write to EPnR keeps by writing 1 (classic)
@@ -115,286 +119,47 @@ constexpr uint32_t FSDEV_STAT_RX_NAK = 0x2000U;    ///< 回复 NAK / Reply NAK
 constexpr uint32_t FSDEV_STAT_RX_VALID = 0x3000U;  ///< 接收数据 / Accept data
 
 class FSDevDevice;
+class FSDevEndpoint;
+class FSDevIsoEndpoint;
 
 /**
- * @class FSDevEndpoint
- * @brief FSDEV 端点，固定一个方向 / FSDEV endpoint with one fixed direction
- *
- * IN：启动时把第一个包拷进 PMA 并置 VALID，每个 CTR_TX（主机已 ACK）推进下一包。OUT：
- * 启动时置 VALID，每个 CTR_RX 把包从 PMA 拷进槽，短包或收满时完成。完成、推进都在
- * ServiceHardware 里；停止不等线上的事务，见 StopHardware。
- * IN: the first packet is copied into the PMA at start and STAT set VALID; every CTR_TX
- * (the host ACKed) advances the next packet. OUT: STAT is set VALID at start; every
- * CTR_RX copies the packet from the PMA into the slot, and a short packet or a full
- * request completes it. Completion and progress happen in ServiceHardware; a stop does
- * not wait for the transaction on the wire, see StopHardware.
- *
- * @note 关闭的数据端点回 NAK，不置 DISABLED。CH32 USBD 上 IN 端点的 STAT_TX 经过
- *       DISABLED 之后偶尔有一个包被发坏（实测，数字见 CH32USBDeviceFS），而 DWC2 后端
- *       关闭的端点同样回 NAK。主机对已关闭端点的令牌一直得到 NAK，不会完成任何请求。
- *       等时端点没有 NAK，关闭时仍置 DISABLED；配置成等时之前，同号另一方向从 NAK 改成
- *       DISABLED（等时端点两个方向都只能是 00 或 11）。
- *       A closed data endpoint answers NAK and is not set DISABLED. On the CH32 USBD,
- *       after an IN endpoint's STAT_TX went through DISABLED a later packet occasionally
- *       goes out corrupted (measured, figures in CH32USBDeviceFS), and the DWC2 backends
- *       keep a closed endpoint answering NAK as well. The host's tokens for a closed
- *       endpoint keep getting NAK and complete no request. An isochronous endpoint has no
- *       NAK and is still set DISABLED when closed; before an endpoint is configured as
- *       isochronous, the other direction of its number goes from NAK to DISABLED (both
- *       directions of an isochronous endpoint are 00 or 11 only).
- * @note 停止，对应 Endpoint::StopHardware 的规则。
- *       停稳的证据：STAT 不是 VALID 时当场算停稳（硬件发完一包自己回 NAK，此后不会为
- *       本端点开始事务）；被停请求自己的 CTR；否则靠协议上界，写 NAK 之后帧号变了就
- *       结束。挂起、总线复位和控制端点上的 SETUP 也结束它。这个控制器没有停稳事件，
- *       也读不出线上有没有事务。
- *       缺陷：软件写寄存器会抹掉硬件的更新。EPnR 的 STAT 位写 1 翻转，写入值由读到的
- *       值算出；其间硬件结束了一个事务、自己回了 NAK 的话，停止的那次写就把 NAK 翻回
- *       VALID，改回去之前主机的下一个令牌若被接受，IN 把同一包再发一遍、OUT 多收一包。
- *       所以数据端点在改写期间把地址字段换成没有端点使用的号（控制器不理会发给它的
- *       令牌，主机当作一次传输错误重试），写后读回、不对就立刻再写，然后换回地址。
- *       另外三类没有：CTR 按端点、按方向各一位，不会被别的事务改写；停止只写本端点的
- *       寄存器。
- *       实测（STM32F302）：30 s 停止压力，停止 IN 7522 次、OUT 8436 次，结束于自己的
- *       CTR 506 次、帧号变化 14718 次（都只差一帧），TIMEOUT 0；总线挂起时未结束的
- *       停止 330 个全部在挂起处理里结束。
- *       实测（APM32F103 直接接根口，每轮 30 s 停止压力约 1 万次改写）：不换地址时每轮
- *       约 2 次“同一包发了两遍或多收一包”，读回后立刻再写仍有约 0.26 次；换地址后 18
- *       轮都是 0，主机没有收到传输错误。换地址的时间 3.2~4.2 us。
- *       Stops, against the rules of Endpoint::StopHardware.
- *       Evidence of quiescence: STAT other than VALID counts as quiescent at once (the
- *       hardware sets NAK itself after a packet and starts no transaction for the
- *       endpoint afterwards); the stopped request's own CTR; otherwise the protocol
- *       bound, a frame number that changed after NAK was written. Suspend, a bus reset
- *       and a SETUP on the control endpoint end it too. This controller has no
- *       quiescence event and cannot tell whether a transaction is on the wire.
- *       Flaw: a software write undoes an update of the hardware. The STAT bits of EPnR
- *       toggle on writing 1 and the value written is computed from a value read; if the
- *       hardware ended a transaction in between and set NAK itself, the write of a stop
- *       turns that NAK back into VALID, and if the host's next token is accepted before
- *       the correction an IN sends the same packet again and an OUT takes one packet
- *       more. So a data endpoint has its address field set to a number no endpoint uses
- *       while it is rewritten (the controller ignores a token for it and the host
- *       retries it as a transfer error); the value is read back, written again at once
- *       if wrong, and the address is set back.
- *       The other three kinds are absent: CTR is one bit per endpoint and direction and
- *       no other transaction rewrites it; a stop writes this endpoint's register only.
- *       Measured (STM32F302): 30 s of stop stress, 7,522 IN and 8,436 OUT stops, ended
- *       by the own CTR 506 times and by a frame change 14,718 times (always one frame
- *       later), 0 TIMEOUT; 330 stops pending at a bus suspend all ended in the suspend
- *       handling.
- *       Measured (APM32F103 on a root port, about 10,000 rewrites per 30 s round of stop
- *       stress): without the address change about 2 cases per round of "the same packet
- *       sent twice or one packet more taken", and about 0.26 with the immediate second
- *       write alone; with the address change 0 in 18 rounds and no transfer error at
- *       the host. The address is changed for 3.2 to 4.2 us.
- *
- * @note 等时端点（RM0008 p.634–635，CH32 RM p.325）。EP_TYPE 为 10，硬件固定双缓冲：
- *       缓冲 0 在 BTABLE 的发送位置（ADDRn_TX/COUNTn_TX），缓冲 1 在接收位置
- *       （ADDRn_RX/COUNTn_RX）；OUT 的两个 COUNT 都用接收的块编码（p.650 写在
- *       COUNTn_RX 下的“等时 IN 端点有两个 USB_COUNTn_TX”按笔误读作 OUT）。本方向的
- *       DTOG 指出硬件下一次事务用哪一块，每个事务结束硬件翻转 DTOG 并置本方向 CTR，
- *       STAT 不变。缓冲 0 用本端点自己的 PMA，缓冲 1 借用同号另一方向的 PMA，两份
- *       大小必须相同；所以等时端点占用整个 EPnR，同号另一方向不能配置。
- *       STAT 只用 00（禁用）和 11（有效）。配置时两块都清空、DTOG 指向缓冲 0、STAT
- *       置 11，此后一直有效：IN 在没有请求的那块上发零长度包，从不重发旧数据；OUT
- *       收到包而没有请求时丢弃。每个请求一个包，硬件上最多两个请求（一块缓冲一个），
- *       按提交顺序进缓冲：IN 请求拷进硬件下一次不用的那块，那块还在排队时等到释放它
- *       的 CTR 再拷；这一帧的事务已结束而 CTR 还没处理时，拷进下一次事务用的那块（它
- *       空着的话，下一次事务要到下一帧）。所以启动之后第一帧通常是零长度包（一帧延
- *       迟）。OUT 请求按顺序领取之后收到的包。CRC 错的 OUT 包手册算作正确事务，照常
- *       以 OK 完成（ISTR.ERR 不分端点）。
- *       每个 CTR 必须在下一帧的事务结束之前处理：这时 DTOG 只翻了一次，刚用过的那块
- *       是 DTOG 的另一块；晚两帧以上，IN 会把完成记到错的请求上，OUT 的包会被下一个
- *       包覆盖。等状态包期间（FSDevDevice::EnableEp0LateStatus）等时端点的 CTR 不被
- *       记下，而是结束等待、让 owner 进来。
- *       停止、Close 和复位不等总线：先把地址换成停车号，读 DTOG 和 CTR，CTR 置位就按
- *       刚用过的那块判定哪个请求已完成，其余请求 ABORTED，两块的 COUNT 清回空，再换
- *       回地址，STAT 仍为 11。停车期间到达的令牌没有应答（主机少一帧）；停车时已在
- *       线上、此后才结束的事务留下的 CTR 在没有请求时清掉。Stall 写 STAT 00，主机的
- *       令牌得不到应答；ClearStall 从 00 恢复时两块清空、DTOG 指向缓冲 0、写回 11；
- *       端点本来就是 11 时什么也不改，硬件上的请求原样留着（等时没有数据翻转，DTOG
- *       只选缓冲，改它会打乱已装好的两个请求的顺序）。
- *       Isochronous endpoints (RM0008 p.634-635, CH32 RM p.325). EP_TYPE is 10 and the
- *       hardware always double-buffers: buffer 0 sits at the transmit location of the
- *       BTABLE (ADDRn_TX/COUNTn_TX), buffer 1 at the receive location (ADDRn_RX/
- *       COUNTn_RX); both COUNTs of an OUT use the receive block encoding (the note
- *       under COUNTn_RX on p.650, "isochronous IN endpoints have two USB_COUNTn_TX",
- *       is read as a copy error for OUT). This direction's DTOG tells which buffer
- *       the next transaction uses, and at the end of every transaction the hardware
- *       toggles DTOG and sets this direction's CTR, leaving STAT alone. Buffer 0 is
- *       this endpoint's own PMA, buffer 1 borrows the PMA of the other direction of
- *       the number, and both must have the same size; an isochronous endpoint
- *       therefore takes the whole EPnR and the other direction of the number cannot
- *       be configured.
- *       STAT is only 00 (disabled) or 11 (valid). Configure empties both buffers,
- *       points DTOG at buffer 0 and sets STAT 11, which it keeps from then on: an IN
- *       sends a zero-length packet from a buffer without a request and never sends
- *       stale data again; an OUT packet arriving with no request is dropped. One
- *       packet per request, at most two requests on the hardware (one per buffer),
- *       entering the buffers in the order they were submitted: an IN request is
- *       copied into the buffer the next transaction does not use, and if that one is
- *       still queued it waits for the CTR that frees it; when this frame's
- *       transaction is over with its CTR not yet handled, it goes into the buffer the
- *       next transaction uses (if that one is empty: the next transaction comes only
- *       in the next frame). The first frame after a start is therefore usually a
- *       zero-length packet (one frame of latency). OUT requests take the packets
- *       received afterwards in order. An OUT packet with a CRC error
- *       counts as a correct transaction in the manual and completes OK (ISTR.ERR is
- *       not per endpoint).
- *       Every CTR must be handled before the transaction of the next frame ends: DTOG
- *       has then toggled once and the buffer just used is the one DTOG does not point
- *       at; two or more frames late, an IN completion is credited to the wrong request
- *       and an OUT packet is overwritten by the next one. While the status packet is
- *       awaited (FSDevDevice::EnableEp0LateStatus) the CTR of an isochronous endpoint
- *       is not latched; it ends the wait and lets the owner in.
- *       Stop, Close and reset do not wait for the bus: the address is parked, DTOG and
- *       CTR are read, a set CTR decides from the buffer just used which request has
- *       completed, the other requests are ABORTED, both COUNTs are emptied, the address
- *       is set back and STAT stays 11. A token arriving while parked gets no answer
- *       (the host misses one frame); the CTR of a transaction already on the wire at
- *       the park and ending afterwards is cleared while there is no request. Stall
- *       writes STAT 00, so the host's tokens get no answer; ClearStall from 00 empties
- *       both buffers, points DTOG at buffer 0 and writes 11 back; an endpoint already at
- *       11 is left unchanged with its requests armed (isochronous has no data toggle,
- *       DTOG only selects the buffer, and changing it would reorder two armed requests).
+ * @brief 启用 FSDEV 硬件双缓冲等时端点的标记类型 / Opt-in tag selecting the
+ *        isochronous-capable (PipelinedEndpoint) FSDEV endpoint pool
  */
-class FSDevEndpoint : public PipelinedEndpoint
+struct FSDevIso
+{
+};
+
+/**
+ * @class FSDevEndpointCore
+ * @brief FSDEV 端点的共享硬件状态与非等时操作 / Shared hardware state and
+ *        non-isochronous operations of an FSDEV endpoint
+ *
+ * 供 FSDevEndpoint（SingleEndpoint）与 FSDevIsoEndpoint（PipelinedEndpoint）组合复用，
+ * 不含等时双缓冲环与流水线基类继承，使默认非等时构建仅链接 SingleEndpoint。
+ * Composed by both FSDevEndpoint (SingleEndpoint) and FSDevIsoEndpoint
+ * (PipelinedEndpoint) with no PipelinedEndpoint inheritance or isochronous double-buffer
+ * ring, so default non-isochronous builds link SingleEndpoint only.
+ */
+class FSDevEndpointCore
 {
  public:
   /**
-   * @brief 构造端点 / Construct the endpoint
+   * @brief 构造共享端点核心 / Construct shared endpoint core
+   * @param ep 所属抽象端点对象 / Owning Endpoint object
    * @param device 所属设备 / Owning device
-   * @param number 端点号，小于 FSDevPool::MAX_EPS / Endpoint number, below
-   *        FSDevPool::MAX_EPS
-   * @param direction IN 或 OUT / IN or OUT
-   * @param buffer 槽内存 / Slot memory
    * @param pma_addr 本端点缓冲在 PMA 中的字节偏移 / Byte offset of the buffer in the PMA
    * @param pma_size 本端点 PMA 缓冲的字节数 / Size of the PMA buffer in bytes
-   * @param slot_count 槽数，0 为核心默认值 / Slot count, 0 for the core default
-   * @note 调用者：FSDevPool 的构造函数 / Caller: the constructor of FSDevPool
    */
-  FSDevEndpoint(FSDevDevice& device, EPNumber number, Direction direction, RawData buffer,
-                uint16_t pma_addr, size_t pma_size, uint8_t slot_count = 0);
-
- protected:
-  /**
-   * @brief 同号另一方向已启用时类型必须相同：两个方向共用 EP_TYPE / The other direction
-   *        of the number, if enabled, must have the same type: both share EP_TYPE
-   * @return 等时：同号另一方向已启用时 STATE_ERR；本端点不是等时、另一方向被等时端点
-   *         占用时也是 STATE_ERR；其余类型不同时 FAILED。
-   *         Isochronous: STATE_ERR while the other direction of the number is enabled;
-   *         STATE_ERR as well for a non-isochronous endpoint while the other direction
-   *         is an isochronous endpoint; FAILED for any other type mismatch.
-   */
-  ErrorCode CheckHardware(const Config& cfg) const override;
-  /**
-   * @brief 写类型、缓冲地址和 OUT 的接收区大小，清本方向 DTOG，置 NAK / Write the type,
-   *        the buffer address and the receive size of OUT, clear this direction's DTOG,
-   *        set NAK
-   * @note 等时：两块缓冲的地址都写进 BTABLE，IN 的两个 COUNT 写 0，OUT 的两个 COUNT 写
-   *       接收区大小；本方向 DTOG 指向缓冲 0，STAT 置 11。
-   *       Isochronous: both buffer addresses go into the BTABLE, both COUNTs of an IN
-   *       are written 0 and both of an OUT get the receive size; this direction's DTOG
-   *       points at buffer 0 and STAT is set to 11.
-   */
-  void ConfigureHardware(const Config& cfg) override;
-  /// 非 EP0 的端点回 NAK（等时端点没有 NAK：置 DISABLED，并放开同号另一方向）；EP0
-  /// 常驻不动，见类说明 / A non-EP0 endpoint answers NAK (an isochronous one has no NAK:
-  /// DISABLED, and the other direction of the number is freed); EP0 stays; see the class
-  /// notes
-  void CloseHardware(bool in_isr) override;
-  /**
-   * @brief 记下请求并装填第一包 / Record the request and arm the first packet
-   * @note 装填写不进返回 FAILED。总线复位的 SE0 期间寄存器写不进不算失败：请求留在途中，
-   *       由随后的总线复位结束。
-   *       FAILED when the arm cannot be written. Registers that ignore writes during the
-   *       SE0 of a bus reset are no failure: the request stays in flight and the bus
-   *       reset that follows ends it.
-   * @note 等时：请求排在硬件上已有的请求之后。IN 的数据在下一块空闲缓冲可用时拷进去并写
-   *       COUNT，不改 STAT；OUT 只记下请求。见类说明。
-   *       Isochronous: the request queues behind those already on the hardware. An IN
-   *       is copied into the next free buffer, with its COUNT, as soon as that buffer is
-   *       available, STAT untouched; an OUT is only recorded. See the class notes.
-   */
-  ErrorCode StartHardware(const HwRequest& request, bool in_isr) override;
-  /**
-   * @brief 收下已锁存的完成，写 NAK；硬件此刻已停稳就给结果，否则 PENDING / Collect a
-   *        latched completion and write NAK; the outcome if the hardware is quiescent
-   *        now, PENDING otherwise
-   * @note STAT 不是 VALID（包已完成硬件自己回了 NAK、SETUP 把两方向置 NAK、总线复位清了
-   *       EPnR）时没有事务会开始，当场给结果；总线挂起时也当场给结果。STAT 为 VALID 时
-   *       控制器没有标志能说明线上有没有本端点的事务，写 NAK 后返回 PENDING，由下面
-   *       之一结束：本方向的 CTR（那个事务完成了）；帧号变了（写 NAK 之后收到过帧起始，
-   *       事务不跨帧，所以写 NAK 时在线上的事务已经结束）；挂起；总线复位；控制端点的
-   *       SETUP。EP0 OUT 上带 SETUP 的 CTR_RX 不收、不清，留给 ServiceHardware。未结束
-   *       的时间通常在一帧以内（STM32F302 实测最长 1.28 ms）；恢复信号期间发出的停止要
-   *       等到恢复后的第一个帧起始（实测最长 20 ms），总线复位的 SE0 期间要等到 RESET
-   *       中断（实测最长 10.6 ms）。
-   *       While STAT is not VALID (the packet completed and the hardware set NAK itself,
-   *       a SETUP set both directions to NAK, a bus reset cleared EPnR) no transaction
-   *       can start and the outcome is given at once; likewise while the bus is
-   *       suspended. With STAT VALID the controller has no flag telling whether a
-   *       transaction of this endpoint is on the wire, so NAK is written and PENDING
-   *       returned, ended by one of: this direction's CTR (that transaction completed);
-   *       a changed frame number (a start of frame came after the NAK, and transactions
-   *       never cross a frame, so one on the wire at the NAK is over); suspend; bus
-   *       reset; a SETUP on the control endpoint. A CTR_RX carrying a SETUP on EP0 OUT
-   *       is neither collected nor cleared; ServiceHardware handles it. The pending
-   *       time is normally within one frame (1.28 ms at most measured on an
-   *       STM32F302); a stop issued during resume signalling waits for the first start
-   *       of frame after the resume (20 ms at most measured), and one during the SE0 of
-   *       a bus reset waits for the RESET interrupt (10.6 ms at most measured).
-   * @note 返回 PENDING 之后才完成的包只清 CTR，不拷进槽（槽已放回）。NAK 写不进时在下
-   *       一次 ServiceHardware 里重写一次，仍写不进就报 TIMEOUT。
-   *       A packet completing after PENDING only has its CTR cleared and is not copied
-   *       into the slot (which was given back). If NAK cannot be written it is written
-   *       once more in the next ServiceHardware, and TIMEOUT is reported if that fails
-   *       too.
-   * @note 等时：从不返回 PENDING。停车、读 DTOG 和 CTR、判定、清 COUNT、换回地址都在本
-   *       函数里做完（见类说明）；第一次调用返回最早那个请求的结果，硬件上的其余请求在
-   *       核心随后的调用里依次得到 ABORTED。
-   *       Isochronous: never PENDING. Parking, reading DTOG and CTR, the decision,
-   *       emptying the COUNTs and setting the address back all happen in this call (see
-   *       the class notes); the first call returns the outcome of the earliest request,
-   *       and the core's following calls get ABORTED for the others on the hardware.
-   */
-  StopOutcome StopHardware(bool in_isr) override;
-  /// 置 STALL；等时端点写 STAT 00 / Set STALL; STAT 00 on an isochronous endpoint
-  ErrorCode StallHardware(bool in_isr) override;
-  /**
-   * @brief 非 EP0 复位 DATA0 并置 NAK；EP0 无操作（下一个 SETUP 置两方向 NAK）/ Non-EP0:
-   *        reset DATA0 and set NAK; no-op on EP0 (the next SETUP sets both directions to
-   *        NAK)
-   * @note 等时：STAT 为 00 时两块清空、DTOG 指向缓冲 0、写 11；已是 11 时不改。
-   *       Isochronous: from STAT 00 both buffers are emptied, DTOG points at buffer 0
-   *       and 11 is written; at 11 nothing changes.
-   */
-  ErrorCode ClearStallHardware(bool in_isr) override;
-  /**
-   * @brief 最大包长由 PMA 缓冲决定 / The largest packet follows from the PMA buffer
-   * @note IN 为缓冲字节数；OUT 超过 62 字节时按 32 字节块向下取整（COUNT_RX 的块编码）；
-   *       两者再受 10 位计数限制（1023）；CONTROL 不超过 64。一次请求不限包数：后端
-   *       逐包推进。
-   *       IN: the buffer size; OUT: rounded down to 32-byte blocks above 62 bytes (block
-   *       encoding of COUNT_RX); both bound by the 10-bit count (1023); CONTROL at most
-   *       64. No packet limit per request: the backend advances packet by packet.
-   * @note 等时：同上的包长上限，但同号另一方向的 PMA 缓冲大小不同（或没有）时为 0，
-   *       Configure 当场拒绝；一个请求一个包，硬件上最多 2 个请求，direct_memory 为
-   *       false。
-   *       Isochronous: the same packet bound, but 0 when the PMA buffer of the other
-   *       direction of the number has another size (or none), so Configure refuses at
-   *       once; one packet per request, at most 2 requests on the hardware,
-   *       direct_memory false.
-   */
-  HwLimits HardwareLimits(Direction direction, Type type) const override;
-
- private:
-  friend class FSDevDevice;
+  FSDevEndpointCore(Endpoint& ep, FSDevDevice& device, uint16_t pma_addr, size_t pma_size)
+      : ep_(ep), device_(device), pma_addr_(pma_addr), pma_size_(pma_size)
+  {
+  }
 
   /// 是否为 IN 端点 / Whether this is an IN endpoint
-  bool IsIn() const { return AvailableDirection() == Direction::IN; }
+  bool IsIn() const { return ep_.AvailableDirection() == Endpoint::Direction::IN; }
   /// 端点号 / Endpoint number
-  uint8_t Num() const { return EPNumberToInt8(GetNumber()); }
+  uint8_t Num() const { return Endpoint::EPNumberToInt8(ep_.GetNumber()); }
 
   /**
    * @brief 把本方向 STAT 写成 target，写后读回 / Write this direction's STAT to target
@@ -450,6 +215,7 @@ class FSDevEndpoint : public PipelinedEndpoint
   bool HeldInReset() const;
   /**
    * @brief 推进未结束的停止 / Advance the pending stop
+   * @param in_isr 是否在中断中 / Whether in an ISR
    * @param frame 调用者在读 EPnR 之前读到的帧号 / Frame number the caller read before
    *        any EPnR
    * @param force 调用者已知线上没有本端点的事务（本方向的 CTR、总线复位、挂起、控制
@@ -466,100 +232,186 @@ class FSDevEndpoint : public PipelinedEndpoint
 
   /// 同号另一方向的端点，没有时为空 / The endpoint of the other direction of the
   /// number, null if there is none
-  FSDevEndpoint* Partner() const;
+  FSDevEndpointCore* Partner() const;
   /// 同号另一方向是已配置的等时端点 / The other direction of the number is a
   /// configured isochronous endpoint
   bool PartnerIsochronous() const;
-  /// 等时：把缓冲 buffer 写回空（IN 的 COUNT 写 0，OUT 写接收区大小）/ Isochronous:
-  /// empty buffer `buffer` (an IN's COUNT written 0, an OUT's the receive size)
+
+  /// 非等时包长上限计算（等时返回 0）/ Non-ISO packet limit calculation (0 for ISO)
+  size_t NonIsoPacketLimit(Endpoint::Direction direction, Endpoint::Type type) const;
+  /// 共享硬件类型冲突校验 / Shared hardware type conflict check
+  ErrorCode CheckHardwareBase(const Endpoint::Config& cfg) const;
+  /// 记录包长、写 EP_TYPE（非等时部分）/ Configure non-isochronous endpoint hardware
+  void ConfigureHardwareNonIso(const Endpoint::Config& cfg);
+  /// 关闭非等时端点或清理共用的停止/锁存状态 / Close non-isochronous hardware
+  void CloseHardwareNonIso();
+  /// 启动非等时请求 / Start a non-isochronous request
+  ErrorCode StartHardwareNonIso(uint8_t* data, size_t length);
+  /// 停止非等时请求，返回状态并通过 actual 输出已传字节数 / Stop a non-isochronous
+  /// request, returning ErrorCode and writing actual bytes via actual
+  ErrorCode StopHardwareNonIso(size_t& actual);
+  /// 非等时 STALL / Stall non-isochronous hardware
+  ErrorCode StallHardwareNonIso();
+  /// 非等时清除 STALL / Clear stall on non-isochronous hardware
+  ErrorCode ClearStallHardwareNonIso();
+
+  Endpoint& ep_;                   ///< 所属端点 / Owning endpoint
+  FSDevDevice& device_;            ///< 所属设备；构造时固定 / Owning device; fixed
+  const uint16_t pma_addr_;        ///< PMA 字节偏移；构造时固定 / PMA byte offset; fixed
+  const size_t pma_size_;          ///< PMA 字节数；构造时固定 / PMA bytes; fixed
+  uint16_t max_packet_size_ = 0U;  ///< 最近配置的最大包长 / Configured max packet size
+  Endpoint::Type hw_type_ = Endpoint::Type::CONTROL;  ///< 硬件类型 / Hardware type
+
+  /// @name 在途请求与共享状态：仅 owner / Request in flight and shared state: owner only
+  /// @{
+  bool busy_ = false;         ///< 请求在途 / Request in flight
+  bool status_held_ = false;  ///< EP0 状态 OUT 等待先确认 / EP0 status OUT held
+  bool stopping_ = false;     ///< 正在停止 / Stop in progress
+  bool nak_written_ = false;  ///< 停止时已写入 NAK / NAK written for stop
+  bool stop_failed_ = false;  ///< 停止写 NAK 失败 / Stop failed to write NAK
+  bool iso_ = false;          ///< 当前配置为等时 / Configured as isochronous
+  uint16_t stop_frame_ = 0U;  ///< 请求停止时的帧号 / Frame number when stop started
+  uint8_t* data_ = nullptr;   ///< 在途请求缓冲区 / Active request buffer
+  size_t length_ = 0U;        ///< 在途请求总字节数 / Active request length
+  size_t progress_ = 0U;      ///< 已完成字节数 / Completed byte count
+  /// @}
+};
+
+/**
+ * @class FSDevEndpoint
+ * @brief 非等时 FSDEV 端点（SingleEndpoint）/ Non-isochronous FSDEV endpoint
+ *        (SingleEndpoint)
+ *
+ * IN：启动时把第一个包拷进 PMA 并置 VALID，每个 CTR_TX（主机已 ACK）推进下一包。OUT：
+ * 启动时置 VALID，每个 CTR_RX 把包从 PMA 拷进槽，短包或收满时完成。不支持等时传输
+ * （HardwareLimits 返回 max_packet_size=0）；需要等时请构造带 FSDevIso 标记的设备
+ * （FSDevIsoEndpoint）。
+ * IN: the first packet is copied into the PMA at start and STAT set VALID; every CTR_TX
+ * (the host ACKed) advances the next packet. OUT: STAT is set VALID at start; every
+ * CTR_RX copies the packet from the PMA into the slot, and a short packet or a full
+ * request completes it. Isochronous transfers are rejected (HardwareLimits returns
+ * max_packet_size=0); construct the device with FSDevIso for isochronous support
+ * (FSDevIsoEndpoint).
+ */
+class FSDevEndpoint final : public SingleEndpoint
+{
+ public:
+  /**
+   * @brief 构造端点 / Construct the endpoint
+   * @param device 所属设备 / Owning device
+   * @param number 端点号，小于 FSDevPool::MAX_EPS / Endpoint number, below
+   *        FSDevPool::MAX_EPS
+   * @param direction IN 或 OUT / IN or OUT
+   * @param buffer 槽内存 / Slot memory
+   * @param pma_addr 本端点缓冲在 PMA 中的字节偏移 / Byte offset of the buffer in the PMA
+   * @param pma_size 本端点 PMA 缓冲的字节数 / Size of the PMA buffer in bytes
+   * @param slot_count 槽数，0 为核心默认值 / Slot count, 0 for the core default
+   * @note 调用者：FSDevPool 的构造函数 / Caller: the constructor of FSDevPool
+   */
+  FSDevEndpoint(FSDevDevice& device, EPNumber number, Direction direction, RawData buffer,
+                uint16_t pma_addr, size_t pma_size, uint8_t slot_count = 0);
+
+  /// 由 FSDevEndpointCore 经 EndpointOps 回调完成 / Completion bridge via EndpointOps
+  static void CompleteFromCore(FSDevEndpointCore& core, bool in_isr, size_t actual,
+                               ErrorCode result);
+  /// 供 EndpointOps 访问核心 / Core accessor for EndpointOps
+  FSDevEndpointCore& Core() { return hw_; }
+
+ protected:
+  ErrorCode CheckHardware(const Config& cfg) const override;
+  void ConfigureHardware(const Config& cfg) override;
+  void CloseHardware(bool in_isr) override;
+  ErrorCode StartHardware(const HwRequest& request, bool in_isr) override;
+  StopOutcome StopHardware(bool in_isr) override;
+  ErrorCode StallHardware(bool in_isr) override;
+  ErrorCode ClearStallHardware(bool in_isr) override;
+  HwLimits HardwareLimits(Direction direction, Type type) const override;
+
+ private:
+  friend class FSDevDevice;
+  FSDevEndpointCore hw_;
+};
+
+/**
+ * @class FSDevIsoEndpoint
+ * @brief 支持等时双缓冲的 FSDEV 端点（PipelinedEndpoint）/ Isochronous-capable
+ *        FSDEV endpoint (PipelinedEndpoint)
+ * @note 等时端点（RM0008 p.634–635，CH32 RM p.325）。EP_TYPE 为 10，硬件固定双缓冲：
+ *       缓冲 0 在 BTABLE 的发送位置（ADDRn_TX/COUNTn_TX），缓冲 1 在接收位置
+ *       （ADDRn_RX/COUNTn_RX）；OUT 的两个 COUNT 都用接收的块编码（p.650 写在
+ *       COUNTn_RX 下的“等时 IN 端点有两个 USB_COUNTn_TX”按笔误读作 OUT）。本方向的
+ *       DTOG 指出硬件下一次事务用哪一块，每个事务结束硬件翻转 DTOG 并置本方向 CTR，
+ *       STAT 不变。缓冲 0 用本端点自己的 PMA，缓冲 1 借用同号另一方向的 PMA，两份
+ *       大小必须相同；所以等时端点占用整个 EPnR，同号另一方向不能配置。
+ *       STAT 只用 00（禁用）和 11（有效）。配置时两块都清空、DTOG 指向缓冲 0、STAT
+ *       置 11，此后一直有效：IN 在没有请求的那块上发零长度包，从不重发旧数据；OUT
+ *       收到包而没有请求时丢弃。每个请求一个包，硬件上最多两个请求（一块缓冲一个），
+ *       按提交顺序进缓冲。
+ *       Isochronous endpoints (RM0008 p.634-635, CH32 RM p.325). EP_TYPE is 10 and the
+ *       hardware always double-buffers: buffer 0 at ADDRn_TX/COUNTn_TX, buffer 1 at
+ *       ADDRn_RX/COUNTn_RX; both COUNTs of OUT use the receive block encoding. DTOG picks
+ *       the next buffer and toggles per transaction while STAT stays 11 (or 00 disabled).
+ */
+class FSDevIsoEndpoint final : public PipelinedEndpoint
+{
+ public:
+  /**
+   * @brief 构造支持等时的端点 / Construct an isochronous-capable endpoint
+   * @param device 所属设备 / Owning device
+   * @param number 端点号，小于 FSDevPool::MAX_EPS / Endpoint number, below
+   *        FSDevPool::MAX_EPS
+   * @param direction IN 或 OUT / IN or OUT
+   * @param buffer 槽内存 / Slot memory
+   * @param pma_addr 本端点缓冲在 PMA 中的字节偏移 / Byte offset of the buffer in the PMA
+   * @param pma_size 本端点 PMA 缓冲的字节数 / Size of the PMA buffer in bytes
+   * @param slot_count 槽数，0 为核心默认值 / Slot count, 0 for the core default
+   */
+  FSDevIsoEndpoint(FSDevDevice& device, EPNumber number, Direction direction,
+                   RawData buffer, uint16_t pma_addr, size_t pma_size,
+                   uint8_t slot_count = 0);
+
+  /// 由 FSDevEndpointCore 经 EndpointOps 回调完成 / Completion bridge via EndpointOps
+  static void CompleteFromCore(FSDevEndpointCore& core, bool in_isr, size_t actual,
+                               ErrorCode result);
+  /// HaltController 清理等时环状态 / Halt-time isochronous ring reset
+  static void HaltIsoFromCore(FSDevEndpointCore& core);
+  /// ServiceHardware 中等时 CTR 处理 / Isochronous CTR handler bridge
+  static void IsoOnPacketFromCore(FSDevEndpointCore& core, bool in_isr);
+  /// 供 EndpointOps 访问核心 / Core accessor for EndpointOps
+  FSDevEndpointCore& Core() { return hw_; }
+
+ protected:
+  ErrorCode CheckHardware(const Config& cfg) const override;
+  void ConfigureHardware(const Config& cfg) override;
+  void CloseHardware(bool in_isr) override;
+  ErrorCode StartHardware(const HwRequest& request, bool in_isr) override;
+  StopOutcome StopHardware(bool in_isr) override;
+  ErrorCode StallHardware(bool in_isr) override;
+  ErrorCode ClearStallHardware(bool in_isr) override;
+  HwLimits HardwareLimits(Direction direction, Type type) const override;
+
+ private:
+  friend class FSDevDevice;
+
   void IsoEmpty(uint8_t buffer);
-  /// 等时 IN：排队的请求按顺序拷进空出来的缓冲 / Isochronous IN: copy queued requests
-  /// into freed buffers in order
   void IsoLoad();
-  /**
-   * @brief 等时：ServiceHardware 中本方向的 CTR / Isochronous: this direction's CTR in
-   *        ServiceHardware
-   * @note 刚用过的缓冲 = DTOG 的另一块。IN：那块装着请求就以 OK 完成它，那块写回空，再
-   *       IsoLoad；OUT：有请求就把那块的包拷进它的槽并完成，没有就丢弃。
-   *       The buffer just used is the one DTOG does not point at. IN: a request in it
-   *       completes OK, the buffer is emptied, then IsoLoad; OUT: the packet in it is
-   *       copied into the earliest request's slot and completes it, or dropped if
-   *       there is no request.
-   */
   void IsoOnPacket(bool in_isr);
-  /// 等时的 StopHardware，见类说明 / StopHardware of an isochronous endpoint, see the
-  /// class notes
   StopOutcome IsoStop();
-  /**
-   * @brief 等时：把本方向 STAT 写成 target（00 或 11）/ Isochronous: write this
-   *        direction's STAT to target (00 or 11)
-   * @note 等时端点的 STAT 硬件从不改动，写一次即可，不用停车和读回重算。
-   *       The hardware never changes the STAT of an isochronous endpoint, so one write
-   *       does, without parking or recomputing from a read-back.
-   */
   void IsoWriteStat(uint32_t target);
 
-  FSDevDevice& device_;      ///< 所属设备；构造时固定 / Owning device; fixed
-  const uint16_t pma_addr_;  ///< PMA 字节偏移；构造时固定 / PMA byte offset; fixed
-  const size_t pma_size_;    ///< PMA 字节数；构造时固定 / PMA bytes; fixed
+  FSDevEndpointCore hw_;
 
-  /// @name 在途请求：仅 owner / Request in flight: owner only
-  /// @{
-  /**
-   * @brief 硬件上有请求 / A request is on the hardware
-   * @note StartHardware 置位；请求结束时清除（OnPacket 报告，或 StopHardware 返回）。
-   *       ServiceHardware 读：没有请求时到达的 CTR 只清除，不计入。
-   *       Set by StartHardware; cleared when the request ends (OnPacket reports, or
-   *       StopHardware returns). Read by ServiceHardware: a CTR arriving with no request
-   *       is only cleared, never counted.
-   */
-  bool busy_ = false;
-  /// EP0 OUT：状态包的请求已受理，STAT_RX 还留在 NAK，等 ReleaseEp0Status 放行 / EP0
-  /// OUT: the status request is accepted, STAT_RX is still NAK until ReleaseEp0Status
-  bool status_held_ = false;
-  /// StopHardware 返回了 PENDING，停止还没有报告 / StopHardware returned PENDING and
-  /// the stop is not reported yet
-  bool stopping_ = false;
-  /// 停止的 NAK 已写进 / The NAK of the stop is written
-  bool nak_written_ = false;
-  /// 已为这次停止报告 TIMEOUT，不再报告 / TIMEOUT was reported for this stop; nothing
-  /// more is reported
-  bool stop_failed_ = false;
-  /// 写下 NAK 之后读到的帧号 / Frame number read after the NAK was written
-  uint16_t stop_frame_ = 0;
-  uint8_t* data_ = nullptr;  ///< 请求数据；StartHardware 写 / Request data; by Start
-  size_t length_ = 0;        ///< 请求长度；StartHardware 写 / Request length; by Start
-  /// IN：主机已 ACK 的字节；OUT：已收的字节。StartHardware 清零，收包时增加 / IN: bytes
-  /// the host ACKed; OUT: bytes received. Zeroed by Start, raised per collected packet
-  size_t progress_ = 0;
-  /// @}
-
-  /// @name 等时：仅 owner / Isochronous: owner only
-  /// @{
-  /// 硬件上最多的等时请求数，一块缓冲一个 / Isochronous requests on the hardware at
-  /// most, one per buffer
   static constexpr uint8_t ISO_REQUESTS = 2U;
-  /// 请求已被这次停止结束，等核心的下一次 StopHardware 报告 / The request was ended by
-  /// this stop and awaits the core's next StopHardware to report it
   static constexpr int8_t ISO_STOPPED = -2;
-  /// 已配置为等时；ConfigureHardware 置位，CloseHardware 清除 / Configured as
-  /// isochronous; set by ConfigureHardware, cleared by CloseHardware
-  bool iso_ = false;
-  /// 一个等时请求 / One isochronous request
   struct IsoRequest
   {
-    uint8_t* data = nullptr;  ///< 槽内存 / Slot memory
-    size_t length = 0;        ///< 请求长度，至多一包 / Request length, one packet at most
-    /// IN：所在缓冲（0、1），还没进缓冲为 -1；停止中待报告为 ISO_STOPPED / IN: its
-    /// buffer (0, 1), -1 while not in one; ISO_STOPPED while a stop still reports it
+    uint8_t* data = nullptr;
+    size_t length = 0;
     int8_t buffer = -1;
   };
-  /// 硬件上的等时请求，按提交顺序的环 / Isochronous requests on the hardware, a ring
-  /// in submission order
   IsoRequest iso_req_[ISO_REQUESTS] = {};
-  uint8_t iso_head_ = 0;   ///< 最早那个请求的下标 / Index of the earliest request
-  uint8_t iso_count_ = 0;  ///< 硬件上的请求数 / Requests on the hardware
-  /// @}
+  uint8_t iso_head_ = 0U;
+  uint8_t iso_count_ = 0U;
 };
 
 /**
@@ -609,6 +461,27 @@ class FSDevPool : public EndpointPool
   };
 
  protected:
+  /// 非等时与等时端点池的分派表 / Dispatch table separating non-ISO and ISO pools
+  struct EndpointOps
+  {
+    /// 构造端点并返回其硬件核心 / Create an endpoint and return its core
+    FSDevEndpointCore* (*create)(FSDevDevice& device, Endpoint::EPNumber number,
+                                 Endpoint::Direction direction, RawData buffer,
+                                 uint16_t pma_addr, size_t pma_size, uint8_t slot_count);
+    /// 把核心完成通知转发回所属端点 / Forward hardware completion to owning endpoint
+    void (*complete)(FSDevEndpointCore& core, bool in_isr, size_t actual,
+                     ErrorCode result);
+    /// HaltController 时复位等时环状态（非等时可为空）/ Reset ISO ring on halt
+    void (*halt_iso)(FSDevEndpointCore& core);
+    /// ServiceHardware 中等时 CTR 处理入口（非等时可为空）/ ISO CTR handler
+    void (*iso_on_packet)(FSDevEndpointCore& core, bool in_isr);
+  };
+
+  /// 非等时端点池分派表（定义在 fsdev.cpp）/ Non-ISO endpoint pool ops
+  static const EndpointOps& SingleOps();
+  /// 支持等时的端点池分派表（定义在 fsdev_iso.cpp）/ ISO-capable endpoint pool ops
+  static const EndpointOps& IsoOps();
+
   /**
    * @brief 布 PMA 并建全部端点 / Lay out the PMA and create every endpoint
    * @param device 端点所属设备（构造中）/ Device of the endpoints (under construction)
@@ -619,6 +492,7 @@ class FSDevPool : public EndpointPool
    * @param tx_ep_cfgs IN 端点，规则同上 / IN endpoints, same rules
    * @param pma_limit PMA 可用字节，0 为全部 / Usable PMA bytes, 0 for all
    * @param slot_count 每个端点的槽数，0 为核心默认 / Slots per endpoint, 0 for default
+   * @param ops 端点分派表（非等时或等时）/ Endpoint ops table (SingleOps or IsoOps)
    * @note 布局：BTABLE 每端点 8 字节在 0，之后依次是各 OUT、各 IN 缓冲。
    *       Layout: the BTABLE takes 8 bytes per endpoint at 0, followed by every OUT,
    *       then every IN buffer.
@@ -626,12 +500,16 @@ class FSDevPool : public EndpointPool
   FSDevPool(FSDevDevice& device, const MemoryMap& memory_map,
             const std::initializer_list<EPConfig>& rx_ep_cfgs,
             const std::initializer_list<EPConfig>& tx_ep_cfgs, size_t pma_limit,
-            uint8_t slot_count);
+            uint8_t slot_count, const EndpointOps& ops);
 
-  /// 按端点号的 IN 端点；构造时写 / IN endpoints by number; written at construction
-  FSDevEndpoint* in_[MAX_EPS] = {};
-  /// 按端点号的 OUT 端点；构造时写 / OUT endpoints by number; written at construction
-  FSDevEndpoint* out_[MAX_EPS] = {};
+  /// 按端点号的 IN 端点核心；构造时写 / IN endpoint cores by number; written at
+  /// construction
+  FSDevEndpointCore* in_[MAX_EPS] = {};
+  /// 按端点号的 OUT 端点核心；构造时写 / OUT endpoint cores by number; written at
+  /// construction
+  FSDevEndpointCore* out_[MAX_EPS] = {};
+  /// 当前池的端点分派表 / Endpoint ops table selected at construction
+  const EndpointOps& ops_;
   /// 用到的端点号数量；构造时写 / Endpoint numbers in use; written at construction
   uint8_t endpoint_count_ = 1;
 };
@@ -721,13 +599,27 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
 
  protected:
   /**
-   * @brief 构造设备、布 PMA、建端点并登记到设备服务；不访问硬件 / Construct the device,
-   *        lay out the PMA, create the endpoints and register them with the device
-   *        service; the hardware is not touched
+   * @brief 构造非等时设备、布 PMA、建端点并登记到设备服务；不访问硬件 / Construct a
+   *        non-isochronous device, lay out the PMA, create SingleEndpoint endpoints and
+   *        register them with the device service; the hardware is not touched
    * @note 参数见 FSDevPool 和 DeviceCore / Parameters as for FSDevPool and DeviceCore
    */
   FSDevDevice(
       const MemoryMap& memory_map, const std::initializer_list<EPConfig>& rx_ep_cfgs,
+      const std::initializer_list<EPConfig>& tx_ep_cfgs,
+      DeviceDescriptor::PacketSize0 packet_size, uint16_t vid, uint16_t pid, uint16_t bcd,
+      const std::initializer_list<const DescriptorStrings::LanguagePack*>& languages,
+      const std::initializer_list<const std::initializer_list<DeviceClass*>>& configs,
+      ConstRawData uid = {nullptr, 0}, size_t pma_limit = 0, uint8_t slot_count = 0);
+
+  /**
+   * @brief 构造支持等时双缓冲的设备；参数前加 FSDevIso{} 标记 / Construct an
+   *        isochronous-capable device; opt in with FSDevIso{}
+   * @note 参数见 FSDevPool 和 DeviceCore / Parameters as for FSDevPool and DeviceCore
+   */
+  FSDevDevice(
+      FSDevIso, const MemoryMap& memory_map,
+      const std::initializer_list<EPConfig>& rx_ep_cfgs,
       const std::initializer_list<EPConfig>& tx_ep_cfgs,
       DeviceDescriptor::PacketSize0 packet_size, uint16_t vid, uint16_t pid, uint16_t bcd,
       const std::initializer_list<const DescriptorStrings::LanguagePack*>& languages,
@@ -1082,7 +974,20 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
   uint32_t ep_keep_mask_ = FSDEV_EP_KEEP_MASK;
 
  private:
+  friend class FSDevEndpointCore;
   friend class FSDevEndpoint;
+  friend class FSDevIsoEndpoint;
+
+  FSDevDevice(
+      const MemoryMap& memory_map, const std::initializer_list<EPConfig>& rx_ep_cfgs,
+      const std::initializer_list<EPConfig>& tx_ep_cfgs,
+      DeviceDescriptor::PacketSize0 packet_size, uint16_t vid, uint16_t pid, uint16_t bcd,
+      const std::initializer_list<const DescriptorStrings::LanguagePack*>& languages,
+      const std::initializer_list<const std::initializer_list<DeviceClass*>>& configs,
+      ConstRawData uid, size_t pma_limit, uint8_t slot_count, const EndpointOps& ops);
+
+  void CompleteEndpoint(FSDevEndpointCore& core, bool in_isr, size_t actual,
+                        ErrorCode result);
 
   /**
    * @brief 断开总线，让硬件不再为任何端点工作，作废未结束的停止 / Detach, make the

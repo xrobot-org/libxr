@@ -249,6 +249,20 @@ class CH32USBDeviceFS : public USB::FSDevDevice
           configs,
       ConstRawData uid = {nullptr, 0}, size_t pma_limit = 0, uint8_t slot_count = 0);
 
+  /**
+   * @brief 构造支持硬件双缓冲等时端点的控制器；参数见默认构造函数 / Construct with
+   *        isochronous double-buffer endpoint support; parameters as for default ctor
+   */
+  CH32USBDeviceFS(
+      USB::FSDevIso, const std::initializer_list<EPConfig>& rx_ep_cfgs,
+      const std::initializer_list<EPConfig>& tx_ep_cfgs,
+      USB::DeviceDescriptor::PacketSize0 packet_size, uint16_t vid, uint16_t pid,
+      uint16_t bcd,
+      const std::initializer_list<const USB::DescriptorStrings::LanguagePack*>& languages,
+      const std::initializer_list<const std::initializer_list<USB::DeviceClass*>>&
+          configs,
+      ConstRawData uid = {nullptr, 0}, size_t pma_limit = 0, uint8_t slot_count = 0);
+
  protected:
   /// 内部 1.5 kΩ 上拉：EXTEN_CTR 的 USBD_PU_EN / The internal 1.5 kOhm pull-up:
   /// USBD_PU_EN of EXTEN_CTR
@@ -267,6 +281,10 @@ class CH32USBDeviceFS : public USB::FSDevDevice
   void ReleaseDetached() override;
 
  private:
+  static USB::FSDevDevice::MemoryMap ControllerMemoryMap();
+  static size_t PmaLimit(size_t requested);
+  void InitPlatform();
+
   /// HoldDetached 保存的 PA12 配置（CFGHR[19:16]、OUTDR12）/ PA12's configuration saved
   /// by HoldDetached (CFGHR[19:16], OUTDR12)
   uint32_t dp_saved_[2] = {};

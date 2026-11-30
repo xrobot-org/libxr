@@ -62,25 +62,23 @@ uint16_t EncodeRxSize(uint16_t mps)
 /// field of buffer b in the BTABLE (0 the transmit location, 1 the receive location)
 constexpr unsigned IsoCountField(uint8_t buffer) { return buffer == 0U ? 1U : 3U; }
 
+FSDevEndpointCore* CreateSingleEndpoint(FSDevDevice& device, Endpoint::EPNumber number,
+                                        Endpoint::Direction direction, RawData buffer,
+                                        uint16_t pma_addr, size_t pma_size,
+                                        uint8_t slot_count)
+{
+  return &(new FSDevEndpoint(device, number, direction, buffer, pma_addr, pma_size,
+                             slot_count))
+              ->Core();
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// 端点 / Endpoint
+// 共享端点核心（非等时与公共寄存器操作）/ Shared endpoint core
 // ---------------------------------------------------------------------------
 
-FSDevEndpoint::FSDevEndpoint(FSDevDevice& device, EPNumber number, Direction direction,
-                             RawData buffer, uint16_t pma_addr, size_t pma_size,
-                             uint8_t slot_count)
-    : PipelinedEndpoint(number, direction, buffer, slot_count),
-      device_(device),
-      pma_addr_(pma_addr),
-      pma_size_(pma_size)
-{
-  ASSERT(direction == Direction::IN || direction == Direction::OUT);
-  ASSERT(EPNumberToInt8(number) < FSDevPool::MAX_EPS);
-}
-
-bool FSDevEndpoint::SetStat(uint32_t target)
+bool FSDevEndpointCore::SetStat(uint32_t target)
 {
   const uint8_t num = Num();
   const bool in = IsIn();
@@ -120,16 +118,16 @@ bool FSDevEndpoint::SetStat(uint32_t target)
     // 把一个 VALID 的数据端点改成别的状态时，先把它的地址字段换成没有端点使用的号，
     // 写完再换回来。读与写之间硬件可能结束一个事务、自己回了 NAK，下面的翻转就会把这
     // 个 NAK 翻回 VALID；改回去之前主机的下一个令牌若被接受，IN 会把同一包再发一遍，
-    // OUT 会多收一包（数字见 FSDevEndpoint 的类说明）。地址不匹配时控制器不理会令牌，
+    // OUT 会多收一包（数字见 FSDevEndpointCore 说明）。地址不匹配时控制器不理会令牌，
     // 主机当作一次传输错误重试。EP0 不这样做：它要一直能收 SETUP。
     // Before a VALID data endpoint is written to another state, its address field is
     // set to a number no endpoint uses, and set back afterwards. The hardware may end a
     // transaction between the read and the write and set NAK itself, and the toggle
     // below then turns that NAK back into VALID; if the host's next token is accepted
     // before the correction, an IN sends the same packet again and an OUT takes one
-    // packet more (figures in the class notes of FSDevEndpoint). With an address that
-    // does not match the controller ignores the token and the host retries it as a
-    // transfer error. Not done on EP0, which must take a SETUP at any time.
+    // packet more. With an address that does not match the controller ignores the token
+    // and the host retries it as a transfer error. Not done on EP0, which must take a
+    // SETUP at any time.
     const bool parked = !arming && num != 0U && (cur & stat_mask) == valid;
     if (parked)
     {
@@ -147,24 +145,16 @@ bool FSDevEndpoint::SetStat(uint32_t target)
     uint32_t keep = cur & device_.ep_keep_mask_;
     if (gate)
     {
-      keep = WithType(keep, bulk ? Type::BULK : Type::CONTROL);
+      keep = WithType(keep, bulk ? Endpoint::Type::BULK : Endpoint::Type::CONTROL);
     }
     device_.WriteEp(num, keep | ((cur ^ target) & stat_mask) | no_clear);
     uint32_t after = device_.ReadEp(num);
     if (!arming && (after & stat_mask) != target)
     {
-      // 读与写之间硬件结束了一个事务、自己回了 NAK，上面那次翻转就把 NAK 又翻成了别的值
-      // （停止时是 VALID：端点被重新放行）。按刚读回的值立刻再写一次，中间不再读。EP0
-      // 没有换地址，全靠这次补写够快。
-      // The hardware ended a transaction between the read and the write and set NAK
-      // itself, so the toggle above turned that NAK into something else (VALID for a
-      // stop: the endpoint was released again). The value just read back is used for an
-      // immediate second write with no read in between. EP0 has no address change and
-      // relies on this second write being quick.
       uint32_t again = after & device_.ep_keep_mask_;
       if (control)
       {
-        again = WithType(again, Type::CONTROL);
+        again = WithType(again, Endpoint::Type::CONTROL);
       }
       device_.WriteEp(num, again | ((after ^ target) & stat_mask) | no_clear);
       after = device_.ReadEp(num);
@@ -189,7 +179,7 @@ bool FSDevEndpoint::SetStat(uint32_t target)
   return false;
 }
 
-void FSDevEndpoint::WriteType(uint32_t bits)
+void FSDevEndpointCore::WriteType(uint32_t bits)
 {
   const uint8_t num = Num();
   const uint32_t cur = device_.ReadEp(num);
@@ -203,7 +193,7 @@ void FSDevEndpoint::WriteType(uint32_t bits)
                            bits | num | no_clear);
 }
 
-void FSDevEndpoint::ClearDataToggle()
+void FSDevEndpointCore::ClearDataToggle()
 {
   const uint8_t num = Num();
   const uint32_t dtog = IsIn() ? FSDEV_EP_DTOG_TX : FSDEV_EP_DTOG_RX;
@@ -216,13 +206,12 @@ void FSDevEndpoint::ClearDataToggle()
   }
 }
 
-bool FSDevEndpoint::Arm()
+bool FSDevEndpointCore::Arm()
 {
   const uint8_t num = Num();
   if (IsIn())
   {
-    const size_t bytes =
-        LibXR::min(length_ - progress_, size_t{GetConfig().max_packet_size});
+    const size_t bytes = LibXR::min(length_ - progress_, size_t{max_packet_size_});
     if (bytes != 0U)
     {
       device_.PmaWrite(pma_addr_, data_ + progress_, bytes);
@@ -230,19 +219,14 @@ bool FSDevEndpoint::Arm()
     device_.SetTxCount(num, static_cast<uint16_t>(bytes));
     return SetStat(FSDEV_STAT_TX_VALID);
   }
-  // 接收区大小在配置时已写好，每次装填都是同一个值。EP0 的包可能早到时不再重写：重写
-  // 会抹掉已锁存的那个包的长度。
-  // The receive size was written at configuration and is the same for every arm. Where
-  // packets of EP0 may come early it is not written again: that would wipe the length
-  // of a packet already latched.
   if (!EarlyOut())
   {
-    device_.SetRxCountEncoded(num, GetConfig().max_packet_size);
+    device_.SetRxCountEncoded(num, max_packet_size_);
   }
   return SetStat(FSDEV_STAT_RX_VALID);
 }
 
-bool FSDevEndpoint::Completed(uint32_t epr) const
+bool FSDevEndpointCore::Completed(uint32_t epr) const
 {
   if (IsIn())
   {
@@ -251,10 +235,10 @@ bool FSDevEndpoint::Completed(uint32_t epr) const
   return (epr & FSDEV_EP_CTR_RX) != 0U && !(Num() == 0U && SetupPending(epr));
 }
 
-bool FSDevEndpoint::TakePacket(ErrorCode& result)
+bool FSDevEndpointCore::TakePacket(ErrorCode& result)
 {
   const uint8_t num = Num();
-  const size_t packet = GetConfig().max_packet_size;
+  const size_t packet = max_packet_size_;
   result = ErrorCode::OK;
   if (IsIn())
   {
@@ -262,10 +246,6 @@ bool FSDevEndpoint::TakePacket(ErrorCode& result)
     device_.ClearCtrTx(num);
     return progress_ >= length_;
   }
-  // 先读 PMA 再清 CTR_RX：CTR_RX 置位期间硬件不收新的 SETUP（RM0008 p.631），EP0 的
-  // 缓冲不会在读之前被覆盖。
-  // Read the PMA before clearing CTR_RX: while CTR_RX is set the hardware takes no new
-  // SETUP (RM0008 p.631), so EP0's buffer is not overwritten before the read.
   const size_t bytes = device_.TakeRxCount(num);
   const size_t room = length_ - progress_;
   const size_t take = LibXR::min(bytes, room);
@@ -283,46 +263,33 @@ bool FSDevEndpoint::TakePacket(ErrorCode& result)
   return bytes < packet || progress_ >= length_;
 }
 
-void FSDevEndpoint::OnPacket(bool in_isr)
+void FSDevEndpointCore::OnPacket(bool in_isr)
 {
   ErrorCode result = ErrorCode::OK;
   if (TakePacket(result))
   {
     busy_ = false;
-    OnHardwareComplete(in_isr, progress_, result);
+    device_.CompleteEndpoint(*this, in_isr, progress_, result);
     return;
   }
   if (!Arm() && !HeldInReset())
   {
     busy_ = false;
-    OnHardwareComplete(in_isr, progress_, ErrorCode::FAILED);
+    device_.CompleteEndpoint(*this, in_isr, progress_, ErrorCode::FAILED);
   }
 }
 
-bool FSDevEndpoint::EarlyOut() const
+bool FSDevEndpointCore::EarlyOut() const
 {
   return device_.ep0_early_out_ && Num() == 0U && !IsIn();
 }
 
-bool FSDevEndpoint::HeldInReset() const
-{
-  // 配置过的端点 EPnR 不会是 0（EP0 有类型位，其余有地址位）。读到 0 就是总线复位的
-  // SE0 期间控制器把寄存器按在复位值上：这时写不进，RESET 中断要到约 10 ms 之后才来
-  // （STM32F302 实测）。这不是硬件错误，请求留在途中，由随后的总线复位结束。
-  // A configured endpoint's EPnR is never 0 (EP0 has type bits, the others address
-  // bits). Reading 0 means the controller holds its registers at their reset value
-  // during the SE0 of a bus reset: writes do not take, and the RESET interrupt comes
-  // only about 10 ms later (measured on an STM32F302). This is no hardware error; the
-  // request stays in flight and the bus reset that follows ends it.
-  return device_.ReadEp(Num()) == 0U;
-}
+bool FSDevEndpointCore::HeldInReset() const { return device_.ReadEp(Num()) == 0U; }
 
-void FSDevEndpoint::OnShadowPacket(bool in_isr, const uint8_t* data, size_t bytes)
+void FSDevEndpointCore::OnShadowPacket(bool in_isr, const uint8_t* data, size_t bytes)
 {
   if (stopping_ && !stop_failed_)
   {
-    // 被停请求的事务完成了：停止结束，这个包不进槽。 / The stopped request's
-    // transaction completed: the stop ends and the packet stays out of the slot.
     AdvanceStop(in_isr, 0U, true);
     return;
   }
@@ -330,7 +297,7 @@ void FSDevEndpoint::OnShadowPacket(bool in_isr, const uint8_t* data, size_t byte
   {
     return;
   }
-  const size_t packet = GetConfig().max_packet_size;
+  const size_t packet = max_packet_size_;
   const size_t room = length_ - progress_;
   const size_t take = LibXR::min(bytes, room);
   if (take != 0U)
@@ -341,125 +308,68 @@ void FSDevEndpoint::OnShadowPacket(bool in_isr, const uint8_t* data, size_t byte
   if (bytes > room || bytes < packet || progress_ >= length_)
   {
     busy_ = false;
-    OnHardwareComplete(in_isr, progress_,
-                       bytes > room ? ErrorCode::OUT_OF_RANGE : ErrorCode::OK);
+    device_.CompleteEndpoint(*this, in_isr, progress_,
+                             bytes > room ? ErrorCode::OUT_OF_RANGE : ErrorCode::OK);
     return;
   }
   if (!Arm() && !HeldInReset())
   {
     busy_ = false;
-    OnHardwareComplete(in_isr, progress_, ErrorCode::FAILED);
+    device_.CompleteEndpoint(*this, in_isr, progress_, ErrorCode::FAILED);
   }
 }
 
-Endpoint::HwLimits FSDevEndpoint::HardwareLimits(Direction direction, Type type) const
+size_t FSDevEndpointCore::NonIsoPacketLimit(Endpoint::Direction direction,
+                                            Endpoint::Type type) const
 {
+  if (type == Endpoint::Type::ISOCHRONOUS)
+  {
+    return 0U;
+  }
   size_t size = pma_size_;
-  if (direction == Direction::OUT && size > 62U)
+  if (direction == Endpoint::Direction::OUT && size > 62U)
   {
     size = size / 32U * 32U;
   }
   size = LibXR::min(size, size_t{1023U});
-  if (type == Type::CONTROL)
+  if (type == Endpoint::Type::CONTROL)
   {
     size = LibXR::min(size, size_t{64U});
   }
-  HwLimits limits;
-  limits.max_packet_size = size;
-  if (type == Type::ISOCHRONOUS)
-  {
-    // 缓冲 1 借同号另一方向的 PMA，两块必须一样大；不一样（或没有）时包长上限报 0，
-    // Configure 和写描述符都当场拒绝。一个请求一包，一块缓冲一个请求。
-    // Buffer 1 borrows the PMA of the other direction of the number and both must be
-    // the same size; otherwise (or without one) a packet limit of 0 makes Configure and
-    // the descriptor writing refuse at once. One packet per request, one request per
-    // buffer.
-    const FSDevEndpoint* other = Partner();
-    if (other == nullptr || other->pma_size_ != pma_size_)
-    {
-      limits.max_packet_size = 0U;
-    }
-    limits.max_packets = 1U;
-    limits.max_bytes = limits.max_packet_size;
-    limits.max_requests = ISO_REQUESTS;
-  }
-  // CPU 在槽和 PMA 之间拷贝，硬件不访问槽。
-  // The CPU copies between the slot and the PMA; the hardware never accesses the slot.
-  limits.direct_memory = false;
-  return limits;
+  return size;
 }
 
-ErrorCode FSDevEndpoint::CheckHardware(const Config& cfg) const
+ErrorCode FSDevEndpointCore::CheckHardwareBase(const Endpoint::Config& cfg) const
 {
-  // 同一端点号的 IN、OUT 共用 EP_TYPE；对方未彻底释放硬件时类型必须一致。等时端点占用
-  // 整个 EPnR 和两个方向的 PMA：对方未释放硬件时不能配置等时，对方是等时（包括待停/
-  // 刚改配置但硬件仍在收尾）时不能配置本方向。
-  // IN and OUT of one number share EP_TYPE; the type must match while the other half
-  // has not settled. An isochronous endpoint takes the whole EPnR and both PMAs: no
-  // isochronous endpoint while the other half is active or pending stop, and nothing
-  // while the other half is isochronous.
-  const FSDevEndpoint* other = Partner();
-  const bool other_enabled = other != nullptr && other->GetState() != State::DISABLED;
+  const FSDevEndpointCore* other = Partner();
+  const bool other_enabled =
+      other != nullptr && other->ep_.GetState() != Endpoint::State::DISABLED;
   const bool other_hw_active = other != nullptr && (other->busy_ || other->stopping_ ||
                                                     other->stop_failed_ || other->iso_);
   const bool other_busy = other_enabled || other_hw_active;
-  if ((cfg.type == Type::ISOCHRONOUS && other_busy) || PartnerIsochronous() ||
-      (other_enabled && other->GetType() == Type::ISOCHRONOUS))
+  if ((cfg.type == Endpoint::Type::ISOCHRONOUS && other_busy) || PartnerIsochronous() ||
+      (other_enabled && other->ep_.GetType() == Endpoint::Type::ISOCHRONOUS))
   {
     return ErrorCode::STATE_ERR;
   }
-  if ((other_enabled && other->GetType() != cfg.type) ||
-      (other_hw_active && other->GetConfig().type != cfg.type))
+  if ((other_enabled && other->ep_.GetType() != cfg.type) ||
+      (other_hw_active && other->hw_type_ != cfg.type))
   {
     return ErrorCode::FAILED;
   }
   return ErrorCode::OK;
 }
 
-void FSDevEndpoint::ConfigureHardware(const Config& cfg)
+void FSDevEndpointCore::ConfigureHardwareNonIso(const Endpoint::Config& cfg)
 {
+  max_packet_size_ = cfg.max_packet_size;
+  hw_type_ = cfg.type;
   if (device_.detach_held_)
   {
     return;
   }
   const uint8_t num = Num();
-  if (cfg.type == Type::ISOCHRONOUS)
-  {
-    // 等时端点的两个方向都只有 00 和 11：另一方向关闭时回 NAK（见 CloseHardware），在写
-    // 类型之前把它改成 00。 / Both directions of an isochronous endpoint have 00 and 11
-    // only: the other direction answers NAK while closed (see CloseHardware) and is set
-    // to 00 before the type is written.
-    FSDevEndpoint* other = Partner();
-    (void)other->SetStat(other->IsIn() ? FSDEV_STAT_TX_DIS : FSDEV_STAT_RX_DIS);
-  }
   WriteType(TypeBits(cfg.type));
-  if (cfg.type == Type::ISOCHRONOUS)
-  {
-    // 缓冲 0 在发送位置，用自己的 PMA；缓冲 1 在接收位置，用另一方向的 PMA（RM0008
-    // p.634 表 171）。两块清空，DTOG 指向缓冲 0，STAT 置 11 后一直有效。
-    // Buffer 0 at the transmit location with this endpoint's PMA, buffer 1 at the
-    // receive location with the other direction's (RM0008 p.634, table 171). Both are
-    // emptied, DTOG points at buffer 0, and STAT is set to 11 and stays so.
-    device_.SetTxBuf(num, pma_addr_);
-    device_.SetRxBuf(num, Partner()->pma_addr_);
-    for (uint8_t buffer = 0U; buffer < ISO_REQUESTS; ++buffer)
-    {
-      if (IsIn())
-      {
-        device_.SetIsoTxCount(num, buffer, 0U);
-      }
-      else
-      {
-        device_.SetIsoRxSize(num, buffer, cfg.max_packet_size);
-      }
-    }
-    iso_ = true;
-    iso_head_ = 0U;
-    iso_count_ = 0U;
-    ClearDataToggle();
-    IsoWriteStat(IsIn() ? FSDEV_STAT_TX_VALID : FSDEV_STAT_RX_VALID);
-    return;
-  }
   if (IsIn())
   {
     device_.SetTxBuf(num, pma_addr_);
@@ -467,34 +377,19 @@ void FSDevEndpoint::ConfigureHardware(const Config& cfg)
   else
   {
     device_.SetRxBuf(num, pma_addr_);
-    // 接收区大小在配置时就写好，不等第一次装填：SETUP 在任何装填之前就会到，而描述表在
-    // PMA 里，上电后内容不定。
-    // The receive size is written at configuration and not left to the first arm: a
-    // SETUP arrives before any arm, and the description table lives in the PMA, whose
-    // content is undefined after power-on.
     device_.SetRxCountEncoded(num, cfg.max_packet_size);
   }
-  // 新的绑定从 DATA0 开始，只动本方向：另一方向可能正在传输。EP0 的 DATA0/1 由硬件在
-  // SETUP 时设定（RM0008 p.630），不动。
-  // A new binding starts at DATA0, this direction only: the other may be transferring.
-  // EP0's DATA0/1 is set by the hardware on each SETUP (RM0008 p.630) and left alone.
   if (num != 0U)
   {
     ClearDataToggle();
   }
-  // 写不进只发生在总线复位把 EPnR 按在 0 上的那段时间（见 HeldInReset）；随后的复位
-  // 处理会重新配置端点，不算失败。
-  // The write can fail to take only while a bus reset holds EPnR at 0 (see
-  // HeldInReset); the reset handling that follows configures the endpoint again, so
-  // this is no failure.
   const bool written = SetStat(IsIn() ? FSDEV_STAT_TX_NAK : FSDEV_STAT_RX_NAK);
   DEV_ASSERT(written || HeldInReset());
   UNUSED(written);
 }
 
-void FSDevEndpoint::CloseHardware(bool in_isr)
+void FSDevEndpointCore::CloseHardwareNonIso()
 {
-  UNUSED(in_isr);
   const uint8_t num = Num();
   if (num > 0U && num < FSDevDevice::MAX_EPS)
   {
@@ -506,82 +401,30 @@ void FSDevEndpoint::CloseHardware(bool in_isr)
           static_cast<uint16_t>(device_.rx_counts_valid_ & ~(1U << num));
     }
   }
-  if (device_.detach_held_)
-  {
-    iso_ = false;
-    iso_count_ = 0U;
-    iso_head_ = 0U;
-    return;
-  }
-  if (num == 0U)
+  if (device_.detach_held_ || num == 0U || iso_)
   {
     return;
   }
-  if (iso_)
-  {
-    // 停止已在 Close 之前做完；同号另一方向从此可以配置。 / The stop was done before
-    // Close; the other direction of the number may be configured from now on.
-    IsoWriteStat(IsIn() ? FSDEV_STAT_TX_DIS : FSDEV_STAT_RX_DIS);
-    iso_ = false;
-    iso_count_ = 0U;
-    return;
-  }
-  // 关闭的端点回 NAK，不写 DISABLED：CH32 上 IN 端点的 STAT_TX 经过 DISABLED 之后，偶尔
-  // 有一个包被发坏（实测，见 CH32USBDeviceFS）；DWC2 后端关闭的端点同样回 NAK。等时端点
-  // 没有 NAK（只有 00 和 11），上面仍写 DISABLED。
-  // A closed endpoint answers NAK and DISABLED is not written: on CH32, after an IN
-  // endpoint's STAT_TX went through DISABLED a later packet occasionally goes out
-  // corrupted (measured, see CH32USBDeviceFS); the DWC2 backends keep a closed endpoint
-  // answering NAK as well. An isochronous endpoint has no NAK (00 and 11 only) and still
-  // gets DISABLED above.
   (void)SetStat(IsIn() ? FSDEV_STAT_TX_NAK : FSDEV_STAT_RX_NAK);
 }
 
-ErrorCode FSDevEndpoint::StartHardware(const HwRequest& request, bool in_isr)
+ErrorCode FSDevEndpointCore::StartHardwareNonIso(uint8_t* data, size_t length)
 {
-  UNUSED(in_isr);
   if (device_.detach_held_)
   {
     return ErrorCode::FAILED;
   }
-  if (iso_)
-  {
-    // 排在已有的请求之后；IN 有空出的缓冲就拷进去。 / Queued behind the requests already
-    // there; an IN is copied into a free buffer if there is one.
-    ASSERT(iso_count_ < ISO_REQUESTS);
-    IsoRequest& slot = iso_req_[(iso_head_ + iso_count_) % ISO_REQUESTS];
-    slot.data = request.data;
-    slot.length = request.length;
-    slot.buffer = -1;
-    ++iso_count_;
-    if (IsIn())
-    {
-      IsoLoad();
-    }
-    return ErrorCode::OK;
-  }
-  data_ = request.data;
-  length_ = request.length;
+  data_ = data;
+  length_ = length;
   progress_ = 0U;
-  // 控制读的状态包：受理请求，STAT_RX 留在 NAK，由 ReleaseEp0Status 放行。
-  // The status packet of a control read: the request is accepted, STAT_RX stays NAK and
-  // ReleaseEp0Status releases it.
-  status_held_ =
-      device_.ep0_late_status_ && Num() == 0U && !IsIn() && request.length == 0U;
+  status_held_ = device_.ep0_late_status_ && Num() == 0U && !IsIn() && length == 0U;
   if (Completed(device_.ReadEp(Num())))
   {
     if (EarlyOut())
     {
-      // 早到的包是这次请求的第一包：不清、不装填，由 CTR 处理收下。
-      // The early packet is the first packet of this request: it is neither cleared nor
-      // armed over; the CTR handling takes it.
       busy_ = true;
       return ErrorCode::OK;
     }
-    // 没有请求时锁存的本方向 CTR 不属于任何请求，清掉，免得装填把它当作这次装填已被
-    // 消耗。
-    // A CTR of this direction latched while no request was on the hardware belongs to
-    // no request; clear it so that arming does not take it for this arm being consumed.
     if (IsIn())
     {
       device_.ClearCtrTx(Num());
@@ -599,26 +442,16 @@ ErrorCode FSDevEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   return ErrorCode::OK;
 }
 
-Endpoint::StopOutcome FSDevEndpoint::StopHardware(bool in_isr)
+ErrorCode FSDevEndpointCore::StopHardwareNonIso(size_t& actual)
 {
-  UNUSED(in_isr);
   if (device_.detach_held_)
   {
     busy_ = false;
     stopping_ = false;
     stop_failed_ = false;
     status_held_ = false;
-    if (iso_ && iso_count_ != 0U)
-    {
-      iso_req_[iso_head_].buffer = -1;
-      iso_head_ = static_cast<uint8_t>((iso_head_ + 1U) % ISO_REQUESTS);
-      --iso_count_;
-    }
-    return {ErrorCode::ABORTED, 0U};
-  }
-  if (iso_)
-  {
-    return IsoStop();
+    actual = 0U;
+    return ErrorCode::ABORTED;
   }
   const uint8_t num = Num();
   const bool in = IsIn();
@@ -628,15 +461,6 @@ Endpoint::StopOutcome FSDevEndpoint::StopHardware(bool in_isr)
   ErrorCode result = ErrorCode::ABORTED;
   bool ended = false;
 
-  // 1. 已锁存的完成：硬件已自动置 NAK，这一包已经传完。控制器复位之后没有请求，不收。
-  //    EP0 的包可能早到时也不收：总线在运行时核心只在 SETUP 之后停 EP0 的请求，而
-  //    SETUP 只在 CTR_RX 已清时被收下，所以这时锁存的普通包在 SETUP 之后才到，属于
-  //    下一个请求。
-  // 1. A latched completion: the hardware has set NAK itself and the packet is done.
-  //    After a controller reset there is no request and nothing is collected. Nor where
-  //    packets of EP0 may come early: while the bus runs the core stops a request of EP0
-  //    only after a SETUP, and a SETUP is taken only with CTR_RX clear, so an ordinary
-  //    packet latched now came after the SETUP and belongs to the next request.
   const uint16_t latch_bit =
       (num > 0U && num < FSDevDevice::MAX_EPS)
           ? static_cast<uint16_t>(in ? (0x0100U << num) : (0x0001U << num))
@@ -656,53 +480,36 @@ Endpoint::StopOutcome FSDevEndpoint::StopHardware(bool in_isr)
         static_cast<uint16_t>(device_.rx_counts_valid_ & ~(1U << num));
   }
 
-  // 2. STAT 不是 VALID：硬件不会为本端点开始事务（RM0008 p.630，推断），已停稳。包完成
-  //    后硬件自己回 NAK，SETUP 把 EP0 两方向置 NAK，总线复位和控制器复位把 EPnR 清零。
-  // 2. STAT is not VALID: the hardware starts no transaction for this endpoint (RM0008
-  //    p.630, inferred), so it is quiescent. The hardware sets NAK itself after a
-  //    packet, a SETUP sets both EP0 directions to NAK, and a bus reset or a controller
-  //    reset clears EPnR.
   if ((epr & stat_mask) != valid)
   {
-    return {ended ? result : ErrorCode::ABORTED, progress_};
+    actual = progress_;
+    return ended ? result : ErrorCode::ABORTED;
   }
 
-  // 3. 写 NAK。写的过程中事务完成的话 CTR 已锁存、硬件已回 NAK：收下，已停稳。写的过程
-  //    中 EP0 收到 SETUP 同理。
-  // 3. Write NAK. A transaction completing during the write has latched its CTR and the
-  //    hardware answers NAK: collect it, quiescent. Likewise a SETUP arriving on EP0
-  //    during the write.
   const bool written = SetStat(nak);
   epr = device_.ReadEp(num);
   if (Completed(epr))
   {
     ended = TakePacket(result);
-    return {ended ? result : ErrorCode::ABORTED, progress_};
+    actual = progress_;
+    return ended ? result : ErrorCode::ABORTED;
   }
   if (written && ((num == 0U && SetupPending(epr)) || device_.suspended_))
   {
-    // 总线挂起时线上没有事务。 / No transaction is on the wire while the bus is
-    // suspended.
-    return {ErrorCode::ABORTED, progress_};
+    actual = progress_;
+    return ErrorCode::ABORTED;
   }
 
-  // 4. 写 NAK 时 STAT 为 VALID：已开始的事务仍会以 ACK 完成，CTR 之后才出现（F302 实测
-  //    3.5-55.1 us），而控制器没有标志说明线上有没有这样的事务。不等：停止未结束，帧号
-  //    在写 NAK 之后读，见 AdvanceStop。
-  // 4. STAT was VALID when NAK was written: a transaction already started still ends
-  //    with ACK and its CTR shows up afterwards (3.5-55.1 us measured on an F302), and
-  //    the controller has no flag telling whether such a transaction is on the wire. No
-  //    wait: the stop is pending, with the frame number read after the NAK, see
-  //    AdvanceStop.
   stopping_ = true;
   nak_written_ = written;
   stop_failed_ = false;
   stop_frame_ = device_.FrameNumber();
   ++device_.pending_stops_;
-  return {ErrorCode::PENDING, 0U};
+  actual = 0U;
+  return ErrorCode::PENDING;
 }
 
-void FSDevEndpoint::DropPacket()
+void FSDevEndpointCore::DropPacket()
 {
   if (IsIn())
   {
@@ -714,7 +521,7 @@ void FSDevEndpoint::DropPacket()
   }
 }
 
-void FSDevEndpoint::AdvanceStop(bool in_isr, uint16_t frame, bool force)
+void FSDevEndpointCore::AdvanceStop(bool in_isr, uint16_t frame, bool force)
 {
   if (!stopping_ || stop_failed_)
   {
@@ -723,11 +530,6 @@ void FSDevEndpoint::AdvanceStop(bool in_isr, uint16_t frame, bool force)
   const bool in = IsIn();
   if (!nak_written_)
   {
-    // 停止时 NAK 没写进。STAT 仍为 VALID 就重写一次，再写不进报 TIMEOUT；硬件已自己
-    // 离开 VALID（包完成、SETUP、总线复位）就不用写了。
-    // The NAK was not written at the stop. With STAT still VALID it is written once
-    // more and TIMEOUT is reported if that fails too; if the hardware has left VALID by
-    // itself (a packet completed, a SETUP, a bus reset) nothing needs writing.
     const uint32_t valid = in ? FSDEV_STAT_TX_VALID : FSDEV_STAT_RX_VALID;
     const uint32_t stat_mask = in ? FSDEV_EP_STAT_TX : FSDEV_EP_STAT_RX;
     if ((device_.ReadEp(Num()) & stat_mask) == valid)
@@ -735,106 +537,63 @@ void FSDevEndpoint::AdvanceStop(bool in_isr, uint16_t frame, bool force)
       if (!SetStat(in ? FSDEV_STAT_TX_NAK : FSDEV_STAT_RX_NAK))
       {
         stop_failed_ = true;
-        OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+        device_.CompleteEndpoint(*this, in_isr, 0U, ErrorCode::TIMEOUT);
         return;
       }
       nak_written_ = true;
       stop_frame_ = device_.FrameNumber();
       if (!force)
       {
-        // NAK 现在才生效，从这一帧重新算。 / The NAK applies only now; the frame
-        // rule restarts from this frame.
         return;
       }
     }
     nak_written_ = true;
   }
-  // 事务不跨帧：写 NAK 之后收到过帧起始，写 NAK 时在线上的事务就已经结束；它的 CTR 在
-  // 调用者读帧号之前已锁存，下面读得到。
-  // Transactions never cross a frame: once a start of frame came after the NAK, the
-  // transaction on the wire at the NAK is over; its CTR was latched before the caller
-  // read the frame number and is seen by the read below.
   if (!force && frame == stop_frame_)
   {
     return;
   }
-  // 期间完成的包只清 CTR：槽已在停止时放回，EP0 OUT 上的 SETUP 留给 HandleEp。
-  // A packet completed meanwhile only has its CTR cleared: the slot was given back at
-  // the stop, and a SETUP on EP0 OUT is left to HandleEp.
   if (Completed(device_.ReadEp(Num())))
   {
     DropPacket();
   }
   else if (!IsIn())
   {
-    // HoldStatusWindow 可能已清掉 CTR_RX 并保留被停包计数，停止结束时作废。
-    // HoldStatusWindow may have cleared CTR_RX while keeping the stopped packet's
-    // count; invalidate it as the stop finishes.
     device_.rx_counts_valid_ =
         static_cast<uint16_t>(device_.rx_counts_valid_ & ~(1U << Num()));
   }
   stopping_ = false;
   --device_.pending_stops_;
-  OnHardwareComplete(in_isr, progress_, ErrorCode::ABORTED);
+  device_.CompleteEndpoint(*this, in_isr, progress_, ErrorCode::ABORTED);
 }
 
-ErrorCode FSDevEndpoint::StallHardware(bool in_isr)
+ErrorCode FSDevEndpointCore::StallHardwareNonIso()
 {
-  UNUSED(in_isr);
   if (device_.detach_held_)
   {
     return ErrorCode::FAILED;
   }
-  if (iso_)
-  {
-    // 等时没有 STALL：禁用，主机的令牌得不到应答。 / Isochronous has no STALL: disabled,
-    // the host's tokens get no answer.
-    IsoWriteStat(IsIn() ? FSDEV_STAT_TX_DIS : FSDEV_STAT_RX_DIS);
-    return ErrorCode::OK;
-  }
   if (Num() == 0U)
   {
-    // STALL 结束控制传输：之后清掉的 EP0 包不再按控制写的数据包写 BULK（BULK 闸）。
-    // A STALL ends the control transfer: an EP0 packet cleared afterwards no longer
-    // types EP0 BULK as a data packet of a control write (BULK gate).
     device_.ep0_out_data_ = false;
   }
   return SetStat(IsIn() ? FSDEV_STAT_TX_STALL : FSDEV_STAT_RX_STALL) ? ErrorCode::OK
                                                                      : ErrorCode::FAILED;
 }
 
-ErrorCode FSDevEndpoint::ClearStallHardware(bool in_isr)
+ErrorCode FSDevEndpointCore::ClearStallHardwareNonIso()
 {
-  UNUSED(in_isr);
   if (device_.detach_held_)
   {
     return ErrorCode::FAILED;
   }
   if (Num() == 0U)
   {
-    // 下一个 SETUP 把 EP0 两方向置 NAK 并设好 DATA0/1（RM0008 p.630）。
-    // The next SETUP sets both EP0 directions to NAK and sets DATA0/1 (RM0008 p.630).
     return ErrorCode::OK;
   }
   const uint8_t num = Num();
   const bool in = IsIn();
   const uint32_t stat_mask = in ? FSDEV_EP_STAT_TX : FSDEV_EP_STAT_RX;
-  if (iso_)
-  {
-    // 只从 00（Stall 之后）恢复：两块清空、DTOG 回到缓冲 0、写 11。已是 11 时不动：
-    // 等时没有数据翻转，DTOG 只选缓冲，改它会打乱硬件上两个请求的顺序。
-    // Only from 00 (after a Stall): both buffers emptied, DTOG back to buffer 0, 11
-    // written. At 11 nothing changes: isochronous has no data toggle, DTOG only selects
-    // the buffer, and changing it would reorder the two requests on the hardware.
-    if ((device_.ReadEp(num) & stat_mask) == 0U)
-    {
-      IsoEmpty(0U);
-      IsoEmpty(1U);
-      ClearDataToggle();
-      IsoWriteStat(in ? FSDEV_STAT_TX_VALID : FSDEV_STAT_RX_VALID);
-    }
-    return ErrorCode::OK;
-  }
   const uint32_t valid = in ? FSDEV_STAT_TX_VALID : FSDEV_STAT_RX_VALID;
   const uint32_t dtog = in ? FSDEV_EP_DTOG_TX : FSDEV_EP_DTOG_RX;
   const uint32_t no_clear =
@@ -843,22 +602,10 @@ ErrorCode FSDevEndpoint::ClearStallHardware(bool in_isr)
   uint32_t cur = device_.ReadEp(num);
   if ((cur & stat_mask) != valid)
   {
-    // STALL 或 NAK：硬件不会自己结束事务，照旧回到 NAK、DATA0。
-    // STALL or NAK: the hardware ends no transaction by itself; back to NAK and DATA0.
     ClearDataToggle();
     return SetStat(in ? FSDEV_STAT_TX_NAK : FSDEV_STAT_RX_NAK) ? ErrorCode::OK
                                                                : ErrorCode::FAILED;
   }
-  // 没有 STALL、请求在硬件上（VALID）：只把翻转位改回 DATA0，STAT 不写（写 0 不翻转），
-  // 请求留在硬件上。改翻转位期间地址换成停车号，主机的新令牌没有应答、由主机重试；能在
-  // 读与写之间结束的只有停车时已在线上的那个事务：它让硬件翻了 DTOG（并回 NAK、锁存
-  // CTR，留给完成处理），读回看到就再改一次。
-  // Not halted, the request on the hardware (VALID): only the toggle returns to DATA0;
-  // STAT is not written (a written 0 does not toggle) and the request stays on the
-  // hardware. While the toggle is changed the address is parked, so a new host token
-  // gets no answer and the host retries it; only the transaction already on the wire
-  // when parking can end between a read and a write: it toggles DTOG (and sets NAK and
-  // latches CTR, left to the completion handling), which the read-back sees and fixes.
   device_.WriteEp(num, (cur & keep) | FSDEV_EP_PARK_ADDR | no_clear);
   bool data0 = false;
   for (unsigned attempt = 0U; attempt < 3U; ++attempt)
@@ -875,246 +622,113 @@ ErrorCode FSDevEndpoint::ClearStallHardware(bool in_isr)
   return data0 ? ErrorCode::OK : ErrorCode::FAILED;
 }
 
-// ---------------------------------------------------------------------------
-// 等时端点 / Isochronous endpoints
-// ---------------------------------------------------------------------------
-
-FSDevEndpoint* FSDevEndpoint::Partner() const
+FSDevEndpointCore* FSDevEndpointCore::Partner() const
 {
   const uint8_t num = Num();
   return IsIn() ? device_.out_[num] : device_.in_[num];
 }
 
-bool FSDevEndpoint::PartnerIsochronous() const
+bool FSDevEndpointCore::PartnerIsochronous() const
 {
-  const FSDevEndpoint* other = Partner();
+  const FSDevEndpointCore* other = Partner();
   return other != nullptr && other->iso_;
 }
 
-void FSDevEndpoint::IsoWriteStat(uint32_t target)
+// ---------------------------------------------------------------------------
+// 非等时端点 / Non-isochronous endpoint (SingleEndpoint)
+// ---------------------------------------------------------------------------
+
+FSDevEndpoint::FSDevEndpoint(FSDevDevice& device, EPNumber number, Direction direction,
+                             RawData buffer, uint16_t pma_addr, size_t pma_size,
+                             uint8_t slot_count)
+    : SingleEndpoint(number, direction, buffer, slot_count),
+      hw_(*this, device, pma_addr, pma_size)
 {
-  const uint8_t num = Num();
-  const uint32_t stat_mask = IsIn() ? FSDEV_EP_STAT_TX : FSDEV_EP_STAT_RX;
-  const uint32_t no_clear =
-      FSDEV_EP_CTR_RX | FSDEV_EP_CTR_TX | device_.ep_err_rx_ | device_.ep_err_tx_;
-  const uint32_t cur = device_.ReadEp(num);
-  device_.WriteEp(
-      num, (cur & device_.ep_keep_mask_) | ((cur ^ target) & stat_mask) | no_clear);
+  ASSERT(direction == Direction::IN || direction == Direction::OUT);
+  ASSERT(EPNumberToInt8(number) < FSDevPool::MAX_EPS);
 }
 
-void FSDevEndpoint::IsoEmpty(uint8_t buffer)
+void FSDevEndpoint::CompleteFromCore(FSDevEndpointCore& core, bool in_isr, size_t actual,
+                                     ErrorCode result)
 {
-  if (IsIn())
-  {
-    device_.SetIsoTxCount(Num(), buffer, 0U);
-  }
-  else
-  {
-    device_.SetIsoRxSize(Num(), buffer, GetConfig().max_packet_size);
-  }
+  static_cast<FSDevEndpoint&>(core.ep_).OnHardwareComplete(in_isr, actual, result);
 }
 
-void FSDevEndpoint::IsoLoad()
+Endpoint::HwLimits FSDevEndpoint::HardwareLimits(Direction direction, Type type) const
 {
-  const uint8_t num = Num();
-  for (uint8_t round = 0U; round < ISO_REQUESTS; ++round)
+  HwLimits limits;
+  limits.max_packet_size = hw_.NonIsoPacketLimit(direction, type);
+  if (type == Type::ISOCHRONOUS)
   {
-    // 第一个还没进缓冲的请求，以及最后一个已进缓冲的请求所在的那块。 / The first
-    // request not yet in a buffer, and the buffer of the last one already in one.
-    IsoRequest* waiting = nullptr;
-    int8_t last = -1;
-    bool occupied[ISO_REQUESTS] = {};
-    for (uint8_t k = 0U; k < iso_count_; ++k)
-    {
-      IsoRequest& request = iso_req_[(iso_head_ + k) % ISO_REQUESTS];
-      if (request.buffer >= 0)
-      {
-        last = request.buffer;
-        occupied[request.buffer] = true;
-      }
-      else if (waiting == nullptr)
-      {
-        waiting = &request;
-      }
-    }
-    if (waiting == nullptr)
-    {
-      return;
-    }
-    const uint32_t epr = device_.ReadEp(num);
-    const uint8_t hardware = (epr & FSDEV_EP_DTOG_TX) != 0U ? 1U : 0U;
-    uint8_t buffer = 0U;
-    if ((epr & FSDEV_EP_CTR_TX) != 0U)
-    {
-      // 这一帧的事务已经结束、CTR 还没处理：刚用过的那块（DTOG 的另一块）要先由
-      // IsoOnPacket 判定，不能装；下一次事务要到下一帧，它用的那块空着就装进去，否则等。
-      // This frame's transaction is over and its CTR not yet handled: the buffer just
-      // used (the one DTOG does not point at) has to be judged by IsoOnPacket first and
-      // is not loaded; the next transaction comes only in the next frame, so the buffer
-      // it uses is loaded if empty, otherwise the request waits.
-      if (occupied[hardware])
-      {
-        return;
-      }
-      buffer = hardware;
-    }
-    else
-    {
-      // 按顺序：紧跟最后一个已装请求的那块；都没装时是硬件下一次不用的那块。硬件下一次
-      // 要发的那块不装：它的令牌可能就在眼前。
-      // In order: the buffer after the last loaded request's; with none loaded, the one
-      // the next transaction does not use. The buffer the next transaction sends is not
-      // loaded: its token may be imminent.
-      buffer = last >= 0 ? static_cast<uint8_t>(last ^ 1)
-                         : static_cast<uint8_t>(hardware ^ 1U);
-      if (buffer == hardware || occupied[buffer])
-      {
-        return;
-      }
-    }
-    const uint16_t addr = buffer == 0U ? pma_addr_ : Partner()->pma_addr_;
-    if (waiting->length != 0U)
-    {
-      device_.PmaWrite(addr, waiting->data, waiting->length);
-    }
-    device_.SetIsoTxCount(num, buffer, static_cast<uint16_t>(waiting->length));
-    waiting->buffer = static_cast<int8_t>(buffer);
+    limits.max_packets = 1U;
+    limits.max_bytes = 0U;
   }
+  limits.direct_memory = false;
+  return limits;
 }
 
-void FSDevEndpoint::IsoOnPacket(bool in_isr)
+ErrorCode FSDevEndpoint::CheckHardware(const Config& cfg) const
 {
-  const uint8_t num = Num();
-  const uint32_t epr = device_.ReadEp(num);
-  if (IsIn())
-  {
-    // 刚用过的那块 = DTOG_TX 的另一块。 / The buffer just used is the one DTOG_TX does
-    // not point at.
-    const uint8_t used = (epr & FSDEV_EP_DTOG_TX) != 0U ? 0U : 1U;
-    device_.ClearCtrTx(num);
-    if (iso_count_ != 0U && iso_req_[iso_head_].buffer == static_cast<int8_t>(used))
-    {
-      IsoRequest& head = iso_req_[iso_head_];
-      const size_t length = head.length;
-      head.buffer = -1;
-      iso_head_ = static_cast<uint8_t>((iso_head_ + 1U) % ISO_REQUESTS);
-      --iso_count_;
-      // 写回零长度，不再发旧数据。 / Back to zero length, never stale data.
-      device_.SetIsoTxCount(num, used, 0U);
-      IsoLoad();
-      OnHardwareComplete(in_isr, length, ErrorCode::OK);
-      return;
-    }
-    // 发出的是零长度包。 / A zero-length packet went out.
-    IsoLoad();
-    return;
-  }
-  const uint8_t used = (epr & FSDEV_EP_DTOG_RX) != 0U ? 0U : 1U;
-  if (iso_count_ == 0U)
-  {
-    // 没有请求时的包丢弃。 / A packet without a request is dropped.
-    device_.ClearCtrRx(num);
-    return;
-  }
-  // CRC 错的包手册算作正确事务（RM0008 p.635），照常交付。 / A packet with a CRC error
-  // is a correct transaction in the manual (RM0008 p.635) and is delivered as usual.
-  IsoRequest& head = iso_req_[iso_head_];
-  const size_t bytes = device_.GetIsoRxCount(num, used);
-  const size_t take = LibXR::min(bytes, head.length);
-  if (take != 0U)
-  {
-    device_.PmaRead(head.data, used == 0U ? pma_addr_ : Partner()->pma_addr_, take);
-  }
-  device_.ClearCtrRx(num);
-  iso_head_ = static_cast<uint8_t>((iso_head_ + 1U) % ISO_REQUESTS);
-  --iso_count_;
-  OnHardwareComplete(in_isr, take,
-                     bytes > take ? ErrorCode::OUT_OF_RANGE : ErrorCode::OK);
+  return hw_.CheckHardwareBase(cfg);
 }
 
-Endpoint::StopOutcome FSDevEndpoint::IsoStop()
+void FSDevEndpoint::ConfigureHardware(const Config& cfg)
 {
-  if (iso_count_ == 0U)
-  {
-    return {ErrorCode::ABORTED, 0U};
-  }
-  IsoRequest& head = iso_req_[iso_head_];
-  if (head.buffer == ISO_STOPPED)
-  {
-    // 核心随后的调用：同一次停止里的其余请求。 / The core's following calls: the other
-    // requests of the same stop.
-    head.buffer = -1;
-    iso_head_ = static_cast<uint8_t>((iso_head_ + 1U) % ISO_REQUESTS);
-    --iso_count_;
-    return {ErrorCode::ABORTED, 0U};
-  }
-  const uint8_t num = Num();
-  const bool in = IsIn();
-  const uint32_t ctr = in ? FSDEV_EP_CTR_TX : FSDEV_EP_CTR_RX;
-  const uint32_t dtog = in ? FSDEV_EP_DTOG_TX : FSDEV_EP_DTOG_RX;
-  const uint32_t no_clear =
-      FSDEV_EP_CTR_RX | FSDEV_EP_CTR_TX | device_.ep_err_rx_ | device_.ep_err_tx_;
-  const uint32_t keep = device_.ep_keep_mask_ & ~FSDEV_EP_ADDR;
-  // 停车：此后的令牌没有应答（主机少一帧）；只有停车时已在线上的事务还能结束。不等。
-  // Park: later tokens get no answer (the host misses one frame); only a transaction
-  // already on the wire at the park can still end. No wait.
-  uint32_t cur = device_.ReadEp(num);
-  device_.WriteEp(num, (cur & keep) | FSDEV_EP_PARK_ADDR | no_clear);
-  const uint32_t epr = device_.ReadEp(num);
-  StopOutcome outcome{ErrorCode::ABORTED, 0U};
-  if ((epr & ctr) != 0U)
-  {
-    // 有一个事务结束了：刚用过的那块 = DTOG 的另一块。IN 那块装着最早的请求就是它
-    // 发完了；OUT 的包交给最早的请求。
-    // A transaction has ended: the buffer just used is the one DTOG does not point at.
-    // An IN whose earliest request sits in it has gone out; an OUT packet goes to the
-    // earliest request.
-    const uint8_t used = (epr & dtog) != 0U ? 0U : 1U;
-    if (in)
-    {
-      if (head.buffer == static_cast<int8_t>(used))
-      {
-        outcome = {ErrorCode::OK, head.length};
-      }
-      device_.ClearCtrTx(num);
-    }
-    else
-    {
-      const size_t bytes = device_.GetIsoRxCount(num, used);
-      const size_t take = LibXR::min(bytes, head.length);
-      if (take != 0U)
-      {
-        device_.PmaRead(head.data, used == 0U ? pma_addr_ : Partner()->pma_addr_, take);
-      }
-      outcome = {bytes > take ? ErrorCode::OUT_OF_RANGE : ErrorCode::OK, take};
-      device_.ClearCtrRx(num);
-    }
-  }
-  if (in)
-  {
-    IsoEmpty(0U);
-    IsoEmpty(1U);
-  }
-  head.buffer = -1;
-  iso_head_ = static_cast<uint8_t>((iso_head_ + 1U) % ISO_REQUESTS);
-  --iso_count_;
-  for (uint8_t k = 0U; k < iso_count_; ++k)
-  {
-    iso_req_[(iso_head_ + k) % ISO_REQUESTS].buffer = ISO_STOPPED;
-  }
-  cur = device_.ReadEp(num);
-  device_.WriteEp(num, (cur & keep) | num | no_clear);
-  return outcome;
+  hw_.ConfigureHardwareNonIso(cfg);
+}
+
+void FSDevEndpoint::CloseHardware(bool in_isr)
+{
+  UNUSED(in_isr);
+  hw_.CloseHardwareNonIso();
+}
+
+ErrorCode FSDevEndpoint::StartHardware(const HwRequest& request, bool in_isr)
+{
+  UNUSED(in_isr);
+  return hw_.StartHardwareNonIso(request.data, request.length);
+}
+
+Endpoint::StopOutcome FSDevEndpoint::StopHardware(bool in_isr)
+{
+  UNUSED(in_isr);
+  size_t actual = 0U;
+  const ErrorCode code = hw_.StopHardwareNonIso(actual);
+  return {code, actual};
+}
+
+ErrorCode FSDevEndpoint::StallHardware(bool in_isr)
+{
+  UNUSED(in_isr);
+  return hw_.StallHardwareNonIso();
+}
+
+ErrorCode FSDevEndpoint::ClearStallHardware(bool in_isr)
+{
+  UNUSED(in_isr);
+  return hw_.ClearStallHardwareNonIso();
 }
 
 // ---------------------------------------------------------------------------
 // 端点池 / Endpoint pool
 // ---------------------------------------------------------------------------
 
+const FSDevPool::EndpointOps& FSDevPool::SingleOps()
+{
+  static const EndpointOps OPS = {
+      &CreateSingleEndpoint,
+      &FSDevEndpoint::CompleteFromCore,
+      nullptr,
+      nullptr,
+  };
+  return OPS;
+}
+
 FSDevPool::FSDevPool(FSDevDevice& device, const MemoryMap& memory_map,
                      const std::initializer_list<EPConfig>& rx_ep_cfgs,
                      const std::initializer_list<EPConfig>& tx_ep_cfgs, size_t pma_limit,
-                     uint8_t slot_count)
+                     uint8_t slot_count, const EndpointOps& ops)
+    : ops_(ops)
 {
   REQUIRE(rx_ep_cfgs.size() > 0U && rx_ep_cfgs.size() <= MAX_EPS);
   REQUIRE(tx_ep_cfgs.size() > 0U && tx_ep_cfgs.size() <= MAX_EPS);
@@ -1133,10 +747,6 @@ FSDevPool::FSDevPool(FSDevDevice& device, const MemoryMap& memory_map,
   {
     const bool in = pass == 1U;
     const std::initializer_list<EPConfig>& cfgs = in ? tx_ep_cfgs : rx_ep_cfgs;
-    // 上面的 REQUIRE 已保证 cfgs.size() <= MAX_EPS；关掉断言的构建里编译器看不到这一点，
-    // 会报 -Warray-bounds，所以循环条件里再写一次。
-    // The REQUIRE above already bounds cfgs.size() by MAX_EPS; a build with assertions
-    // off cannot see that and warns with -Warray-bounds, hence the bound in the loop.
     for (size_t i = 0U; i < cfgs.size() && i < MAX_EPS; ++i)
     {
       const EPConfig& cfg = cfgs.begin()[i];
@@ -1148,20 +758,20 @@ FSDevPool::FSDevPool(FSDevDevice& device, const MemoryMap& memory_map,
       REQUIRE(cfg.buffer.addr_ != nullptr && cfg.buffer.size_ != 0U &&
               cfg.pma_size != 0U);
       REQUIRE((cfg.pma_size % memory_map.alignment) == 0U);
-      auto* ep = new FSDevEndpoint(
-          device, static_cast<Endpoint::EPNumber>(i),
-          in ? Endpoint::Direction::IN : Endpoint::Direction::OUT, cfg.buffer,
-          static_cast<uint16_t>(offset), cfg.pma_size, slot_count);
+      auto* core =
+          ops_.create(device, static_cast<Endpoint::EPNumber>(i),
+                      in ? Endpoint::Direction::IN : Endpoint::Direction::OUT, cfg.buffer,
+                      static_cast<uint16_t>(offset), cfg.pma_size, slot_count);
       offset += cfg.pma_size;
-      (in ? in_ : out_)[i] = ep;
+      (in ? in_ : out_)[i] = core;
       if (i != 0U)
       {
-        REQUIRE(Put(ep) == ErrorCode::OK);
+        REQUIRE(Put(&core->ep_) == ErrorCode::OK);
       }
     }
   }
   REQUIRE(offset <= limit);
-  SetEndpoint0(in_[0], out_[0]);
+  SetEndpoint0(&in_[0]->ep_, &out_[0]->ep_);
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,7 +785,19 @@ FSDevDevice::FSDevDevice(
     const std::initializer_list<const DescriptorStrings::LanguagePack*>& languages,
     const std::initializer_list<const std::initializer_list<DeviceClass*>>& configs,
     ConstRawData uid, size_t pma_limit, uint8_t slot_count)
-    : FSDevPool(*this, memory_map, rx_ep_cfgs, tx_ep_cfgs, pma_limit, slot_count),
+    : FSDevDevice(memory_map, rx_ep_cfgs, tx_ep_cfgs, packet_size, vid, pid, bcd,
+                  languages, configs, uid, pma_limit, slot_count, SingleOps())
+{
+}
+
+FSDevDevice::FSDevDevice(
+    const MemoryMap& memory_map, const std::initializer_list<EPConfig>& rx_ep_cfgs,
+    const std::initializer_list<EPConfig>& tx_ep_cfgs,
+    DeviceDescriptor::PacketSize0 packet_size, uint16_t vid, uint16_t pid, uint16_t bcd,
+    const std::initializer_list<const DescriptorStrings::LanguagePack*>& languages,
+    const std::initializer_list<const std::initializer_list<DeviceClass*>>& configs,
+    ConstRawData uid, size_t pma_limit, uint8_t slot_count, const EndpointOps& ops)
+    : FSDevPool(*this, memory_map, rx_ep_cfgs, tx_ep_cfgs, pma_limit, slot_count, ops),
       DeviceCore(*this, *this, USBSpec::USB_2_1, Speed::FULL, packet_size, vid, pid, bcd,
                  languages, configs, uid),
       memory_map_(memory_map)
@@ -1184,16 +806,22 @@ FSDevDevice::FSDevDevice(
   // One FSDEV device object per program: self_ is the static entry of Dispatch.
   REQUIRE(self_ == nullptr);
   self_ = this;
-  for (FSDevEndpoint* const* table : {in_, out_})
+  for (FSDevEndpointCore* const* table : {in_, out_})
   {
     for (uint8_t i = 0U; i < MAX_EPS; ++i)
     {
       if (table[i] != nullptr)
       {
-        REQUIRE(Register(*table[i]) == ErrorCode::OK);
+        REQUIRE(Register(table[i]->ep_) == ErrorCode::OK);
       }
     }
   }
+}
+
+void FSDevDevice::CompleteEndpoint(FSDevEndpointCore& core, bool in_isr, size_t actual,
+                                   ErrorCode result)
+{
+  ops_.complete(core, in_isr, actual, result);
 }
 
 FSDevDevice::~FSDevDevice()
@@ -1281,7 +909,7 @@ bool FSDevDevice::WakeHeld(void* arg)
 
 void FSDevDevice::HaltController()
 {
-  for (FSDevEndpoint* const* table : {in_, out_})
+  for (FSDevEndpointCore* const* table : {in_, out_})
   {
     for (uint8_t i = 0U; i < MAX_EPS; ++i)
     {
@@ -1291,8 +919,10 @@ void FSDevDevice::HaltController()
         table[i]->stopping_ = false;
         table[i]->stop_failed_ = false;
         table[i]->status_held_ = false;
-        table[i]->iso_head_ = 0U;
-        table[i]->iso_count_ = 0U;
+        if (ops_.halt_iso != nullptr)
+        {
+          ops_.halt_iso(*table[i]);
+        }
       }
     }
   }
@@ -1404,8 +1034,8 @@ void FSDevDevice::Dispatch()
 
 void FSDevDevice::ReleaseEp0Status()
 {
-  FSDevEndpoint* out = out_[0];
-  const FSDevEndpoint* in = in_[0];
+  FSDevEndpointCore* out = out_[0];
+  const FSDevEndpointCore* in = in_[0];
   if (!out->status_held_)
   {
     return;
@@ -1816,7 +1446,7 @@ void FSDevDevice::AdvanceStops(bool in_isr, bool force)
     return;
   }
   const uint16_t frame = FrameNumber();
-  for (FSDevEndpoint* const* table : {in_, out_})
+  for (FSDevEndpointCore* const* table : {in_, out_})
   {
     for (uint8_t i = 0U; i < MAX_EPS; ++i)
     {
@@ -1889,10 +1519,10 @@ uint16_t FSDevDevice::TakeRxCount(uint8_t num)
 
 void FSDevDevice::HandleCtrTx(bool in_isr, uint8_t num)
 {
-  FSDevEndpoint* in = num < MAX_EPS ? in_[num] : nullptr;
+  FSDevEndpointCore* in = num < MAX_EPS ? in_[num] : nullptr;
   if (in != nullptr && in->iso_)
   {
-    in->IsoOnPacket(in_isr);
+    ops_.iso_on_packet(*in, in_isr);
   }
   else if (in != nullptr && in->stopping_ && !in->stop_failed_)
   {
@@ -1955,10 +1585,10 @@ void FSDevDevice::HandleEp(bool in_isr, uint8_t num)
 
 void FSDevDevice::HandleCtrRx(bool in_isr, uint8_t num)
 {
-  FSDevEndpoint* out = num < MAX_EPS ? out_[num] : nullptr;
+  FSDevEndpointCore* out = num < MAX_EPS ? out_[num] : nullptr;
   if (out != nullptr && out->iso_)
   {
-    out->IsoOnPacket(in_isr);
+    ops_.iso_on_packet(*out, in_isr);
   }
   else if (out != nullptr && out->stopping_ && !out->stop_failed_)
   {

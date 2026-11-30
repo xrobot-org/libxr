@@ -49,6 +49,7 @@ using LibXR::USB::DeviceDescriptor;
 using LibXR::USB::Endpoint;
 using LibXR::USB::EndpointPool;
 using LibXR::USB::FSDevDevice;
+using LibXR::USB::FSDevIso;
 using LibXR::USB::SetupPacket;
 using LibXR::USB::Speed;
 using Completion = Endpoint::Completion;
@@ -568,6 +569,32 @@ class TestDevice final : public FSDevDevice
                     rx, tx, DeviceDescriptor::PacketSize0::SIZE_64, 0x1209U, 0x0001U,
                     0x0100U, {&LANGUAGE}, cfgs, {nullptr, 0}, pma_limit)
   {
+    InitTestDevice();
+  }
+
+  TestDevice(FSDevIso, const std::initializer_list<EPConfig>& rx,
+             const std::initializer_list<EPConfig>& tx,
+             const std::initializer_list<const std::initializer_list<DeviceClass*>>& cfgs,
+             size_t pma_limit = 0)
+      : FSDevDevice(FSDevIso{},
+                    {0U, reinterpret_cast<uintptr_t>(Ctl::pma), 512U,
+                     static_cast<uint8_t>(Ctl::drd ? 1U : 2U),
+                     static_cast<uint8_t>(Ctl::drd ? 4U : 2U)},
+                    rx, tx, DeviceDescriptor::PacketSize0::SIZE_64, 0x1209U, 0x0001U,
+                    0x0100U, {&LANGUAGE}, cfgs, {nullptr, 0}, pma_limit)
+  {
+    InitTestDevice();
+  }
+
+  std::vector<std::string> log;  ///< SETUP 读取与 IN 装填的先后 / Order of SETUP reads
+                                 ///< and IN stagings
+  bool masked = false;
+  unsigned masks = 0;  ///< owner 进来的次数 / Times the owner came in
+  void ForceReset() { ResetController(true); }
+
+ private:
+  void InitTestDevice()
+  {
     if (Ctl::fast_ack)
     {
       EnableEp0FastAck();
@@ -591,12 +618,7 @@ class TestDevice final : public FSDevDevice
     InitController();
   }
 
-  std::vector<std::string> log;  ///< SETUP 读取与 IN 装填的先后 / Order of SETUP reads
-                                 ///< and IN stagings
-  bool masked = false;
-  unsigned masks = 0;  ///< owner 进来的次数 / Times the owner came in
-  void ForceReset() { ResetController(true); }
-
+ public:
   static constexpr auto LANGUAGE = DescriptorStrings::MakeLanguagePack(
       DescriptorStrings::Language::EN_US, "XRobot", "FSDEV", "0001");
 
@@ -1206,6 +1228,15 @@ void TestConfigure()
   out2->Close(false);
   TEST_ASSERT(out2->Configure({Direction::OUT, Type::INTR, 64U}, false) == ErrorCode::OK);
   TEST_ASSERT((Ctl::ep[2] & DTOG_TX) != 0U);
+  // 非等时默认构造即使同号双向 PMA 相等也拒绝等时 / Default non-ISO build refuses
+  // isochronous even when partner PMA sizes match
+  f.klass.in->Close(false);
+  f.klass.out->Close(false);
+  TEST_ASSERT(f.device.PacketSizeFor(EPNumber::EP1,
+                                     {Direction::IN, Type::ISOCHRONOUS, 64U},
+                                     Speed::FULL) == 0U);
+  TEST_ASSERT(f.klass.in->Configure({Direction::IN, Type::ISOCHRONOUS, 64U}, false) ==
+              ErrorCode::NO_BUFF);
 }
 
 void Sof();
@@ -3481,7 +3512,8 @@ struct IsoFixture
                       size_t other_pma = 64U)
       : clean(drd),
         iso(dir, EPNumber::EP1, 64U, bind),
-        device({{ep0_out.Raw(64), 64},
+        device(FSDevIso{},
+               {{ep0_out.Raw(64), 64},
                 {ep1_out.Raw(), dir == Direction::OUT ? 64U : other_pma},
                 {ep2_out.Raw(), 64}},
                {{ep0_in.Raw(64), 64},

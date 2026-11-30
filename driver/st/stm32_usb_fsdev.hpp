@@ -254,6 +254,18 @@ class STM32USBDeviceDevFs : public USB::FSDevDevice
           configs,
       ConstRawData uid = {nullptr, 0}, size_t pma_limit = 0, uint8_t slot_count = 0);
 
+  /// 构造支持硬件双缓冲等时端点的控制器；参数见默认构造函数 / Construct with
+  /// isochronous double-buffer endpoint support; parameters as for default ctor
+  STM32USBDeviceDevFs(
+      USB::FSDevIso, const std::initializer_list<EPConfig>& rx_ep_cfgs,
+      const std::initializer_list<EPConfig>& tx_ep_cfgs,
+      USB::DeviceDescriptor::PacketSize0 packet_size, uint16_t vid, uint16_t pid,
+      uint16_t bcd,
+      const std::initializer_list<const USB::DescriptorStrings::LanguagePack*>& languages,
+      const std::initializer_list<const std::initializer_list<USB::DeviceClass*>>&
+          configs,
+      ConstRawData uid = {nullptr, 0}, size_t pma_limit = 0, uint8_t slot_count = 0);
+
  protected:
   void Connect(bool on) override;
   /// 逐条 NVIC_DisableIRQ（CMSIS 自带 DSB、ISB）/ NVIC_DisableIRQ per line (CMSIS adds
@@ -288,6 +300,9 @@ class STM32USBDeviceDevFs : public USB::FSDevDevice
   void ReleaseDetached() override;
 
  private:
+  static USB::FSDevDevice::MemoryMap ControllerMemoryMap();
+  void InitPlatform();
+
   /// 控制器处理函数所挂的 NVIC 线；构造时写 / NVIC lines of the controller handler;
   /// written at construction
   IRQn_Type lines_[2] = {};
