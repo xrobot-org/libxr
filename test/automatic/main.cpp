@@ -26,7 +26,6 @@ void test_linux_database_raw();
 void test_linux_database_sequential();
 void test_def();
 void test_driver_async_condition();
-void test_ekf();
 void test_color();
 void test_crc();
 void test_crc_first_call_race();
@@ -265,7 +264,6 @@ constexpr GroupedTestCase kMainTestCases[] = {
     {"utility_tests", {"crc", &RunVoidEntry<test_crc>, false}},
     {"utility_tests",
      {"crc_first_call_race", &RunVoidEntry<test_crc_first_call_race>, true, false}},
-    {"utility_tests", {"ekf", &RunVoidEntry<test_ekf>, false}},
     {"utility_tests", {"encoder", &RunVoidEntry<test_float_encoder>, false}},
     {"utility_tests", {"cycle_value", &RunVoidEntry<test_cycle_value>, false}},
     {"utility_tests", {"print", &RunVoidEntry<test_print>, false}},

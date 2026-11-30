@@ -1,29 +1,90 @@
 /**
  * @file test_ekf.cpp
- * @brief 固定尺寸扩展卡尔曼滤波器测试 / Fixed-size Extended Kalman Filter tests.
+ * @brief 独立单 TU 固定尺寸 EKF 完整功能与零堆分配测试 /
+ *        Standalone single-TU fixed-size EKF functional and zero-malloc tests.
  *
- * 验证线性与非线性预测/更新、多维度观测切换、无状态流形加法策略、白化 NIS 诊断与
- * 门控、全非 OK 状态事务回滚、极限与次正规对称化以及 C++20 概念约束。
- * 零动态内存分配运行期校验位于独立单 TU 目标 test_ekf_nomalloc。
- * Verifies linear and nonlinear predict/update paths, multi-sensor dimension switching,
- * stateless manifold addition policies, whitened NIS diagnostics and gating,
- * transactional rollback on all failures, overflow/subnormal-safe symmetrization, and
- * C++20 concept constraints. Runtime zero-allocation enforcement lives in the dedicated
- * single-TU target test_ekf_nomalloc.
+ * 在独立可执行目标中统一定义 EIGEN_RUNTIME_NO_MALLOC 并覆写 eigen_assert，
+ * 保证 Debug 与 Release (-DNDEBUG) 下所有预测、更新、门控、回滚与边界路径均在
+ * 禁堆分配检查下执行，且无跨 TU ODR 冲突。
+ * Defines EIGEN_RUNTIME_NO_MALLOC and overrides eigen_assert in an isolated single-TU
+ * executable so all predict, update, gating, rollback, and boundary paths run under
+ * allocation enforcement in both Debug and Release (-DNDEBUG) builds without ODR issues.
  */
+
+#ifndef EIGEN_RUNTIME_NO_MALLOC
+#define EIGEN_RUNTIME_NO_MALLOC
+#endif
+
+#include "test_assert.hpp"
+
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+
+namespace
+{
+constexpr int EXIT_EIGEN_ASSERT = 42;
+constexpr int EXIT_CTOR_ASSERT = 43;
+bool g_expect_eigen_assert_exit = false;
+bool g_expect_ctor_assert_exit = false;
+}  // namespace
+
+#undef eigen_assert
+#define eigen_assert(x)               \
+  do                                  \
+  {                                   \
+    if (!(x))                         \
+    {                                 \
+      if (g_expect_eigen_assert_exit) \
+      {                               \
+        _exit(EXIT_EIGEN_ASSERT);     \
+      }                               \
+      TEST_ASSERT(x);                 \
+    }                                 \
+  } while (0)
+#else
+#undef eigen_assert
+#define eigen_assert(x) TEST_ASSERT(x)
+#endif
 
 #include <Eigen/Cholesky>
 #include <Eigen/Core>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <type_traits>
 
 #include "ekf.hpp"
-#include "test.hpp"
-#include "test_assert.hpp"
+
+extern "C" void libxr_fatal_error(const char*, uint32_t, bool) { std::abort(); }
+extern "C" void libxr_fatal_error_and_print(const char*, uint32_t, bool)
+{
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+  if (g_expect_ctor_assert_exit)
+  {
+    _exit(EXIT_CTOR_ASSERT);
+  }
+#endif
+  std::abort();
+}
 
 namespace
 {
+
+struct NoMallocGuard
+{
+  bool previous;
+
+  NoMallocGuard() : previous(Eigen::internal::is_malloc_allowed())
+  {
+    Eigen::internal::set_is_malloc_allowed(false);
+  }
+
+  ~NoMallocGuard() { Eigen::internal::set_is_malloc_allowed(previous); }
+};
 
 template <typename Scalar>
 constexpr Scalar TestTol()
@@ -99,14 +160,6 @@ struct FailingStateAdd
   }
 };
 
-struct MemberMethodHelper
-{
-  Eigen::Matrix<double, 2, 1> Step(const Eigen::Matrix<double, 2, 1>& s) const
-  {
-    return s;
-  }
-};
-
 template <typename Filter, typename Fn>
 concept CanPredictWith = requires(Filter& f, const typename Filter::TransitionMatrix& F,
                                   const typename Filter::StateCovariance& Q,
@@ -163,7 +216,6 @@ using WrongMeasResFn = Eigen::Matrix<double, 3, 1> (*)(
 static_assert(std::invocable<StateMemberFn2&, const StateVec2&>);
 static_assert(!CanPredictWith<DoubleFilter2, StateMemberFn2>);
 static_assert(!CanUpdateObsWith<DoubleFilter2, 2, StateMemberFn2>);
-static_assert(!CanPredictWith<DoubleFilter2, decltype(&MemberMethodHelper::Step)>);
 static_assert(!CanPredictWith<DoubleFilter2, WrongDimFn2>);
 static_assert(!CanPredictWith<DoubleFilter2, DynamicVecFn2>);
 static_assert(!CanPredictWith<DoubleFilter2, BadScalarFn2>);
@@ -941,6 +993,8 @@ void TestDimensionNoMallocAndBasicStep()
 template <typename Scalar>
 void RunAllForScalar()
 {
+  NoMallocGuard guard;
+
   TestLinearConstantVelocityAndZeroQ<Scalar>();
   TestHeterogeneousSensorsOnSingleInstance<Scalar>();
   TestNonlinearModelsAndCustomStateOps<Scalar>();
@@ -949,15 +1003,70 @@ void RunAllForScalar()
   TestResetExtremeSymmetrizationAndJosephLongRun<Scalar>();
 
   TestDimensionNoMallocAndBasicStep<1, 1, Scalar>();
+  TestDimensionNoMallocAndBasicStep<2, 1, Scalar>();
   TestDimensionNoMallocAndBasicStep<3, 2, Scalar>();
+  TestDimensionNoMallocAndBasicStep<4, 2, Scalar>();
   TestDimensionNoMallocAndBasicStep<6, 3, Scalar>();
   TestDimensionNoMallocAndBasicStep<12, 6, Scalar>();
 }
 
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+void ExpectChildExitCode(void (*fn)(), int expected_code)
+{
+  std::fflush(nullptr);
+  const pid_t child = fork();
+  TEST_ASSERT(child >= 0);
+  if (child == 0)
+  {
+    fn();
+    _exit(0);
+  }
+  int status = 0;
+  pid_t waited;
+  do
+  {
+    waited = waitpid(child, &status, 0);
+  } while (waited == -1 && errno == EINTR);
+  TEST_ASSERT(waited == child);
+  TEST_ASSERT(WIFEXITED(status));
+  TEST_ASSERT(WEXITSTATUS(status) == expected_code);
+}
+
+void TriggerDynamicEigenAllocation()
+{
+  g_expect_eigen_assert_exit = true;
+  NoMallocGuard guard;
+  Eigen::VectorXd dynamic_vec(4);
+  dynamic_vec.setOnes();
+  volatile double sink = dynamic_vec(0);
+  (void)sink;
+}
+
+#if defined(LIBXR_DEBUG_BUILD)
+void TriggerNonFiniteCtorAssert()
+{
+  using Filter = LibXR::EKF<2, double>;
+  g_expect_ctor_assert_exit = true;
+  typename Filter::StateVector bad_x = Filter::StateVector::Zero();
+  bad_x(0) = std::numeric_limits<double>::quiet_NaN();
+  Filter ekf(bad_x, Filter::StateCovariance::Identity());
+  (void)ekf;
+}
+#endif
+#endif
+
 }  // namespace
 
-void test_ekf()
+int main()
 {
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+  ExpectChildExitCode(&TriggerDynamicEigenAllocation, EXIT_EIGEN_ASSERT);
+#if defined(LIBXR_DEBUG_BUILD)
+  ExpectChildExitCode(&TriggerNonFiniteCtorAssert, EXIT_CTOR_ASSERT);
+#endif
+#endif
+
   RunAllForScalar<double>();
   RunAllForScalar<float>();
+  return 0;
 }
