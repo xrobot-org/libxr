@@ -16,6 +16,11 @@ static_assert(PAYLOAD_ALLOC_ALIGN > 0U &&
 static_assert(PAYLOAD_ALLOC_ALIGN <= std::numeric_limits<size_t>::max() - sizeof(void*));
 constexpr size_t ALLOC_OVERHEAD = PAYLOAD_ALLOC_ALIGN + sizeof(void*);
 
+constexpr bool NeedsAlignedPayloadAlloc(size_t payload_stride)
+{
+  return payload_stride > sizeof(void*);
+}
+
 size_t ComputeStride(size_t element_size, size_t element_align)
 {
   REQUIRE(element_size > 0U && element_align > 0U &&
@@ -50,13 +55,23 @@ void SPSCQueueBase::InitStorage()
   const size_t ring_capacity = RingCapacity();
   REQUIRE(payload_stride_ <= (MAX_SIZE - ALLOC_OVERHEAD) / ring_capacity);
   const size_t payload_bytes = payload_stride_ * ring_capacity;
-  void* const raw = ::operator new(payload_bytes, std::align_val_t{PAYLOAD_ALLOC_ALIGN});
+  void* const raw =
+      NeedsAlignedPayloadAlloc(payload_stride_)
+          ? ::operator new(payload_bytes, std::align_val_t{PAYLOAD_ALLOC_ALIGN})
+          : ::operator new(payload_bytes);
   payloads_ = ::new (raw) std::byte[payload_bytes];
 }
 
 SPSCQueueBase::~SPSCQueueBase()
 {
-  ::operator delete(payloads_, std::align_val_t{PAYLOAD_ALLOC_ALIGN});
+  if (NeedsAlignedPayloadAlloc(payload_stride_))
+  {
+    ::operator delete(payloads_, std::align_val_t{PAYLOAD_ALLOC_ALIGN});
+  }
+  else
+  {
+    ::operator delete(payloads_);
+  }
 }
 
 ErrorCode SPSCQueueBase::PushBytes(const void* value)
