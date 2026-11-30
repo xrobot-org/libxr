@@ -6,9 +6,9 @@ template class LibXR::Callback<uint32_t>;
 
 namespace
 {
-struct EventBucket : public LockFreeList::BaseNode
+struct EventEntry : public LockFreeList::BaseNode
 {
-  explicit EventBucket(uint32_t id) noexcept : event(id) {}
+  explicit EventEntry(uint32_t id) noexcept : event(id) {}
 
   uint32_t event = 0;
   LockFreeList callbacks{};
@@ -24,14 +24,14 @@ void Event::Register(uint32_t event, const Callback& cb)
 
 void Event::Active(uint32_t event)
 {
-  auto* bucket = buckets_.Find<EventBucket>([event](const EventBucket& entry)
-                                            { return entry.event == event; });
-  if (bucket == nullptr)
+  auto* entry = events_.Find<EventEntry>([event](const EventEntry& node)
+                                         { return node.event == event; });
+  if (entry == nullptr)
   {
     return;
   }
 
-  ActiveFromCallback(&bucket->callbacks, event, false);
+  ActiveFromCallback(&entry->callbacks, event, false);
 }
 
 void Event::ActiveFromCallback(CallbackList list, uint32_t event, bool in_isr)
@@ -51,10 +51,10 @@ void Event::ActiveFromCallback(CallbackList list, uint32_t event, bool in_isr)
 
 Event::CallbackList Event::GetList(uint32_t event)
 {
-  auto* bucket = buckets_.FindOrAdd<EventBucket>(
-      [event](const EventBucket& entry) { return entry.event == event; },
-      [event]() { return new EventBucket(event); });
-  return &bucket->callbacks;
+  auto* entry = events_.FindOrAdd<EventEntry>([event](const EventEntry& node)
+                                              { return node.event == event; }, [event]()
+                                              { return new EventEntry(event); });
+  return &entry->callbacks;
 }
 
 void Event::Bind(Event& sources, uint32_t source_event, uint32_t target_event)

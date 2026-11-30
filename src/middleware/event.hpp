@@ -33,7 +33,7 @@ class Event
    *        Constexpr-constructs an empty Event registry (zero mutexes, zero heap
    *        allocation).
    */
-  constexpr Event() noexcept : buckets_{} {}
+  constexpr Event() noexcept : events_{} {}
 
   /**
    * @brief 为特定事件注册回调函数。
@@ -42,12 +42,12 @@ class Event
    * @param cb    事件触发时执行的回调函数。
    *              The callback function to be executed when the event occurs.
    *
-   * @note 包含动态内存分配；若多线程并发首次注册同一 `event`，竞争失败的桶节点会被释放，
-   *       要求底层分配器支持 `delete`（`heap_1` 仅支持顺序或互异事件 ID 初始化）。
-   *       Contains dynamic memory allocation; concurrent first-time registration of the
-   *       same `event` frees the losing bucket node and requires a free-capable
-   *       allocator (`heap_1` supports sequential or distinct event-ID initialization
-   *       only).
+   * @note 包含动态内存分配；若多线程并发首次注册同一
+   * `event`，竞争失败的事件节点会被释放， 要求底层分配器支持 `delete`（`heap_1`
+   * 仅支持顺序或互异事件 ID 初始化）。 Contains dynamic memory allocation; concurrent
+   * first-time registration of the same `event` frees the losing event entry node and
+   * requires a free-capable allocator (`heap_1` supports sequential or distinct event-ID
+   * initialization only).
    */
   void Register(uint32_t event, const Callback& cb);
 
@@ -117,8 +117,8 @@ class Event
   void Bind(Event& sources, uint32_t source_event, uint32_t target_event);
 
  private:
-  LockFreeList buckets_;  ///< 按事件 ID 索引的无锁桶链表 / Lock-free bucket list indexed
-                          ///< by event ID.
+  LockFreeList events_;  ///< 按事件 ID 索引的无锁事件链表 / Lock-free event list indexed
+                         ///< by event ID.
 };
 
 }  // namespace LibXR
