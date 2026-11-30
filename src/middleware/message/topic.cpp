@@ -40,16 +40,29 @@ Topic::DomainNode* FindOrAddDomainNode(const char* name)
 }
 }  // namespace
 
+Topic::Block::Block(TypeID::ID type_id, uint32_t size, uint32_t alignment,
+                    uint32_t key_crc32, bool multi_publisher)
+    : busy(multi_publisher ? LockState::USE_MUTEX : LockState::UNLOCKED),
+      payload_type_id(type_id),
+      payload_size(size),
+      payload_alignment(alignment),
+      crc32(key_crc32),
+      mutex(multi_publisher ? new Mutex() : nullptr)
+{
+}
+
+Topic::Block::~Block() { delete mutex; }
+
 void Topic::Lock(Topic::TopicHandle topic)
 {
-  if (topic->data_.mutex)
+  if (topic->mutex)
   {
-    topic->data_.mutex->Lock();
+    topic->mutex->Lock();
   }
   else
   {
     LockState expected = LockState::UNLOCKED;
-    if (!topic->data_.busy.compare_exchange_strong(expected, LockState::LOCKED))
+    if (!topic->busy.compare_exchange_strong(expected, LockState::LOCKED))
     {
       // 非 mutex topic 禁止并发发布
       ASSERT(false);
@@ -60,26 +73,26 @@ void Topic::Lock(Topic::TopicHandle topic)
 
 void Topic::Unlock(Topic::TopicHandle topic)
 {
-  if (topic->data_.mutex)
+  if (topic->mutex)
   {
-    topic->data_.mutex->Unlock();
+    topic->mutex->Unlock();
   }
   else
   {
-    topic->data_.busy.store(LockState::UNLOCKED, std::memory_order_release);
+    topic->busy.store(LockState::UNLOCKED, std::memory_order_release);
   }
 }
 
 void Topic::LockFromCallback(Topic::TopicHandle topic)
 {
-  if (topic->data_.mutex)
+  if (topic->mutex)
   {
     ASSERT(false);
   }
   else
   {
     LockState expected = LockState::UNLOCKED;
-    if (!topic->data_.busy.compare_exchange_strong(expected, LockState::LOCKED))
+    if (!topic->busy.compare_exchange_strong(expected, LockState::LOCKED))
     {
       // 回调发布路径要求外围先串行化
       ASSERT(false);
@@ -90,13 +103,13 @@ void Topic::LockFromCallback(Topic::TopicHandle topic)
 
 void Topic::UnlockFromCallback(Topic::TopicHandle topic)
 {
-  if (topic->data_.mutex)
+  if (topic->mutex)
   {
     ASSERT(false);
   }
   else
   {
-    topic->data_.busy.store(LockState::UNLOCKED, std::memory_order_release);
+    topic->busy.store(LockState::UNLOCKED, std::memory_order_release);
   }
 }
 
@@ -123,42 +136,16 @@ Topic::Topic(const char* name, TypeID::ID payload_type_id, size_t payload_size,
 
   const uint32_t crc32 = CRC32::Calculate(name, strlen(name));
 
-  auto* const winner = LockFreeList::FindOrAddFromHead<LockFreeList::Node<Block>>(
+  auto* const winner = LockFreeList::FindOrAddFromHead<Block>(
       domain_node->topics_head_, static_cast<LockFreeList::BaseNode*>(nullptr),
-      [crc32](const LockFreeList::Node<Block>& node)
-      { return node.data_.crc32 == crc32; },
+      [crc32](const Block& block) { return block.crc32 == crc32; },
       [=]()
       {
-        auto* node = new LockFreeList::Node<Block>;
-        node->data_.payload_type_id = payload_type_id;
-        node->data_.payload_size = payload_size;
-        node->data_.payload_alignment = payload_alignment;
-        node->data_.crc32 = crc32;
-
-        if (multi_publisher)
-        {
-          struct NodeGuard
-          {
-            LockFreeList::Node<Block>* node;
-            ~NodeGuard() { delete node; }
-          } guard{node};
-          node->data_.mutex = new Mutex();
-          guard.node = nullptr;
-          node->data_.busy.store(LockState::USE_MUTEX, std::memory_order_relaxed);
-        }
-        else
-        {
-          node->data_.mutex = nullptr;
-          node->data_.busy.store(LockState::UNLOCKED, std::memory_order_relaxed);
-        }
-
-        return node;
+        return new Block(payload_type_id, static_cast<uint32_t>(payload_size),
+                         static_cast<uint32_t>(payload_alignment), crc32,
+                         multi_publisher);
       },
-      [](LockFreeList::Node<Block>* node)
-      {
-        delete node->data_.mutex;
-        delete node;
-      });
+      [](Block* node) { delete node; });
 
   RequireTypeContract(winner, payload_type_id, payload_size, payload_alignment);
 
@@ -175,20 +162,17 @@ Topic::Topic(TopicHandle topic) : block_(topic) {}
 void Topic::RequireTypeContract(TopicHandle topic, TypeID::ID payload_type_id,
                                 size_t payload_size, size_t payload_alignment)
 {
-  const auto& data = topic->data_;
-  REQUIRE(data.payload_type_id == payload_type_id && data.payload_size == payload_size &&
-          data.payload_alignment == payload_alignment);
+  REQUIRE(topic->payload_type_id == payload_type_id &&
+          topic->payload_size == payload_size &&
+          topic->payload_alignment == payload_alignment);
 }
 
 void Topic::RequireCallbackType(TopicHandle topic, TypeID::ID payload_type_id)
 {
-  REQUIRE(topic->data_.payload_type_id == payload_type_id);
+  REQUIRE(topic->payload_type_id == payload_type_id);
 }
 
-void Topic::RequireMultiPublisher(TopicHandle topic)
-{
-  REQUIRE(topic->data_.mutex != nullptr);
-}
+void Topic::RequireMultiPublisher(TopicHandle topic) { REQUIRE(topic->mutex != nullptr); }
 
 Topic::TopicHandle Topic::Find(const char* name, Domain* domain)
 {
@@ -203,10 +187,9 @@ Topic::TopicHandle Topic::Find(const char* name, Domain* domain)
 
   const uint32_t crc32 = CRC32::Calculate(name, strlen(name));
 
-  return LockFreeList::FindFromHead<LockFreeList::Node<Block>>(
+  return LockFreeList::FindFromHead<Block>(
       domain_node->topics_head_, static_cast<LockFreeList::BaseNode*>(nullptr),
-      [crc32](const LockFreeList::Node<Block>& node)
-      { return node.data_.crc32 == crc32; });
+      [crc32](const Block& block) { return block.crc32 == crc32; });
 }
 
 Topic::TopicHandle Topic::WaitTopic(const char* name, uint32_t timeout, Domain* domain)
@@ -230,4 +213,4 @@ Topic::TopicHandle Topic::WaitTopic(const char* name, uint32_t timeout, Domain* 
   return topic;
 }
 
-uint32_t Topic::GetKey() const { return block_ != nullptr ? block_->data_.crc32 : 0; }
+uint32_t Topic::GetKey() const { return block_ != nullptr ? block_->crc32 : 0; }

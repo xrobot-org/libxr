@@ -34,16 +34,16 @@ Topic::Server::Server(size_t buffer_length)
 void Topic::Server::Register(TopicHandle topic)
 {
   ASSERT(topic != nullptr);
-  ASSERT(topic->data_.payload_size != 0);
-  ASSERT(topic->data_.payload_alignment != 0);
-  ASSERT(topic->data_.payload_alignment <= LibXR::CACHE_LINE_SIZE);
+  ASSERT(topic->payload_size != 0);
+  ASSERT(topic->payload_alignment != 0);
+  ASSERT(topic->payload_alignment <= LibXR::CACHE_LINE_SIZE);
 
-  ASSERT(topic->data_.payload_size + PACK_BASE_SIZE <= parse_buff_.size_);
+  ASSERT(topic->payload_size + PACK_BASE_SIZE <= parse_buff_.size_);
 
-  const uint32_t key = topic->data_.crc32;
+  const uint32_t key = topic->crc32;
   auto* const winner = topic_map_.FindOrAdd<LockFreeList::Node<TopicHandle>>(
       [key](const LockFreeList::Node<TopicHandle>& node)
-      { return node.data_->data_.crc32 == key; },
+      { return node.data_->crc32 == key; },
       [topic]() { return new LockFreeList::Node<TopicHandle>(topic); });
 
   REQUIRE(winner->data_ == topic);
@@ -173,7 +173,7 @@ Topic::Server::Step Topic::Server::HandleFrontPacket(bool from_callback, bool in
   const uint32_t topic_crc32 = header->topic_name_crc32;
   auto* node = topic_map_.Find<LockFreeList::Node<TopicHandle>>(
       [topic_crc32](const LockFreeList::Node<TopicHandle>& item)
-      { return item.data_->data_.crc32 == topic_crc32; });
+      { return item.data_->crc32 == topic_crc32; });
   if (node == nullptr)
   {
     return Step::DISCARDED;
@@ -181,11 +181,10 @@ Topic::Server::Step Topic::Server::HandleFrontPacket(bool from_callback, bool in
 
   TopicHandle topic_handle = node->data_;
   const MicrosecondTimestamp timestamp = header->GetTimestamp();
-  const auto target_size = topic_handle->data_.payload_size;
+  const auto target_size = topic_handle->payload_size;
   auto* payload_addr = reinterpret_cast<uint8_t*>(parse_buff_.addr_) + HEADER_SIZE;
   void* publish_addr = payload_addr;
-  if (reinterpret_cast<uintptr_t>(payload_addr) % topic_handle->data_.payload_alignment !=
-      0)
+  if (reinterpret_cast<uintptr_t>(payload_addr) % topic_handle->payload_alignment != 0)
   {
     // 暂存缓冲区按缓存行对齐，挪到开头即满足对齐 / The staging buffer is cache-line
     // aligned, so moving to its start satisfies the alignment.

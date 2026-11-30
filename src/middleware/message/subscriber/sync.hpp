@@ -96,7 +96,7 @@ class Topic::SyncSubscriber
     Topic::CheckSubscriberType<Data>(topic);
 
     block_ = new SyncBlock(&data, &Topic::CopyPayload<Data>);
-    topic.block_->data_.subers.Add(*block_);
+    topic.block_->subers.Add(*block_);
   }
 
   /**

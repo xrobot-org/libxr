@@ -77,8 +77,24 @@ class Topic
    *       keeps only the type contract, topic key, publish-serialization state,
    *       and subscriber list.
    */
-  struct Block
+  struct Block : public LockFreeList::BaseNode
   {
+    /**
+     * @brief 构造一个 topic 运行时状态块 / Construct one topic runtime state block
+     * @param type_id payload 类型标识 / Exact payload type identifier
+     * @param size payload 固定字节数 / Fixed payload size in bytes
+     * @param alignment payload 所需对齐 / Required payload alignment
+     * @param key_crc32 主题名 CRC32 键 / CRC32 key of the topic name
+     * @param multi_publisher 是否创建互斥量 / Whether to allocate a publisher mutex
+     */
+    Block(TypeID::ID type_id, uint32_t size, uint32_t alignment, uint32_t key_crc32,
+          bool multi_publisher);
+
+    /**
+     * @brief 析构状态块并释放可选互斥量 / Destroy the state block and optional mutex
+     */
+    ~Block();
+
     std::atomic<LockState>
         busy;             ///< 发布路径串行化状态 / Publish-path serialization state.
     LockFreeList subers;  ///< 已挂接订阅者链表 / List of attached subscribers.
@@ -121,7 +137,7 @@ class Topic
    * @brief 指向一个 topic 运行时状态块的句柄 / Handle pointing to one topic runtime
    *        state block
    */
-  typedef LockFreeList::Node<Block>* TopicHandle;
+  using TopicHandle = Block*;
 
   /**
    * @struct MessageView
@@ -454,7 +470,7 @@ class Topic
   [[nodiscard]] size_t PayloadSize() const
   {
     ASSERT(block_ != nullptr);
-    return block_->data_.payload_size;
+    return block_->payload_size;
   }
 
   /**
@@ -465,7 +481,7 @@ class Topic
   [[nodiscard]] size_t PayloadAlignment() const
   {
     ASSERT(block_ != nullptr);
-    return block_->data_.payload_alignment;
+    return block_->payload_alignment;
   }
 
   /**
@@ -608,7 +624,7 @@ class Topic
       return ErrorCode::PTR_NULL;
     }
 
-    if (data.size_ != block_->data_.payload_size)
+    if (data.size_ != block_->payload_size)
     {
       return ErrorCode::SIZE_ERR;
     }
@@ -618,7 +634,7 @@ class Topic
       return ErrorCode::NO_BUFF;
     }
 
-    PackBytes(block_->data_.crc32, packet, timestamp, data);
+    PackBytes(block_->crc32, packet, timestamp, data);
     return ErrorCode::OK;
   }
 
@@ -661,10 +677,9 @@ class Topic
   {
     ASSERT(topic != nullptr);
     ASSERT(payload_addr != nullptr);
-    ASSERT(payload_size == topic->data_.payload_size);
-    ASSERT(topic->data_.payload_alignment != 0);
-    ASSERT(reinterpret_cast<uintptr_t>(payload_addr) % topic->data_.payload_alignment ==
-           0);
+    ASSERT(payload_size == topic->payload_size);
+    ASSERT(topic->payload_alignment != 0);
+    ASSERT(reinterpret_cast<uintptr_t>(payload_addr) % topic->payload_alignment == 0);
   }
 
   /**

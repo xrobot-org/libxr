@@ -111,10 +111,10 @@ ErrorCode Topic::PackData(const Data& data, PackedData<Data>& packet,
 {
   CheckTopicPayload<Data>();
   ASSERT(block_ != nullptr);
-  ASSERT(block_->data_.payload_type_id == TypeID::GetID<Data>());
-  ASSERT(block_->data_.payload_size == sizeof(Data));
+  ASSERT(block_->payload_type_id == TypeID::GetID<Data>());
+  ASSERT(block_->payload_size == sizeof(Data));
 
-  PackBytes(block_->data_.crc32, RawData(packet), timestamp, ConstRawData(data));
+  PackBytes(block_->crc32, RawData(packet), timestamp, ConstRawData(data));
   return ErrorCode::OK;
 }
 }  // namespace LibXR

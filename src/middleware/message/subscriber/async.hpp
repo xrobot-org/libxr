@@ -113,7 +113,7 @@ class Topic::ASyncSubscriber
     static_assert(
         std::is_nothrow_constructible_v<ASyncBlock, void*, void (*)(void*, void*)>);
     block_ = ::new (layout.block_addr) ASyncBlock(payload, &Topic::CopyPayload<Data>);
-    topic.block_->data_.subers.Add(*block_);
+    topic.block_->subers.Add(*block_);
   }
 
   /**
