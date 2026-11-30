@@ -350,10 +350,16 @@ add_executable(
   utils/transform/test_transform_euler_orders.cpp
 )
 target_link_libraries(libxr_test PRIVATE xr)
-target_link_options(
-  libxr_test PRIVATE -Wl,--wrap=libxr_fatal_error
-  -Wl,--wrap=libxr_fatal_error_and_print
-)
+if(LIBXR_SHARED_BUILD)
+  target_compile_definitions(libxr_test PRIVATE LIBXR_TEST_FATAL_HOOK_SHARED)
+  target_link_libraries(libxr_test PRIVATE ${CMAKE_DL_LIBS})
+  set_target_properties(libxr_test PROPERTIES ENABLE_EXPORTS ON)
+else()
+  target_link_options(
+    libxr_test PRIVATE -Wl,--wrap=libxr_fatal_error
+    -Wl,--wrap=libxr_fatal_error_and_print
+  )
+endif()
 target_include_directories(
   libxr_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/.."
 )

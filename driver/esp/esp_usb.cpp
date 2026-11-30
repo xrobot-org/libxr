@@ -317,7 +317,8 @@ ESP32USBController::ESP32USBController(const std::initializer_list<EPConfig>& ep
       .otg_io_conf = nullptr,
   };
   usb_phy_handle_t phy = nullptr;
-  REQUIRE(usb_new_phy(&phy_config, &phy) == ESP_OK);
+  const esp_err_t phy_result = usb_new_phy(&phy_config, &phy);
+  REQUIRE(phy_result == ESP_OK);
 
   // 可用的 FIFO RAM 取 GHWCFG3.DFIFODEPTH：ESP32-S3 上读出 200 字，而不是 ESP-IDF
   // OTG_DFIFO_DEPTH 的 256。顶上 56 字是 core 的 EP info 区（GDFIFOCFG.EPInfoBaseAddr =
@@ -337,7 +338,8 @@ ESP32USBController::ESP32USBController(const std::initializer_list<EPConfig>& ep
   // word each.
   rx_packet_limit_ = ((rx_fifo_words_ - 14U - 2U * ENDPOINT_COUNT) / 2U - 1U) * 4U;
 
-  REQUIRE(ResetCore());
+  const bool reset_ok = ResetCore();
+  REQUIRE(reset_ok);
 }
 
 bool ESP32USBController::ResetCore()

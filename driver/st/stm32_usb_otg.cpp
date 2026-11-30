@@ -207,12 +207,15 @@ STM32OtgController::STM32OtgController(
       break;
   }
   cfg.vbus_sensing_enable = hw.vbus_sensing ? 1U : 0U;
-  REQUIRE(USB_CoreInit(core_, cfg) == HAL_OK);
+  const HAL_StatusTypeDef core_init_result = USB_CoreInit(core_, cfg);
+  REQUIRE(core_init_result == HAL_OK);
   // GSNPSID 紧跟在 CID 之后（偏移 0x40）；器件头文件没有这个成员，HAL 也这样读。
   // GSNPSID follows CID (offset 0x40); the device headers lack it, HAL reads it so too.
   core_id_ = *(reinterpret_cast<const volatile uint32_t*>(&core_->CID) + 1U);
-  REQUIRE(USB_SetCurrentMode(core_, USB_DEVICE_MODE) == HAL_OK &&
-          USB_DevInit(core_, cfg) == HAL_OK);
+  const HAL_StatusTypeDef mode_result = USB_SetCurrentMode(core_, USB_DEVICE_MODE);
+  REQUIRE(mode_result == HAL_OK);
+  const HAL_StatusTypeDef dev_init_result = USB_DevInit(core_, cfg);
+  REQUIRE(dev_init_result == HAL_OK);
   (void)USB_DevDisconnect(core_);
   core_->GINTMSK = 0U;
   core_->GINTSTS = 0xBFFFFFFFU;
