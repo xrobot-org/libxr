@@ -58,6 +58,15 @@ class Logger
  public:
   /**
    * @brief 初始化日志主题 / Initialize the log topic
+   *
+   * @note
+   * 仅用于堆与互斥量后端已就绪的普通（非中断）执行上下文：若另一线程正在执行初始化，
+   *       本函数可能调用 `Thread::Sleep(1)` 等待其完成。禁止在中断服务例程（ISR）中调用，
+   *       亦禁止在初始化尚未完成前于同一执行流内重入。
+   *       For normal (non-ISR) execution context once heap and `Mutex` backends are
+   *       ready: if another thread is initializing `/xr/log`, callers wait via
+   *       `Thread::Sleep(1)`. Calling from an ISR or re-entering on the same execution
+   *       flow during initialization is forbidden.
    */
   static void Init();
 
@@ -67,6 +76,15 @@ class Logger
    * @param file 来源文件名 / Source file name
    * @param line 行号 / Line number
    * @param args 格式参数 / Format arguments
+   *
+   * @note 仅用于普通（非中断）执行上下文，需堆与互斥量后端就绪：首次调用会惰性初始化
+   *       `/xr/log`（并发等待期间可能调用 `Thread::Sleep(1)`），且发布始终经由带互斥量的
+   *       `Topic` 路径——即便预先完成 `Init()`，本函数仍非
+   * ISR-safe，且初始化期间禁止重入。 For normal (non-ISR) execution context with heap and
+   * `Mutex` backends ready: the first call lazily initializes `/xr/log` (concurrent
+   * callers wait via `Thread::Sleep(1)`), and publishing always uses a mutex-backed
+   * `Topic`. Even after `Init()` completes, `Publish()` is not ISR-safe and must not be
+   *       re-entered during initialization.
    */
   template <Print::Text Source, typename... Args>
   static void Publish(LogLevel level, const char* file, uint32_t line, Args&&... args)
@@ -84,6 +102,15 @@ class Logger
    * @param file 来源文件名 / Source file name
    * @param line 行号 / Line number
    * @param args 格式参数 / Format arguments
+   *
+   * @note 仅用于普通（非中断）执行上下文，需堆与互斥量后端就绪：首次调用会惰性初始化
+   *       `/xr/log`（并发等待期间可能调用 `Thread::Sleep(1)`），且发布始终经由带互斥量的
+   *       `Topic` 路径——即便预先完成 `Init()`，本函数仍非
+   * ISR-safe，且初始化期间禁止重入。 For normal (non-ISR) execution context with heap and
+   * `Mutex` backends ready: the first call lazily initializes `/xr/log` (concurrent
+   * callers wait via `Thread::Sleep(1)`), and publishing always uses a mutex-backed
+   * `Topic`. Even after `Init()` completes, `Publish()` is not ISR-safe and must not be
+   *       re-entered during initialization.
    */
   template <Detail::LoggerLiteral::Frontend Forced, Print::Text Source, typename... Args>
   static void Publish(LogLevel level, const char* file, uint32_t line, Args&&... args)
