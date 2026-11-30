@@ -3933,6 +3933,80 @@ void TestIsoStatusWindow()
   TEST_ASSERT(f.bulk.completes == 1U);
 }
 
+/// detach_held_ 期间关闭或重配等时端点必须清软件 hw_.iso_ / Closing or reconfiguring
+/// an isochronous endpoint while detach_held_ is true clears software hw_.iso_
+void TestIsoDetachHeldCloseAndRebind()
+{
+  Ctl::Reset();
+  Block ep0_out, ep0_in, ep1_out, ep1_in, ep2_out, ep2_in;
+  BulkClass bulk{EPNumber::EP2};
+  BulkClass bulk_ep1{EPNumber::EP1};
+  IsoClass iso{Direction::IN, EPNumber::EP1, 64U, true};
+  TestDevice device(FSDevIso{},
+                    {{ep0_out.Raw(64), 64}, {ep1_out.Raw(), 64}, {ep2_out.Raw(), 64}},
+                    {{ep0_in.Raw(64), 64}, {ep1_in.Raw(256), 64}, {ep2_in.Raw(), 64}},
+                    {{&bulk, &iso}, {&bulk, &bulk_ep1}});
+  device.Init(false);
+  device.Start(false);
+  Ctl::BusReset();
+  Irq();
+  Enumerate();
+  TEST_ASSERT((Ctl::ep[1] & 0x0600U) == ISO_TYPE && (Ctl::ep[1] & STAT_TX) == TX_VALID);
+
+  Ctl::pend = true;
+  Ctl::hold = true;
+  device.Stop(false);
+  TEST_ASSERT(Ctl::held);
+
+  Endpoint* out1 = nullptr;
+  TEST_ASSERT(device.Get(out1, Direction::OUT, EPNumber::EP1) == ErrorCode::OK);
+  // 同号另一方向必须不再被残留的 PartnerIsochronous() 拒绝 / Partner must not be
+  // rejected by stale PartnerIsochronous()
+  TEST_ASSERT(out1->Configure({Direction::OUT, Type::BULK, 64U}, false) == ErrorCode::OK);
+  out1->Close(false);
+  (void)device.Release(out1);
+
+  // 重连并重新枚举为 ISO，再触发 ForceReset() 直接从 IDLE+ISO+detach_held_
+  // 重配为 BULK（覆盖 ConfigureHardware 分支）/ Re-enumerate ISO, then ForceReset()
+  // and switch ISO->BULK directly while detach_held_ is true
+  device.Start(false);
+  Ticks(6);
+  TEST_ASSERT(!Ctl::held);
+  Ctl::BusReset();
+  Irq();
+  Enumerate();
+  TEST_ASSERT((Ctl::ep[1] & 0x0600U) == ISO_TYPE && (Ctl::ep[1] & STAT_TX) == TX_VALID);
+  TEST_ASSERT(iso.ep != nullptr);
+
+  device.ForceReset();
+  TEST_ASSERT(Ctl::held);
+  iso.ep->Close(false);
+  TEST_ASSERT(iso.ep->Configure({Direction::IN, Type::BULK, 64U}, false) ==
+              ErrorCode::OK);
+  TEST_ASSERT(device.Get(out1, Direction::OUT, EPNumber::EP1) == ErrorCode::OK);
+  TEST_ASSERT(out1->Configure({Direction::OUT, Type::BULK, 64U}, false) == ErrorCode::OK);
+  out1->Close(false);
+  (void)device.Release(out1);
+
+  Ticks(6);
+  TEST_ASSERT(!Ctl::held);
+  Ctl::BusReset();
+  Irq();
+  ControlNone(Make(0x00U, 5U, 9U, 0U, 0U));  // SET_ADDRESS 9
+  ControlNone(Make(0x00U, 9U, 2U, 0U, 0U));  // SET_CONFIGURATION 2 (EP1 BULK)
+  TEST_ASSERT(bulk_ep1.in != nullptr && (Ctl::ep[1] & 0x0600U) == 0U &&
+              Ctl::iso_bad_stat == 0U);
+  const Bytes payload = Pattern(80U, 0x61U);
+  TEST_ASSERT(bulk_ep1.Send(payload) == ErrorCode::OK);
+  Bytes got = TakeIn(1);
+  const Bytes tail = TakeIn(1);
+  got.insert(got.end(), tail.begin(), tail.end());
+  TEST_ASSERT(got == payload && bulk_ep1.in_done.size() == 1U &&
+              bulk_ep1.in_done[0].result == ErrorCode::OK &&
+              bulk_ep1.in_done[0].actual == 80U);
+  TEST_ASSERT(Ctl::iso_bad_stat == 0U);
+}
+
 /**
  * @brief CH32：OUT 包等着时有 IN 被 ACK / CH32: an IN is ACKed while an OUT packet waits
  * @note 中断先处理那个 IN 完成，期间主机的下一个 OUT 包被 NAK、把 COUNT_RX 写成 0x3FE。
@@ -4020,6 +4094,7 @@ void test_usb_fsdev()
   TestIsoStall();
   TestIsoBusReset();
   TestIsoStatusWindow();
+  TestIsoDetachHeldCloseAndRebind();
   TestEp0BlindOut();
   TestIsoIn(true);
   TestIsoOut(true);

@@ -7,8 +7,6 @@ namespace LibXR::USB
 namespace
 {
 
-constexpr uint32_t FSDEV_EP_TYPE_ISO = 0x0400U;
-
 FSDevEndpointCore* CreateIsoEndpoint(FSDevDevice& device, Endpoint::EPNumber number,
                                      Endpoint::Direction direction, RawData buffer,
                                      uint16_t pma_addr, size_t pma_size,
@@ -88,9 +86,12 @@ void FSDevIsoEndpoint::ConfigureHardware(const Config& cfg)
 {
   if (cfg.type != Type::ISOCHRONOUS)
   {
-    if (hw_.iso_ && !hw_.device_.detach_held_)
+    if (hw_.iso_)
     {
-      IsoWriteStat(hw_.IsIn() ? FSDEV_STAT_TX_DIS : FSDEV_STAT_RX_DIS);
+      if (!hw_.device_.detach_held_)
+      {
+        IsoWriteStat(hw_.IsIn() ? FSDEV_STAT_TX_DIS : FSDEV_STAT_RX_DIS);
+      }
       hw_.iso_ = false;
       iso_head_ = 0U;
       iso_count_ = 0U;
@@ -141,11 +142,14 @@ void FSDevIsoEndpoint::CloseHardware(bool in_isr)
 {
   UNUSED(in_isr);
   hw_.CloseHardwareNonIso();
-  if (hw_.device_.detach_held_ || hw_.Num() == 0U || !hw_.iso_)
+  if (!hw_.iso_)
   {
     return;
   }
-  IsoWriteStat(hw_.IsIn() ? FSDEV_STAT_TX_DIS : FSDEV_STAT_RX_DIS);
+  if (!hw_.device_.detach_held_ && hw_.Num() != 0U)
+  {
+    IsoWriteStat(hw_.IsIn() ? FSDEV_STAT_TX_DIS : FSDEV_STAT_RX_DIS);
+  }
   hw_.iso_ = false;
   iso_head_ = 0U;
   iso_count_ = 0U;

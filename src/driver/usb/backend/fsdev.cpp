@@ -10,15 +10,13 @@ namespace LibXR::USB
 namespace
 {
 
-/// EP_TYPE 编码：CONTROL=01、ISO=10、BULK=00、INT=11 / EP_TYPE encoding
+/// EP_TYPE 编码：CONTROL=01、BULK=00、INT=11 / non-ISO EP_TYPE encoding
 constexpr uint32_t TypeBits(Endpoint::Type type)
 {
   switch (type)
   {
     case Endpoint::Type::CONTROL:
       return 0x0200U;
-    case Endpoint::Type::ISOCHRONOUS:
-      return 0x0400U;
     case Endpoint::Type::INTR:
       return 0x0600U;
     case Endpoint::Type::BULK:
@@ -658,11 +656,6 @@ Endpoint::HwLimits FSDevEndpoint::HardwareLimits(Direction direction, Type type)
 {
   HwLimits limits;
   limits.max_packet_size = hw_.NonIsoPacketLimit(direction, type);
-  if (type == Type::ISOCHRONOUS)
-  {
-    limits.max_packets = 1U;
-    limits.max_bytes = 0U;
-  }
   limits.direct_memory = false;
   return limits;
 }
@@ -735,6 +728,7 @@ FSDevPool::FSDevPool(FSDevDevice& device, const MemoryMap& memory_map,
   REQUIRE(memory_map.alignment != 0U);
   REQUIRE(pma_limit <= memory_map.packet_memory_size);
   const size_t limit = pma_limit != 0U ? pma_limit : memory_map.packet_memory_size;
+  REQUIRE(limit <= UINT16_MAX);
   endpoint_count_ = static_cast<uint8_t>(
       rx_ep_cfgs.size() > tx_ep_cfgs.size() ? rx_ep_cfgs.size() : tx_ep_cfgs.size());
 

@@ -69,8 +69,9 @@ constexpr uint32_t FSDEV_EP_DTOG_RX = 0x4000U;  ///< 接收数据翻转位 / Rec
 constexpr uint32_t FSDEV_EP_STAT_RX = 0x3000U;  ///< 接收状态 / Receive status
 constexpr uint32_t FSDEV_EP_SETUP = 0x0800U;  ///< 收到的是 SETUP / The packet was a SETUP
 constexpr uint32_t FSDEV_EP_TYPE = 0x0600U;   ///< 端点类型 / Endpoint type
-constexpr uint32_t FSDEV_EP_KIND = 0x0100U;   ///< 类型附加位 / Endpoint kind
-constexpr uint32_t FSDEV_EP_CTR_TX = 0x0080U;   ///< 发送完成 / Transmission complete
+constexpr uint32_t FSDEV_EP_TYPE_ISO = 0x0400U;  ///< 等时端点类型位 / Isochronous EP_TYPE
+constexpr uint32_t FSDEV_EP_KIND = 0x0100U;      ///< 类型附加位 / Endpoint kind
+constexpr uint32_t FSDEV_EP_CTR_TX = 0x0080U;    ///< 发送完成 / Transmission complete
 constexpr uint32_t FSDEV_EP_DTOG_TX = 0x0040U;  ///< 发送数据翻转位 / Transmit data toggle
 constexpr uint32_t FSDEV_EP_STAT_TX = 0x0030U;  ///< 发送状态 / Transmit status
 constexpr uint32_t FSDEV_EP_ADDR = 0x000FU;     ///< 端点地址 / Endpoint address
@@ -152,8 +153,12 @@ class FSDevEndpointCore
    * @param pma_size 本端点 PMA 缓冲的字节数 / Size of the PMA buffer in bytes
    */
   FSDevEndpointCore(Endpoint& ep, FSDevDevice& device, uint16_t pma_addr, size_t pma_size)
-      : ep_(ep), device_(device), pma_addr_(pma_addr), pma_size_(pma_size)
+      : ep_(ep),
+        device_(device),
+        pma_addr_(pma_addr),
+        pma_size_(static_cast<uint16_t>(pma_size))
   {
+    ASSERT(pma_size <= UINT16_MAX);
   }
 
   /// 是否为 IN 端点 / Whether this is an IN endpoint
@@ -255,25 +260,25 @@ class FSDevEndpointCore
   /// 非等时清除 STALL / Clear stall on non-isochronous hardware
   ErrorCode ClearStallHardwareNonIso();
 
-  Endpoint& ep_;                   ///< 所属端点 / Owning endpoint
-  FSDevDevice& device_;            ///< 所属设备；构造时固定 / Owning device; fixed
-  const uint16_t pma_addr_;        ///< PMA 字节偏移；构造时固定 / PMA byte offset; fixed
-  const size_t pma_size_;          ///< PMA 字节数；构造时固定 / PMA bytes; fixed
-  uint16_t max_packet_size_ = 0U;  ///< 最近配置的最大包长 / Configured max packet size
-  Endpoint::Type hw_type_ = Endpoint::Type::CONTROL;  ///< 硬件类型 / Hardware type
+  Endpoint& ep_;         ///< 所属端点 / Owning endpoint
+  FSDevDevice& device_;  ///< 所属设备；构造时固定 / Owning device; fixed
 
   /// @name 在途请求与共享状态：仅 owner / Request in flight and shared state: owner only
   /// @{
-  bool busy_ = false;         ///< 请求在途 / Request in flight
+  uint8_t* data_ = nullptr;        ///< 在途请求缓冲区 / Active request buffer
+  size_t length_ = 0U;             ///< 在途请求总字节数 / Active request length
+  size_t progress_ = 0U;           ///< 已完成字节数 / Completed byte count
+  const uint16_t pma_addr_;        ///< PMA 字节偏移；构造时固定 / PMA byte offset; fixed
+  const uint16_t pma_size_;        ///< PMA 字节数；构造时固定 / PMA bytes; fixed
+  uint16_t max_packet_size_ = 0U;  ///< 最近配置的最大包长 / Configured max packet size
+  uint16_t stop_frame_ = 0U;       ///< 请求停止时的帧号 / Frame number when stop started
+  Endpoint::Type hw_type_ = Endpoint::Type::CONTROL;  ///< 硬件类型 / Hardware type
+  bool busy_ = false;                                 ///< 请求在途 / Request in flight
   bool status_held_ = false;  ///< EP0 状态 OUT 等待先确认 / EP0 status OUT held
   bool stopping_ = false;     ///< 正在停止 / Stop in progress
   bool nak_written_ = false;  ///< 停止时已写入 NAK / NAK written for stop
   bool stop_failed_ = false;  ///< 停止写 NAK 失败 / Stop failed to write NAK
   bool iso_ = false;          ///< 当前配置为等时 / Configured as isochronous
-  uint16_t stop_frame_ = 0U;  ///< 请求停止时的帧号 / Frame number when stop started
-  uint8_t* data_ = nullptr;   ///< 在途请求缓冲区 / Active request buffer
-  size_t length_ = 0U;        ///< 在途请求总字节数 / Active request length
-  size_t progress_ = 0U;      ///< 已完成字节数 / Completed byte count
   /// @}
 };
 
