@@ -1,17 +1,33 @@
 #include "timer.hpp"
 
+#include <type_traits>
+
 #include "lockfree_list.hpp"
 
 using namespace LibXR;
 
-void Timer::Start(TimerHandle handle) { handle->data_.enable_ = true; }
+static_assert(sizeof(void*) != 8 || sizeof(Timer::ControlBlock) == 32U);
+static_assert(sizeof(void*) != 4 || sizeof(Timer::ControlBlock) == 20U);
+static_assert(std::is_trivially_destructible_v<decltype(Timer::head_)>);
+static_assert(std::is_trivially_destructible_v<decltype(Timer::thread_started_)>);
 
-void Timer::Stop(TimerHandle handle) { handle->data_.enable_ = false; }
+void Timer::Start(TimerHandle handle)
+{
+  ASSERT(handle != nullptr);
+  handle->enable_ = true;
+}
+
+void Timer::Stop(TimerHandle handle)
+{
+  ASSERT(handle != nullptr);
+  handle->enable_ = false;
+}
 
 void Timer::SetCycle(TimerHandle handle, uint32_t cycle)
 {
+  ASSERT(handle != nullptr);
   ASSERT(cycle > 0);
-  handle->data_.cycle_ = cycle;
+  handle->cycle_ = cycle;
 }
 
 void Timer::RefreshThreadFunction(void*)
@@ -26,35 +42,37 @@ void Timer::RefreshThreadFunction(void*)
 
 void Timer::Add(TimerHandle handle)
 {
-  ASSERT(!handle->next_);
+  ASSERT(handle != nullptr);
+  ASSERT(handle->next_.load(std::memory_order_relaxed) == nullptr);
+  ASSERT(head_.load(std::memory_order_relaxed) != handle);
 
-  if (!LibXR::Timer::list_)
+  ControlBlock* current_head = head_.load(std::memory_order_acquire);
+  do
   {
-    LibXR::Timer::list_ = new LibXR::LockFreeList();
-#ifdef LIBXR_NOT_SUPPORT_MUTI_THREAD
-#else
+    handle->next_.store(current_head, std::memory_order_relaxed);
+  } while (!head_.compare_exchange_weak(current_head, handle, std::memory_order_release,
+                                        std::memory_order_acquire));
+
+#ifndef LIBXR_NOT_SUPPORT_MUTI_THREAD
+  uint32_t expected = 0U;
+  if (thread_started_.compare_exchange_strong(expected, 1U, std::memory_order_acq_rel,
+                                              std::memory_order_acquire))
+  {
     thread_handle_.Create<void*>(nullptr, RefreshThreadFunction, "libxr_timer_task",
                                  stack_depth_, priority_);
-#endif
   }
-  list_->Add(*handle);
+#endif
 }
 
 void Timer::Refresh()
 {
-  // 第一次 Add() 才创建任务列表和管理线程；在此之前没有任务可刷新。
-  // The first Add() creates the task list and the management thread; before that there
-  // is no task to refresh.
-  if (!LibXR::Timer::list_)
+  for (LockFreeList::BaseNode* pos = head_.load(std::memory_order_acquire);
+       pos != nullptr; pos = pos->next_.load(std::memory_order_acquire))
   {
-    return;
-  }
-
-  auto fun = [](ControlBlock& block)
-  {
+    auto& block = *static_cast<ControlBlock*>(pos);
     if (!block.enable_)
     {
-      return ErrorCode::OK;
+      continue;
     }
 
     block.count_++;
@@ -64,9 +82,5 @@ void Timer::Refresh()
       block.count_ = 0;
       block.Run();
     }
-
-    return ErrorCode::OK;
-  };
-
-  list_->Foreach<ControlBlock>(fun);
+  }
 }

@@ -595,7 +595,8 @@ unsigned EnvOr(const char* name, unsigned fallback)
 void RunSeed(unsigned seed, unsigned commands)
 {
   g_seed = seed;
-  LibXR::Timer::list_ = new LibXR::LockFreeList();
+  LibXR::Timer::thread_started_.store(1U, std::memory_order_relaxed);
+  LibXR::Timer::head_.store(nullptr, std::memory_order_relaxed);
   std::mt19937 rng(seed);
   const unsigned wait_every = std::uniform_int_distribution<unsigned>(0, 2)(rng) * 7;
   Rig r(wait_every, 1 + seed % 3);
@@ -615,7 +616,8 @@ void RunSeed(unsigned seed, unsigned commands)
 void RunUnplugSeed(unsigned seed, unsigned commands)
 {
   g_seed = seed;
-  LibXR::Timer::list_ = new LibXR::LockFreeList();
+  LibXR::Timer::thread_started_.store(1U, std::memory_order_relaxed);
+  LibXR::Timer::head_.store(nullptr, std::memory_order_relaxed);
   std::mt19937 rng(seed);
   Rig r(0, 1);
   Session s(r, rng);

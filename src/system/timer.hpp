@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include "libxr_def.hpp"
 #include "lockfree_list.hpp"
 #include "thread.hpp"
@@ -28,24 +30,40 @@ class Timer
    * @brief  控制块类，存储任务信息
    *         Control block class for storing task information
    */
-  class ControlBlock
+  class ControlBlock : public LockFreeList::BaseNode
   {
    public:
+    /**
+     * @brief  默认构造定时器控制块 / Default-constructs a timer control block
+     */
+    constexpr ControlBlock() noexcept = default;
+
+    /**
+     * @brief  禁止拷贝构造定时器控制块 / Copying a timer control block is disabled
+     */
+    ControlBlock(const ControlBlock&) = delete;
+
+    /**
+     * @brief  禁止拷贝赋值定时器控制块 / Copy assignment of a timer control block is
+     *         disabled
+     * @return 当前控制块引用 / Reference to this control block
+     */
+    ControlBlock& operator=(const ControlBlock&) = delete;
+
     /**
      * @brief  运行定时任务
      *         Runs the scheduled task
      */
-    void Run() { fun_(handle); }
+    void Run() { fun_(this); }
 
-    void (*fun_)(void*);  ///< 任务执行函数 / Function pointer to the task
-    void* handle;         ///< 任务句柄 / Handle to the task
-    uint32_t cycle_;      ///< 任务周期（单位：毫秒） / Task cycle (unit: milliseconds)
-    uint32_t count_;      ///< 计数器 / Counter
-    bool enable_;         ///< 任务是否启用 / Flag indicating whether the task is enabled
+    void (*fun_)(ControlBlock*) =
+        nullptr;           ///< 任务执行函数 / Function pointer to the task
+    uint32_t cycle_ = 0;   ///< 任务周期（单位：毫秒） / Task cycle (unit: milliseconds)
+    uint32_t count_ = 0;   ///< 计数器 / Counter
+    bool enable_ = false;  ///< 任务是否启用 / Flag indicating whether the task is enabled
   };
 
-  typedef LibXR::LockFreeList::Node<ControlBlock>*
-      TimerHandle;  ///< 定时器任务句柄 / Timer task handle
+  using TimerHandle = ControlBlock*;  ///< 定时器任务句柄 / Timer task handle
 
   /**
    * @brief  创建定时任务
@@ -67,30 +85,28 @@ class Timer
   [[nodiscard]] static TimerHandle CreateTask(void (*fun)(ArgType), ArgType arg,
                                               uint32_t cycle)
   {
+    ASSERT(fun != nullptr);
     ASSERT(cycle > 0);
 
-    typedef struct
+    struct Data : public ControlBlock
     {
-      LibXR::LockFreeList::Node<ControlBlock> ctrl_block;
       ArgType arg;
       void (*fun)(ArgType);
-    } Data;
+    };
 
-    Data* data = new Data;
+    auto* data = new Data();
     data->fun = fun;
     data->arg = arg;
-
-    data->ctrl_block.data_.handle = data;
-    data->ctrl_block.data_.fun_ = [](void* arg)
+    data->fun_ = [](ControlBlock* ctrl)
     {
-      Data* data = reinterpret_cast<Data*>(arg);
-      data->fun(data->arg);
+      auto* self = static_cast<Data*>(ctrl);
+      self->fun(self->arg);
     };
-    data->ctrl_block.data_.count_ = 0;
-    data->ctrl_block.data_.cycle_ = cycle;
-    data->ctrl_block.data_.enable_ = false;
+    data->count_ = 0U;
+    data->cycle_ = cycle;
+    data->enable_ = false;
 
-    return &data->ctrl_block;
+    return data;
   }
 
   /**
@@ -146,13 +162,11 @@ class Timer
    *         Adds a periodic task
    * @param  handle 任务句柄 / Timer handle to add
    *
-   * @pre 首次调用 `Add()` 负责初始化全局任务列表 `list_` 与定时器线程，调用方须保证首次
-   *      `Add()` 与其他 `Add()` 以及 `Refresh()` 严格串行。
-   *      The first `Add()` initializes the global task list `list_` and timer thread;
-   *      callers must strictly serialize the first `Add()` with other `Add()` calls and
-   *      with `Refresh()`.
-   * @note 包含动态内存分配。
-   *       Contains dynamic memory allocation.
+   * @note 无锁将 `handle` 头插到静态原子表头 `head_`，并通过 `thread_started_` 原子地至多
+   *       启动一次管理线程 `libxr_timer_task`；本函数自身无堆分配且零 `.init_array`
+   * 构造。 Lock-free prepends `handle` onto the static atomic `head_` and atomically
+   * starts the management thread `libxr_timer_task` at most once via `thread_started_`;
+   *       performs zero heap allocation itself with zero `.init_array` initialization.
    */
   static void Add(TimerHandle handle);
 
@@ -161,14 +175,14 @@ class Timer
    *         Refreshes the state of periodic tasks
    *
    * @details
-   * 该方法遍历任务列表，并检查任务是否应当运行。
+   * 该方法以 acquire 语义遍历 `head_` 任务链表，并检查任务是否应当运行。
    * 若任务启用，并且 `count_` 达到 `cycle_`，则执行任务并重置计数器。
-   * 第一次 `Add()` 之前任务列表尚未创建，此时直接返回。
+   * 第一次 `Add()` 之前 `head_` 为空，此时直接返回。
    *
-   * This method iterates through the task list and checks whether a task should run.
-   * If a task is enabled and its `count_` reaches `cycle_`, the task is executed and the
-   * counter is reset. Before the first `Add()` the task list does not exist yet, and the
-   * method returns at once.
+   * This method traverses the `head_` task list with acquire ordering and checks whether
+   * a task should run. If a task is enabled and its `count_` reaches `cycle_`, the task
+   * is executed and the counter is reset. Before the first `Add()`, `head_` is null and
+   * the method returns at once.
    */
   static void Refresh();
   /**
@@ -177,8 +191,11 @@ class Timer
    */
   static void RefreshTimerInIdle();
 
-  static inline LibXR::LockFreeList* list_ =
-      nullptr;  ///< 定时任务列表 / List of registered tasks
+  static inline constinit std::atomic<ControlBlock*> head_{
+      nullptr};  ///< 定时任务链表原子表头 / Atomic head of registered timer tasks
+
+  static inline constinit std::atomic<uint32_t> thread_started_{
+      0U};  ///< 管理线程单次启动标记 / Single-launch state for the management thread
 
   static inline constinit Thread
       thread_handle_;  ///< 定时器管理线程 / Timer management thread
