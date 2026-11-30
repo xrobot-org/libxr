@@ -5,14 +5,12 @@
  * early traversal exit.
  */
 
-#include <sys/wait.h>
-#include <unistd.h>
-
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
+#include "contract_test_common.hpp"
 #include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "test.hpp"
@@ -213,70 +211,57 @@ void TestFindOrAddIdempotentAndConcurrent()
     }
   }
 }
-
-void TestDeterministicCollisionFatal()
-{
-  // 强制两线程同时首次创建同一未注册键并在 CAS 前屏障汇合，确认碰撞触发 REQUIRE(false)。
-  // Force two threads to concurrently create the same unregistered key across a barrier
-  // so losing CAS deterministically triggers REQUIRE(false) without calling delete.
-  constexpr int COLLISION_FATAL_EXIT = 42;
-  std::fflush(nullptr);
-  pid_t child = fork();
-  TEST_ASSERT(child >= 0);
-
-  if (child == 0)
-  {
-    auto cb = LibXR::Assert::FatalCallback::Create(
-        [](bool, int code, const char*, uint32_t) { _exit(code); }, COLLISION_FATAL_EXIT);
-    LibXR::Assert::RegisterFatalErrorCallback(cb);
-
-    LibXR::LockFreeList collision_list;
-    std::atomic<uint32_t> made_barrier{0U};
-    KeyNode* winners[2]{};
-    struct CollisionCtx
-    {
-      LibXR::LockFreeList* list;
-      std::atomic<uint32_t>* barrier;
-      KeyNode** out;
-    };
-    CollisionCtx c0{&collision_list, &made_barrier, &winners[0]};
-    CollisionCtx c1{&collision_list, &made_barrier, &winners[1]};
-    LibXR::Thread t0;
-    LibXR::Thread t1;
-    auto worker = [](CollisionCtx* ctx)
-    {
-      *ctx->out = ctx->list->FindOrAdd<KeyNode>(
-          [](const KeyNode& n) { return n.key == 99U; },
-          [ctx]()
-          {
-            ctx->barrier->fetch_add(1U, std::memory_order_release);
-            while (ctx->barrier->load(std::memory_order_acquire) < 2U)
-            {
-              LibXR::Thread::Yield();
-            }
-            return new KeyNode(99U);
-          });
-    };
-    t0.Create<CollisionCtx*>(&c0, worker, "lf_col0", 4096,
-                             LibXR::Thread::Priority::MEDIUM);
-    t1.Create<CollisionCtx*>(&c1, worker, "lf_col1", 4096,
-                             LibXR::Thread::Priority::MEDIUM);
-    (void)t0.Join();
-    (void)t1.Join();
-    _exit(0);
-  }
-
-  int status = 0;
-  TEST_ASSERT(waitpid(child, &status, 0) == child);
-  TEST_ASSERT(WIFEXITED(status));
-  TEST_ASSERT(WEXITSTATUS(status) == COLLISION_FATAL_EXIT);
-}
 }  // namespace
 
 void test_lockfree_list()
 {
   TestBasicTraversalAndFind();
   TestFindOrAddIdempotentAndConcurrent();
-  TestDeterministicCollisionFatal();
   std::fprintf(stderr, "lockfree_list: traversal=3, early_stop=2, find_or_add=ok\n");
+}
+
+void test_lockfree_list_contract()
+{
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+  // 强制两线程同时首次创建同一未注册键并在 CAS 前屏障汇合，确认碰撞触发 REQUIRE(false)。
+  // Force two threads to concurrently create the same unregistered key across a barrier
+  // so losing CAS deterministically triggers REQUIRE(false) without calling delete.
+  LibXRTest::ExpectRequireFailure(
+      []
+      {
+        LibXR::LockFreeList collision_list;
+        std::atomic<uint32_t> made_barrier{0U};
+        KeyNode* winners[2]{};
+        struct CollisionCtx
+        {
+          LibXR::LockFreeList* list;
+          std::atomic<uint32_t>* barrier;
+          KeyNode** out;
+        };
+        CollisionCtx c0{&collision_list, &made_barrier, &winners[0]};
+        CollisionCtx c1{&collision_list, &made_barrier, &winners[1]};
+        LibXR::Thread t0;
+        LibXR::Thread t1;
+        auto worker = [](CollisionCtx* ctx)
+        {
+          *ctx->out = ctx->list->FindOrAdd<KeyNode>(
+              [](const KeyNode& n) { return n.key == 99U; },
+              [ctx]()
+              {
+                ctx->barrier->fetch_add(1U, std::memory_order_release);
+                while (ctx->barrier->load(std::memory_order_acquire) != 2U)
+                {
+                  LibXR::Thread::Yield();
+                }
+                return new KeyNode(99U);
+              });
+        };
+        t0.Create<CollisionCtx*>(&c0, worker, "lf_col0", 4096,
+                                 LibXR::Thread::Priority::MEDIUM);
+        t1.Create<CollisionCtx*>(&c1, worker, "lf_col1", 4096,
+                                 LibXR::Thread::Priority::MEDIUM);
+        (void)t0.Join();
+        (void)t1.Join();
+      });
+#endif
 }

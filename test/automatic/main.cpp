@@ -33,6 +33,7 @@ void test_float_encoder();
 void test_event();
 void test_inertia();
 void test_lockfree_list();
+void test_lockfree_list_contract();
 void test_lpfilter();
 void test_kinematic();
 void test_latest_snapshot();
@@ -276,6 +277,8 @@ constexpr GroupedTestCase kMainTestCases[] = {
     {"data_structure_tests", {"spsc_prefix", &RunVoidEntry<test_spsc_prefix>, false}},
     {"data_structure_tests", {"object_pool", &RunVoidEntry<test_object_pool>, false}},
     {"data_structure_tests", {"lockfree_list", &RunVoidEntry<test_lockfree_list>, false}},
+    {"data_structure_tests",
+     {"lockfree_list_contract", &RunVoidEntry<test_lockfree_list_contract>, true, false}},
     {"data_structure_tests", {"double_buffer", &RunVoidEntry<test_double_buffer>, false}},
     {"data_structure_tests",
      {"latest_snapshot", &RunVoidEntry<test_latest_snapshot>, false}},

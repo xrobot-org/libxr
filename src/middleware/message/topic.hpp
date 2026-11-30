@@ -424,6 +424,13 @@ class Topic
    * @param multi_publisher 是否允许多发布者串行化 / Whether to allow serialized
    *        multi-publisher use
    * @return 对应的 topic 视图 / Topic view of the requested topic
+   * @note 继承 `Topic(...)` 构造函数的只分配不释放契约：禁止多线程对同一未注册名称并发
+   *       首次创建（触发 `REQUIRE(false)`），已有 topic 的类型契约/多发布者冲突也在所有
+   *       构建类型中触发致命错误。
+   *       Inherits `Topic(...)`'s allocate-only contract: concurrent first-time creation
+   *       of an identical unregistered name is forbidden (`REQUIRE(false)`), and type
+   *       or `multi_publisher` contract mismatches raise a fatal error in every build
+   *       type.
    */
   template <typename Data>
   static Topic CreateTopic(const char* name, Domain* domain = nullptr,
@@ -458,9 +465,16 @@ class Topic
    * @param multi_publisher 是否允许多发布者串行化 / Whether to allow serialized
    *        multi-publisher use
    * @return topic 句柄 / Topic handle
-   * @note 已有 topic 的冲突检查与构造函数相同，在所有构建类型中生效。
-   *       Conflicts with an existing topic are checked as in the constructor, in every
-   *       build type.
+   * @note 继承 `Topic(...)` 构造函数的只分配不释放与冲突检查契约：禁止多线程对同一未注册
+   *       topic 名称并发首次调用 `FindOrCreate()`（触发 `REQUIRE(false)`），仅顺序复用、
+   *       互异 topic 并发创建及对已建 topic 并发查找受支持；已有 topic 的冲突检查也在所有
+   *       构建类型中生效。
+   *       Inherits `Topic(...)`'s allocate-only and conflict-check contract: concurrent
+   *       first-time `FindOrCreate()` on an identical unregistered topic name is
+   * forbidden
+   *       (`REQUIRE(false)`); sequential reuse, concurrent distinct-topic creation, and
+   *       concurrent lookup of existing topics are supported, and contract conflicts
+   *       with an existing topic are checked in every build type.
    */
   template <typename Data>
   static TopicHandle FindOrCreate(const char* name, Domain* domain = nullptr,

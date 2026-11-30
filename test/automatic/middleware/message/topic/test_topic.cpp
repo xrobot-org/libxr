@@ -227,6 +227,18 @@ void TestTopicMutation()
 void TestConcurrentDomainAndTopicRegistration()
 {
   constexpr uint32_t THREADS = 4U;
+  static constexpr const char* DOM_NAMES[THREADS] = {
+      "message_topic_distinct_dom_0",
+      "message_topic_distinct_dom_1",
+      "message_topic_distinct_dom_2",
+      "message_topic_distinct_dom_3",
+  };
+  static constexpr const char* TP_NAMES[THREADS] = {
+      "message_topic_distinct_tp_0",
+      "message_topic_distinct_tp_1",
+      "message_topic_distinct_tp_2",
+      "message_topic_distinct_tp_3",
+  };
 
   // 1) 多线程并发首次创建互异域与互异 topic，全部唯一生成并可被 Find 查到。
   // 1) Concurrent first-time creation of distinct domains and topics across threads.
@@ -254,26 +266,14 @@ void TestConcurrentDomainAndTopicRegistration()
         &distinct_ctxs[i],
         [](DistinctCtx* c)
         {
-          const char* dom_names[] = {
-              "message_topic_distinct_dom_0",
-              "message_topic_distinct_dom_1",
-              "message_topic_distinct_dom_2",
-              "message_topic_distinct_dom_3",
-          };
-          const char* tp_names[] = {
-              "message_topic_distinct_tp_0",
-              "message_topic_distinct_tp_1",
-              "message_topic_distinct_tp_2",
-              "message_topic_distinct_tp_3",
-          };
           c->ready->fetch_add(1U, std::memory_order_release);
           while (c->start->load(std::memory_order_acquire) == 0U)
           {
             LibXR::Thread::Yield();
           }
-          auto d = LibXR::Topic::Domain(dom_names[c->idx]);
+          auto d = LibXR::Topic::Domain(DOM_NAMES[c->idx]);
           *c->out_dom = d.node_;
-          *c->out_topic = LibXR::Topic::CreateTopic<int>(tp_names[c->idx], &d, true);
+          *c->out_topic = LibXR::Topic::CreateTopic<int>(TP_NAMES[c->idx], &d, true);
         },
         "tp_dist", 4096, LibXR::Thread::Priority::MEDIUM);
   }
@@ -288,25 +288,13 @@ void TestConcurrentDomainAndTopicRegistration()
     TEST_ASSERT(w.Join() == LibXR::ErrorCode::OK);
   }
 
-  const char* dom_names[] = {
-      "message_topic_distinct_dom_0",
-      "message_topic_distinct_dom_1",
-      "message_topic_distinct_dom_2",
-      "message_topic_distinct_dom_3",
-  };
-  const char* tp_names[] = {
-      "message_topic_distinct_tp_0",
-      "message_topic_distinct_tp_1",
-      "message_topic_distinct_tp_2",
-      "message_topic_distinct_tp_3",
-  };
   for (uint32_t i = 0; i < THREADS; ++i)
   {
     TEST_ASSERT(distinct_doms[i] != nullptr);
     TEST_ASSERT(distinct_topics[i] != nullptr);
-    auto d = LibXR::Topic::Domain(dom_names[i]);
+    auto d = LibXR::Topic::Domain(DOM_NAMES[i]);
     TEST_ASSERT(d.node_ == distinct_doms[i]);
-    TEST_ASSERT(LibXR::Topic::Find(tp_names[i], &d) == distinct_topics[i]);
+    TEST_ASSERT(LibXR::Topic::Find(TP_NAMES[i], &d) == distinct_topics[i]);
     for (uint32_t j = i + 1U; j < THREADS; ++j)
     {
       TEST_ASSERT(distinct_doms[i] != distinct_doms[j]);

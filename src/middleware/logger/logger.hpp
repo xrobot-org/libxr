@@ -109,22 +109,16 @@ class Logger
    * @param line 行号 / Line number
    * @param args 格式参数 / Format arguments
    *
-   * @note 这里负责惰性初始化日志主题，并把格式化后的文本写进固定 `LogData` 缓冲区；
-   *       真正的 topic 发布留给 `PublishToTopic()`。
-   *       This path performs lazy logger-topic initialization and formats the
-   *       final text into the fixed `LogData` buffer; the actual topic publish
-   *       is delegated to `PublishToTopic()`.
+   * @note 惰性初始化日志主题的逻辑已统一收敛在 `PublishToTopic()`；这里负责把格式化后的
+   *       文本写进固定 `LogData` 缓冲区。
+   *       Lazy logger-topic initialization is handled inside `PublishToTopic()`; this
+   *       path formats the final text into the fixed `LogData` buffer.
    */
   template <Detail::LoggerLiteral::Frontend FrontendMode, Print::Text Source,
             typename... Args>
   static void PublishSelected(LogLevel level, const char* file, uint32_t line,
                               Args&&... args)
   {
-    if (!initialized_)
-    {
-      Init();
-    }
-
     LogData data;
     data.level = level;
     data.file = file;
@@ -154,10 +148,6 @@ class Logger
    * @param data 待发布日志 / Log record to publish
    */
   static void PublishToTopic(LogData& data);
-
-  static inline bool initialized_ =
-      false;  ///< 是否已经完成日志 topic 初始化 / Whether logger-topic initialization has
-              ///< completed.
 };
 
 }  // namespace LibXR

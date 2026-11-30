@@ -1,15 +1,22 @@
 #include "logger.hpp"
 
+#include <atomic>
 #include <cstdint>
 
 #include "libxr_def.hpp"
 #include "libxr_rw.hpp"
 #include "message.hpp"
+#include "thread.hpp"
 
 using namespace LibXR;
 
 namespace
 {
+constexpr uint32_t INIT_UNINIT = 0U;
+constexpr uint32_t INIT_IN_PROGRESS = 1U;
+constexpr uint32_t INIT_READY = 2U;
+constinit std::atomic<uint32_t> init_state{INIT_UNINIT};
+
 static Topic log_topic;  ///< 日志发布主题 / Log publish topic
 
 /**
@@ -120,12 +127,29 @@ void OnLogMessage([[maybe_unused]] bool in_isr, Topic tp,
  */
 void Logger::Init()
 {
-  log_topic = Topic::CreateTopic<LogData>("/xr/log", nullptr, true);
+  if (init_state.load(std::memory_order_acquire) == INIT_READY)
+  {
+    return;
+  }
 
-  auto log_cb = LibXR::Topic::Callback::Create(OnLogMessage, log_topic);
-  log_topic.RegisterCallback(log_cb);
+  uint32_t expected = INIT_UNINIT;
+  if (init_state.compare_exchange_strong(expected, INIT_IN_PROGRESS,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire))
+  {
+    log_topic = Topic::CreateTopic<LogData>("/xr/log", nullptr, true);
 
-  initialized_ = true;
+    auto log_cb = LibXR::Topic::Callback::Create(OnLogMessage, log_topic);
+    log_topic.RegisterCallback(log_cb);
+
+    init_state.store(INIT_READY, std::memory_order_release);
+    return;
+  }
+
+  while (init_state.load(std::memory_order_acquire) != INIT_READY)
+  {
+    Thread::Yield();
+  }
 }
 
 /**
@@ -133,4 +157,11 @@ void Logger::Init()
  *        Publish one log record into the internal log topic
  * @param data 待发布日志 / Log record to publish
  */
-void Logger::PublishToTopic(LogData& data) { log_topic.Publish(data); }
+void Logger::PublishToTopic(LogData& data)
+{
+  if (init_state.load(std::memory_order_acquire) != INIT_READY)
+  {
+    Init();
+  }
+  log_topic.Publish(data);
+}

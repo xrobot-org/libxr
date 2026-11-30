@@ -61,11 +61,15 @@ class Topic::Server
    *       The server's internal staging buffer is allocated once at
    *       `CACHE_LINE_SIZE` alignment during construction; registration also
    *       asserts that the topic's `payload_alignment <= CACHE_LINE_SIZE`.
-   * @note 重复注册同一 `TopicHandle` 为幂等无操作；若注册另一个 wire CRC32 碰撞的不同
-   *       `TopicHandle`，在所有构建类型中触发致命错误。
-   *       Re-registering the identical `TopicHandle` is an idempotent no-op; registering
-   *       a distinct `TopicHandle` with a colliding wire CRC32 raises a fatal error in
-   *       every build type.
+   * @note 只分配不释放（永不调用 `delete`）；顺序（或首次注册完成后）重复注册同一
+   *       `TopicHandle` 为幂等无操作。禁止多线程对同一未注册 `TopicHandle` 并发首次调用
+   *       `Register()`（或注册另一个 wire CRC32 碰撞的不同 `TopicHandle`），违者在所有
+   *       构建类型中触发 `REQUIRE(false)`。
+   *       Allocate-only (never calls `delete`): sequential or post-registration
+   *       re-registration of the identical `TopicHandle` is an idempotent no-op.
+   *       Concurrent first-time `Register()` for the same unregistered `TopicHandle` (or
+   *       registering a distinct `TopicHandle` with a colliding wire CRC32) raises a
+   *       fatal `REQUIRE(false)` error in every build type.
    */
   void Register(TopicHandle topic);
 
