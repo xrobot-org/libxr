@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../topic.hpp"
+#include "lockfree_list.hpp"
 #include "queue.hpp"
 
 namespace LibXR
@@ -60,8 +61,22 @@ class Topic::Server
    *       The server's internal staging buffer is allocated once at
    *       `CACHE_LINE_SIZE` alignment during construction; registration also
    *       asserts that the topic's `payload_alignment <= CACHE_LINE_SIZE`.
+   * @note 重复注册同一 `TopicHandle` 为幂等无操作；若注册另一个 wire CRC32 碰撞的不同
+   *       `TopicHandle`，在所有构建类型中触发致命错误。
+   *       Re-registering the identical `TopicHandle` is an idempotent no-op; registering
+   *       a distinct `TopicHandle` with a colliding wire CRC32 raises a fatal error in
+   *       every build type.
    */
   void Register(TopicHandle topic);
+
+  /**
+   * @brief 获取已注册的唯一 topic 数量 / Get the number of distinct registered topics
+   * @return 已注册 topic 数量 / Number of registered topics
+   */
+  [[nodiscard]] uint32_t RegisteredTopicCount() const noexcept
+  {
+    return topic_map_.Size();
+  }
 
   /**
    * @brief 在普通上下文里喂入一批新字节 / Feed one new byte batch in normal context
@@ -139,9 +154,9 @@ class Topic::Server
    */
   Step HandleFrontPacket(bool from_callback, bool in_isr);
 
-  RBTree<uint32_t> topic_map_;  ///< 从 topic 名称 CRC32 到 topic 句柄的映射 / Map from
-                                ///< topic-name CRC32 to topic handle.
-  SPSCQueueBase queue_;         ///< 输入字节 FIFO / Input byte FIFO.
+  LockFreeList topic_map_;  ///< 从 topic 名称 CRC32 到 topic 句柄的无锁映射 / Lock-free
+                            ///< map from topic-name CRC32 to topic handle.
+  SPSCQueueBase queue_;     ///< 输入字节 FIFO / Input byte FIFO.
   RawData parse_buff_;  ///< 当前包头和 payload 的暂存缓冲区 / Staging buffer holding the
                         ///< current header and payload.
 };

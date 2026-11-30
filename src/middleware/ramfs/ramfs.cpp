@@ -9,16 +9,6 @@ using namespace LibXR;
 RamFS::RamFS(const char* name) : root_(name), bin_("bin") { root_.Add(bin_); }
 
 /**
- * @brief RamFS 目录树里的名称比较函数
- *        Name comparator used by the RamFS directory tree
- * @param a 左侧名称 / Left name
- * @param b 右侧名称 / Right name
- * @return 比较结果，遵循 `strcmp()` 语义 / Comparison result following `strcmp()`
- *         semantics
- */
-int RamFS::CompareStr(const char* const& a, const char* const& b) { return strcmp(a, b); }
-
-/**
  * @brief 复制并持有一个节点名称
  *        Duplicate and retain one node name
  * @param name 原始名称，不得为空 / Source name, must not be null
@@ -38,14 +28,14 @@ char* RamFS::DuplicateName(const char* name)
  *        Construct the FsNode base part from a node type
  * @param node_type 节点类型 / Node type
  */
-RamFS::FsNode::FsNode(FsNodeType node_type) : type_(node_type), tree_node_(this) {}
+RamFS::FsNode::FsNode(FsNodeType node_type) : type_(node_type) {}
 
 /**
  * @brief 拷贝构造 FsNode 基类部分
  *        Copy-construct the FsNode base part
  */
 RamFS::FsNode::FsNode(const FsNode& other)
-    : name_(other.name_), type_(other.type_), parent_(nullptr), tree_node_(this)
+    : name_(other.name_), type_(other.type_), parent_(nullptr), next_(nullptr)
 {
 }
 
@@ -97,7 +87,7 @@ RamFS::Custom::Custom(const char* name, uint32_t kind, void* context) : Custom()
  * @brief 构造一个空目录壳
  *        Construct one empty directory shell
  */
-RamFS::Dir::Dir() : FsNode(FsNodeType::DIR), rbt_(RamFS::CompareStr) {}
+RamFS::Dir::Dir() : FsNode(FsNodeType::DIR) {}
 
 /**
  * @brief 构造一个具名目录壳
@@ -107,16 +97,48 @@ RamFS::Dir::Dir() : FsNode(FsNodeType::DIR), rbt_(RamFS::CompareStr) {}
 RamFS::Dir::Dir(const char* name) : Dir() { this->name_ = DuplicateName(name); }
 
 /**
- * @brief 把一个节点挂到当前目录下
- *        Attach one node under the current directory
+ * @brief 把一个节点原子发布到当前目录头部
+ *        Atomically prepend one node under the current directory
  * @param node 待挂接节点 / Node to attach
  */
 void RamFS::Dir::AddNode(FsNode& node)
 {
   ASSERT(node.name_ != nullptr);
-  ASSERT(FindNode(node.name_) == nullptr);
+#ifdef LIBXR_DEBUG_BUILD
+  ASSERT(node.parent_ == nullptr);
+  ASSERT(node.next_.load(std::memory_order_relaxed) == nullptr);
+#endif
+
   node.parent_ = this;
-  rbt_.Insert(node.tree_node_, node.name_);
+
+  FsNode* checked_head = head_.load(std::memory_order_acquire);
+#ifdef LIBXR_DEBUG_BUILD
+  for (FsNode* pos = checked_head; pos != nullptr;
+       pos = pos->next_.load(std::memory_order_acquire))
+  {
+    ASSERT(strcmp(pos->name_, node.name_) != 0);
+  }
+#endif
+
+  for (;;)
+  {
+    node.next_.store(checked_head, std::memory_order_relaxed);
+    FsNode* expected = checked_head;
+    if (head_.compare_exchange_weak(expected, &node, std::memory_order_release,
+                                    std::memory_order_acquire))
+    {
+      return;
+    }
+
+#ifdef LIBXR_DEBUG_BUILD
+    for (FsNode* pos = expected; pos != checked_head;
+         pos = pos->next_.load(std::memory_order_acquire))
+    {
+      ASSERT(strcmp(pos->name_, node.name_) != 0);
+    }
+#endif
+    checked_head = expected;
+  }
 }
 
 /**
@@ -132,8 +154,16 @@ RamFS::FsNode* RamFS::Dir::FindNode(const char* name)
     return nullptr;
   }
 
-  auto* node = rbt_.Search<FsNode*>(name);
-  return node != nullptr ? node->data_ : nullptr;
+  for (FsNode* pos = head_.load(std::memory_order_acquire); pos != nullptr;
+       pos = pos->next_.load(std::memory_order_acquire))
+  {
+    if (strcmp(pos->name_, name) == 0)
+    {
+      return pos;
+    }
+  }
+
+  return nullptr;
 }
 
 /**
@@ -175,27 +205,17 @@ RamFS::FsNode* RamFS::Dir::FindNodeRevByType(const char* name, FsNodeType type)
     return ans;
   }
 
-  struct FindNodeRevFn
-  {
-    const char* name_;
-    FsNodeType type_;
-    FsNode*& ans_;
-
-    ErrorCode operator()(Tree::Node<FsNode*>& item)
-    {
-      auto* node = item.data_;
-      if (node->GetNodeType() != FsNodeType::DIR)
+  Foreach(
+      [&](FsNode& node)
       {
-        return ErrorCode::OK;
-      }
+        if (node.GetNodeType() != FsNodeType::DIR)
+        {
+          return ErrorCode::OK;
+        }
 
-      ans_ = static_cast<Dir*>(node)->FindNodeRevByType(name_, type_);
-      return ans_ != nullptr ? ErrorCode::FAILED : ErrorCode::OK;
-    }
-  };
-
-  FindNodeRevFn find{name, type, ans};
-  rbt_.Foreach<FsNode*>(find);
+        ans = static_cast<Dir&>(node).FindNodeRevByType(name, type);
+        return ans != nullptr ? ErrorCode::FAILED : ErrorCode::OK;
+      });
   return ans;
 }
 

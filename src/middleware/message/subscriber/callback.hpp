@@ -1,6 +1,8 @@
 #pragma once
 
-#include <new>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 
 #include "../topic.hpp"
 #include "libxr_def.hpp"
@@ -223,59 +225,77 @@ class Topic::Callback
    * @tparam Function 回调函数类型 / Callback function type
    * @tparam BoundArg 绑定参数类型 / Bound argument type
    * @tparam PayloadArg 负载参数类型 / Payload argument type
+   * @tparam HasTimestamp 是否向回调显式传递时间戳参数 / Whether to pass timestamp as a
+   *         separate argument
    * @param fun 回调函数 / Callback function
    * @param arg 绑定参数 / Bound argument
    * @param in_isr 当前是否处于中断上下文 / Whether the current path runs in ISR context
    * @param timestamp 当前消息时间戳 / Current message timestamp
    * @param payload_addr 当前消息 payload 对象地址 / Address of the current payload
    *        object
+   * @param payload_size 当前消息 payload 字节数 / Byte size of the current payload
    */
-  template <typename Function, typename BoundArg, typename PayloadArg>
-  static void InvokePayload(Function fun, BoundArg& arg, bool in_isr,
-                            MicrosecondTimestamp timestamp, void* payload_addr,
-                            size_t payload_size)
+  template <typename Function, typename BoundArg, typename PayloadArg, bool HasTimestamp>
+  static void InvokePayload(
+      Function fun, std::conditional_t<HasTimestamp, const BoundArg&, BoundArg&> arg,
+      bool in_isr, MicrosecondTimestamp timestamp, void* payload_addr,
+      size_t payload_size)
   {
+    auto forward_call = [&](auto&& payload_arg)
+    {
+      if constexpr (HasTimestamp)
+      {
+        fun(in_isr, arg, timestamp, std::forward<decltype(payload_arg)>(payload_arg));
+      }
+      else
+      {
+        fun(in_isr, arg, std::forward<decltype(payload_arg)>(payload_arg));
+      }
+    };
+
     if constexpr (std::same_as<RemoveCVRef<PayloadArg>, ConstRawData>)
     {
       ConstRawData raw_payload{payload_addr, payload_size};
-      fun(in_isr, arg, raw_payload);
+      forward_call(raw_payload);
     }
     else if constexpr (std::same_as<RemoveCVRef<PayloadArg>, RawMessageView>)
     {
       RawMessageView raw_message{timestamp, ConstRawData{payload_addr, payload_size}};
-      fun(in_isr, arg, raw_message);
+      forward_call(raw_message);
     }
     else if constexpr (IS_MESSAGE_VIEW<PayloadArg>)
     {
       using View = MessageViewTraits<RemoveCVRef<PayloadArg>>;
       using Data = typename View::DataType;
-      fun(in_isr, arg,
-          MessageView<Data>{timestamp, reinterpret_cast<Data*>(payload_addr)});
+      forward_call(MessageView<Data>{timestamp, reinterpret_cast<Data*>(payload_addr)});
     }
     else
     {
       using Data = RemoveCVRef<PayloadArg>;
-      fun(in_isr, arg, *reinterpret_cast<Data*>(payload_addr));
+      forward_call(*reinterpret_cast<Data*>(payload_addr));
     }
   }
 
   /**
-   * @struct PayloadOnlyBlock
-   * @brief 只转发负载的回调块 / Callback block that forwards only the payload
+   * @struct InvocationBlock
+   * @brief 统一承载三参数（仅负载）与四参数（时间戳 + 负载）回调的具体块 / Unified
+   *        concrete callback block forwarding payload with or without a separate
+   *        timestamp argument
    * @tparam Function 回调函数类型 / Callback function type
    * @tparam BoundArg 绑定参数类型 / Bound argument type
    * @tparam PayloadArg 负载参数类型 / Payload argument type
+   * @tparam HasTimestamp 是否向回调显式传递时间戳参数 / Whether to pass timestamp as a
+   *         separate argument
    */
-  template <typename Function, typename BoundArg, typename PayloadArg>
-  struct PayloadOnlyBlock : public BlockHeader
+  template <typename Function, typename BoundArg, typename PayloadArg, bool HasTimestamp>
+  struct InvocationBlock : public BlockHeader
   {
     /**
-     * @brief 构造一个只转发负载的具体回调块 / Construct one concrete callback block that
-     *        forwards only the payload
+     * @brief 构造具体回调执行块 / Construct one concrete callback execution block
      * @param fun 目标回调函数 / Target callback function
      * @param arg 绑定到回调中的参数 / Argument bound into the callback
      */
-    PayloadOnlyBlock(Function fun, BoundArg&& arg)
+    InvocationBlock(Function fun, BoundArg&& arg)
         : BlockHeader{&Run, PayloadTypeID<PayloadArg>(), AcceptsRawPayload<PayloadArg>()},
           fun_(fun),
           arg_(std::move(arg))
@@ -290,81 +310,23 @@ class Topic::Callback
      * @param timestamp 当前消息时间戳 / Current message timestamp
      * @param payload_addr 当前消息 payload 对象地址 / Address of the current payload
      *        object
+     * @param payload_size 当前消息 payload 字节数 / Byte size of the current payload
      */
     static void Run(const BlockHeader* header, bool in_isr,
                     MicrosecondTimestamp timestamp, void* payload_addr,
                     size_t payload_size)
     {
-      auto* block = static_cast<const PayloadOnlyBlock*>(header);
-      InvokePayload<Function, BoundArg, PayloadArg>(
-          block->fun_, const_cast<BoundArg&>(block->arg_), in_isr, timestamp,
-          payload_addr, payload_size);
-    }
-
-    Function fun_;  ///< 目标回调函数 / Target callback function.
-    BoundArg arg_;  ///< 绑定到回调中的参数副本 / Stored copy of the bound argument.
-  };
-
-  /**
-   * @struct TimestampPayloadBlock
-   * @brief 同时转发时间戳和负载的回调块 / Callback block that forwards both timestamp and
-   *        payload
-   * @tparam Function 回调函数类型 / Callback function type
-   * @tparam BoundArg 绑定参数类型 / Bound argument type
-   * @tparam PayloadArg 负载参数类型 / Payload argument type
-   */
-  template <typename Function, typename BoundArg, typename PayloadArg>
-  struct TimestampPayloadBlock : public BlockHeader
-  {
-    /**
-     * @brief 构造一个同时转发时间戳和负载的具体回调块 / Construct one concrete callback
-     *        block that forwards both timestamp and payload
-     * @param fun 目标回调函数 / Target callback function
-     * @param arg 绑定到回调中的参数 / Argument bound into the callback
-     */
-    TimestampPayloadBlock(Function fun, BoundArg&& arg)
-        : BlockHeader{&Run, PayloadTypeID<PayloadArg>(), AcceptsRawPayload<PayloadArg>()},
-          fun_(fun),
-          arg_(std::move(arg))
-    {
-    }
-
-    /**
-     * @brief 根据块头指针取回具体块并执行带时间戳回调 / Recover the concrete block from
-     *        the block header pointer and run the timestamped callback
-     * @param header 回调块头指针 / Callback block header pointer
-     * @param in_isr 当前是否处于中断上下文 / Whether the current path runs in ISR context
-     * @param timestamp 当前消息时间戳 / Current message timestamp
-     * @param payload_addr 当前消息 payload 对象地址 / Address of the current payload
-     *        object
-     */
-    static void Run(const BlockHeader* header, bool in_isr,
-                    MicrosecondTimestamp timestamp, void* payload_addr,
-                    size_t payload_size)
-    {
-      auto* block = static_cast<const TimestampPayloadBlock*>(header);
-      if constexpr (std::same_as<RemoveCVRef<PayloadArg>, ConstRawData>)
+      auto* block = static_cast<const InvocationBlock*>(header);
+      if constexpr (HasTimestamp)
       {
-        ConstRawData raw_payload{payload_addr, payload_size};
-        block->fun_(in_isr, block->arg_, timestamp, raw_payload);
-      }
-      else if constexpr (std::same_as<RemoveCVRef<PayloadArg>, RawMessageView>)
-      {
-        RawMessageView raw_message{timestamp, ConstRawData{payload_addr, payload_size}};
-        block->fun_(in_isr, block->arg_, timestamp, raw_message);
-      }
-      else if constexpr (IS_MESSAGE_VIEW<PayloadArg>)
-      {
-        using View = MessageViewTraits<RemoveCVRef<PayloadArg>>;
-        using Data = typename View::DataType;
-        block->fun_(in_isr, block->arg_, timestamp,
-                    MessageView<Data>{timestamp, reinterpret_cast<Data*>(payload_addr)});
+        InvokePayload<Function, BoundArg, PayloadArg, true>(
+            block->fun_, block->arg_, in_isr, timestamp, payload_addr, payload_size);
       }
       else
       {
-        using Data = RemoveCVRef<PayloadArg>;
-        block->fun_(in_isr, block->arg_, timestamp,
-                    *reinterpret_cast<Data*>(payload_addr));
+        InvokePayload<Function, BoundArg, PayloadArg, false>(
+            block->fun_, const_cast<BoundArg&>(block->arg_), in_isr, timestamp,
+            payload_addr, payload_size);
       }
     }
 
@@ -415,7 +377,8 @@ class Topic::Callback
       static_assert(std::same_as<typename Traits::template Arg<0>, bool>);
       static_assert(std::same_as<typename Traits::template Arg<1>, BoundArg>);
       static_assert(IS_CALLBACK_PAYLOAD<PayloadArg>);
-      return new PayloadOnlyBlock<Function, BoundArg, PayloadArg>(fun, std::move(arg));
+      return new InvocationBlock<Function, BoundArg, PayloadArg, false>(fun,
+                                                                        std::move(arg));
     }
   };
 
@@ -451,7 +414,7 @@ class Topic::Callback
       static_assert(std::same_as<typename Traits::template Arg<1>, BoundArg>);
       static_assert(std::same_as<RemoveCVRef<TimestampArg>, MicrosecondTimestamp>);
       static_assert(IS_CALLBACK_PAYLOAD<PayloadArg>);
-      return new TimestampPayloadBlock<Function, BoundArg, PayloadArg>(fun,
+      return new InvocationBlock<Function, BoundArg, PayloadArg, true>(fun,
                                                                        std::move(arg));
     }
   };
@@ -463,6 +426,7 @@ class Topic::Callback
    * @param timestamp 当前消息时间戳 / Current message timestamp
    * @param payload_addr 当前消息 payload 对象地址 / Address of the current payload
    *        object
+   * @param payload_size 当前消息 payload 字节数 / Byte size of the current payload
    */
   static void EmptyRun(const BlockHeader* header, bool in_isr,
                        MicrosecondTimestamp timestamp, void* payload_addr,
@@ -579,31 +543,28 @@ struct Topic::CallbackBlock : public Topic::SuberBlock
   /**
    * @brief 构造一个回调订阅块 / Construct one callback subscriber block
    * @param callback 要挂接的回调句柄 / Callback handle to attach
-   * @param topic_payload_size 当前 topic 的固定 payload 字节数 / Fixed payload
-   *        size of the topic this callback is registered to
    */
-  CallbackBlock(Callback& callback, size_t topic_payload_size)
-      : cb(callback), payload_size(topic_payload_size)
+  explicit CallbackBlock(const Callback& callback) noexcept
+      : SuberBlock(SuberType::CALLBACK), cb(callback)
   {
-    type = SuberType::CALLBACK;
   }
 
   /**
-   * @brief 通过注册时绑定的 topic payload size 执行回调 / Run the callback with the
-   *        topic payload size bound at registration time
+   * @brief 按发布端传入的 topic 固定 payload 大小执行回调 / Run the callback using the
+   *        fixed topic payload size passed at publish time
    * @param in_isr 当前是否处于中断上下文 / Whether the current path runs in ISR context
    * @param timestamp 当前消息时间戳 / Current message timestamp
    * @param payload_addr 当前消息 payload 对象地址 / Address of the current payload object
+   * @param payload_size 当前 topic 固定 payload 字节数 / Fixed payload byte size of the
+   *        topic
    */
-  void Run(bool in_isr, MicrosecondTimestamp timestamp, void* payload_addr) const
+  void Run(bool in_isr, MicrosecondTimestamp timestamp, void* payload_addr,
+           size_t payload_size) const
   {
     cb.Run(in_isr, timestamp, payload_addr, payload_size);
   }
 
   Callback cb;  ///< 订阅的回调句柄 / Subscribed callback handle.
-
-  /// 注册到的 topic 固定 payload 字节数 / Fixed payload size of the subscribed topic.
-  size_t payload_size = 0;
 };
 
 /**
@@ -624,8 +585,7 @@ inline void Topic::RegisterCallback(Callback& cb)
     RequireCallbackType(block_, cb.PayloadTypeID());
   }
 
-  auto node = new (std::align_val_t(LibXR::CONCURRENCY_ALIGNMENT))
-      LockFreeList::Node<CallbackBlock>(cb, block_->data_.payload_size);
+  auto* node = new CallbackBlock(cb);
   block_->data_.subers.Add(*node);
 }
 }  // namespace LibXR

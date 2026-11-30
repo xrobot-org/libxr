@@ -11,10 +11,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
 
+#include "crc.hpp"
 #include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "middleware/message/message_test_payloads.hpp"
@@ -191,6 +193,89 @@ void TestTopicMutation()
   int mutable_payload = 1234;
   mutable_topic.Publish(mutable_payload, LibXR::MicrosecondTimestamp(7037));
   TEST_ASSERT(mutable_payload == 5678);
+  TEST_ASSERT(mutable_topic.GetKey() ==
+              LibXR::CRC32::Calculate("mutable_payload_tp", 18));
+
+  // 四参时间戳回调必须保留 const BoundArg& 语义：仅允许 const
+  // 拷贝与移动、禁用非常量拷贝的类型仍可绑定。 Four-arg timestamp callback preserves
+  // const BoundArg& semantics: a bound type with Arg(Arg&) = delete and valid Arg(const
+  // Arg&) / Arg(Arg&&) must still compile and run.
+  struct ConstCopyOnlyBound
+  {
+    ConstCopyOnlyBound() = default;
+    ConstCopyOnlyBound(const ConstCopyOnlyBound&) = default;
+    ConstCopyOnlyBound(ConstCopyOnlyBound&&) = default;
+    ConstCopyOnlyBound(ConstCopyOnlyBound&) = delete;
+    int tag = 77;
+  };
+  static int const_bound_tag = 0;
+  static LibXR::MicrosecondTimestamp const_bound_ts(0);
+  auto ts_const_cb = LibXR::Topic::Callback::Create(
+      [](bool, ConstCopyOnlyBound arg, LibXR::MicrosecondTimestamp ts, int& payload)
+      {
+        const_bound_tag = arg.tag + payload;
+        const_bound_ts = ts;
+      },
+      ConstCopyOnlyBound{});
+  mutable_topic.RegisterCallback(ts_const_cb);
+  int const_test_payload = 23;
+  mutable_topic.Publish(const_test_payload, LibXR::MicrosecondTimestamp(8080));
+  TEST_ASSERT(const_bound_tag == 100);
+  TEST_ASSERT(TimestampUs(const_bound_ts) == 8080);
+}
+
+void TestConcurrentDomainAndTopicRegistration()
+{
+  constexpr uint32_t THREADS = 4U;
+  std::atomic<uint32_t> ready{0U};
+  std::atomic<uint32_t> start{0U};
+  LibXR::Topic::DomainNode* domain_nodes[THREADS]{};
+  LibXR::Topic::TopicHandle handles[THREADS]{};
+
+  struct Ctx
+  {
+    std::atomic<uint32_t>* ready;
+    std::atomic<uint32_t>* start;
+    LibXR::Topic::DomainNode** out_dom;
+    LibXR::Topic::TopicHandle* out_topic;
+  };
+
+  Ctx ctxs[THREADS]{};
+  LibXR::Thread workers[THREADS];
+  for (uint32_t i = 0; i < THREADS; ++i)
+  {
+    ctxs[i] = Ctx{&ready, &start, &domain_nodes[i], &handles[i]};
+    workers[i].Create<Ctx*>(
+        &ctxs[i],
+        [](Ctx* c)
+        {
+          c->ready->fetch_add(1U, std::memory_order_release);
+          while (c->start->load(std::memory_order_acquire) == 0U)
+          {
+            LibXR::Thread::Yield();
+          }
+          auto d = LibXR::Topic::Domain("message_topic_race_domain");
+          *c->out_dom = d.node_;
+          *c->out_topic =
+              LibXR::Topic::CreateTopic<int>("message_topic_race_tp", &d, true);
+        },
+        "tp_race", 4096, LibXR::Thread::Priority::MEDIUM);
+  }
+
+  while (ready.load(std::memory_order_acquire) != THREADS)
+  {
+    LibXR::Thread::Yield();
+  }
+  start.store(1U, std::memory_order_release);
+  for (auto& w : workers)
+  {
+    TEST_ASSERT(w.Join() == LibXR::ErrorCode::OK);
+  }
+  for (uint32_t i = 1; i < THREADS; ++i)
+  {
+    TEST_ASSERT(domain_nodes[i] == domain_nodes[0]);
+    TEST_ASSERT(handles[i] == handles[0]);
+  }
 }
 
 constexpr int TOPIC_FATAL_EXIT = 42;
@@ -227,10 +312,25 @@ void test_message_topic()
 {
   TestTopicSubscriberDispatch();
   TestTopicMutation();
+  TestConcurrentDomainAndTopicRegistration();
 }
 
 void test_message_topic_contract()
 {
+  // 默认域在编译期静态初始化且对无参 Find 与显式 Domain("libxr_def_domain") 立即共享
+  // 同一静态域节点。
+  // The static default domain shares the exact same DomainNode immediately between
+  // implicit default lookups and explicit Domain("libxr_def_domain").
+  TEST_ASSERT(LibXR::Topic::Find("def_vis_early_tp") == nullptr);
+  auto explicit_def = LibXR::Topic::Domain("libxr_def_domain");
+  TEST_ASSERT(
+      explicit_def.node_->key ==
+      LibXR::CRC32::Calculate("libxr_def_domain", sizeof("libxr_def_domain") - 1));
+  auto early_tp = LibXR::Topic::CreateTopic<int>("def_vis_early_tp", &explicit_def);
+  TEST_ASSERT(LibXR::Topic::Find("def_vis_early_tp", &explicit_def) ==
+              static_cast<LibXR::Topic::TopicHandle>(early_tp));
+  TEST_ASSERT(LibXR::Topic::Find("def_vis_early_tp") ==
+              static_cast<LibXR::Topic::TopicHandle>(early_tp));
   // 同名 topic 的类型或发布者约定冲突，以及订阅者和回调的类型不符，在 Debug 和 Release
   // 中都进入致命错误。
   // Type or publisher conflicts on an existing name, and subscriber or callback type
@@ -281,4 +381,15 @@ void test_message_topic_contract()
                                                  LibXR::CACHE_LINE_SIZE);
                      UNUSED(server);
                    });
+  ExpectTopicFatal(
+      true,
+      [&]
+      {
+        auto domain2 = LibXR::Topic::Domain("message_topic_crc_collide_dom2");
+        auto tp1 = LibXR::Topic::CreateTopic<double>("crc_collide_name", &domain);
+        auto tp2 = LibXR::Topic::CreateTopic<double>("crc_collide_name", &domain2);
+        LibXR::Topic::Server srv(128);
+        srv.Register(tp1);
+        srv.Register(tp2);
+      });
 }

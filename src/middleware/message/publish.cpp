@@ -9,15 +9,16 @@
 using namespace LibXR;
 
 void Topic::DispatchSubscriber(SuberBlock& block, MicrosecondTimestamp timestamp,
-                               void* payload_addr, bool from_callback, bool in_isr)
+                               void* payload_addr, size_t payload_size,
+                               bool from_callback, bool in_isr)
 {
   switch (block.type)
   {
     case SuberType::SYNC:
     {
-      auto sync = static_cast<SyncBlock*>(&block);
+      auto* sync = static_cast<SyncBlock*>(&block);
       uint32_t expected = SyncBlock::WAITING;
-      auto wake_waiter = sync->wait_state.compare_exchange_strong(
+      const bool wake_waiter = sync->wait_state.compare_exchange_strong(
           expected, SyncBlock::WAIT_CLAIMED, std::memory_order_acq_rel,
           std::memory_order_acquire);
 
@@ -41,7 +42,7 @@ void Topic::DispatchSubscriber(SuberBlock& block, MicrosecondTimestamp timestamp
     }
     case SuberType::ASYNC:
     {
-      auto async = static_cast<ASyncBlock*>(&block);
+      auto* async = static_cast<ASyncBlock*>(&block);
       if (async->state.load(std::memory_order_acquire) == ASyncSubscriberState::WAITING)
       {
         async->copy_payload(async->buff_addr, payload_addr);
@@ -52,8 +53,8 @@ void Topic::DispatchSubscriber(SuberBlock& block, MicrosecondTimestamp timestamp
     }
     case SuberType::CALLBACK:
     {
-      auto cb_block = static_cast<CallbackBlock*>(&block);
-      cb_block->Run(from_callback && in_isr, timestamp, payload_addr);
+      auto* cb_block = static_cast<CallbackBlock*>(&block);
+      cb_block->Run(from_callback && in_isr, timestamp, payload_addr, payload_size);
       break;
     }
   }
@@ -62,10 +63,12 @@ void Topic::DispatchSubscriber(SuberBlock& block, MicrosecondTimestamp timestamp
 void Topic::DispatchSubscribers(TopicHandle topic, MicrosecondTimestamp timestamp,
                                 void* payload_addr, bool from_callback, bool in_isr)
 {
-  topic->data_.subers.Foreach<SuberBlock>(
-      [=](SuberBlock& block)
+  const size_t payload_size = topic->data_.payload_size;
+  topic->data_.subers.ForeachNode(
+      [=](LockFreeList::BaseNode& node)
       {
-        DispatchSubscriber(block, timestamp, payload_addr, from_callback, in_isr);
+        DispatchSubscriber(static_cast<SuberBlock&>(node), timestamp, payload_addr,
+                           payload_size, from_callback, in_isr);
         return ErrorCode::OK;
       });
 }

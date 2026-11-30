@@ -1,5 +1,12 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <new>
+#include <type_traits>
+
 #include "../topic.hpp"
 
 namespace LibXR
@@ -24,6 +31,16 @@ enum class Topic::ASyncSubscriberState : uint32_t
  */
 struct Topic::ASyncBlock : public Topic::SuberBlock
 {
+  /**
+   * @brief 构造一个异步订阅块 / Construct one asynchronous subscriber block
+   * @param dst 本地接收对象地址 / Local receive object address
+   * @param copy_fn 按订阅精确类型执行负载拷贝的适配函数 / Typed payload copy adapter
+   */
+  ASyncBlock(void* dst, void (*copy_fn)(void*, void*)) noexcept
+      : SuberBlock(SuberType::ASYNC), buff_addr(dst), copy_payload(copy_fn), timestamp(0)
+  {
+  }
+
   void* buff_addr;  ///< 长期存在的本地接收对象地址 / Long-lived local receive object
                     ///< address.
   void (*copy_payload)(
@@ -45,6 +62,11 @@ struct Topic::ASyncBlock : public Topic::SuberBlock
 template <typename Data>
 class Topic::ASyncSubscriber
 {
+  static_assert(
+      !requires { Data::operator new(sizeof(Data)); },
+      "LibXR::Topic::ASyncSubscriber does not support Data with a class-specific "
+      "operator new.");
+
  public:
   /**
    * @brief 通过主题名称构造异步订阅者 / Construct an asynchronous subscriber by topic
@@ -70,11 +92,27 @@ class Topic::ASyncSubscriber
   {
     Topic::CheckSubscriberType<Data>(topic);
 
-    block_ = new LockFreeList::Node<ASyncBlock>;
-    block_->data_.type = SuberType::ASYNC;
-    block_->data_.timestamp = MicrosecondTimestamp();
-    block_->data_.buff_addr = Topic::AllocateSubscriberBuffer<Data>();
-    block_->data_.copy_payload = &Topic::CopyPayload<Data>;
+    void* const raw = ::operator new(COMBINED_STORAGE_SIZE);
+    const CombinedStorageLayout layout = PlaceCombinedStorage(raw, COMBINED_STORAGE_SIZE);
+
+    Data* payload = nullptr;
+#if defined(__cpp_exceptions)
+    try
+    {
+      payload = ::new (layout.payload_addr) Data;
+    }
+    catch (...)
+    {
+      ::operator delete(raw);
+      throw;
+    }
+#else
+    payload = ::new (layout.payload_addr) Data;
+#endif
+
+    static_assert(
+        std::is_nothrow_constructible_v<ASyncBlock, void*, void (*)(void*, void*)>);
+    block_ = ::new (layout.block_addr) ASyncBlock(payload, &Topic::CopyPayload<Data>);
     topic.block_->data_.subers.Add(*block_);
   }
 
@@ -133,7 +171,7 @@ class Topic::ASyncSubscriber
    */
   bool Available()
   {
-    return block_->data_.state.load(std::memory_order_acquire) ==
+    return block_->state.load(std::memory_order_acquire) ==
            ASyncSubscriberState::DATA_READY;
   }
 
@@ -149,19 +187,18 @@ class Topic::ASyncSubscriber
    */
   Data& GetData()
   {
-    if (block_->data_.state.load(std::memory_order_acquire) ==
-        ASyncSubscriberState::DATA_READY)
+    if (block_->state.load(std::memory_order_acquire) == ASyncSubscriberState::DATA_READY)
     {
-      block_->data_.state.store(ASyncSubscriberState::IDLE, std::memory_order_release);
+      block_->state.store(ASyncSubscriberState::IDLE, std::memory_order_release);
     }
-    return *reinterpret_cast<Data*>(block_->data_.buff_addr);
+    return *static_cast<Data*>(block_->buff_addr);
   }
 
   /**
    * @brief 获取最近一次接收的消息时间戳 / Get the latest received message timestamp
    * @return 最近一次接收的消息时间戳 / Returns the latest received message timestamp
    */
-  MicrosecondTimestamp GetTimestamp() const { return block_->data_.timestamp; }
+  MicrosecondTimestamp GetTimestamp() const { return block_->timestamp; }
 
   /**
    * @brief 开始等待数据更新 / Start waiting for a data update
@@ -171,13 +208,66 @@ class Topic::ASyncSubscriber
    */
   void StartWaiting()
   {
-    if (block_->data_.state.load(std::memory_order_acquire) == ASyncSubscriberState::IDLE)
+    if (block_->state.load(std::memory_order_acquire) == ASyncSubscriberState::IDLE)
     {
-      block_->data_.state.store(ASyncSubscriberState::WAITING, std::memory_order_release);
+      block_->state.store(ASyncSubscriberState::WAITING, std::memory_order_release);
     }
   }
 
-  LockFreeList::Node<ASyncBlock>* block_ =
-      nullptr;  ///< 订阅者数据块 / Subscriber data block.
+  ASyncBlock* block_ = nullptr;  ///< 订阅者数据块 / Subscriber data block.
+
+ protected:
+  /**
+   * @struct CombinedStorageLayout
+   * @brief 单块合并存储中控制块与载荷对象的布局地址 / Placement addresses for the control
+   *        block and payload inside one combined allocation
+   */
+  struct CombinedStorageLayout
+  {
+    void* block_addr;    ///< 对齐后的控制块地址 / Aligned ASyncBlock storage address.
+    void* payload_addr;  ///< 对齐后的载荷地址 / Aligned Data payload address.
+  };
+
+  /// 控制块与载荷两者间的最大对齐要求 / Maximum alignment between control block and
+  /// payload.
+  static constexpr size_t COMBINED_STORAGE_MAX_ALIGN = alignof(Data) > alignof(ASyncBlock)
+                                                           ? alignof(Data)
+                                                           : alignof(ASyncBlock);
+
+  /// 适应任意原始基址与块间对齐所需的总填充上界 / Worst-case alignment padding budget for
+  /// arbitrary base alignment plus inter-object alignment.
+  static constexpr size_t COMBINED_STORAGE_PAD_BUDGET = COMBINED_STORAGE_MAX_ALIGN - 1U;
+
+  static_assert(sizeof(ASyncBlock) <=
+                    std::numeric_limits<size_t>::max() - COMBINED_STORAGE_PAD_BUDGET,
+                "LibXR::Topic::ASyncSubscriber alignment padding overflows size_t.");
+  static_assert(sizeof(Data) <= std::numeric_limits<size_t>::max() - sizeof(ASyncBlock) -
+                                    COMBINED_STORAGE_PAD_BUDGET,
+                "LibXR::Topic::ASyncSubscriber combined allocation overflows size_t.");
+
+  /// 单次合并分配请求的总字节数 / Total allocation byte count for combined storage.
+  static constexpr size_t COMBINED_STORAGE_SIZE =
+      sizeof(ASyncBlock) + COMBINED_STORAGE_PAD_BUDGET + sizeof(Data);
+
+  /**
+   * @brief 在已分配缓冲内依次计算 `ASyncBlock` 与 `Data` 的对齐落点 / Compute aligned
+   *        placement addresses for `ASyncBlock` and `Data` inside one raw buffer
+   * @param raw 原始缓冲首地址 / Raw buffer base pointer
+   * @param total_size 原始缓冲总字节数 / Total raw buffer size in bytes
+   * @return 计算得到的控制块与载荷布局 / Computed control-block and payload addresses
+   */
+  static CombinedStorageLayout PlaceCombinedStorage(void* raw, size_t total_size)
+  {
+    void* cursor = raw;
+    size_t space = total_size;
+    void* const block_addr =
+        std::align(alignof(ASyncBlock), sizeof(ASyncBlock), cursor, space);
+    REQUIRE(block_addr != nullptr);
+    cursor = static_cast<unsigned char*>(block_addr) + sizeof(ASyncBlock);
+    space -= sizeof(ASyncBlock);
+    void* const payload_addr = std::align(alignof(Data), sizeof(Data), cursor, space);
+    REQUIRE(payload_addr != nullptr);
+    return {block_addr, payload_addr};
+  }
 };
 }  // namespace LibXR

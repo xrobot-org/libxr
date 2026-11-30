@@ -64,7 +64,13 @@ void TestPacketHeaderAndServerParse()
 
   LibXR::Topic::PackedData<double> packed_data;
   LibXR::Topic::Server topic_server(512);
+  TEST_ASSERT(topic_server.RegisteredTopicCount() == 0U);
   topic_server.Register(topic);
+  TEST_ASSERT(topic_server.RegisteredTopicCount() == 1U);
+  // 同一 TopicHandle 重复注册为幂等操作。
+  // Re-registering the exact same TopicHandle is an idempotent no-op.
+  topic_server.Register(topic);
+  TEST_ASSERT(topic_server.RegisteredTopicCount() == 1U);
 
   const double value0 = 48.48;
   const LibXR::MicrosecondTimestamp timestamp0(4004);

@@ -12,7 +12,6 @@
 #include "lockfree_list.hpp"
 #include "mutex.hpp"
 #include "queue.hpp"
-#include "rbt.hpp"
 #include "semaphore.hpp"
 #include "thread.hpp"
 
@@ -122,7 +121,7 @@ class Topic
    * @brief 指向一个 topic 运行时状态块的句柄 / Handle pointing to one topic runtime
    *        state block
    */
-  typedef RBTree<uint32_t>::Node<Block>* TopicHandle;
+  typedef LockFreeList::Node<Block>* TopicHandle;
 
   /**
    * @struct MessageView
@@ -200,6 +199,34 @@ class Topic
   static void UnlockFromCallback(TopicHandle topic);
 
   /**
+   * @struct DomainNode
+   * @brief 全局域注册表中的侵入式域节点 / Intrusive domain node in the global domain
+   *        registry
+   */
+  struct DomainNode
+  {
+    /**
+     * @brief 构造一个域节点 / Construct one domain node
+     * @param domain_crc32 域名称 CRC32 键 / CRC32 key of the domain name
+     */
+    explicit constexpr DomainNode(uint32_t domain_crc32) noexcept : key(domain_crc32) {}
+
+    /**
+     * @brief 域节点采用默认析构（全局域表节点常驻内存） /
+     *        Defaulted destructor (global domain nodes remain resident for process
+     *        lifetime)
+     */
+    ~DomainNode() = default;
+
+    std::atomic<DomainNode*> next_{
+        nullptr};      ///< 全局域链后继指针 / Next domain node in global registry.
+    uint32_t key = 0;  ///< 域名称 CRC32 键 / CRC32 key of the domain name.
+    std::atomic<LockFreeList::BaseNode*> topics_head_{
+        nullptr};  ///< 该域内的无锁 topic 链头 / Lock-free head pointer of topics in this
+                   ///< domain.
+  };
+
+  /**
    * @class Domain
    * @brief topic 所属的命名域 / Naming domain that groups topics
    */
@@ -207,14 +234,23 @@ class Topic
   {
    public:
     /**
-     * @brief 构造一个 topic 域 / Construct one topic domain
+     * @brief 构造或复用一个 topic 域 / Construct or reuse one topic domain
      * @param name 域名称 / Domain name
+     * @note 顺序初始化不触发释放；若多线程并发首次创建同名域，竞争失败的候选节点会通过
+     *       `delete` 回收，要求底层分配器支持释放（如 FreeRTOS `heap_1` 仅支持顺序或
+     *       互异域初始化）。该路径无互斥量，在 ThreadX 下可用于静态构造、
+     *       `tx_application_define` 及调度启动后（前提是堆分配器已就绪）。
+     *       Sequential initialization never frees memory; concurrent first-time creation
+     *       of the same domain name reclaims the losing candidate via `delete`, requiring
+     *       a free-capable allocator (e.g. FreeRTOS `heap_1` supports sequential or
+     *       distinct-domain initialization only). Because no OS mutex is used, ThreadX
+     *       callers may invoke this in static constructors, `tx_application_define`, or
+     *       post-scheduler context once heap allocation is available.
      */
     Domain(const char* name);
 
-    RBTree<uint32_t>::Node<RBTree<uint32_t>>*
-        node_;  ///< 该域在全局域表里的节点 / This domain's node inside the global domain
-                ///< tree.
+    DomainNode* node_ = nullptr;  ///< 该域在全局域表里的节点 / This domain's node inside
+                                  ///< the global domain registry.
   };
 
   /**
@@ -230,10 +266,18 @@ class Topic
 
   /**
    * @struct SuberBlock
-   * @brief 所有订阅块共用的公共头 / Common header shared by all subscriber blocks
+   * @brief 所有订阅块共用的侵入式链表公共头 / Intrusive list base header shared by all
+   *        subscriber blocks
    */
-  struct SuberBlock
+  struct SuberBlock : public LockFreeList::BaseNode
   {
+    /**
+     * @brief 构造指定种类的订阅块公共头 / Construct a subscriber block header with its
+     *        concrete kind tag
+     * @param suber_type 订阅块种类标签 / Concrete subscriber kind tag
+     */
+    explicit constexpr SuberBlock(SuberType suber_type) noexcept : type(suber_type) {}
+
     SuberType type;  ///< 订阅块的具体种类 / Concrete kind of this subscriber block.
   };
 
@@ -330,6 +374,20 @@ class Topic
    *       If a topic with this name exists with a different type contract, or was
    *       created for a single publisher while multi_publisher is requested, a fatal
    *       error is raised in every build type.
+   * @note 默认域采用编译期静态初始化，零堆分配。命名域与顺序创建 topic 均不触发释放；
+   *       若多线程并发首次创建同名 topic，竞争失败的候选节点及其附属资源会通过
+   *       `delete` 回收，要求底层分配器支持释放（如 FreeRTOS `heap_1` 仅支持顺序或互异
+   *       键初始化）。在 ThreadX 下，单发布者 topic 可用于静态构造、
+   *       `tx_application_define` 及调度启动后；`multi_publisher = true` 会创建 OS 互斥
+   *       量，仅允许在 `tx_application_define` 或调度启动后调用。
+   *       The default domain is statically initialized with zero heap allocation. Named
+   *       domains and sequential topic creation never free memory; concurrent first-time
+   *       creation of an identical topic name reclaims the losing candidate via `delete`,
+   *       requiring a free-capable allocator (e.g. FreeRTOS `heap_1` supports sequential
+   *       or distinct-topic initialization only). Under ThreadX, single-publisher topics
+   *       may be created in static constructors, `tx_application_define`, or
+   * post-scheduler context, whereas `multi_publisher = true` creates an OS mutex and
+   * requires `tx_application_define` or post-scheduler context.
    */
   Topic(const char* name, TypeID::ID payload_type_id, size_t payload_size,
         size_t payload_alignment, Domain* domain = nullptr, bool multi_publisher = false);
@@ -386,20 +444,7 @@ class Topic
                                   bool multi_publisher = false)
   {
     CheckTopicPayload<Data>();
-    auto topic = Find(name, domain);
-    if (topic != nullptr)
-    {
-      RequireTypeContract(topic, TypeID::GetID<Data>(), sizeof(Data), alignof(Data));
-      if (multi_publisher)
-      {
-        RequireMultiPublisher(topic);
-      }
-    }
-    else
-    {
-      topic = CreateTopic<Data>(name, domain, multi_publisher).block_;
-    }
-    return topic;
+    return CreateTopic<Data>(name, domain, multi_publisher).block_;
   }
 
   /**
@@ -604,21 +649,6 @@ class Topic
   TopicHandle block_ = nullptr;  ///< 当前 topic 视图绑定的状态块 / Runtime state block
                                  ///< bound to the current topic view.
 
-  static inline RBTree<uint32_t>* domain_ =
-      nullptr;  ///< 全局 topic 域注册表 / Global registry of topic domains.
-  static inline Domain* def_domain_ = nullptr;  ///< 缺省 topic 域 / Default topic domain.
-
-  /**
-   * @brief 确保全局域注册表已创建 / Ensure the global domain registry exists
-   */
-  static void EnsureDomainRegistry();
-
-  /**
-   * @brief 确保默认域已创建 / Ensure the default domain exists
-   * @return 默认域指针 / Default domain pointer
-   */
-  static Domain* EnsureDefaultDomain();
-
   /**
    * @brief 校验 server 侧字节发布前提 / Check the preconditions of one server-side byte
    *        publish
@@ -692,19 +722,6 @@ class Topic
    *       raises a fatal error.
    */
   static void RequireMultiPublisher(TopicHandle topic);
-
-  /**
-   * @brief 为订阅者分配一个长期存在的本地接收对象 / Allocate one long-lived local
-   *        receive object for a subscriber
-   * @tparam Data 对象类型 / Object type
-   * @return 新分配对象的地址 / Address of the newly allocated object
-   */
-  template <typename Data>
-  static void* AllocateSubscriberBuffer()
-  {
-    CheckTopicPayload<Data>();
-    return new Data;
-  }
 
   /**
    * @brief 按精确类型把一份 payload 拷到订阅者缓冲区 / Copy one payload into a
@@ -792,12 +809,15 @@ class Topic
    * @param timestamp 消息时间戳 / Message timestamp
    * @param payload_addr 本次发布 payload 地址 / Address of the payload object of the
    *        current publish
+   * @param payload_size 当前 topic 固定 payload 字节数 / Fixed payload byte size of the
+   *        topic
    * @param from_callback 是否来自回调路径 / Whether this publish comes from callback
    *        path
    * @param in_isr 当前是否位于 ISR / Whether the current path is in ISR context
    */
   static void DispatchSubscriber(SuberBlock& block, MicrosecondTimestamp timestamp,
-                                 void* payload_addr, bool from_callback, bool in_isr);
+                                 void* payload_addr, size_t payload_size,
+                                 bool from_callback, bool in_isr);
 
   /**
    * @brief 将一条消息分发给一个 topic 上的全部订阅者 / Dispatch one message to all

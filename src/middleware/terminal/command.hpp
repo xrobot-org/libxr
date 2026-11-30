@@ -289,93 +289,79 @@ void AutoComplete()
     }
   }
 
-  /* prepre for match */
-  RamFS::FsNode* ans_node = nullptr;
-  uint32_t number = 0;
-  size_t shared_prefix_len = 0;
-
+  /* prepare for single-pass match */
   if (*prefix_start == '/')
   {
     prefix_start++;
   }
 
-  int prefix_len = static_cast<int>(tmp - prefix_start);
+  const size_t prefix_len = static_cast<size_t>(tmp - prefix_start);
+  RamFS::FsNode* first_match = nullptr;
+  uint32_t match_count = 0;
+  size_t shared_prefix_len = 0;
 
-  auto foreach_fun_find = [&](RamFS::FsNode& node)
-  {
-    if (strncmp(node.GetName(), prefix_start, prefix_len) == 0)
-    {
-      ans_node = &node;
-      number++;
-    }
-
-    return ErrorCode::OK;
-  };
-
-  /* start match */
-  dir->Foreach(foreach_fun_find);
-
-  if (number == 0)
-  {
-    return;
-  }
-  else if (number == 1)
-  {
-    auto name_len = strlen(ans_node->GetName());
-    for (size_t i = 0; i < name_len - prefix_len; i++)
-    {
-      DisplayChar(ans_node->GetName()[i + prefix_len]);
-    }
-  }
-  else
-  {
-    ans_node = nullptr;
-    LineFeed();
-
-    auto foreach_fun_show = [&](RamFS::FsNode& node)
-    {
-      if (strncmp(node.GetName(), prefix_start, prefix_len) == 0)
+  dir->Foreach(
+      [&](RamFS::FsNode& node)
       {
-        auto name_len = strlen(node.GetName());
-        write_stream_ << ConstRawData(node.GetName(), name_len);
-        this->LineFeed();
-        if (ans_node == nullptr)
+        const char* const name = node.GetName();
+        if (strncmp(name, prefix_start, prefix_len) != 0)
         {
-          ans_node = &node;
+          return ErrorCode::OK;
+        }
+
+        const size_t name_len = strlen(name);
+        ++match_count;
+        if (match_count == 1U)
+        {
+          first_match = &node;
           shared_prefix_len = name_len;
           return ErrorCode::OK;
         }
 
-        for (size_t i = 0; i < name_len; i++)
+        if (match_count == 2U)
         {
-          if (node.GetName()[i] != ans_node->GetName()[i])
-          {
-            shared_prefix_len = i;
-            break;
-          }
+          this->LineFeed();
+          const char* const first_name = first_match->GetName();
+          write_stream_ << ConstRawData(first_name, shared_prefix_len);
+          this->LineFeed();
         }
 
-        // Once one candidate is shorter than the previously retained shared
-        // prefix, the shared prefix must shrink to this candidate length.
-        if (shared_prefix_len > name_len)
+        write_stream_ << ConstRawData(name, name_len);
+        this->LineFeed();
+
+        const char* const ref_name = first_match->GetName();
+        const size_t limit = shared_prefix_len < name_len ? shared_prefix_len : name_len;
+        size_t lcp = prefix_len;
+        while (lcp < limit && name[lcp] == ref_name[lcp])
         {
-          shared_prefix_len = name_len;
+          ++lcp;
         }
+        shared_prefix_len = lcp;
 
-        ans_node = &node;
-      }
+        return ErrorCode::OK;
+      });
 
-      return ErrorCode::OK;
-    };
+  if (match_count == 0U)
+  {
+    return;
+  }
 
-    dir->Foreach(foreach_fun_show);
-
-    ShowHeader();
-    write_stream_ << ConstRawData(input_line_.data(), input_len_);
-
-    for (size_t i = 0; i < shared_prefix_len - prefix_len; i++)
+  if (match_count == 1U)
+  {
+    const char* const first_name = first_match->GetName();
+    for (size_t i = prefix_len; i < shared_prefix_len; ++i)
     {
-      DisplayChar(ans_node->GetName()[i + prefix_len]);
+      DisplayChar(first_name[i]);
     }
+    return;
+  }
+
+  ShowHeader();
+  write_stream_ << ConstRawData(input_line_.data(), input_len_);
+
+  const char* const ref_name = first_match->GetName();
+  for (size_t i = prefix_len; i < shared_prefix_len; ++i)
+  {
+    DisplayChar(ref_name[i]);
   }
 }

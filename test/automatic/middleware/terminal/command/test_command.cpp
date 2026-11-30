@@ -96,10 +96,79 @@ void TestLsBuiltin()
   TEST_ASSERT(output.find("ramfs:dir1$ ") != std::string::npos);
 }
 
+void TestTabCompleteLcpAndSingleMatch()
+{
+  // 验证 abc / ax1 / ax2 的公共前缀在两种挂接顺序下都严格收缩为 "a"，且单候选直接补全。
+  // Verify abc / ax1 / ax2 LCP shrinks strictly to "a" in both insertion orders and a
+  // single match completes inline.
+  auto run_lcp_order = [](bool reverse_order)
+  {
+    TerminalFixture fixture;
+    int abc_cnt = 0;
+    int ax1_cnt = 0;
+    int ax2_cnt = 0;
+    int single_cnt = 0;
+    CommandState s_abc{"abc", &abc_cnt};
+    CommandState s_ax1{"ax1", &ax1_cnt};
+    CommandState s_ax2{"ax2", &ax2_cnt};
+    CommandState s_zz{"zz_cmd", &single_cnt};
+
+    auto cmd_abc =
+        LibXR::RamFS::CreateCommand<CommandState*>("abc", CountCommand, &s_abc);
+    auto cmd_ax1 =
+        LibXR::RamFS::CreateCommand<CommandState*>("ax1", CountCommand, &s_ax1);
+    auto cmd_ax2 =
+        LibXR::RamFS::CreateCommand<CommandState*>("ax2", CountCommand, &s_ax2);
+    auto cmd_zz =
+        LibXR::RamFS::CreateCommand<CommandState*>("zz_cmd", CountCommand, &s_zz);
+
+    if (reverse_order)
+    {
+      fixture.ramfs.Add(cmd_ax2);
+      fixture.ramfs.Add(cmd_ax1);
+      fixture.ramfs.Add(cmd_abc);
+    }
+    else
+    {
+      fixture.ramfs.Add(cmd_abc);
+      fixture.ramfs.Add(cmd_ax1);
+      fixture.ramfs.Add(cmd_ax2);
+    }
+    fixture.ramfs.Add(cmd_zz);
+
+    // "a\t" 若误扩张成 "ax"，继续输入 "bc\n" 将成为 "axbc" 而非 "abc"。
+    // If "a\t" wrongly expanded to "ax", typing "bc\n" would invoke "axbc" instead of
+    // "abc".
+    auto out = fixture.SendText("a\t");
+    TEST_ASSERT(out.find("abc") != std::string::npos);
+    TEST_ASSERT(out.find("ax1") != std::string::npos);
+    TEST_ASSERT(out.find("ax2") != std::string::npos);
+    TEST_ASSERT(out.size() >= std::strlen("ramfs:/$ a") &&
+                out.compare(out.size() - std::strlen("ramfs:/$ a"),
+                            std::strlen("ramfs:/$ a"), "ramfs:/$ a") == 0);
+    TEST_ASSERT(fixture.terminal.input_line_[0] == 'a' &&
+                fixture.terminal.input_len_ == 1U);
+
+    fixture.SendText("bc\n");
+    TEST_ASSERT(abc_cnt == 1 && ax1_cnt == 0 && ax2_cnt == 0);
+
+    // 单候选 "z\t" 应直接在当前行补全为 "zz_cmd" 且不输出候选列表换行。
+    // Single match "z\t" completes inline to "zz_cmd" without printing a candidate list.
+    auto single_out = fixture.SendText("z\t");
+    TEST_ASSERT(single_out == "zz_cmd");
+    fixture.SendText("\n");
+    TEST_ASSERT(single_cnt == 1);
+  };
+
+  run_lcp_order(false);
+  run_lcp_order(true);
+}
+
 }  // namespace
 
 void test_terminal_command()
 {
   TestCdBuiltins();
   TestLsBuiltin();
+  TestTabCompleteLcpAndSingleMatch();
 }
