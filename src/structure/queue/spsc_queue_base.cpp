@@ -16,6 +16,17 @@ static_assert(PAYLOAD_ALLOC_ALIGN > 0U &&
 static_assert(PAYLOAD_ALLOC_ALIGN <= std::numeric_limits<size_t>::max() - sizeof(void*));
 constexpr size_t ALLOC_OVERHEAD = PAYLOAD_ALLOC_ALIGN + sizeof(void*);
 
+constexpr bool NeedsAlignedPayloadAlloc(size_t element_align)
+{
+  return (PAYLOAD_ALLOC_ALIGN > sizeof(void*)) && (element_align > sizeof(void*));
+}
+
+size_t ValidateElementSize(size_t element_size)
+{
+  REQUIRE(element_size > 0U);
+  return element_size;
+}
+
 size_t ComputeStride(size_t element_size, size_t element_align)
 {
   REQUIRE(element_size > 0U && element_align > 0U &&
@@ -27,8 +38,15 @@ size_t ComputeStride(size_t element_size, size_t element_align)
 }  // namespace
 
 SPSCQueueBase::SPSCQueueBase(size_t element_size, size_t capacity)
-    : SPSCQueueBase(element_size, alignof(std::byte), capacity)
+    : element_size_(ValidateElementSize(element_size)),
+      capacity_(capacity),
+      payload_stride_(element_size_),
+      payloads_(nullptr),
+      aligned_payload_alloc_(false),
+      head_(0),
+      tail_(0)
 {
+  InitStoragePlain();
 }
 
 SPSCQueueBase::SPSCQueueBase(size_t element_size, size_t element_align, size_t capacity)
@@ -36,27 +54,54 @@ SPSCQueueBase::SPSCQueueBase(size_t element_size, size_t element_align, size_t c
       capacity_(capacity),
       payload_stride_(ComputeStride(element_size, element_align)),
       payloads_(nullptr),
+      aligned_payload_alloc_(NeedsAlignedPayloadAlloc(element_align)),
       head_(0),
       tail_(0)
 {
-  InitStorage();
+  if (aligned_payload_alloc_)
+  {
+    InitStorageAligned();
+  }
+  else
+  {
+    InitStoragePlain();
+  }
 }
 
-void SPSCQueueBase::InitStorage()
+size_t SPSCQueueBase::ComputePayloadBytes() const
 {
   constexpr size_t MAX_SIZE = std::numeric_limits<size_t>::max();
   REQUIRE(capacity_ > 0U && capacity_ <= MAX_SIZE - 1U);
 
   const size_t ring_capacity = RingCapacity();
   REQUIRE(payload_stride_ <= (MAX_SIZE - ALLOC_OVERHEAD) / ring_capacity);
-  const size_t payload_bytes = payload_stride_ * ring_capacity;
+  return payload_stride_ * ring_capacity;
+}
+
+void SPSCQueueBase::InitStoragePlain()
+{
+  const size_t payload_bytes = ComputePayloadBytes();
+  void* const raw = ::operator new(payload_bytes);
+  payloads_ = ::new (raw) std::byte[payload_bytes];
+}
+
+void SPSCQueueBase::InitStorageAligned()
+{
+  const size_t payload_bytes = ComputePayloadBytes();
   void* const raw = ::operator new(payload_bytes, std::align_val_t{PAYLOAD_ALLOC_ALIGN});
   payloads_ = ::new (raw) std::byte[payload_bytes];
 }
 
 SPSCQueueBase::~SPSCQueueBase()
 {
-  ::operator delete(payloads_, std::align_val_t{PAYLOAD_ALLOC_ALIGN});
+  if (aligned_payload_alloc_)
+  {
+    ::operator delete(payloads_, std::align_val_t{PAYLOAD_ALLOC_ALIGN});
+  }
+  else
+  {
+    ::operator delete(payloads_);
+  }
 }
 
 ErrorCode SPSCQueueBase::PushBytes(const void* value)

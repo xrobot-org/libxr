@@ -1,17 +1,12 @@
 #include "write_port.hpp"
 
-#include <new>
-
 using namespace LibXR;
 
 WritePort::WritePort(size_t queue_size, size_t buffer_size)
     : queue_requests_(queue_size != 0U
-                          ? new (std::align_val_t(LibXR::CONCURRENCY_ALIGNMENT))
-                                SPSCQueue<Request>(ValidateQueueSize(queue_size))
+                          ? new SPSCQueue<Request>(ValidateQueueSize(queue_size))
                           : nullptr),
-      queue_data_(buffer_size != 0U ? new (std::align_val_t(LibXR::CONCURRENCY_ALIGNMENT))
-                                          SPSCQueue<uint8_t>(buffer_size)
-                                    : nullptr)
+      queue_data_(buffer_size != 0U ? new SPSCQueue<uint8_t>(buffer_size) : nullptr)
 {
 }
 
