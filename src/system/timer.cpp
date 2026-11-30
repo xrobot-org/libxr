@@ -2,14 +2,13 @@
 
 #include <type_traits>
 
-#include "lockfree_list.hpp"
-
 using namespace LibXR;
 
 static_assert(sizeof(void*) != 8 || sizeof(Timer::ControlBlock) == 32U);
 static_assert(sizeof(void*) != 4 || sizeof(Timer::ControlBlock) == 20U);
+static_assert(std::is_trivially_destructible_v<Timer::ControlBlock>);
+static_assert(std::is_trivially_destructible_v<decltype(Timer::tail_sentinel_)>);
 static_assert(std::is_trivially_destructible_v<decltype(Timer::head_)>);
-static_assert(std::is_trivially_destructible_v<decltype(Timer::thread_started_)>);
 
 void Timer::Start(TimerHandle handle)
 {
@@ -43,12 +42,23 @@ void Timer::RefreshThreadFunction(void*)
 void Timer::Add(TimerHandle handle)
 {
   ASSERT(handle != nullptr);
+  ASSERT(handle->fun_ != nullptr);
+  ASSERT(handle->cycle_ > 0U);
+#ifdef LIBXR_DEBUG_BUILD
+  ASSERT(handle != &tail_sentinel_);
   ASSERT(handle->next_.load(std::memory_order_relaxed) == nullptr);
-  ASSERT(head_.load(std::memory_order_relaxed) != handle);
+#endif
 
   ControlBlock* current_head = head_.load(std::memory_order_acquire);
   do
   {
+#ifdef LIBXR_DEBUG_BUILD
+    for (ControlBlock* pos = current_head; pos != &tail_sentinel_;
+         pos = pos->next_.load(std::memory_order_acquire))
+    {
+      ASSERT(pos != handle);
+    }
+#endif
     handle->next_.store(current_head, std::memory_order_relaxed);
   } while (!head_.compare_exchange_weak(current_head, handle, std::memory_order_release,
                                         std::memory_order_acquire));
@@ -66,21 +76,20 @@ void Timer::Add(TimerHandle handle)
 
 void Timer::Refresh()
 {
-  for (LockFreeList::BaseNode* pos = head_.load(std::memory_order_acquire);
-       pos != nullptr; pos = pos->next_.load(std::memory_order_acquire))
+  for (ControlBlock* pos = head_.load(std::memory_order_acquire); pos != &tail_sentinel_;
+       pos = pos->next_.load(std::memory_order_acquire))
   {
-    auto& block = *static_cast<ControlBlock*>(pos);
-    if (!block.enable_)
+    if (!pos->enable_)
     {
       continue;
     }
 
-    block.count_++;
+    pos->count_++;
 
-    if (block.count_ >= block.cycle_)
+    if (pos->count_ >= pos->cycle_)
     {
-      block.count_ = 0;
-      block.Run();
+      pos->count_ = 0;
+      pos->Run();
     }
   }
 }

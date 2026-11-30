@@ -977,7 +977,7 @@ void TestUserId()
   // 屏蔽自动创建定时线程，由测试主动调用 Refresh()。
   // Suppress automatic timer-thread creation; this test drives Refresh() manually.
   LibXR::Timer::thread_started_.store(1U, std::memory_order_relaxed);
-  LibXR::Timer::head_.store(nullptr, std::memory_order_relaxed);
+  LibXR::Timer::head_.store(&LibXR::Timer::tail_sentinel_, std::memory_order_relaxed);
 
   class RamFlash : public LibXR::Flash
   {

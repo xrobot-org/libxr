@@ -3,7 +3,6 @@
 #include <atomic>
 
 #include "libxr_def.hpp"
-#include "lockfree_list.hpp"
 #include "thread.hpp"
 
 namespace LibXR
@@ -30,7 +29,7 @@ class Timer
    * @brief  控制块类，存储任务信息
    *         Control block class for storing task information
    */
-  class ControlBlock : public LockFreeList::BaseNode
+  class ControlBlock
   {
    public:
     /**
@@ -55,6 +54,9 @@ class Timer
      *         Runs the scheduled task
      */
     void Run() { fun_(this); }
+
+    std::atomic<ControlBlock*> next_{
+        nullptr};  ///< 链表后继指针 / Next node pointer in the timer list
 
     void (*fun_)(ControlBlock*) =
         nullptr;           ///< 任务执行函数 / Function pointer to the task
@@ -162,11 +164,18 @@ class Timer
    *         Adds a periodic task
    * @param  handle 任务句柄 / Timer handle to add
    *
-   * @note 无锁将 `handle` 头插到静态原子表头 `head_`，并通过 `thread_started_` 原子地至多
-   *       启动一次管理线程 `libxr_timer_task`；本函数自身无堆分配且零 `.init_array`
-   * 构造。 Lock-free prepends `handle` onto the static atomic `head_` and atomically
-   * starts the management thread `libxr_timer_task` at most once via `thread_started_`;
-   *       performs zero heap allocation itself with zero `.init_array` initialization.
+   * @pre `handle` 非空且已配置有效的 `fun_` 与非零 `cycle_`，此前从未调用过
+   * `Add(handle)`， 且在程序生命周期内保持存活；须在非中断（非 ISR）普通执行上下文调用。
+   *      `handle` must be non-null with a valid `fun_` and non-zero `cycle_`, must never
+   *      have been added before, and must stay alive for the program lifetime; must be
+   *      called from normal (non-ISR) context.
+   * @note 链表挂接过程无锁且自身无堆分配、零 `.init_array`
+   * 构造；在多线程平台上，系统首次调用 `Add()` 会通过 `thread_started_` 原子启动管理线程
+   * `libxr_timer_task` 并经 `Thread::Create()` 分配线程资源（单线程平台零堆分配）。 List
+   * insertion is lock-free, allocation-free itself, and has zero `.init_array`
+   *       initialization; on multi-threaded platforms the very first `Add()` atomically
+   *       starts `libxr_timer_task` via `thread_started_` and allocates thread resources
+   *       through `Thread::Create()` (zero heap allocation on single-threaded targets).
    */
   static void Add(TimerHandle handle);
 
@@ -175,14 +184,15 @@ class Timer
    *         Refreshes the state of periodic tasks
    *
    * @details
-   * 该方法以 acquire 语义遍历 `head_` 任务链表，并检查任务是否应当运行。
-   * 若任务启用，并且 `count_` 达到 `cycle_`，则执行任务并重置计数器。
-   * 第一次 `Add()` 之前 `head_` 为空，此时直接返回。
+   * 该方法以 acquire 语义遍历 `head_` 至 `tail_sentinel_`
+   * 的任务链表，并检查任务是否应当运行。 若任务启用，并且 `count_` 达到
+   * `cycle_`，则执行任务并重置计数器。 第一次 `Add()` 之前 `head_` 指向
+   * `tail_sentinel_`，此时直接返回。
    *
-   * This method traverses the `head_` task list with acquire ordering and checks whether
-   * a task should run. If a task is enabled and its `count_` reaches `cycle_`, the task
-   * is executed and the counter is reset. Before the first `Add()`, `head_` is null and
-   * the method returns at once.
+   * This method traverses the task list from `head_` to `tail_sentinel_` with acquire
+   * ordering and checks whether a task should run. If a task is enabled and its `count_`
+   * reaches `cycle_`, the task is executed and the counter is reset. Before the first
+   * `Add()`, `head_` points to `tail_sentinel_` and the method returns at once.
    */
   static void Refresh();
   /**
@@ -191,8 +201,10 @@ class Timer
    */
   static void RefreshTimerInIdle();
 
-  static inline constinit std::atomic<ControlBlock*> head_{
-      nullptr};  ///< 定时任务链表原子表头 / Atomic head of registered timer tasks
+  static ControlBlock tail_sentinel_;  ///< 静态链表尾哨兵节点 / Static list tail sentinel
+
+  static std::atomic<ControlBlock*>
+      head_;  ///< 定时任务链表原子表头 / Atomic head of registered timer tasks
 
   static inline constinit std::atomic<uint32_t> thread_started_{
       0U};  ///< 管理线程单次启动标记 / Single-launch state for the management thread
@@ -204,5 +216,8 @@ class Timer
       LibXR::Thread::Priority::MEDIUM;        ///< 线程优先级 / Thread priority
   static inline uint32_t stack_depth_ = 512;  ///< 线程栈深度 / Thread stack depth
 };
+
+inline constinit Timer::ControlBlock Timer::tail_sentinel_{};
+inline constinit std::atomic<Timer::ControlBlock*> Timer::head_{&Timer::tail_sentinel_};
 
 }  // namespace LibXR
