@@ -586,6 +586,6 @@ inline void Topic::RegisterCallback(Callback& cb)
   }
 
   auto* node = new CallbackBlock(cb);
-  block_->data_.subers.Add(*node);
+  block_->subers.Add(*node);
 }
 }  // namespace LibXR

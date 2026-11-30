@@ -63,8 +63,8 @@ void Topic::DispatchSubscriber(SuberBlock& block, MicrosecondTimestamp timestamp
 void Topic::DispatchSubscribers(TopicHandle topic, MicrosecondTimestamp timestamp,
                                 void* payload_addr, bool from_callback, bool in_isr)
 {
-  const size_t payload_size = topic->data_.payload_size;
-  topic->data_.subers.ForeachNode(
+  const size_t payload_size = topic->payload_size;
+  topic->subers.ForeachNode(
       [=](LockFreeList::BaseNode& node)
       {
         DispatchSubscriber(static_cast<SuberBlock&>(node), timestamp, payload_addr,
@@ -80,7 +80,7 @@ void Topic::CheckPublishContract(TopicHandle topic, TypeID::ID payload_type_id,
 {
   ASSERT(topic != nullptr);
   ASSERT(payload_type_id != nullptr);
-  ASSERT(topic->data_.payload_type_id == payload_type_id);
-  ASSERT(topic->data_.payload_size == payload_size);
-  ASSERT(topic->data_.payload_alignment == payload_alignment);
+  ASSERT(topic->payload_type_id == payload_type_id);
+  ASSERT(topic->payload_size == payload_size);
+  ASSERT(topic->payload_alignment == payload_alignment);
 }

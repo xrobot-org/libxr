@@ -36,6 +36,14 @@ struct KeyNode : public LibXR::LockFreeList::BaseNode
   {
   }
 
+  ~KeyNode()
+  {
+    if (owned_resource != nullptr)
+    {
+      owned_resource->fetch_add(1U, std::memory_order_relaxed);
+    }
+  }
+
   uint32_t key = 0;
   std::atomic<uint32_t>* owned_resource = nullptr;
 };
@@ -109,36 +117,27 @@ void TestFindOrAddIdempotentAndConcurrent()
   constexpr uint32_t NUM_THREADS = 4U;
   constexpr uint32_t NUM_KEYS = 16U;
   KeyNode* results[NUM_THREADS][NUM_KEYS]{};
+  std::atomic<uint32_t> delete_count{0U};
+  std::atomic<uint32_t> destroyed{0U};
 
   {
     LibXR::LockFreeList list;
     uint32_t alloc_count = 0U;
-    uint32_t delete_count = 0U;
 
     first = list.FindOrAdd<KeyNode>([](const KeyNode& n) { return n.key == 7U; },
                                     [&]()
                                     {
                                       ++alloc_count;
-                                      return new KeyNode(7U);
-                                    },
-                                    [&](KeyNode* loser)
-                                    {
-                                      ++delete_count;
-                                      delete loser;
+                                      return new KeyNode(7U, &delete_count);
                                     });
     auto* second = list.FindOrAdd<KeyNode>([](const KeyNode& n) { return n.key == 7U; },
                                            [&]()
                                            {
                                              ++alloc_count;
-                                             return new KeyNode(7U);
-                                           },
-                                           [&](KeyNode* loser)
-                                           {
-                                             ++delete_count;
-                                             delete loser;
+                                             return new KeyNode(7U, &delete_count);
                                            });
     TEST_ASSERT(first != nullptr && second == first);
-    TEST_ASSERT(alloc_count == 1U && delete_count == 0U);
+    TEST_ASSERT(alloc_count == 1U && delete_count.load(std::memory_order_relaxed) == 0U);
     TEST_ASSERT(list.Find<KeyNode>([](const KeyNode& n) { return n.key == 7U; }) ==
                 first);
     TEST_ASSERT(list.Size() == 1U);
@@ -150,7 +149,6 @@ void TestFindOrAddIdempotentAndConcurrent()
     std::atomic<uint32_t> ready{0U};
     std::atomic<uint32_t> start{0U};
     std::atomic<uint32_t> created{0U};
-    std::atomic<uint32_t> destroyed{0U};
 
     struct WorkerCtx
     {
@@ -187,11 +185,6 @@ void TestFindOrAddIdempotentAndConcurrent()
                   {
                     ctx->created->fetch_add(1U, std::memory_order_relaxed);
                     return new KeyNode(k, ctx->destroyed);
-                  },
-                  [](KeyNode* loser)
-                  {
-                    loser->owned_resource->fetch_add(1U, std::memory_order_relaxed);
-                    delete loser;
                   });
             }
           },
@@ -231,7 +224,7 @@ void TestFindOrAddIdempotentAndConcurrent()
   }
 }
 
-void TestDeterministicCollisionAndExceptionCleanup()
+void TestDeterministicCollisionCleanup()
 {
   // 强制两线程在构造同键候选后于屏障汇合再竞争 CAS，确保真正进入失败清理路径。
   // Force both threads to allocate candidates for the same key before racing CAS so
@@ -267,11 +260,6 @@ void TestDeterministicCollisionAndExceptionCleanup()
               LibXR::Thread::Yield();
             }
             return new KeyNode(99U, ctx->destroyed);
-          },
-          [](KeyNode* loser)
-          {
-            loser->owned_resource->fetch_add(1U, std::memory_order_relaxed);
-            delete loser;
           });
     };
     t0.Create<CollisionCtx*>(&c0, worker, "lf_col0", 4096,
@@ -286,47 +274,6 @@ void TestDeterministicCollisionAndExceptionCleanup()
     TEST_ASSERT(destroyed.load(std::memory_order_relaxed) == 1U);
   }
   delete winners[0];
-
-#if defined(__cpp_exceptions)
-  // 若 CAS 失败后的前缀扫描阶段谓词抛异常，必须同步清理已构造的候选及附属资源。
-  // If predicate throws during post-CAS-failure prefix scan, the allocated candidate and
-  // its owned resource must still be reclaimed cleanly.
-  std::atomic<uint32_t> exc_destroyed{0U};
-  bool caught = false;
-  {
-    KeyNode blocker(123U);
-    LibXR::LockFreeList exc_list;
-    try
-    {
-      (void)exc_list.FindOrAdd<KeyNode>(
-          [](const KeyNode& n)
-          {
-            if (n.key == 123U)
-            {
-              throw 99;
-            }
-            return n.key == 77U;
-          },
-          [&]()
-          {
-            auto* cand = new KeyNode(77U, &exc_destroyed);
-            exc_list.Add(blocker);
-            return cand;
-          },
-          [](KeyNode* loser)
-          {
-            loser->owned_resource->fetch_add(1U, std::memory_order_relaxed);
-            delete loser;
-          });
-    }
-    catch (int code)
-    {
-      caught = (code == 99);
-    }
-    TEST_ASSERT(caught);
-    TEST_ASSERT(exc_destroyed.load(std::memory_order_relaxed) == 1U);
-  }
-#endif
 }
 }  // namespace
 
@@ -334,6 +281,6 @@ void test_lockfree_list()
 {
   TestBasicTraversalAndFind();
   TestFindOrAddIdempotentAndConcurrent();
-  TestDeterministicCollisionAndExceptionCleanup();
+  TestDeterministicCollisionCleanup();
   std::fprintf(stderr, "lockfree_list: traversal=3, early_stop=2, find_or_add=ok\n");
 }

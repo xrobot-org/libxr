@@ -292,7 +292,6 @@ void DeviceComposition::BuildBos()
     return;
   }
 
-  auto** caps = new BosCapability*[max_caps];
   struct BuildState
   {
     const DeviceComposition* self = nullptr;
@@ -300,7 +299,7 @@ void DeviceComposition::BuildBos()
     size_t max_caps = 0U;
     size_t bos_cap_count = 0U;
     size_t bos_bytes = LibXR::USB::BOS_HEADER_SIZE + LibXR::USB::USB2_EXT_CAP_SIZE;
-  } build{this, caps, max_caps, 0U,
+  } build{this, nullptr, max_caps, 0U,
           LibXR::USB::BOS_HEADER_SIZE + LibXR::USB::USB2_EXT_CAP_SIZE};
 
   if (unique_builders != 0U)
@@ -314,6 +313,10 @@ void DeviceComposition::BuildBos()
                                               s->self->composite_);
           if (BosCapability* cap = builder(ctx))
           {
+            if (s->caps == nullptr)
+            {
+              s->caps = new BosCapability*[s->max_caps];
+            }
             const size_t cap_size = cap->GetMaxCapabilityDescriptorSize();
             REQUIRE(cap_size <= std::numeric_limits<size_t>::max() - s->bos_bytes);
             s->bos_bytes += cap_size;
@@ -331,11 +334,15 @@ void DeviceComposition::BuildBos()
     {
       if (BosCapability* cap = classes_[i]->GetBosCapability(j))
       {
+        if (build.caps == nullptr)
+        {
+          build.caps = new BosCapability*[build.max_caps];
+        }
         const size_t cap_size = cap->GetMaxCapabilityDescriptorSize();
         REQUIRE(cap_size <= std::numeric_limits<size_t>::max() - build.bos_bytes);
         build.bos_bytes += cap_size;
         REQUIRE(build.bos_cap_count < build.max_caps);
-        caps[build.bos_cap_count++] = cap;
+        build.caps[build.bos_cap_count++] = cap;
         ++class_added;
       }
     }
@@ -344,11 +351,10 @@ void DeviceComposition::BuildBos()
 
   if (build.bos_cap_count == 0U)
   {
-    delete[] caps;
     return;
   }
 
-  bos_.Adopt(caps, build.bos_cap_count, build.bos_bytes);
+  bos_.Adopt(build.caps, build.bos_cap_count, build.bos_bytes);
 }
 
 ErrorCode DeviceComposition::SetConfiguration(uint8_t value, Speed speed, bool in_isr)
