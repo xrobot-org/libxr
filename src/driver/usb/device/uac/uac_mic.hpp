@@ -1141,7 +1141,7 @@ void UAC1MicrophoneQ<CHANNELS, BITS_PER_SAMPLE>::KickOneFrame(bool in_isr)
     frame_drops_.fetch_add(1U, std::memory_order_relaxed);
     return;
   }
-  ASSERT(amount <= timing_.packet && slot.data.size_ >= amount);
+  ASSERT_FROM_CALLBACK(amount <= timing_.packet && slot.data.size_ >= amount, in_isr);
   auto* out = static_cast<uint8_t*>(slot.data.addr_);
   if constexpr (FRAME_BYTES > 1U)
   {
@@ -1179,7 +1179,7 @@ void UAC1MicrophoneQ<CHANNELS, BITS_PER_SAMPLE>::KickOneFrame(bool in_isr)
   // Isochronous transfers have no closing zero-length packet; on ABORTED the slot is
   // free.
   const ErrorCode result = ep_->Submit(slot, amount, false, in_isr);
-  ASSERT(result == ErrorCode::OK || result == ErrorCode::ABORTED);
+  ASSERT_FROM_CALLBACK(result == ErrorCode::OK || result == ErrorCode::ABORTED, in_isr);
   UNUSED(result);
 }
 

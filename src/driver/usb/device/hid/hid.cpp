@@ -87,7 +87,7 @@ ErrorCode HID::SendInputReport(ConstRawData report, bool in_isr)
   // The host knows the report length from the report descriptor, so no closing packet;
   // on ABORTED the slot is free.
   const ErrorCode result = ep->Submit(slot, report.size_, false, in_isr);
-  ASSERT(result == ErrorCode::OK || result == ErrorCode::ABORTED);
+  ASSERT_FROM_CALLBACK(result == ErrorCode::OK || result == ErrorCode::ABORTED, in_isr);
   return result == ErrorCode::OK ? ErrorCode::OK : ErrorCode::FAILED;
 }
 
@@ -403,7 +403,7 @@ void HID::OnDataOutCompleteStatic(bool in_isr, HID* self,
     // 未绑定时 OUT 只会以 ABORTED 结束，不借出槽（见 Endpoint::Close）。
     // While unbound an OUT only ends with ABORTED and lends no slot (see
     // Endpoint::Close).
-    ASSERT(!completion.slot.Valid());
+    ASSERT_FROM_CALLBACK(!completion.slot.Valid(), in_isr);
     return;
   }
   self->OnDataOutComplete(in_isr, completion);

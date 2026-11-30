@@ -363,8 +363,8 @@ ErrorCode STM32SPI::MemRead(uint16_t reg, RawData read_data, OperationRW& op, bo
   RawData rx = GetRxBuffer();
   RawData tx = GetTxBuffer();
 
-  ASSERT(rx.size_ >= need_read + 1);
-  ASSERT(tx.size_ >= need_read + 1);
+  ASSERT_FROM_CALLBACK(rx.size_ >= need_read + 1, in_isr);
+  ASSERT_FROM_CALLBACK(tx.size_ >= need_read + 1, in_isr);
 
   if (need_read + 1 > dma_enable_min_size_)
   {

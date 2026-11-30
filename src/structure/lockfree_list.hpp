@@ -323,7 +323,9 @@ class LockFreeList
 
     NodeType* const candidate = make_node();
     ASSERT(candidate != nullptr);
+#ifdef LIBXR_DEBUG_BUILD
     ASSERT(candidate->next_.load(std::memory_order_relaxed) == nullptr);
+#endif
 
     for (;;)
     {

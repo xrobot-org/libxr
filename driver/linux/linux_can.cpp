@@ -804,8 +804,10 @@ void LinuxCANFD::StartRuntime()
 
   // 与 LinuxUART 一致：构造期完成等待与打开，调用方不再处理 down 状态。
   // Like LinuxUART: the constructor waits and opens, so callers never see down.
-  REQUIRE(OpenSocket() == ErrorCode::OK);
-  REQUIRE(StartReceiveThread() == ErrorCode::OK);
+  const ErrorCode open_result = OpenSocket();
+  REQUIRE(open_result == ErrorCode::OK);
+  const ErrorCode start_result = StartReceiveThread();
+  REQUIRE(start_result == ErrorCode::OK);
   open_.store(true, std::memory_order_release);
 }
 

@@ -92,7 +92,7 @@ void LibXR::PlatformInit()
                   emit(second, second_size);
                   return first_size + second_size;
                 });
-            DEV_ASSERT(accepted == offered);
+            DEV_ASSERT_FROM_CALLBACK(accepted == offered, owner_in_isr);
           }
         });
   };

@@ -73,7 +73,7 @@ size_t Topic::Server::ParseDataRaw(ConstRawData data, bool from_callback, bool i
   while (remaining > 0)
   {
     const size_t piece = LibXR::min(remaining, queue_.EmptySize());
-    ASSERT(piece > 0);
+    ASSERT_FROM_CALLBACK(piece > 0, in_isr);
     (void)queue_.PushBatchBytes(bytes, piece);
     bytes += piece;
     remaining -= piece;

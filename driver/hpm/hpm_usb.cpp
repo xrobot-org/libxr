@@ -778,8 +778,8 @@ bool HPMUSBEndpoint::SpinQuiescent() const
 ErrorCode HPMUSBEndpoint::StartHardware(const HwRequest& request, bool in_isr)
 {
   UNUSED(in_isr);
-  ASSERT(queued_ < slots_ && !stopping_);
-  ASSERT(request.length <= MAX_BYTES);
+  ASSERT_FROM_CALLBACK(queued_ < slots_ && !stopping_, in_isr);
+  ASSERT_FROM_CALLBACK(request.length <= MAX_BYTES, in_isr);
   const uint8_t num = Num();
   auto* regs = Regs();
   const uint32_t bit = Bit();
@@ -1064,7 +1064,7 @@ uint8_t HPMUSBEndpoint::TakeOutcomes(StopOutcome (&outcomes)[MAX_SLOTS]) const
 
 bool HPMUSBEndpoint::FinishStop(bool in_isr)
 {
-  ASSERT(stopping_);
+  ASSERT_FROM_CALLBACK(stopping_, in_isr);
   if (!Quiescent())
   {
     return false;

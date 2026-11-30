@@ -1388,13 +1388,13 @@ void STM32OtgEndpoint::CloseHardware(bool in_isr)
 ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
 {
   UNUSED(in_isr);
-  ASSERT(!active_);
+  ASSERT_FROM_CALLBACK(!active_, in_isr);
   const uint8_t num = Num();
   const uint32_t packet = GetConfig().max_packet_size;
   const bool iso = GetConfig().type == Type::ISOCHRONOUS;
   // 核心按 HardwareLimits 保证长度。
   // The core keeps the length within HardwareLimits.
-  ASSERT(num == 0U || request.length <= MAX_BYTES);
+  ASSERT_FROM_CALLBACK(num == 0U || request.length <= MAX_BYTES, in_isr);
   const uint32_t length = static_cast<uint32_t>(request.length);
   const uint32_t packets = length == 0U ? 1U : (length + packet - 1U) / packet;
   hw_data_ = request.data;
@@ -1500,7 +1500,7 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
     // 长度是包长的整数倍（Endpoint::Receive）；OUT 大小按字对齐（RM0468 p.2801）。
     // The length is a packet multiple (Endpoint::Receive); OUT sizes are word aligned
     // (RM0468 p.2801).
-    ASSERT(length != 0U);
+    ASSERT_FROM_CALLBACK(length != 0U, in_isr);
     const uint32_t size = (length + 3U) & ~3U;
     hw_programmed_ = size;
     regs->DOEPTSIZ = (packets << PKTCNT_POS) | size;
@@ -1745,7 +1745,7 @@ void STM32OtgEndpoint::EndPending()
 
 bool STM32OtgEndpoint::FinishStop(bool in_isr, bool quiescent)
 {
-  ASSERT(stopping_);
+  ASSERT_FROM_CALLBACK(stopping_, in_isr);
   if (IsIn())
   {
     auto* regs = controller_.InEp(Num());

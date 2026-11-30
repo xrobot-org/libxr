@@ -4,7 +4,9 @@ using namespace LibXR;
 
 LockFreeList::BaseNode::~BaseNode()
 {
+#ifdef LIBXR_DEBUG_BUILD
   ASSERT(next_.load(std::memory_order_relaxed) == nullptr);
+#endif
 }
 
 LockFreeList::~LockFreeList()
@@ -21,7 +23,9 @@ LockFreeList::~LockFreeList()
 
 void LockFreeList::Add(BaseNode& data)
 {
+#ifdef LIBXR_DEBUG_BUILD
   ASSERT(data.next_.load(std::memory_order_relaxed) == nullptr);
+#endif
   BaseNode* current_head = head_.next_.load(std::memory_order_acquire);
   do
   {

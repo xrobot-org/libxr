@@ -319,9 +319,9 @@ class GsUsbClass : public DeviceClass
     {
       // Close 使这个槽作废，交回得 OK 并释放它。
       // Close made the slot stale; handing it back returns OK and frees it.
-      ASSERT(out != nullptr);
+      ASSERT_FROM_CALLBACK(out != nullptr, in_isr);
       const ErrorCode result = out->ReleaseSlot(held_slot_);
-      ASSERT(result == ErrorCode::OK);
+      ASSERT_FROM_CALLBACK(result == ErrorCode::OK, in_isr);
       UNUSED(result);
       held_slot_ = Endpoint::Slot{};
     }
@@ -1222,7 +1222,8 @@ class GsUsbClass : public DeviceClass
       // ABORTED：端点在借出之后被关闭，槽已空闲，这一帧随绑定丢弃。
       // ABORTED: the endpoint closed after the lend; the slot is free and the frame is
       // dropped with the binding.
-      ASSERT(result == ErrorCode::OK || result == ErrorCode::ABORTED);
+      ASSERT_FROM_CALLBACK(result == ErrorCode::OK || result == ErrorCode::ABORTED,
+                           in_isr);
       if (result != ErrorCode::OK)
       {
         return;
@@ -1560,7 +1561,7 @@ class GsUsbClass : public DeviceClass
       // 未绑定时 OUT 只会以 ABORTED 结束，不借出槽（见 Endpoint::Close）。
       // While unbound an OUT only ends with ABORTED and lends no slot (see
       // Endpoint::Close).
-      ASSERT(!completion.slot.Valid());
+      ASSERT_FROM_CALLBACK(!completion.slot.Valid(), in_isr);
       return;
     }
     self->OnDataOut(in_isr, completion);
@@ -1667,7 +1668,7 @@ class GsUsbClass : public DeviceClass
   void ReleaseOut(bool in_isr, const Endpoint::Slot& slot)
   {
     const ErrorCode result = data_out_->ReleaseSlot(slot);
-    ASSERT(result == ErrorCode::OK);
+    ASSERT_FROM_CALLBACK(result == ErrorCode::OK, in_isr);
     UNUSED(result);
     ArmOut(in_isr);
   }
@@ -1685,7 +1686,7 @@ class GsUsbClass : public DeviceClass
   void ArmOut(bool in_isr)
   {
     const ErrorCode result = data_out_->Receive(data_out_->MaxTransferSize(), in_isr);
-    ASSERT(result == ErrorCode::OK);
+    ASSERT_FROM_CALLBACK(result == ErrorCode::OK, in_isr);
     UNUSED(result);
   }
 

@@ -17,7 +17,7 @@ void CAN::Register(Callback cb, Type type, FilterMode mode, uint32_t start_id_ma
 
 void CAN::OnMessage(const ClassicPack& pack, bool in_isr)
 {
-  ASSERT(pack.type < Type::TYPE_NUM);
+  ASSERT_FROM_CALLBACK(pack.type < Type::TYPE_NUM, in_isr);
   subscriber_list_[static_cast<uint8_t>(pack.type)].Foreach<Filter>(
       [&](Filter& node)
       {
@@ -55,7 +55,7 @@ void FDCAN::OnMessage(const FDPack& pack, bool in_isr)
 {
   // FD 帧没有远程帧，订阅表只有 STANDARD 和 EXTENDED 两项。
   // FD frames have no remote form; the subscriber table holds only STANDARD and EXTENDED.
-  ASSERT(pack.type < Type::REMOTE_STANDARD);
+  ASSERT_FROM_CALLBACK(pack.type < Type::REMOTE_STANDARD, in_isr);
   subscriber_list_fd_[static_cast<uint8_t>(pack.type)].Foreach<Filter>(
       [&](Filter& node)
       {

@@ -409,8 +409,8 @@ ErrorCode CH32SPI::MemRead(uint16_t reg, RawData read_data, OperationRW& op, boo
   RawData rx = GetRxBuffer();
   RawData tx = GetTxBuffer();
 
-  ASSERT(rx.size_ >= N + 1);
-  ASSERT(tx.size_ >= N + 1);
+  ASSERT_FROM_CALLBACK(rx.size_ >= N + 1, in_isr);
+  ASSERT_FROM_CALLBACK(tx.size_ >= N + 1, in_isr);
 
   const uint32_t TOTAL = N + 1;
 
@@ -721,8 +721,8 @@ ErrorCode CH32SPI::Transfer(size_t size, OperationRW& op, bool in_isr)
 
   RawData rx = GetRxBuffer();
   RawData tx = GetTxBuffer();
-  ASSERT(rx.size_ >= size);
-  ASSERT(tx.size_ >= size);
+  ASSERT_FROM_CALLBACK(rx.size_ >= size, in_isr);
+  ASSERT_FROM_CALLBACK(tx.size_ >= size, in_isr);
 
   if (size > dma_enable_min_size_)
   {

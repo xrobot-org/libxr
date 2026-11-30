@@ -464,11 +464,13 @@ ESP32USBDevice::ESP32USBDevice(
   {
     if (in_[i] != nullptr)
     {
-      REQUIRE(Register(*in_[i]) == ErrorCode::OK);
+      const ErrorCode reg_result = Register(*in_[i]);
+      REQUIRE(reg_result == ErrorCode::OK);
     }
     if (out_[i] != nullptr)
     {
-      REQUIRE(Register(*out_[i]) == ErrorCode::OK);
+      const ErrorCode reg_result = Register(*out_[i]);
+      REQUIRE(reg_result == ErrorCode::OK);
     }
   }
   // 不带 ESP_INTR_FLAG_IRAM：处理链会进入核心和类代码（在 flash 里），写 flash 期间中断
@@ -477,8 +479,9 @@ ESP32USBDevice::ESP32USBDevice(
   // flash), so while flash is written the interrupt is only deferred. Without
   // ESP_INTR_FLAG_SHARED: masking reroutes the source, which would block other sources
   // of a shared vector.
-  REQUIRE(esp_intr_alloc(ETS_USB_INTR_SOURCE, ESP_INTR_FLAG_INTRDISABLED, IsrEntry, this,
-                         &intr_handle_) == ESP_OK);
+  const esp_err_t intr_result = esp_intr_alloc(
+      ETS_USB_INTR_SOURCE, ESP_INTR_FLAG_INTRDISABLED, IsrEntry, this, &intr_handle_);
+  REQUIRE(intr_result == ESP_OK);
   intr_cpu_ = esp_intr_get_cpu(intr_handle_);
   intr_number_ = static_cast<uint32_t>(esp_intr_get_intno(intr_handle_));
 }
@@ -1158,7 +1161,7 @@ void ESP32USBEndpoint::CloseHardware(bool in_isr)
   // Windows host on the same IP in an STM32H723).
   auto* dev = Dwc();
   EpRegs* regs = IsIn() ? InEp(num) : OutEp(num);
-  DEV_ASSERT((regs->ctl & CTL_EPENA) == 0U);
+  DEV_ASSERT_FROM_CALLBACK((regs->ctl & CTL_EPENA) == 0U, in_isr);
   dev->daintmsk_reg.val &= ~(IsIn() ? (1UL << num) : ((1UL << num) << 16U));
   regs->ctl = (regs->ctl & CTL_KEEP) | CTL_SNAK;
 }
@@ -1166,7 +1169,7 @@ void ESP32USBEndpoint::CloseHardware(bool in_isr)
 ErrorCode ESP32USBEndpoint::StartHardware(const HwRequest& request, bool in_isr)
 {
   UNUSED(in_isr);
-  ASSERT(!active_);
+  ASSERT_FROM_CALLBACK(!active_, in_isr);
   const uint8_t num = Num();
   const uint32_t packet = GetConfig().max_packet_size;
   const bool iso = GetConfig().type == Type::ISOCHRONOUS;
@@ -1174,7 +1177,7 @@ ErrorCode ESP32USBEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   // 核心按 HardwareLimits 保证长度和包数。
   // The core keeps the length and the packet count within HardwareLimits.
   const uint32_t packets = length == 0U ? 1U : (length + packet - 1U) / packet;
-  ASSERT(packets <= MAX_PACKETS && length <= MAX_IN_BYTES);
+  ASSERT_FROM_CALLBACK(packets <= MAX_PACKETS && length <= MAX_IN_BYTES, in_isr);
   hw_data_ = request.data;
   hw_length_ = request.length;
   uint32_t parity = 0U;
@@ -1244,7 +1247,7 @@ ErrorCode ESP32USBEndpoint::StartHardware(const HwRequest& request, bool in_isr)
     // The length is a packet multiple (Endpoint::Receive); OUT sizes are word aligned
     // (RM0468 p.2801). The core promises writable bytes up to a cache-line multiple, so
     // rounding up to 4 bytes stays inside.
-    ASSERT(length != 0U);
+    ASSERT_FROM_CALLBACK(length != 0U, in_isr);
     const uint32_t size = (length + 3U) & ~3U;
     hw_programmed_ = size;
     regs->tsiz = (packets << TSIZ_PKTCNT_POS) | size;
@@ -1395,7 +1398,7 @@ void ESP32USBEndpoint::EndPending()
 
 bool ESP32USBEndpoint::FinishStop(bool in_isr, bool quiescent)
 {
-  ASSERT(stopping_);
+  ASSERT_FROM_CALLBACK(stopping_, in_isr);
   if (IsIn())
   {
     EpRegs* regs = InEp(Num());

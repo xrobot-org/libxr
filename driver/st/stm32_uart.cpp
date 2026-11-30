@@ -554,7 +554,7 @@ void STM32UART::SetRxDMA(bool in_isr)
 {
   if ((uart_handle_->Init.Mode & UART_MODE_RX) == UART_MODE_RX)
   {
-    ASSERT(uart_handle_->hdmarx != NULL);
+    ASSERT_FROM_CALLBACK(uart_handle_->hdmarx != NULL, in_isr);
 
 #if defined(LIBXR_STM32_UART_GPDMA)
     [[maybe_unused]] const auto start_linked_list_dma_rx_result =

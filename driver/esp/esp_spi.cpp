@@ -823,8 +823,8 @@ ErrorCode ESP32SPI::MemRead(uint16_t reg, RawData read_data, OperationRW& op, bo
   RawData tx = GetTxBuffer();
   const size_t total = read_data.size_ + 1U;
 
-  ASSERT(rx.size_ >= total);
-  ASSERT(tx.size_ >= total);
+  ASSERT_FROM_CALLBACK(rx.size_ >= total, in_isr);
+  ASSERT_FROM_CALLBACK(tx.size_ >= total, in_isr);
 
   auto* tx_ptr = static_cast<uint8_t*>(tx.addr_);
   tx_ptr[0] = static_cast<uint8_t>(reg | 0x80U);
@@ -906,8 +906,8 @@ ErrorCode ESP32SPI::Transfer(size_t size, OperationRW& op, bool in_isr)
 
   RawData rx = GetRxBuffer();
   RawData tx = GetTxBuffer();
-  ASSERT(rx.size_ >= size);
-  ASSERT(tx.size_ >= size);
+  ASSERT_FROM_CALLBACK(rx.size_ >= size, in_isr);
+  ASSERT_FROM_CALLBACK(tx.size_ >= size, in_isr);
 
   if (CanUseDma(size))
   {

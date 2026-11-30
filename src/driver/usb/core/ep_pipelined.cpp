@@ -11,10 +11,10 @@ void PipelinedEndpoint::SetMaxRequests(uint8_t max_requests)
 
 void PipelinedEndpoint::OnHardwareComplete(bool in_isr, size_t actual, ErrorCode result)
 {
-  ASSERT(IsReportResult(result));
+  ASSERT_FROM_CALLBACK(IsReportResult(result), in_isr);
   // 报告 TIMEOUT 之后再报告是后端违约，丢弃。
   // A report after TIMEOUT breaks the backend contract and is dropped.
-  ASSERT(stop_ != Stop::FAILED);
+  ASSERT_FROM_CALLBACK(stop_ != Stop::FAILED, in_isr);
   if (stop_ == Stop::FAILED)
   {
     return;
@@ -41,7 +41,7 @@ void PipelinedEndpoint::OnHardwareComplete(bool in_isr, size_t actual, ErrorCode
       inflight_ = PopAhead();
       slot_states_.FinishFree(index);
     }
-    ASSERT(stop_reports_ != 0U);
+    ASSERT_FROM_CALLBACK(stop_reports_ != 0U, in_isr);
     if (--stop_reports_ != 0U)
     {
       return;
@@ -56,10 +56,10 @@ void PipelinedEndpoint::OnHardwareComplete(bool in_isr, size_t actual, ErrorCode
   {
     return;
   }
-  ASSERT(result != ErrorCode::TIMEOUT);
+  ASSERT_FROM_CALLBACK(result != ErrorCode::TIMEOUT, in_isr);
   if (in_backend_)
   {
-    ASSERT(!held_);
+    ASSERT_FROM_CALLBACK(!held_, in_isr);
     held_ = true;
     held_actual_ = actual;
     held_result_ = result;
@@ -100,7 +100,7 @@ void PipelinedEndpoint::StartNext(bool in_isr)
       {
         return;
       }
-      ASSERT(ahead_count_ < sizeof(ahead_));
+      ASSERT_FROM_CALLBACK(ahead_count_ < sizeof(ahead_), in_isr);
       ahead_[ahead_count_++] = queued.index;
       StartAhead(in_isr);
       continue;
@@ -128,7 +128,7 @@ void PipelinedEndpoint::StartInflight(bool in_isr, size_t length)
   in_backend_ = false;
   if (result != ErrorCode::OK)
   {
-    ASSERT(!held_);
+    ASSERT_FROM_CALLBACK(!held_, in_isr);
     FinishInflight(in_isr, ErrorCode::FAILED,
                    closing_ == Closing::ON_WIRE ? data_length_ : 0U);
     return;
@@ -222,7 +222,7 @@ void PipelinedEndpoint::StartAhead(bool in_isr)
   // 的完成。
   // With an earlier request on the hardware the backend does not report from inside
   // StartHardware; a report held here can only be the earlier request's completion.
-  ASSERT(!held_);
+  ASSERT_FROM_CALLBACK(!held_, in_isr);
   if (held_)
   {
     held_ = false;
@@ -324,7 +324,7 @@ void PipelinedEndpoint::EndRequests(bool in_isr, Ending ending)
     else
     {
       stopped = StopHardware(in_isr);
-      ASSERT(IsStopOutcome(stopped.result));
+      ASSERT_FROM_CALLBACK(IsStopOutcome(stopped.result), in_isr);
       pending = stopped.result == ErrorCode::PENDING;
     }
     for (uint8_t i = 0U; i < ahead_count; ++i)
@@ -339,8 +339,9 @@ void PipelinedEndpoint::EndRequests(bool in_isr, Ending ending)
         // The first call stopped every request on the hardware; each further one only
         // fetches the outcome of the next.
         stopped_ahead[i] = StopHardware(in_isr);
-        ASSERT(IsStopOutcome(stopped_ahead[i].result) &&
-               stopped_ahead[i].result != ErrorCode::PENDING);
+        ASSERT_FROM_CALLBACK(IsStopOutcome(stopped_ahead[i].result) &&
+                                 stopped_ahead[i].result != ErrorCode::PENDING,
+                             in_isr);
       }
     }
   }
@@ -435,7 +436,7 @@ void PipelinedEndpoint::CloseAfterReset(bool in_isr)
     // After the reset this stop returns at once; the stopped request was called back
     // long ago.
     const StopOutcome outcome = StopHardware(in_isr);
-    ASSERT(outcome.result == ErrorCode::ABORTED);
+    ASSERT_FROM_CALLBACK(outcome.result == ErrorCode::ABORTED, in_isr);
     UNUSED(outcome);
     if (inflight_ != NO_REQUEST)
     {
