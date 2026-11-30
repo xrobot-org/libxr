@@ -182,11 +182,12 @@ void CH32USBOtgHS::ServiceHardware(bool in_isr)
       suspended_ = false;
     }
 
-    // 2) EP0 的完成在 SETUP 之前交付（顺序契约，Endpoint::OnHardwareComplete）；SETUP
+    // 2) EP0 的完成在 SETUP
+    // 之前交付（顺序契约，SingleEndpoint::OnHardwareComplete）；SETUP
     //    之后再处理还会再翻一次 EP0 OUT 的 toggle。
     // 2) EP0 completions are delivered before the SETUP (ordering contract,
-    //    Endpoint::OnHardwareComplete); handled after the SETUP they would also flip
-    //    the EP0 OUT toggle a second time.
+    //    SingleEndpoint::OnHardwareComplete); handled after the SETUP they would also
+    //    flip the EP0 OUT toggle a second time.
     if (ep0_event)
     {
       // INT_ST 的 IS_NAK 不作判据：没开 NAK 中断，UIF_TRANSFER 只为完成的事务置位，而

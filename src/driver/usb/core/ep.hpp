@@ -1004,8 +1004,11 @@ class Endpoint
 
   /// @}
 
+ private:
   friend class DeviceService;
   friend class EndpointPool;
+  friend class SingleEndpoint;
+  friend class PipelinedEndpoint;
 
   /// 没有在途请求 / No request in flight
   static constexpr uint8_t NO_REQUEST = EndpointSlots::NO_SLOT;
@@ -1284,8 +1287,61 @@ class SingleEndpoint : public Endpoint
    *        the hardware
    * @param in_isr 是否在中断中 / Whether in an ISR
    * @param actual 已传输字节数 / Bytes moved
-   * @param result 完成结果，契约同 Endpoint / Completion result, same contract as
-   * Endpoint
+   * @param result 普通完成：OK；FAILED 或 OUT_OF_RANGE：硬件错误，等时 IN 的 FAILED
+   *        也用于服务区间已过、主机没有取走（见类说明）；ABORTED：控制端点撤回的装入
+   *        （见 StartHardware）。停止结束的报告另可为 TIMEOUT（停止失败），ABORTED 表示
+   *        没有做完。核心断言只有这些。
+   *        A plain completion: OK; FAILED or OUT_OF_RANGE: a hardware error, FAILED of
+   *        an isochronous IN also standing for a service interval that passed without
+   *        the host taking the packet (see the class note); ABORTED: a control
+   *        endpoint's retracted load (see StartHardware). The report that ends a stop
+   *        may also be TIMEOUT (the stop failed), ABORTED meaning not finished. The core
+   *        asserts one of these.
+   * @note 仅 owner：在后端的硬件事件处理中（控制器中断里，或由持有 owner 的线程执行），
+   *       或在本端点的 StartHardware 之内；StopHardware 和其他后端函数内不调用。每次
+   *       StartHardware 启动的请求恰好结束一次：经本函数报告，或作为 StopHardware 的
+   *       返回值（PENDING 除外）；没有停止未结束、也没有在途请求时报告被忽略。报告
+   *       TIMEOUT 之后再报告破坏本契约：核心断言并丢弃。
+   *       Owner only: from the backend's hardware event handling (in the controller
+   *       interrupt, or run by the thread that owns), or from inside this endpoint's
+   *       StartHardware; never from StopHardware or another backend function. Each
+   *       request started by StartHardware ends exactly once: reported through this
+   *       function or returned by StopHardware (PENDING excepted); a report with no
+   *       stop pending and nothing in flight is ignored. A report after TIMEOUT breaks
+   *       this contract: the core asserts and drops it.
+   * @note 停止未结束时（以 stop_ 判断），报告就是停止结束，即使被停的槽已在停止时放回：
+   *       请求已在停止时回调过，这里不再回调；仍留着的被停槽变空闲，推迟的硬件动作按
+   *       CloseHardware、ConfigureHardware、StallHardware 或 ClearStallHardware 的顺序
+   *       执行（见 ApplyDeferred）。TIMEOUT 时什么也不执行，经设备服务发布
+   *       STOP_FAILED_EVENT。
+   *       With a stop pending (judged by stop_) the report ends the stop, even if the
+   *       stopped slot was already given back at the stop: the request was called back
+   *       when it was stopped and gets no callback here; a stopped slot still held
+   *       becomes free and the deferred hardware steps run in the order CloseHardware,
+   *       ConfigureHardware, StallHardware or ClearStallHardware (see ApplyDeferred).
+   *       With TIMEOUT nothing runs and STOP_FAILED_EVENT is published through the
+   *       device service.
+   * @note 在硬件事件处理中调用时：交付完成（停止结束则不交付），然后只置本端点的待处理
+   *       位。下一个排队请求和结尾零长度包都不在这里启动，而在本轮或之后一轮的端点阶段
+   *       启动，总在本次 ServiceHardware 返回之后，那时本次状态读取里的 SETUP 都已报告、
+   *       已由设备核心处理；之后才锁存的 SETUP 由 StartHardware 的控制端点规则挡住。在
+   *       StartHardware 之内调用时只留存并立即返回，不调用后端函数和回调；StartHardware
+   *       返回后核心处理它，处理完才从引起这次调用的核心函数返回。
+   *       Called from the hardware event handling: the completion is delivered (none
+   *       when a stop ends), then only this endpoint's pending bit is set. Neither the
+   *       next queued request nor a closing zero-length packet starts here; both start
+   *       in the endpoint step of this or a later owner pass, always after this
+   *       ServiceHardware returns, when the SETUPs of this status read have been
+   *       reported and handled by the device core; a SETUP latched later is held off
+   *       by the control endpoint rule of StartHardware. Called from inside
+   *       StartHardware, it is only held and returns at once, calling no backend
+   *       function and no callback; the core handles it after StartHardware returns and
+   *       before the core function that made the call returns.
+   * @note 顺序约定：后端向设备核心报告 SETUP 之前，必须先为这个控制端点上硬件已标记完成
+   *       的请求调用本函数，这些请求因此在 SETUP 之前交付。
+   *       Ordering contract: before a backend reports a SETUP to the device core, it
+   *       calls this for every request on that control endpoint the hardware has
+   *       flagged complete, so those are delivered before the SETUP.
    */
   void OnHardwareComplete(bool in_isr, size_t actual, ErrorCode result = ErrorCode::OK);
 
@@ -1322,13 +1378,29 @@ class PipelinedEndpoint : public Endpoint
    *        completion of the earliest request on the hardware; one call ends one request
    * @param in_isr 是否在中断中 / Whether in an ISR
    * @param actual 已传输字节数 / Bytes moved
-   * @param result 完成结果，契约同 Endpoint / Completion result, same contract as
-   * Endpoint
+   * @param result 完成结果，契约同 SingleEndpoint::OnHardwareComplete / Completion
+   * result, same contract as SingleEndpoint::OnHardwareComplete
+   * @note 契约与 SingleEndpoint::OnHardwareComplete 相同，另：停止未结束时（以 stop_
+   *       判断），被停时硬件上有几个请求，后端就按先后调用本函数报告几次，最后一次报告
+   *       才是停止结束，那时才执行推迟的硬件动作；报告 TIMEOUT 后再报告破坏契约。
+   *       Same contract as SingleEndpoint::OnHardwareComplete, plus: with a stop pending
+   *       (judged by stop_), the backend calls this once in order for each request
+   *       that was on the hardware at the stop, and only the last report ends the stop
+   *       and runs deferred hardware steps; any report after TIMEOUT breaks contract.
    */
-  void OnHardwareComplete(bool in_isr, size_t actual, ErrorCode result = ErrorCode::OK);
+  LIBXR_NOINLINE void OnHardwareComplete(bool in_isr, size_t actual,
+                                         ErrorCode result = ErrorCode::OK);
 
  private:
-  /// 一个提前交给硬件的请求 / One request handed to the hardware ahead of its turn
+  /**
+   * @brief 一个提前交给硬件的请求 / One request handed to the hardware ahead of its turn
+   * @note 成员没有默认值，创建时要写全：EndRequests 每次调用都建一个这种数组，只用到
+   *       前面几个，带默认值的话整个数组每次都要初始化（F103 上每次约 16 µs）。
+   *       The members have no default values and are written in full on creation:
+   *       EndRequests builds an array of these on every call and uses only the first
+   *       few; with default values the whole array would be initialised every time
+   *       (about 16 µs per call on an F103).
+   */
   struct Ahead
   {
     uint8_t index;  ///< 槽；没有时为 NO_SLOT / Slot, or NO_SLOT for none
