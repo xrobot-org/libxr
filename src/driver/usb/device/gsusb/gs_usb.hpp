@@ -743,8 +743,8 @@ class GsUsbClass : public DeviceClass
     user_id_.store(static_cast<uint32_t>(*user_id_key_), std::memory_order_relaxed);
     const auto timer =
         LibXR::Timer::CreateTask(OnUserIdTimerStatic, this, USER_ID_WRITE_PERIOD_MS);
-    LibXR::Timer::Add(timer);
     LibXR::Timer::Start(timer);
+    LibXR::Timer::Add(timer);
   }
 
   /// 定时任务：有待写的 USER_ID 时写数据库 / Timer task: write USER_ID to the database

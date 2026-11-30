@@ -974,9 +974,10 @@ void TestToHost()
 /// changes memory only, the 100 ms timer task writes the database; a new class reads it
 void TestUserId()
 {
-  // 自己的定时任务列表：不建定时线程，由测试 Refresh。
-  // A timer list of our own: no timer thread is created, the test refreshes.
-  LibXR::Timer::list_ = new LibXR::LockFreeList();
+  // 屏蔽自动创建定时线程，由测试主动调用 Refresh()。
+  // Suppress automatic timer-thread creation; this test drives Refresh() manually.
+  LibXR::Timer::thread_started_.store(1U, std::memory_order_relaxed);
+  LibXR::Timer::head_.store(&LibXR::Timer::tail_sentinel_, std::memory_order_relaxed);
 
   class RamFlash : public LibXR::Flash
   {
