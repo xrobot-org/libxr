@@ -216,6 +216,19 @@ target_link_libraries(test_usb_core_contracts PRIVATE xr)
 add_test(NAME test_usb_core_contracts COMMAND test_usb_core_contracts)
 set_tests_properties(test_usb_core_contracts PROPERTIES TIMEOUT 10)
 
+# 独立单 TU EKF 零动态内存分配测试（避免与 libxr_test 的跨 TU ODR 冲突，Release 下仍生效）。
+# Standalone single-TU EKF zero-malloc test (ODR-clean and active in Release builds).
+add_executable(test_ekf_nomalloc utils/ekf/test_ekf_nomalloc.cpp)
+target_include_directories(
+  test_ekf_nomalloc PRIVATE . .. $<TARGET_PROPERTY:xr,INTERFACE_INCLUDE_DIRECTORIES>
+)
+target_compile_definitions(
+  test_ekf_nomalloc PRIVATE $<TARGET_PROPERTY:xr,INTERFACE_COMPILE_DEFINITIONS>
+)
+target_compile_features(test_ekf_nomalloc PRIVATE cxx_std_20)
+add_test(NAME test_ekf_nomalloc COMMAND test_ekf_nomalloc)
+set_tests_properties(test_ekf_nomalloc PROPERTIES TIMEOUT 10)
+
 # LinuxCANFD 的自动化测试：默认创建临时 vcan 接口，需要 CAP_NET_ADMIN；
 # 无法创建时以退出码 77 跳过（CTest 的 SKIP_RETURN_CODE）。也可用
 # --a can0 --b can1 在真实互连接口上运行。

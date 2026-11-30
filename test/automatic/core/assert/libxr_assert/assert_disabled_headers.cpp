@@ -8,6 +8,7 @@
  */
 
 #include "cdc_to_uart.hpp"
+#include "ekf.hpp"
 #include "linux_shared_topic.hpp"
 #include "object_pool.hpp"
 
@@ -30,6 +31,24 @@ void ExercisePool()
   handle.Reset();
 }
 
-void TestAssertDisabledHeaders() { ExercisePool<LibXR::ObjectPool<uint32_t>>(); }
+void TestAssertDisabledHeaders()
+{
+  ExercisePool<LibXR::ObjectPool<uint32_t>>();
+
+  using Filter = LibXR::EKF<2, double>;
+  const Filter::StateVector x0 = Filter::StateVector::Zero();
+  const Filter::StateCovariance p0 = Filter::StateCovariance::Identity();
+  const Filter::TransitionMatrix f_mat = Filter::TransitionMatrix::Identity();
+  const Filter::MeasVector<1> z = Filter::MeasVector<1>::Zero();
+  const Filter::ObservationMatrix<1> h_mat = Filter::ObservationMatrix<1>::Constant(1.0);
+  const Filter::MeasCovariance<1> r_mat = Filter::MeasCovariance<1>::Identity();
+
+  Filter ekf(x0, p0);
+  (void)ekf.Predict(f_mat, p0);
+  (void)ekf.Update(z, h_mat, r_mat);
+  (void)ekf.Reset(x0, p0);
+  (void)ekf.GetState();
+  (void)ekf.GetCovariance();
+}
 
 template class LibXR::LinuxSharedTopic<uint32_t>;

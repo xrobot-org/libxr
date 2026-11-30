@@ -3,16 +3,14 @@
  * @brief 固定尺寸扩展卡尔曼滤波器测试 / Fixed-size Extended Kalman Filter tests.
  *
  * 验证线性与非线性预测/更新、多维度观测切换、无状态流形加法策略、白化 NIS 诊断与
- * 门控、全非 OK 状态事务回滚、极限半值对称化以及零动态内存分配约束。
+ * 门控、全非 OK 状态事务回滚、极限与次正规对称化以及 C++20 概念约束。
+ * 零动态内存分配运行期校验位于独立单 TU 目标 test_ekf_nomalloc。
  * Verifies linear and nonlinear predict/update paths, multi-sensor dimension switching,
  * stateless manifold addition policies, whitened NIS diagnostics and gating,
- * transactional rollback on all failures, overflow-safe symmetrization, and zero
- * dynamic allocation.
+ * transactional rollback on all failures, overflow/subnormal-safe symmetrization, and
+ * C++20 concept constraints. Runtime zero-allocation enforcement lives in the dedicated
+ * single-TU target test_ekf_nomalloc.
  */
-
-#ifndef EIGEN_RUNTIME_NO_MALLOC
-#define EIGEN_RUNTIME_NO_MALLOC
-#endif
 
 #include <Eigen/Cholesky>
 #include <Eigen/Core>
@@ -26,18 +24,6 @@
 
 namespace
 {
-
-struct NoMallocGuard
-{
-  bool previous;
-
-  NoMallocGuard() : previous(Eigen::internal::is_malloc_allowed())
-  {
-    Eigen::internal::set_is_malloc_allowed(false);
-  }
-
-  ~NoMallocGuard() { Eigen::internal::set_is_malloc_allowed(previous); }
-};
 
 template <typename Scalar>
 constexpr Scalar TestTol()
@@ -140,7 +126,22 @@ concept CanUpdateResWith =
              const typename Filter::template MeasCovariance<MeasDim>& R,
              Fn&& fn) { f.UpdateWithResidual(z, H, R, std::forward<Fn>(fn)); };
 
+struct FakeVectorMeta
+{
+  using Scalar = double;
+  static constexpr Eigen::Index RowsAtCompileTime = 2;
+  static constexpr Eigen::Index ColsAtCompileTime = 1;
+};
+
+template <typename Scalar>
+struct DerivedVec3 : public Eigen::Matrix<Scalar, 3, 1>
+{
+  using Base = Eigen::Matrix<Scalar, 3, 1>;
+  using Base::Base;
+};
+
 using DoubleFilter2 = LibXR::EKF<2, double>;
+using DoubleFilter3 = LibXR::EKF<3, double>;
 using StateVec2 = DoubleFilter2::StateVector;
 using StateMemberFn2 = decltype(&StateVec2::eval);
 using WrongDimFn2 = Eigen::Matrix<double, 3, 1> (*)(const Eigen::Matrix<double, 2, 1>&);
@@ -148,6 +149,8 @@ using DynamicVecFn2 =
     Eigen::Matrix<double, Eigen::Dynamic, 1> (*)(const Eigen::Matrix<double, 2, 1>&);
 using BadScalarFn2 = Eigen::Matrix<float, 2, 1> (*)(const Eigen::Matrix<double, 2, 1>&);
 using NonEigenFn2 = int (*)(const Eigen::Matrix<double, 2, 1>&);
+using FakeVectorMetaFn = FakeVectorMeta (*)(const Eigen::Matrix<double, 2, 1>&);
+using DerivedVec3Fn = DerivedVec3<double> (*)(const Eigen::Matrix<double, 3, 1>&);
 using WrongMeasObsFn =
     Eigen::Matrix<double, 3, 1> (*)(const Eigen::Matrix<double, 2, 1>&);
 using WrongMeasResFn = Eigen::Matrix<double, 3, 1> (*)(
@@ -164,6 +167,9 @@ static_assert(!CanPredictWith<DoubleFilter2, WrongDimFn2>);
 static_assert(!CanPredictWith<DoubleFilter2, DynamicVecFn2>);
 static_assert(!CanPredictWith<DoubleFilter2, BadScalarFn2>);
 static_assert(!CanPredictWith<DoubleFilter2, NonEigenFn2>);
+static_assert(!CanPredictWith<DoubleFilter2, FakeVectorMetaFn>);
+static_assert(CanPredictWith<DoubleFilter3, DerivedVec3Fn>);
+static_assert(CanUpdateObsWith<DoubleFilter3, 3, DerivedVec3Fn>);
 static_assert(!CanUpdateObsWith<DoubleFilter2, 2, WrongMeasObsFn>);
 static_assert(!CanUpdateResWith<DoubleFilter2, 2, WrongMeasResFn>);
 
@@ -229,8 +235,6 @@ void TestLinearConstantVelocityAndZeroQ()
   Mat2 F;
   F << static_cast<Scalar>(1.0), dt, static_cast<Scalar>(0.0), static_cast<Scalar>(1.0);
   const Mat2 q_zero = Mat2::Zero();
-
-  NoMallocGuard guard;
 
   // 先验证 Q = 0 的单步预测闭式结果，并在更新前检查预测协方差精确对称性 /
   // Verify single-step prediction with Q = 0 and exact pre-update covariance symmetry.
@@ -339,8 +343,6 @@ void TestHeterogeneousSensorsOnSingleInstance()
   const Mat4 p0 = Mat4::Identity() * static_cast<Scalar>(0.8);
   Filter ekf(x0, p0);
 
-  NoMallocGuard guard;
-
   // 1 维传感器 + 仅传 diagnostics 不开 gate / 1D sensor with diagnostics and no gate.
   Eigen::Matrix<Scalar, 1, 1> z1;
   z1 << static_cast<Scalar>(1.2);
@@ -415,8 +417,6 @@ void TestNonlinearModelsAndCustomStateOps()
     const Mat2 p0 = Mat2::Identity() * static_cast<Scalar>(0.5);
     WrappedFilter ekf(x0, p0);
 
-    NoMallocGuard guard;
-
     Meas1 z;
     z << -kPi + static_cast<Scalar>(0.15);
     Obs1 H;
@@ -451,8 +451,6 @@ void TestNonlinearModelsAndCustomStateOps()
     x0 << static_cast<Scalar>(1.5), static_cast<Scalar>(0.5);
     const Mat2 p0 = Mat2::Identity() * static_cast<Scalar>(0.2);
     ExprFilter ekf(x0, p0);
-
-    NoMallocGuard guard;
 
     Mat2 F;
     F << static_cast<Scalar>(1.0), static_cast<Scalar>(0.1), static_cast<Scalar>(0.0),
@@ -538,8 +536,6 @@ void TestAnalyticalNisAndGatingBoundaries()
   const Cov5 S_ref = H * ekf.GetCovariance() * H.transpose() + R;
   const Meas5 s_inv_y = S_ref.ldlt().solve(y_target);
   const Scalar expected_nis = y_target.dot(s_inv_y);
-
-  NoMallocGuard guard;
 
   // 1) 非法负阈值 / NaN / +Inf 不修改状态、协方差和旧诊断 / Invalid gate thresholds.
   {
@@ -642,8 +638,6 @@ void TestTransactionalRollbackAndRecovery()
   diag.innovation = Meas2::Constant(static_cast<Scalar>(7.0));
   diag.nis = static_cast<Scalar>(77.0);
   const Meas2 diag_innov_saved = diag.innovation;
-
-  NoMallocGuard guard;
 
   // 1) 非有限输入 (Predict & Update) -> NON_FINITE_INPUT，不改 x_/P_/diagnostics.
   {
@@ -807,8 +801,6 @@ void TestResetExtremeSymmetrizationAndJosephLongRun()
   const Mat3 p0 = Mat3::Identity();
   Filter ekf(x0, p0);
 
-  NoMallocGuard guard;
-
   // 极值对称化：P = 0.7 * max * I 不能因先相加再乘 0.5 而溢出 /
   // Extreme symmetrization: 0.7 * max * I must not overflow.
   {
@@ -844,6 +836,37 @@ void TestResetExtremeSymmetrizationAndJosephLongRun()
     TEST_ASSERT(ekf.Reset(Vec3::Zero(), bad_p) == Filter::Status::NON_FINITE_INPUT);
     ExpectMatrixExact(ekf.GetState(), valid_x);
     ExpectMatrixExact(ekf.GetCovariance(), valid_p);
+  }
+
+  // 次正规对角元在构造、Reset 与 Q=0 预测对称化中不得被冲刷归零，且应保留 DerivedVec3
+  // 支持 / Subnormal diagonals must survive construction, Reset, and Q=0 Predict without
+  // flush.
+  {
+    const Scalar tiny = std::numeric_limits<Scalar>::denorm_min();
+    const Mat3 p_sub = Mat3::Identity() * tiny;
+    Filter ekf_sub(Vec3::Zero(), p_sub);
+    TEST_ASSERT(ekf_sub.GetCovariance()(0, 0) == tiny);
+    TEST_ASSERT(ekf_sub.GetCovariance()(2, 2) == tiny);
+
+    TEST_ASSERT(ekf_sub.Predict(Mat3::Identity(), Mat3::Zero()) == Filter::Status::OK);
+    TEST_ASSERT(ekf_sub.GetCovariance()(0, 0) == tiny);
+
+    TEST_ASSERT(ekf_sub.Reset(Vec3::Zero(), p_sub) == Filter::Status::OK);
+    TEST_ASSERT(ekf_sub.GetCovariance()(1, 1) == tiny);
+
+    // 验证继承自 Eigen::Matrix 的类（如 LibXR::Position/Axis）可直接用于 f/h /
+    // Verify Eigen::Matrix subclasses (like LibXR::Position/Axis) work directly in f/h.
+    TEST_ASSERT(ekf_sub.Reset(Vec3::Constant(static_cast<Scalar>(1.0)),
+                              Mat3::Identity()) == Filter::Status::OK);
+    const auto f_derived = [](const Vec3& s)
+    { return DerivedVec3<Scalar>(s * static_cast<Scalar>(2.0)); };
+    const auto h_derived = [](const Vec3& s) { return DerivedVec3<Scalar>(s); };
+    const Mat3 f_id = Mat3::Identity();
+    const Mat3 q_der = Mat3::Identity() * static_cast<Scalar>(0.1);
+    const Vec3 z_der = Vec3::Constant(static_cast<Scalar>(2.0));
+    const Mat3 r_der = Mat3::Identity() * static_cast<Scalar>(0.5);
+    TEST_ASSERT(ekf_sub.Predict(f_id, q_der, f_derived) == Filter::Status::OK);
+    TEST_ASSERT(ekf_sub.Update(z_der, f_id, r_der, h_derived) == Filter::Status::OK);
   }
 
   // 长程 Joseph 协方差性质（含 Q = 0 与病态小 R）/ Long-run Joseph PSD & symmetry.
@@ -902,8 +925,6 @@ void TestDimensionNoMallocAndBasicStep()
   }
   const MeasVec z = MeasVec::Constant(static_cast<Scalar>(1.0));
   const MeasCov R = MeasCov::Identity() * static_cast<Scalar>(0.25);
-
-  NoMallocGuard guard;
 
   TEST_ASSERT(ekf.Predict(F, Q) == Filter::Status::OK);
   typename Filter::template UpdateDiagnostics<MeasDim> diag{};

@@ -32,24 +32,34 @@ namespace Detail
 {
 
 /**
+ * @brief 将 Eigen::MatrixBase 派生对象绑定为基类引用（仅用于编译期推导与概念约束）。
+ *        Bind an Eigen::MatrixBase-derived expression as a base reference (for
+ *        compile-time deduction and concept constraints only).
+ *
+ * @tparam Derived Eigen 表达式派生类型 / Eigen derived expression type.
+ * @param expr 待识别的 Eigen 表达式 / Expression to inspect.
+ * @return 基类常引用 / Const reference to Eigen::MatrixBase<Derived>.
+ */
+template <typename Derived>
+const Eigen::MatrixBase<Derived>& AsMatrixBase(const Eigen::MatrixBase<Derived>& expr);
+
+/**
  * @brief 约束表达式为与目标向量同标量、同固定维度的 Eigen 矩阵/向量表达式。
  *        Constrains an expression to an Eigen matrix expression matching the target
  *        vector scalar and fixed dimensions.
  */
 template <typename Expr, typename TargetVec>
-concept FixedVectorExpression =
-    requires {
-      typename std::remove_cvref_t<Expr>::Scalar;
-      std::remove_cvref_t<Expr>::RowsAtCompileTime;
-      std::remove_cvref_t<Expr>::ColsAtCompileTime;
-    } &&
-    std::is_base_of_v<Eigen::MatrixBase<std::remove_cvref_t<Expr>>,
-                      std::remove_cvref_t<Expr>> &&
-    std::is_same_v<typename std::remove_cvref_t<Expr>::Scalar,
-                   typename TargetVec::Scalar> &&
-    (std::remove_cvref_t<Expr>::RowsAtCompileTime == TargetVec::RowsAtCompileTime) &&
-    (std::remove_cvref_t<Expr>::ColsAtCompileTime == TargetVec::ColsAtCompileTime) &&
-    std::constructible_from<TargetVec, Expr>;
+concept FixedVectorExpression = requires(const std::remove_cvref_t<Expr>& expr) {
+  { Detail::AsMatrixBase(expr) };
+} && requires(const std::remove_cvref_t<Expr>& expr) {
+  requires std::is_same_v<
+      typename std::remove_cvref_t<decltype(Detail::AsMatrixBase(expr))>::Scalar,
+      typename TargetVec::Scalar>;
+  requires(std::remove_cvref_t<decltype(Detail::AsMatrixBase(expr))>::RowsAtCompileTime ==
+           TargetVec::RowsAtCompileTime);
+  requires(std::remove_cvref_t<decltype(Detail::AsMatrixBase(expr))>::ColsAtCompileTime ==
+           TargetVec::ColsAtCompileTime);
+} && std::constructible_from<TargetVec, Expr>;
 
 /**
  * @brief 约束可调用对象支持直接函数调用语法且返回兼容固定维度向量表达式。
@@ -166,7 +176,7 @@ class EKF
    * @brief 滤波器操作返回状态码。
    *        Status codes returned by filter operations.
    */
-  enum class Status : uint8_t
+  enum class [[nodiscard]] Status : uint8_t
   {
     OK = 0,  ///< 操作成功且已提交更新 / Operation succeeded and committed.
     NON_FINITE_INPUT =
@@ -265,7 +275,7 @@ class EKF
       return Status::NON_FINITE_INPUT;
     }
 
-    const StateCovariance p_cand = Symmetrize<StateDim>(covariance);
+    StateCovariance p_cand = Symmetrize<StateDim>(covariance);
     if (!p_cand.allFinite())
     {
       return Status::NON_FINITE_RESULT;
@@ -342,13 +352,13 @@ class EKF
       return Status::NON_FINITE_RESULT;
     }
 
-    const StateCovariance p_raw = F * P_ * F.transpose() + Q;
-    if (!p_raw.allFinite())
+    StateCovariance p_cand = F * P_ * F.transpose() + Q;
+    if (!p_cand.allFinite())
     {
       return Status::NON_FINITE_RESULT;
     }
 
-    const StateCovariance p_cand = Symmetrize<StateDim>(p_raw);
+    SymmetrizeInPlace<StateDim>(p_cand);
     if (!p_cand.allFinite())
     {
       return Status::NON_FINITE_RESULT;
@@ -510,13 +520,19 @@ class EKF
       return Status::NON_FINITE_RESULT;
     }
 
-    const MeasCovariance<MeasDim> s_raw = H * P_ * H.transpose() + R;
-    if (!s_raw.allFinite())
+    const ObservationMatrix<MeasDim> hp = H * P_;
+    if (!hp.allFinite())
     {
       return Status::NON_FINITE_RESULT;
     }
 
-    const MeasCovariance<MeasDim> s = Symmetrize<MeasDim>(s_raw);
+    MeasCovariance<MeasDim> s = hp * H.transpose() + R;
+    if (!s.allFinite())
+    {
+      return Status::NON_FINITE_RESULT;
+    }
+
+    SymmetrizeInPlace<MeasDim>(s);
     if (!s.allFinite())
     {
       return Status::NON_FINITE_RESULT;
@@ -550,21 +566,21 @@ class EKF
       return Status::REJECTED_BY_GATE;
     }
 
-    const KalmanGain<MeasDim> k_gain = (llt.solve(H * P_)).transpose();
+    const KalmanGain<MeasDim> k_gain = (llt.solve(hp)).transpose();
     if (!k_gain.allFinite())
     {
       return Status::NON_FINITE_RESULT;
     }
 
     const StateCovariance i_kh = StateCovariance::Identity() - k_gain * H;
-    const StateCovariance p_raw =
+    StateCovariance p_cand =
         i_kh * P_ * i_kh.transpose() + k_gain * R * k_gain.transpose();
-    if (!p_raw.allFinite())
+    if (!p_cand.allFinite())
     {
       return Status::NON_FINITE_RESULT;
     }
 
-    const StateCovariance p_cand = Symmetrize<StateDim>(p_raw);
+    SymmetrizeInPlace<StateDim>(p_cand);
     if (!p_cand.allFinite())
     {
       return Status::NON_FINITE_RESULT;
@@ -589,11 +605,26 @@ class EKF
 
  private:
   template <int Dim>
-  static Eigen::Matrix<Scalar, Dim, Dim> Symmetrize(
-      const Eigen::Matrix<Scalar, Dim, Dim>& matrix)
+  static void SymmetrizeInPlace(Eigen::Matrix<Scalar, Dim, Dim>& matrix)
   {
     constexpr Scalar kHalf = static_cast<Scalar>(0.5);
-    return kHalf * matrix + kHalf * matrix.transpose();
+    for (Eigen::Index r = 0; r < Dim; ++r)
+    {
+      for (Eigen::Index c = 0; c < r; ++c)
+      {
+        const Scalar avg = kHalf * matrix(r, c) + kHalf * matrix(c, r);
+        matrix(r, c) = avg;
+        matrix(c, r) = avg;
+      }
+    }
+  }
+
+  template <int Dim>
+  static Eigen::Matrix<Scalar, Dim, Dim> Symmetrize(
+      Eigen::Matrix<Scalar, Dim, Dim> matrix)
+  {
+    SymmetrizeInPlace<Dim>(matrix);
+    return matrix;
   }
 
   StateVector x_;      ///< 当前状态估计向量 / Current state estimate vector.
