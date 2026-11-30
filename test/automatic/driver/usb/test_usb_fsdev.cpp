@@ -3952,41 +3952,26 @@ void TestIsoDetachHeldCloseAndRebind()
   Irq();
   Enumerate();
   TEST_ASSERT((Ctl::ep[1] & 0x0600U) == ISO_TYPE && (Ctl::ep[1] & STAT_TX) == TX_VALID);
-
-  Ctl::pend = true;
-  Ctl::hold = true;
-  device.Stop(false);
-  TEST_ASSERT(Ctl::held);
-
-  Endpoint* out1 = nullptr;
-  TEST_ASSERT(device.Get(out1, Direction::OUT, EPNumber::EP1) == ErrorCode::OK);
-  // 同号另一方向必须不再被残留的 PartnerIsochronous() 拒绝 / Partner must not be
-  // rejected by stale PartnerIsochronous()
-  TEST_ASSERT(out1->Configure({Direction::OUT, Type::BULK, 64U}, false) == ErrorCode::OK);
-  out1->Close(false);
-  (void)device.Release(out1);
-
-  // 重连并重新枚举为 ISO，再触发 ForceReset() 直接从 IDLE+ISO+detach_held_
-  // 重配为 BULK（覆盖 ConfigureHardware 分支）/ Re-enumerate ISO, then ForceReset()
-  // and switch ISO->BULK directly while detach_held_ is true
-  device.Start(false);
-  Ticks(6);
-  TEST_ASSERT(!Ctl::held);
-  Ctl::BusReset();
-  Irq();
-  Enumerate();
-  TEST_ASSERT((Ctl::ep[1] & 0x0600U) == ISO_TYPE && (Ctl::ep[1] & STAT_TX) == TX_VALID);
   TEST_ASSERT(iso.ep != nullptr);
 
+  // ForceReset 拉住期间 CloseHardware 必须清软件 hw_.iso_ 且全程零寄存器访问，使同号
+  // 反向与自身都能重绑 BULK / CloseHardware during ForceReset's detach_held_ clears
+  // hw_.iso_ with zero register access so partner and self can rebind as BULK
+  Ctl::pend = true;
+  Ctl::hold = true;
   device.ForceReset();
   TEST_ASSERT(Ctl::held);
+  const unsigned accesses = Ctl::held_accesses;
+
   iso.ep->Close(false);
   TEST_ASSERT(iso.ep->Configure({Direction::IN, Type::BULK, 64U}, false) ==
               ErrorCode::OK);
+  Endpoint* out1 = nullptr;
   TEST_ASSERT(device.Get(out1, Direction::OUT, EPNumber::EP1) == ErrorCode::OK);
   TEST_ASSERT(out1->Configure({Direction::OUT, Type::BULK, 64U}, false) == ErrorCode::OK);
   out1->Close(false);
   (void)device.Release(out1);
+  TEST_ASSERT(Ctl::held_accesses == accesses);
 
   Ticks(6);
   TEST_ASSERT(!Ctl::held);

@@ -737,6 +737,7 @@ FSDevPool::FSDevPool(FSDevDevice& device, const MemoryMap& memory_map,
   // the alignment, or buffers would overlap silently.
   size_t offset = static_cast<size_t>(endpoint_count_) * 8U;
   REQUIRE((offset % memory_map.alignment) == 0U);
+  REQUIRE(offset <= limit);
   for (size_t pass = 0U; pass < 2U; ++pass)
   {
     const bool in = pass == 1U;
@@ -752,6 +753,7 @@ FSDevPool::FSDevPool(FSDevDevice& device, const MemoryMap& memory_map,
       REQUIRE(cfg.buffer.addr_ != nullptr && cfg.buffer.size_ != 0U &&
               cfg.pma_size != 0U);
       REQUIRE((cfg.pma_size % memory_map.alignment) == 0U);
+      REQUIRE(cfg.pma_size <= limit - offset);
       auto* core =
           ops_.create(device, static_cast<Endpoint::EPNumber>(i),
                       in ? Endpoint::Direction::IN : Endpoint::Direction::OUT, cfg.buffer,
@@ -764,7 +766,6 @@ FSDevPool::FSDevPool(FSDevDevice& device, const MemoryMap& memory_map,
       }
     }
   }
-  REQUIRE(offset <= limit);
   SetEndpoint0(&in_[0]->ep_, &out_[0]->ep_);
 }
 
