@@ -49,8 +49,6 @@ Topic::Block::Block(TypeID::ID type_id, uint32_t size, uint32_t alignment,
 {
 }
 
-Topic::Block::~Block() { delete mutex; }
-
 void Topic::Lock(Topic::TopicHandle topic)
 {
   if (topic->mutex)

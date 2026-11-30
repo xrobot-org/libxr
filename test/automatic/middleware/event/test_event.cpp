@@ -96,10 +96,72 @@ void test_event()
   TEST_ASSERT(high_event_arg == 1);
   TEST_ASSERT(last_in_isr == false);
 
-  // 并发首次注册同一事件 ID 时，GetList 返回同一稳定回调链表且全部回调生效。
-  // Concurrent first-time GetList/Register on the same event ID share one stable list.
+  // 1) 多线程并发首次注册互异事件 ID，均可独立触发各自回调。
+  // 1) Concurrent first-time registration on distinct event IDs activates independently.
   LibXR::Event race_event;
   constexpr uint32_t THREADS = 4U;
+  std::atomic<uint32_t> ready_distinct{0U};
+  std::atomic<uint32_t> start_distinct{0U};
+  std::atomic<uint32_t> distinct_hits[THREADS]{};
+
+  struct DistinctCtx
+  {
+    uint32_t idx;
+    LibXR::Event* ev;
+    std::atomic<uint32_t>* ready;
+    std::atomic<uint32_t>* start;
+    std::atomic<uint32_t>* hit;
+  };
+
+  DistinctCtx distinct_ctxs[THREADS]{};
+  LibXR::Thread distinct_workers[THREADS];
+  for (uint32_t i = 0; i < THREADS; ++i)
+  {
+    distinct_ctxs[i] =
+        DistinctCtx{i, &race_event, &ready_distinct, &start_distinct, &distinct_hits[i]};
+    distinct_workers[i].Create<DistinctCtx*>(
+        &distinct_ctxs[i],
+        [](DistinctCtx* c)
+        {
+          const uint32_t expected_id = 0x70U + c->idx;
+          auto cb = LibXR::Event::Callback::Create(
+              [](bool, DistinctCtx* inner, uint32_t ev_id)
+              {
+                TEST_ASSERT(ev_id == 0x70U + inner->idx);
+                inner->hit->fetch_add(1U, std::memory_order_relaxed);
+              },
+              c);
+          c->ready->fetch_add(1U, std::memory_order_release);
+          while (c->start->load(std::memory_order_acquire) == 0U)
+          {
+            LibXR::Thread::Yield();
+          }
+          c->ev->Register(expected_id, cb);
+        },
+        "ev_dist", 4096, LibXR::Thread::Priority::MEDIUM);
+  }
+
+  while (ready_distinct.load(std::memory_order_acquire) != THREADS)
+  {
+    LibXR::Thread::Yield();
+  }
+  start_distinct.store(1U, std::memory_order_release);
+  for (auto& w : distinct_workers)
+  {
+    TEST_ASSERT(w.Join() == LibXR::ErrorCode::OK);
+  }
+  for (uint32_t i = 0; i < THREADS; ++i)
+  {
+    race_event.Active(0x70U + i);
+    TEST_ASSERT(distinct_hits[i].load(std::memory_order_relaxed) == 1U);
+  }
+
+  // 2) 主线程预创建事件 ID 后，多线程并发调用 GetList 与 Register 共享同一回调链表。
+  // 2) Pre-create event ID, then share one stable callback list across concurrent
+  // workers.
+  LibXR::Event::CallbackList shared_list = race_event.GetList(0x77U);
+  TEST_ASSERT(shared_list != nullptr);
+
   std::atomic<uint32_t> ready{0U};
   std::atomic<uint32_t> start{0U};
   std::atomic<uint32_t> hits{0U};
@@ -138,7 +200,7 @@ void test_event()
           *c->out_list = c->ev->GetList(0x77U);
           c->ev->Register(0x77U, cb);
         },
-        "ev_race", 4096, LibXR::Thread::Priority::MEDIUM);
+        "ev_reuse", 4096, LibXR::Thread::Priority::MEDIUM);
   }
 
   while (ready.load(std::memory_order_acquire) != THREADS)
@@ -150,9 +212,9 @@ void test_event()
   {
     TEST_ASSERT(w.Join() == LibXR::ErrorCode::OK);
   }
-  for (uint32_t i = 1; i < THREADS; ++i)
+  for (uint32_t i = 0; i < THREADS; ++i)
   {
-    TEST_ASSERT(lists[i] == lists[0]);
+    TEST_ASSERT(lists[i] == shared_list);
   }
   race_event.Active(0x77U);
   TEST_ASSERT(hits.load(std::memory_order_relaxed) == THREADS);

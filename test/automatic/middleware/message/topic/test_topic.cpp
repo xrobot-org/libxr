@@ -227,54 +227,154 @@ void TestTopicMutation()
 void TestConcurrentDomainAndTopicRegistration()
 {
   constexpr uint32_t THREADS = 4U;
-  std::atomic<uint32_t> ready{0U};
-  std::atomic<uint32_t> start{0U};
-  LibXR::Topic::DomainNode* domain_nodes[THREADS]{};
-  LibXR::Topic::TopicHandle handles[THREADS]{};
 
-  struct Ctx
+  // 1) 多线程并发首次创建互异域与互异 topic，全部唯一生成并可被 Find 查到。
+  // 1) Concurrent first-time creation of distinct domains and topics across threads.
+  std::atomic<uint32_t> ready_distinct{0U};
+  std::atomic<uint32_t> start_distinct{0U};
+  LibXR::Topic::DomainNode* distinct_doms[THREADS]{};
+  LibXR::Topic::TopicHandle distinct_topics[THREADS]{};
+
+  struct DistinctCtx
   {
+    uint32_t idx;
     std::atomic<uint32_t>* ready;
     std::atomic<uint32_t>* start;
     LibXR::Topic::DomainNode** out_dom;
     LibXR::Topic::TopicHandle* out_topic;
   };
 
-  Ctx ctxs[THREADS]{};
-  LibXR::Thread workers[THREADS];
+  DistinctCtx distinct_ctxs[THREADS]{};
+  LibXR::Thread distinct_workers[THREADS];
   for (uint32_t i = 0; i < THREADS; ++i)
   {
-    ctxs[i] = Ctx{&ready, &start, &domain_nodes[i], &handles[i]};
-    workers[i].Create<Ctx*>(
-        &ctxs[i],
-        [](Ctx* c)
+    distinct_ctxs[i] = DistinctCtx{i, &ready_distinct, &start_distinct, &distinct_doms[i],
+                                   &distinct_topics[i]};
+    distinct_workers[i].Create<DistinctCtx*>(
+        &distinct_ctxs[i],
+        [](DistinctCtx* c)
+        {
+          const char* dom_names[] = {
+              "message_topic_distinct_dom_0",
+              "message_topic_distinct_dom_1",
+              "message_topic_distinct_dom_2",
+              "message_topic_distinct_dom_3",
+          };
+          const char* tp_names[] = {
+              "message_topic_distinct_tp_0",
+              "message_topic_distinct_tp_1",
+              "message_topic_distinct_tp_2",
+              "message_topic_distinct_tp_3",
+          };
+          c->ready->fetch_add(1U, std::memory_order_release);
+          while (c->start->load(std::memory_order_acquire) == 0U)
+          {
+            LibXR::Thread::Yield();
+          }
+          auto d = LibXR::Topic::Domain(dom_names[c->idx]);
+          *c->out_dom = d.node_;
+          *c->out_topic = LibXR::Topic::CreateTopic<int>(tp_names[c->idx], &d, true);
+        },
+        "tp_dist", 4096, LibXR::Thread::Priority::MEDIUM);
+  }
+
+  while (ready_distinct.load(std::memory_order_acquire) != THREADS)
+  {
+    LibXR::Thread::Yield();
+  }
+  start_distinct.store(1U, std::memory_order_release);
+  for (auto& w : distinct_workers)
+  {
+    TEST_ASSERT(w.Join() == LibXR::ErrorCode::OK);
+  }
+
+  const char* dom_names[] = {
+      "message_topic_distinct_dom_0",
+      "message_topic_distinct_dom_1",
+      "message_topic_distinct_dom_2",
+      "message_topic_distinct_dom_3",
+  };
+  const char* tp_names[] = {
+      "message_topic_distinct_tp_0",
+      "message_topic_distinct_tp_1",
+      "message_topic_distinct_tp_2",
+      "message_topic_distinct_tp_3",
+  };
+  for (uint32_t i = 0; i < THREADS; ++i)
+  {
+    TEST_ASSERT(distinct_doms[i] != nullptr);
+    TEST_ASSERT(distinct_topics[i] != nullptr);
+    auto d = LibXR::Topic::Domain(dom_names[i]);
+    TEST_ASSERT(d.node_ == distinct_doms[i]);
+    TEST_ASSERT(LibXR::Topic::Find(tp_names[i], &d) == distinct_topics[i]);
+    for (uint32_t j = i + 1U; j < THREADS; ++j)
+    {
+      TEST_ASSERT(distinct_doms[i] != distinct_doms[j]);
+      TEST_ASSERT(distinct_topics[i] != distinct_topics[j]);
+    }
+  }
+
+  // 2) 主线程预建共享域与 topic 后，多线程并发复用 Domain/CreateTopic/Find。
+  // 2) Pre-create shared domain/topic, then reuse them concurrently across threads.
+  auto shared_domain = LibXR::Topic::Domain("message_topic_shared_dom");
+  LibXR::Topic::TopicHandle shared_topic =
+      LibXR::Topic::CreateTopic<int>("message_topic_shared_tp", &shared_domain, true);
+  TEST_ASSERT(shared_domain.node_ != nullptr);
+  TEST_ASSERT(shared_topic != nullptr);
+
+  std::atomic<uint32_t> ready_shared{0U};
+  std::atomic<uint32_t> start_shared{0U};
+  LibXR::Topic::DomainNode* domain_nodes[THREADS]{};
+  LibXR::Topic::TopicHandle handles[THREADS]{};
+  LibXR::Topic::TopicHandle found[THREADS]{};
+
+  struct SharedCtx
+  {
+    std::atomic<uint32_t>* ready;
+    std::atomic<uint32_t>* start;
+    LibXR::Topic::DomainNode** out_dom;
+    LibXR::Topic::TopicHandle* out_topic;
+    LibXR::Topic::TopicHandle* out_found;
+  };
+
+  SharedCtx shared_ctxs[THREADS]{};
+  LibXR::Thread shared_workers[THREADS];
+  for (uint32_t i = 0; i < THREADS; ++i)
+  {
+    shared_ctxs[i] =
+        SharedCtx{&ready_shared, &start_shared, &domain_nodes[i], &handles[i], &found[i]};
+    shared_workers[i].Create<SharedCtx*>(
+        &shared_ctxs[i],
+        [](SharedCtx* c)
         {
           c->ready->fetch_add(1U, std::memory_order_release);
           while (c->start->load(std::memory_order_acquire) == 0U)
           {
             LibXR::Thread::Yield();
           }
-          auto d = LibXR::Topic::Domain("message_topic_race_domain");
+          auto d = LibXR::Topic::Domain("message_topic_shared_dom");
           *c->out_dom = d.node_;
           *c->out_topic =
-              LibXR::Topic::CreateTopic<int>("message_topic_race_tp", &d, true);
+              LibXR::Topic::CreateTopic<int>("message_topic_shared_tp", &d, true);
+          *c->out_found = LibXR::Topic::Find("message_topic_shared_tp", &d);
         },
-        "tp_race", 4096, LibXR::Thread::Priority::MEDIUM);
+        "tp_reuse", 4096, LibXR::Thread::Priority::MEDIUM);
   }
 
-  while (ready.load(std::memory_order_acquire) != THREADS)
+  while (ready_shared.load(std::memory_order_acquire) != THREADS)
   {
     LibXR::Thread::Yield();
   }
-  start.store(1U, std::memory_order_release);
-  for (auto& w : workers)
+  start_shared.store(1U, std::memory_order_release);
+  for (auto& w : shared_workers)
   {
     TEST_ASSERT(w.Join() == LibXR::ErrorCode::OK);
   }
-  for (uint32_t i = 1; i < THREADS; ++i)
+  for (uint32_t i = 0; i < THREADS; ++i)
   {
-    TEST_ASSERT(domain_nodes[i] == domain_nodes[0]);
-    TEST_ASSERT(handles[i] == handles[0]);
+    TEST_ASSERT(domain_nodes[i] == shared_domain.node_);
+    TEST_ASSERT(handles[i] == shared_topic);
+    TEST_ASSERT(found[i] == shared_topic);
   }
 }
 

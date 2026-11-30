@@ -42,12 +42,14 @@ class Event
    * @param cb    事件触发时执行的回调函数。
    *              The callback function to be executed when the event occurs.
    *
-   * @note 包含动态内存分配；若多线程并发首次注册同一
-   * `event`，竞争失败的事件节点会被释放， 要求底层分配器支持 `delete`（`heap_1`
-   * 仅支持顺序或互异事件 ID 初始化）。 Contains dynamic memory allocation; concurrent
-   * first-time registration of the same `event` frees the losing event entry node and
-   * requires a free-capable allocator (`heap_1` supports sequential or distinct event-ID
-   * initialization only).
+   * @note 包含动态内存分配且只分配不释放（永不调用 `delete`）；支持顺序或多线程并发注册
+   *       互异事件 ID 及对已注册事件 ID 并发注册回调，禁止多线程并发首次注册同一未注册的
+   *       `event`（触发 `REQUIRE(false)`）。
+   *       Contains dynamic memory allocation and is allocate-only (never calls
+   *       `delete`): sequential reuse, concurrent registration of distinct event IDs, and
+   *       concurrent callback registration on already-registered event IDs are supported,
+   *       while concurrent first-time registration of an identical unregistered `event`
+   *       is forbidden (`REQUIRE(false)`).
    */
   void Register(uint32_t event, const Callback& cb);
 
