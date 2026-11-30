@@ -23,24 +23,6 @@ struct alignas(64) OverAlignedASyncPayload
   uint32_t words[4]{};
 };
 
-#if defined(__cpp_exceptions)
-struct ThrowingASyncPayload
-{
-  static inline bool throw_on_construct = false;
-
-  ThrowingASyncPayload()
-  {
-    if (throw_on_construct)
-    {
-      throw 1;
-    }
-  }
-
-  ~ThrowingASyncPayload() = default;
-  uint32_t value = 0;
-};
-#endif
-
 struct WaitContext
 {
   LibXR::Topic::SyncSubscriber<int>* subscriber;
@@ -137,32 +119,6 @@ void TestASyncSubscriberFreshWait()
   aligned_topic.Publish(aligned_tx, LibXR::MicrosecondTimestamp(7050));
   TEST_ASSERT(aligned_suber.Available());
   TEST_ASSERT(aligned_suber.GetData().words[3] == 0x44U);
-
-#if defined(__cpp_exceptions)
-  auto throwing_topic =
-      LibXR::Topic::CreateTopic<ThrowingASyncPayload>("async_throwing_tp", &domain);
-  ThrowingASyncPayload::throw_on_construct = true;
-  bool caught = false;
-  try
-  {
-    LibXR::Topic::ASyncSubscriber<ThrowingASyncPayload> failed_suber(throwing_topic);
-    UNUSED(failed_suber);
-  }
-  catch (int code)
-  {
-    caught = (code == 1);
-  }
-  ThrowingASyncPayload::throw_on_construct = false;
-  TEST_ASSERT(caught);
-
-  auto ok_suber = LibXR::Topic::ASyncSubscriber<ThrowingASyncPayload>(throwing_topic);
-  ok_suber.StartWaiting();
-  ThrowingASyncPayload ok_tx{};
-  ok_tx.value = 99U;
-  throwing_topic.Publish(ok_tx, LibXR::MicrosecondTimestamp(7051));
-  TEST_ASSERT(ok_suber.Available());
-  TEST_ASSERT(ok_suber.GetData().value == 99U);
-#endif
 }
 
 void TestSyncSubscriberFreshWait()

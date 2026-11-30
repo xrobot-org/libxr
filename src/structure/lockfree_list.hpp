@@ -250,6 +250,29 @@ class LockFreeList
   }
 
   /**
+   * @brief 在以 `nullptr` 结尾的单向原子头插链中按谓词只读查找节点。
+   *        Read-only predicate lookup in a null-terminated intrusive atomic prepend-only
+   *        chain.
+   *
+   * @tparam NodeType 实际链节点类型（须从 `LinkNode` 派生并含 `next_`）。
+   *                  Concrete node type in the chain (derived from `LinkNode` with
+   *                  `next_`).
+   * @tparam LinkNode 链头原子指针指向的节点基类类型。
+   *                  Base link-node type pointed to by `head`.
+   * @tparam Pred 谓词类型：`bool(const NodeType&)`。
+   *              Predicate type: `bool(const NodeType&)`.
+   * @param head 链头原子指针 / Atomic head pointer.
+   * @param pred 匹配谓词 / Matching predicate.
+   * @return 命中返回节点指针，未命中返回 `nullptr` / Matching node pointer, or `nullptr`.
+   */
+  template <typename NodeType, typename LinkNode, typename Pred>
+  static NodeType* FindFromHead(const std::atomic<LinkNode*>& head, Pred&& pred)
+  {
+    return FindFromHead<NodeType>(head, static_cast<const LinkNode*>(nullptr),
+                                  std::forward<Pred>(pred));
+  }
+
+  /**
    * @brief 在单向原子头插链中无锁查找或插入唯一键节点。
    *        Lock-free unique-key lookup or insertion in an intrusive atomic prepend-only
    *        chain.
@@ -263,36 +286,30 @@ class LockFreeList
    *              Predicate type: `bool(const NodeType&)`.
    * @tparam Factory 候选节点创建器：`NodeType*()`。
    *                 Candidate node factory: `NodeType*()`.
-   * @tparam Deleter 竞争失败候选销毁器：`void(NodeType*)`。
-   *                 Losing-candidate deleter: `void(NodeType*)`.
    * @param head 链头原子指针 / Atomic head pointer.
    * @param sentinel 链尾哨兵地址 / Sentinel pointer terminating the chain.
    * @param pred 键匹配谓词 / Key-matching predicate.
-   * @param make_node 初次扫描未命中时构造候选节点 / Factory called once on initial miss.
-   * @param delete_node 竞争失败时销毁候选节点及其附属资源 / Deleter called when a peer
-   *        publishes a matching node first.
+   * @param make_node 初次扫描未命中时通过普通 `new` 构造的候选节点 / Factory called once
+   *        on initial miss returning a `delete`-compatible node.
    * @return 已存在或新发布的唯一胜出节点 / Existing or newly published winning node.
    *
    * @pre 调用方不得绕过 `FindOrAdd*` 用普通 `Add`
-   * 插入同键节点；链表中每个可达节点均须可安全 静态转换为 `NodeType`
-   * 并在操作期间保持存活；`pred` 以 `const NodeType&` 只读检查 节点；`make_node`
-   * 须返回非空且未入链的候选节点；`delete_node` 在异常回滚期间也会
-   *      被调用，因此须不抛异常；若多线程并发首次注册同一键，竞争失败分支会回收候选节点，
-   *      底层分配器须支持 `delete`（例如 FreeRTOS `heap_1` 仅支持顺序或互异键初始化）。
+   *      插入同键节点；链表中每个可达节点均须可安全静态转换为 `NodeType`
+   *      并在操作期间保持存活；`pred` 以 `const NodeType&` 只读检查节点且不抛异常；
+   *      `make_node` 须返回非空、未入链且可用 `delete` 销毁的候选节点；若多线程并发首次
+   *      注册同一键，竞争失败分支会调用 `delete` 回收候选节点，底层分配器须支持释放
+   *      （例如 FreeRTOS `heap_1` 仅支持顺序或互异键初始化）。
    *      Callers must not bypass `FindOrAdd*` with plain `Add` for the same key; every
    *      reachable node must be statically convertible to `NodeType` and stay alive for
-   *      the duration of the call; `pred` inspects `const NodeType&` read-only;
-   *      `make_node` must return a non-null unlinked node; `delete_node` must not throw
-   *      (also invoked during stack unwinding if `pred` throws); losing candidates on
-   *      concurrent identical-key registration are reclaimed via `delete_node`, requiring
-   *      a free-capable allocator (e.g. FreeRTOS `heap_1` supports sequential or
-   *      distinct-key initialization only).
+   *      the duration of the call; `pred` inspects `const NodeType&` read-only without
+   *      throwing; `make_node` must return a non-null unlinked `delete`-compatible node;
+   *      losing candidates on concurrent identical-key registration are reclaimed via
+   *      `delete`, requiring a free-capable allocator (e.g. FreeRTOS `heap_1` supports
+   *      sequential or distinct-key initialization only).
    */
-  template <typename NodeType, typename LinkNode, typename Pred, typename Factory,
-            typename Deleter>
+  template <typename NodeType, typename LinkNode, typename Pred, typename Factory>
   static NodeType* FindOrAddFromHead(std::atomic<LinkNode*>& head, LinkNode* sentinel,
-                                     Pred&& pred, Factory&& make_node,
-                                     Deleter&& delete_node)
+                                     Pred&& pred, Factory&& make_node)
   {
     LinkNode* checked_head = head.load(std::memory_order_acquire);
     for (LinkNode* pos = checked_head; pos != sentinel;
@@ -309,20 +326,6 @@ class LockFreeList
     ASSERT(candidate != nullptr);
     ASSERT(candidate->next_.load(std::memory_order_relaxed) == nullptr);
 
-    struct CandidateGuard
-    {
-      NodeType* node;
-      Deleter& deleter;
-      ~CandidateGuard()
-      {
-        if (node != nullptr)
-        {
-          node->next_.store(nullptr, std::memory_order_relaxed);
-          deleter(node);
-        }
-      }
-    } guard{candidate, delete_node};
-
     for (;;)
     {
       candidate->next_.store(checked_head, std::memory_order_relaxed);
@@ -330,7 +333,6 @@ class LockFreeList
       if (head.compare_exchange_weak(expected, candidate, std::memory_order_acq_rel,
                                      std::memory_order_acquire))
       {
-        guard.node = nullptr;
         return candidate;
       }
 
@@ -340,12 +342,42 @@ class LockFreeList
         auto* typed = static_cast<NodeType*>(pos);
         if (pred(static_cast<const NodeType&>(*typed)))
         {
+          candidate->next_.store(nullptr, std::memory_order_relaxed);
+          delete candidate;
           return typed;
         }
       }
 
       checked_head = expected;
     }
+  }
+
+  /**
+   * @brief 在以 `nullptr` 结尾的单向原子头插链中无锁查找或插入唯一键节点。
+   *        Lock-free unique-key lookup or insertion in a null-terminated intrusive atomic
+   *        prepend-only chain.
+   *
+   * @tparam NodeType 实际链节点类型（须从 `LinkNode` 派生并含 `next_`）。
+   *                  Concrete node type in the chain (derived from `LinkNode` with
+   *                  `next_`).
+   * @tparam LinkNode 链头原子指针指向的节点基类类型。
+   *                  Base link-node type pointed to by `head`.
+   * @tparam Pred 谓词类型：`bool(const NodeType&)`。
+   *              Predicate type: `bool(const NodeType&)`.
+   * @tparam Factory 候选节点创建器：`NodeType*()`。
+   *                 Candidate node factory: `NodeType*()`.
+   * @param head 链头原子指针 / Atomic head pointer.
+   * @param pred 键匹配谓词 / Key-matching predicate.
+   * @param make_node 初次扫描未命中时构造候选节点 / Factory called once on initial miss.
+   * @return 已存在或新发布的唯一胜出节点 / Existing or newly published winning node.
+   */
+  template <typename NodeType, typename LinkNode, typename Pred, typename Factory>
+  static NodeType* FindOrAddFromHead(std::atomic<LinkNode*>& head, Pred&& pred,
+                                     Factory&& make_node)
+  {
+    return FindOrAddFromHead<NodeType>(head, static_cast<LinkNode*>(nullptr),
+                                       std::forward<Pred>(pred),
+                                       std::forward<Factory>(make_node));
   }
 
   /**
@@ -371,38 +403,7 @@ class LockFreeList
   }
 
   /**
-   * @brief 在当前链表中无锁查找或头插唯一键节点（自定义失败候选销毁器）。
-   *        Lock-free unique-key lookup or head-insertion with a custom losing-candidate
-   *        deleter.
-   *
-   * @tparam NodeType 派生自 `BaseNode` 的具体节点类型 / Concrete node type derived from
-   *         `BaseNode`.
-   * @tparam Pred 谓词类型：`bool(const NodeType&)` / Predicate `bool(const NodeType&)`.
-   * @tparam Factory 候选节点工厂：`NodeType*()` / Candidate factory `NodeType*()`.
-   * @tparam Deleter 失败候选销毁器：`void(NodeType*)` / Losing-candidate deleter.
-   * @param pred 键匹配谓词 / Key-matching predicate.
-   * @param make_node 初次未命中时构造候选节点 / Factory called once on initial miss.
-   * @param delete_node 竞争失败时销毁候选节点 / Deleter called on duplicate race loss.
-   * @return 已存在或新发布的唯一胜出节点 / Existing or newly published winning node.
-   * @pre 遵守 `FindOrAddFromHead` 全部前置条件（同键不混用 `Add`、可达节点为 `NodeType`
-   *      且全程存活、`make_node` 返回非空未入链节点、`delete_node` 不抛异常、并发同键注册
-   *      需可释放分配器）。
-   *      Follows all `FindOrAddFromHead` preconditions (no plain `Add` for the same key,
-   *      reachable nodes are `NodeType` staying alive during the call, non-null unlinked
-   *      candidate from `make_node`, non-throwing `delete_node`, free-capable allocator
-   *      for concurrent identical-key registration).
-   */
-  template <typename NodeType, typename Pred, typename Factory, typename Deleter>
-  NodeType* FindOrAdd(Pred&& pred, Factory&& make_node, Deleter&& delete_node)
-  {
-    static_assert(std::is_base_of_v<BaseNode, NodeType>);
-    return FindOrAddFromHead<NodeType>(head_.next_, &head_, std::forward<Pred>(pred),
-                                       std::forward<Factory>(make_node),
-                                       std::forward<Deleter>(delete_node));
-  }
-
-  /**
-   * @brief 在当前链表中无锁查找或头插唯一键节点（默认使用 `delete` 回收失败候选）。
+   * @brief 在当前链表中无锁查找或头插唯一键节点（使用 `delete` 回收失败候选）。
    *        Lock-free unique-key lookup or head-insertion freeing losing candidates via
    *        `delete`.
    *
@@ -424,8 +425,9 @@ class LockFreeList
   template <typename NodeType, typename Pred, typename Factory>
   NodeType* FindOrAdd(Pred&& pred, Factory&& make_node)
   {
-    return FindOrAdd<NodeType>(std::forward<Pred>(pred), std::forward<Factory>(make_node),
-                               [](NodeType* node) { delete node; });
+    static_assert(std::is_base_of_v<BaseNode, NodeType>);
+    return FindOrAddFromHead<NodeType>(head_.next_, &head_, std::forward<Pred>(pred),
+                                       std::forward<Factory>(make_node));
   }
 
  private:

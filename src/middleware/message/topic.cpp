@@ -33,10 +33,8 @@ Topic::DomainNode* FindOrAddDomainNode(const char* name)
 {
   const uint32_t crc32 = CRC32::Calculate(name, strlen(name));
   return LockFreeList::FindOrAddFromHead<Topic::DomainNode>(
-      domains_, static_cast<Topic::DomainNode*>(nullptr),
-      [crc32](const Topic::DomainNode& node) { return node.key == crc32; },
-      [crc32]() { return new Topic::DomainNode(crc32); },
-      [](Topic::DomainNode* node) { delete node; });
+      domains_, [crc32](const Topic::DomainNode& node) { return node.key == crc32; },
+      [crc32]() { return new Topic::DomainNode(crc32); });
 }
 }  // namespace
 
@@ -142,15 +140,14 @@ Topic::Topic(const char* name, TypeID::ID payload_type_id, size_t payload_size,
   const uint32_t crc32 = CRC32::Calculate(name, strlen(name));
 
   auto* const winner = LockFreeList::FindOrAddFromHead<Block>(
-      domain_node->topics_head_, static_cast<LockFreeList::BaseNode*>(nullptr),
+      domain_node->topics_head_,
       [crc32](const Block& block) { return block.crc32 == crc32; },
       [=]()
       {
         return new Block(payload_type_id, static_cast<uint32_t>(payload_size),
                          static_cast<uint32_t>(payload_alignment), crc32,
                          multi_publisher);
-      },
-      [](Block* node) { delete node; });
+      });
 
   RequireTypeContract(winner, payload_type_id, payload_size, payload_alignment);
 
@@ -192,9 +189,9 @@ Topic::TopicHandle Topic::Find(const char* name, Domain* domain)
 
   const uint32_t crc32 = CRC32::Calculate(name, strlen(name));
 
-  return LockFreeList::FindFromHead<Block>(
-      domain_node->topics_head_, static_cast<LockFreeList::BaseNode*>(nullptr),
-      [crc32](const Block& block) { return block.crc32 == crc32; });
+  return LockFreeList::FindFromHead<Block>(domain_node->topics_head_,
+                                           [crc32](const Block& block)
+                                           { return block.crc32 == crc32; });
 }
 
 Topic::TopicHandle Topic::WaitTopic(const char* name, uint32_t timeout, Domain* domain)

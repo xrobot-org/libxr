@@ -95,20 +95,7 @@ class Topic::ASyncSubscriber
     void* const raw = ::operator new(COMBINED_STORAGE_SIZE);
     const CombinedStorageLayout layout = PlaceCombinedStorage(raw, COMBINED_STORAGE_SIZE);
 
-    Data* payload = nullptr;
-#if defined(__cpp_exceptions)
-    try
-    {
-      payload = ::new (layout.payload_addr) Data;
-    }
-    catch (...)
-    {
-      ::operator delete(raw);
-      throw;
-    }
-#else
-    payload = ::new (layout.payload_addr) Data;
-#endif
+    Data* payload = ::new (layout.payload_addr) Data;
 
     static_assert(
         std::is_nothrow_constructible_v<ASyncBlock, void*, void (*)(void*, void*)>);
