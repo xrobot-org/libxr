@@ -1009,6 +1009,7 @@ class Endpoint
   friend class EndpointPool;
   friend class SingleEndpoint;
   friend class PipelinedEndpoint;
+  friend class FSDevEndpointCore;
 
   /// 没有在途请求 / No request in flight
   static constexpr uint8_t NO_REQUEST = EndpointSlots::NO_SLOT;

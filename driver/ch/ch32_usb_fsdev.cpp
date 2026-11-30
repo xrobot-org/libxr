@@ -37,21 +37,6 @@ constexpr uint8_t PMA_ALIGNMENT = 2U;
 static_assert(PACKET_MEMORY_SIZE == CH32UsbCanShared::USBD_PMA_BYTES_SOLO,
               "the PMA size differs from the size shared with CAN");
 
-FSDevDevice::MemoryMap ControllerMemoryMap()
-{
-  return {REGISTERS, PACKET_MEMORY, PACKET_MEMORY_SIZE, PMA_WORD_STRIDE, PMA_ALIGNMENT};
-}
-
-size_t PmaLimit(size_t requested)
-{
-  const size_t available = CH32UsbCanShared::usb_pma_limit_bytes();
-  REQUIRE(requested <= available);
-  // 布局就此固定，之后不能再让 CAN 占用更多。
-  // The layout is fixed from here on; CAN may not take more afterwards.
-  CH32UsbCanShared::usb_pma_configured.store(1U, std::memory_order_release);
-  return requested == 0U ? available : requested;
-}
-
 void OnLowPriorityInterrupt() { FSDevDevice::Dispatch(); }
 
 void OnHighPriorityInterrupt() { FSDevDevice::Dispatch(); }
@@ -66,6 +51,21 @@ void MatchHighPriority()
 
 }  // namespace
 
+USB::FSDevDevice::MemoryMap CH32USBDeviceFS::ControllerMemoryMap()
+{
+  return {REGISTERS, PACKET_MEMORY, PACKET_MEMORY_SIZE, PMA_WORD_STRIDE, PMA_ALIGNMENT};
+}
+
+size_t CH32USBDeviceFS::PmaLimit(size_t requested)
+{
+  const size_t available = CH32UsbCanShared::usb_pma_limit_bytes();
+  REQUIRE(requested <= available);
+  // 布局就此固定，之后不能再让 CAN 占用更多。
+  // The layout is fixed from here on; CAN may not take more afterwards.
+  CH32UsbCanShared::usb_pma_configured.store(1U, std::memory_order_release);
+  return requested == 0U ? available : requested;
+}
+
 CH32USBDeviceFS::CH32USBDeviceFS(
     const std::initializer_list<EPConfig>& rx_ep_cfgs,
     const std::initializer_list<EPConfig>& tx_ep_cfgs,
@@ -76,6 +76,11 @@ CH32USBDeviceFS::CH32USBDeviceFS(
     ConstRawData uid, size_t pma_limit, uint8_t slot_count)
     : USB::FSDevDevice(ControllerMemoryMap(), rx_ep_cfgs, tx_ep_cfgs, packet_size, vid,
                        pid, bcd, languages, configs, uid, PmaLimit(pma_limit), slot_count)
+{
+  InitPlatform();
+}
+
+void CH32USBDeviceFS::InitPlatform()
 {
   // 手册 p.321 21.2.2 2)：先保证 USB 时钟是 48 MHz，再打开 USBD 的接口时钟。48 MHz 取自
   // USBHS 的 PHY 时，USBHS 的时钟也要开着。
