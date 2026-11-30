@@ -265,15 +265,13 @@ class FSDevEndpointCore
 
   /// @name 在途请求与共享状态：仅 owner / Request in flight and shared state: owner only
   /// @{
-  uint8_t* data_ = nullptr;        ///< 在途请求缓冲区 / Active request buffer
-  size_t length_ = 0U;             ///< 在途请求总字节数 / Active request length
-  size_t progress_ = 0U;           ///< 已完成字节数 / Completed byte count
-  const uint16_t pma_addr_;        ///< PMA 字节偏移；构造时固定 / PMA byte offset; fixed
-  const uint16_t pma_size_;        ///< PMA 字节数；构造时固定 / PMA bytes; fixed
-  uint16_t max_packet_size_ = 0U;  ///< 最近配置的最大包长 / Configured max packet size
-  uint16_t stop_frame_ = 0U;       ///< 请求停止时的帧号 / Frame number when stop started
-  Endpoint::Type hw_type_ = Endpoint::Type::CONTROL;  ///< 硬件类型 / Hardware type
-  bool busy_ = false;                                 ///< 请求在途 / Request in flight
+  uint8_t* data_ = nullptr;   ///< 在途请求缓冲区 / Active request buffer
+  size_t length_ = 0U;        ///< 在途请求总字节数 / Active request length
+  size_t progress_ = 0U;      ///< 已完成字节数 / Completed byte count
+  const uint16_t pma_addr_;   ///< PMA 字节偏移；构造时固定 / PMA byte offset; fixed
+  const uint16_t pma_size_;   ///< PMA 字节数；构造时固定 / PMA bytes; fixed
+  uint16_t stop_frame_ = 0U;  ///< 请求停止时的帧号 / Frame number when stop started
+  bool busy_ = false;         ///< 请求在途 / Request in flight
   bool status_held_ = false;  ///< EP0 状态 OUT 等待先确认 / EP0 status OUT held
   bool stopping_ = false;     ///< 正在停止 / Stop in progress
   bool nak_written_ = false;  ///< 停止时已写入 NAK / NAK written for stop

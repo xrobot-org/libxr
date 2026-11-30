@@ -207,9 +207,10 @@ void FSDevEndpointCore::ClearDataToggle()
 bool FSDevEndpointCore::Arm()
 {
   const uint8_t num = Num();
+  const uint16_t mps = ep_.GetConfig().max_packet_size;
   if (IsIn())
   {
-    const size_t bytes = LibXR::min(length_ - progress_, size_t{max_packet_size_});
+    const size_t bytes = LibXR::min(length_ - progress_, size_t{mps});
     if (bytes != 0U)
     {
       device_.PmaWrite(pma_addr_, data_ + progress_, bytes);
@@ -219,7 +220,7 @@ bool FSDevEndpointCore::Arm()
   }
   if (!EarlyOut())
   {
-    device_.SetRxCountEncoded(num, max_packet_size_);
+    device_.SetRxCountEncoded(num, mps);
   }
   return SetStat(FSDEV_STAT_RX_VALID);
 }
@@ -236,7 +237,7 @@ bool FSDevEndpointCore::Completed(uint32_t epr) const
 bool FSDevEndpointCore::TakePacket(ErrorCode& result)
 {
   const uint8_t num = Num();
-  const size_t packet = max_packet_size_;
+  const size_t packet = ep_.GetConfig().max_packet_size;
   result = ErrorCode::OK;
   if (IsIn())
   {
@@ -295,7 +296,7 @@ void FSDevEndpointCore::OnShadowPacket(bool in_isr, const uint8_t* data, size_t 
   {
     return;
   }
-  const size_t packet = max_packet_size_;
+  const size_t packet = ep_.GetConfig().max_packet_size;
   const size_t room = length_ - progress_;
   const size_t take = LibXR::min(bytes, room);
   if (take != 0U)
@@ -351,7 +352,7 @@ ErrorCode FSDevEndpointCore::CheckHardwareBase(const Endpoint::Config& cfg) cons
     return ErrorCode::STATE_ERR;
   }
   if ((other_enabled && other->ep_.GetType() != cfg.type) ||
-      (other_hw_active && other->hw_type_ != cfg.type))
+      (other_hw_active && other->ep_.GetConfig().type != cfg.type))
   {
     return ErrorCode::FAILED;
   }
@@ -360,8 +361,6 @@ ErrorCode FSDevEndpointCore::CheckHardwareBase(const Endpoint::Config& cfg) cons
 
 void FSDevEndpointCore::ConfigureHardwareNonIso(const Endpoint::Config& cfg)
 {
-  max_packet_size_ = cfg.max_packet_size;
-  hw_type_ = cfg.type;
   if (device_.detach_held_)
   {
     return;

@@ -99,8 +99,6 @@ void FSDevIsoEndpoint::ConfigureHardware(const Config& cfg)
     hw_.ConfigureHardwareNonIso(cfg);
     return;
   }
-  hw_.max_packet_size_ = cfg.max_packet_size;
-  hw_.hw_type_ = cfg.type;
   if (hw_.device_.detach_held_)
   {
     return;
@@ -272,7 +270,7 @@ void FSDevIsoEndpoint::IsoEmpty(uint8_t buffer)
   }
   else
   {
-    hw_.device_.SetIsoRxSize(hw_.Num(), buffer, hw_.max_packet_size_);
+    hw_.device_.SetIsoRxSize(hw_.Num(), buffer, GetConfig().max_packet_size);
   }
 }
 
