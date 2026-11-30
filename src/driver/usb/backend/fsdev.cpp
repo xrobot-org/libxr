@@ -1140,6 +1140,13 @@ FSDevPool::FSDevPool(FSDevDevice& device, const MemoryMap& memory_map,
     for (size_t i = 0U; i < cfgs.size() && i < MAX_EPS; ++i)
     {
       const EPConfig& cfg = cfgs.begin()[i];
+      if (i != 0U && cfg.buffer.addr_ == nullptr && cfg.buffer.size_ == 0U &&
+          cfg.pma_size == 0U)
+      {
+        continue;
+      }
+      REQUIRE(cfg.buffer.addr_ != nullptr && cfg.buffer.size_ != 0U &&
+              cfg.pma_size != 0U);
       REQUIRE((cfg.pma_size % memory_map.alignment) == 0U);
       auto* ep = new FSDevEndpoint(
           device, static_cast<Endpoint::EPNumber>(i),
