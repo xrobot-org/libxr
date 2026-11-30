@@ -8,10 +8,6 @@ WritePort::WritePort(size_t queue_size, size_t buffer_size)
                           : nullptr),
       queue_data_(buffer_size != 0U ? new SPSCQueue<uint8_t>(buffer_size) : nullptr)
 {
-  static_assert(alignof(SPSCQueue<Request>) <= sizeof(void*) ||
-                alignof(SPSCQueue<Request>) > __STDCPP_DEFAULT_NEW_ALIGNMENT__);
-  static_assert(alignof(SPSCQueue<uint8_t>) <= sizeof(void*) ||
-                alignof(SPSCQueue<uint8_t>) > __STDCPP_DEFAULT_NEW_ALIGNMENT__);
 }
 
 size_t WritePort::EmptySize() const

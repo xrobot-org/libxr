@@ -200,25 +200,36 @@ void CheckPayloadAlignment(size_t element_size, size_t element_align)
   TEST_ASSERT(consumed == CAPACITY);
 }
 
+struct WordAlignedPair
+{
+  uintptr_t a;
+  uintptr_t b;
+};
+
+struct alignas(std::max_align_t) MaxAlignedPayload
+{
+  uint8_t value;
+};
+
 template <typename Data>
 void CheckTypedQueueAlignmentAndDestroy()
 {
   LibXR::SPSCQueue<Data> queue(4U);
   const Data value{};
-  TEST_ASSERT(queue.Push(value) == LibXR::ErrorCode::OK);
-  TEST_ASSERT(queue.Pop() == LibXR::ErrorCode::OK);
+  for (size_t i = 0U; i < 2U; ++i)
+  {
+    TEST_ASSERT(queue.Push(value) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(queue.Pop() == LibXR::ErrorCode::OK);
+  }
 
   const size_t produced = queue.ProduceWithWriter(
       4U,
       [](Data* first, size_t first_count, Data* second, size_t second_count) -> size_t
       {
         TEST_ASSERT(first != nullptr && first_count > 0U);
+        TEST_ASSERT(second != nullptr && second_count > 0U);
         TEST_ASSERT((reinterpret_cast<uintptr_t>(first) % alignof(Data)) == 0U);
-        if (second_count > 0U)
-        {
-          TEST_ASSERT(second != nullptr);
-          TEST_ASSERT((reinterpret_cast<uintptr_t>(second) % alignof(Data)) == 0U);
-        }
+        TEST_ASSERT((reinterpret_cast<uintptr_t>(second) % alignof(Data)) == 0U);
         return first_count + second_count;
       });
   TEST_ASSERT(produced == 4U);
@@ -229,12 +240,9 @@ void CheckTypedQueueAlignmentAndDestroy()
          size_t second_count) -> size_t
       {
         TEST_ASSERT(first != nullptr && first_count > 0U);
+        TEST_ASSERT(second != nullptr && second_count > 0U);
         TEST_ASSERT((reinterpret_cast<uintptr_t>(first) % alignof(Data)) == 0U);
-        if (second_count > 0U)
-        {
-          TEST_ASSERT(second != nullptr);
-          TEST_ASSERT((reinterpret_cast<uintptr_t>(second) % alignof(Data)) == 0U);
-        }
+        TEST_ASSERT((reinterpret_cast<uintptr_t>(second) % alignof(Data)) == 0U);
         return first_count + second_count;
       });
   TEST_ASSERT(consumed == 4U);
@@ -252,7 +260,7 @@ void test_spsc_queue()
   CheckWrappedBatch(4, 4);
   CheckWrappedBatch(3, 4);
 
-  // Check plain-alloc (payload_stride <= sizeof(void*)) and aligned-alloc paths.
+  // Check plain-alloc (element_align <= sizeof(void*)) and aligned-alloc paths.
   CheckPayloadAlignment(1U, 1U);
   CheckPayloadAlignment(3U, 1U);
   CheckPayloadAlignment(sizeof(void*), sizeof(void*));
@@ -262,6 +270,8 @@ void test_spsc_queue()
   CheckTypedQueueAlignmentAndDestroy<uint8_t>();
   CheckTypedQueueAlignmentAndDestroy<uint32_t>();
   CheckTypedQueueAlignmentAndDestroy<uint64_t>();
+  CheckTypedQueueAlignmentAndDestroy<WordAlignedPair>();
+  CheckTypedQueueAlignmentAndDestroy<MaxAlignedPayload>();
 
   // A batch popped into a null buffer is discarded.
   {

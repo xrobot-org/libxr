@@ -5,8 +5,6 @@ using namespace LibXR;
 ReadPort::ReadPort(size_t buffer_size)
     : queue_data_(buffer_size != 0U ? new SPSCQueue<uint8_t>(buffer_size) : nullptr)
 {
-  static_assert(alignof(SPSCQueue<uint8_t>) <= sizeof(void*) ||
-                alignof(SPSCQueue<uint8_t>) > __STDCPP_DEFAULT_NEW_ALIGNMENT__);
 }
 
 ReadPort::ReadQueue ReadPort::GetReadQueue(bool in_isr)

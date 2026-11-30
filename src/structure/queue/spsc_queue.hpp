@@ -37,8 +37,10 @@ class SPSCQueue final : public SPSCQueueBase
    *
    * @note 包含动态内存分配 / Contains dynamic memory allocation.
    */
-  explicit SPSCQueue(size_t length) : SPSCQueueBase(sizeof(Data), alignof(Data), length)
+  explicit SPSCQueue(size_t length)
+      : SPSCQueue(length, std::bool_constant<(alignof(Data) > sizeof(void*))>{})
   {
+    static_assert(alignof(SPSCQueue) == alignof(SPSCQueueBase));
   }
 
   /**
@@ -184,5 +186,13 @@ class SPSCQueue final : public SPSCQueueBase
    *        payloads from the consumer side
    */
   void Reset() { SPSCQueueBase::Reset(); }
+
+ private:
+  SPSCQueue(size_t length, std::false_type) : SPSCQueueBase(sizeof(Data), length) {}
+
+  SPSCQueue(size_t length, std::true_type)
+      : SPSCQueueBase(sizeof(Data), alignof(Data), length)
+  {
+  }
 };
 }  // namespace LibXR
