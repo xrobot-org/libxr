@@ -246,8 +246,6 @@ class alignas(LibXR::CONCURRENCY_ALIGNMENT) SPSCQueueBase
   [[nodiscard]] size_t MaxSize() const { return capacity_; }
 
  private:
-  using PayloadDeallocator = void (*)(void*) noexcept;
-
   size_t ComputePayloadBytes() const;
   void InitStoragePlain();
   void InitStorageAligned();
@@ -275,8 +273,8 @@ class alignas(LibXR::CONCURRENCY_ALIGNMENT) SPSCQueueBase
   const size_t payload_stride_;  ///< 相邻 payload 槽位之间的步长 / Byte stride between
                                  ///< adjacent payload slots.
   std::byte* payloads_;          ///< payload 字节缓冲区 / Byte buffer storing payloads.
-  PayloadDeallocator
-      dealloc_;  ///< 与分配方式匹配的释放函数 / Matching payload deallocator.
+  const bool aligned_payload_alloc_;  ///< 是否采用过对齐 payload 分配 / Whether
+                                      ///< payloads_ uses over-aligned allocation.
 
   alignas(LibXR::CONCURRENCY_ALIGNMENT) std::atomic<
       IndexType> head_;  ///< 下一个待出队的环形下标 / Next ring index to dequeue.

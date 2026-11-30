@@ -21,13 +21,6 @@ constexpr bool NeedsAlignedPayloadAlloc(size_t element_align)
   return (PAYLOAD_ALLOC_ALIGN > sizeof(void*)) && (element_align > sizeof(void*));
 }
 
-void FreePlain(void* ptr) noexcept { ::operator delete(ptr); }
-
-void FreeAligned(void* ptr) noexcept
-{
-  ::operator delete(ptr, std::align_val_t{PAYLOAD_ALLOC_ALIGN});
-}
-
 size_t ValidateElementSize(size_t element_size)
 {
   REQUIRE(element_size > 0U);
@@ -49,7 +42,7 @@ SPSCQueueBase::SPSCQueueBase(size_t element_size, size_t capacity)
       capacity_(capacity),
       payload_stride_(element_size_),
       payloads_(nullptr),
-      dealloc_(&FreePlain),
+      aligned_payload_alloc_(false),
       head_(0),
       tail_(0)
 {
@@ -61,13 +54,12 @@ SPSCQueueBase::SPSCQueueBase(size_t element_size, size_t element_align, size_t c
       capacity_(capacity),
       payload_stride_(ComputeStride(element_size, element_align)),
       payloads_(nullptr),
-      dealloc_(&FreePlain),
+      aligned_payload_alloc_(NeedsAlignedPayloadAlloc(element_align)),
       head_(0),
       tail_(0)
 {
-  if (NeedsAlignedPayloadAlloc(element_align))
+  if (aligned_payload_alloc_)
   {
-    dealloc_ = &FreeAligned;
     InitStorageAligned();
   }
   else
@@ -100,7 +92,17 @@ void SPSCQueueBase::InitStorageAligned()
   payloads_ = ::new (raw) std::byte[payload_bytes];
 }
 
-SPSCQueueBase::~SPSCQueueBase() { dealloc_(payloads_); }
+SPSCQueueBase::~SPSCQueueBase()
+{
+  if (aligned_payload_alloc_)
+  {
+    ::operator delete(payloads_, std::align_val_t{PAYLOAD_ALLOC_ALIGN});
+  }
+  else
+  {
+    ::operator delete(payloads_);
+  }
+}
 
 ErrorCode SPSCQueueBase::PushBytes(const void* value)
 {
