@@ -160,7 +160,7 @@ class Thread
           WebotsReleaseRealtimeThread(realtime_registration);
         }
         delete block;
-        return;
+        REQUIRE(false);
       }
     }
   }

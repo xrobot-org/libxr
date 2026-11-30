@@ -118,6 +118,7 @@ class Thread
 
     // 创建线程
     int ans = pthread_create(&this->thread_handle_, &attr, ThreadBlock::Port, block);
+    pthread_attr_destroy(&attr);
 
     if (ans != 0)
     {
@@ -136,10 +137,9 @@ class Thread
       {
         XR_LOG_ERROR("Failed to create thread: %s (%s)", name, strerror(ans));
         delete block;
+        REQUIRE(false);
       }
     }
-
-    pthread_attr_destroy(&attr);
   }
 
   /**

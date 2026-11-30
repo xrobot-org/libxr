@@ -183,6 +183,14 @@ class Timer
    * @brief  刷新定时任务状态
    *         Refreshes the state of periodic tasks
    *
+   * @pre 调用必须严格串行且不可重入（禁止在定时器回调内部递归调用 `Refresh()`）；
+   *      在启用自动调度的多线程平台上，首次 `Add()` 启动 `libxr_timer_task` 后必须由该
+   *      管理线程独占调用。
+   *      Calls must be strictly serialized and non-reentrant (do not invoke `Refresh()`
+   *      recursively from timer callbacks); on multi-threaded platforms with active
+   *      scheduling, once the first `Add()` starts `libxr_timer_task`, `Refresh()` must
+   *      only be called exclusively by that management thread.
+   *
    * @details
    * 该方法以 acquire 语义遍历 `head_` 至 `tail_sentinel_`
    * 的任务链表，并检查任务是否应当运行。 若任务启用，并且 `count_` 达到
