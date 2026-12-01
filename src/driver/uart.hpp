@@ -1,7 +1,12 @@
 #pragma once
 
-#include "libxr.hpp"
+#include <cstdint>
+#include <type_traits>
+#include <utility>
+
+#include "libxr_def.hpp"
 #include "libxr_rw.hpp"
+#include "libxr_type.hpp"
 
 namespace LibXR
 {

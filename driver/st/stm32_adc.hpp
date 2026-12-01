@@ -1,6 +1,10 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <initializer_list>
+#include <type_traits>
+#include <utility>
 
 #include "main.h"
 
@@ -11,8 +15,9 @@
 #endif
 
 #include "adc.hpp"
-#include "libxr.hpp"
+#include "libxr_assert.hpp"
 #include "libxr_def.hpp"
+#include "libxr_type.hpp"
 #include "stm32_adc_gpdma.hpp"
 
 namespace LibXR

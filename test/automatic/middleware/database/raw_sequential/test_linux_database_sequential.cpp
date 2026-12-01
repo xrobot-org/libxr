@@ -12,6 +12,8 @@
 
 #include "middleware/database/linux_database_test_common.hpp"
 #include "test_assert.hpp"
+#include "thread.hpp"
+#include "timebase.hpp"
 
 namespace
 {

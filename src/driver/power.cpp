@@ -2,6 +2,8 @@
 
 #include <cstring>
 
+#include "stdio.hpp"
+
 using namespace LibXR;
 
 namespace

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "libxr.hpp"
 #include "main.h"
 #include "power.hpp"
 

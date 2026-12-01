@@ -1,4 +1,7 @@
-#include "libxr.hpp"
+#include <cstdint>
+
+#include "libxr_assert.hpp"
+#include "stdio.hpp"
 #include "thread.hpp"
 
 namespace

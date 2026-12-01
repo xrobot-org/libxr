@@ -1,7 +1,6 @@
 #pragma once
 
 #include "gpio.hpp"
-#include "libxr.hpp"
 #include "ramfs.hpp"
 
 namespace LibXR

@@ -8,6 +8,7 @@
 #include "esp_adc/adc_oneshot.h"
 #include "esp_def.hpp"
 #include "hal/adc_types.h"
+#include "libxr_def.hpp"
 #include "soc/soc_caps.h"
 
 #if SOC_ADC_DIG_CTRL_SUPPORTED && SOC_ADC_DMA_SUPPORTED
