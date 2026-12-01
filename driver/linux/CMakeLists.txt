@@ -1,4 +1,8 @@
-file(GLOB ${PROJECT_NAME}_DRIVER_SOURCES "${CMAKE_CURRENT_LIST_DIR}/*.cpp")
+set(${PROJECT_NAME}_DRIVER_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/linux_can.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/linux_gpio.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/linux_timebase.cpp"
+)
 
 target_sources(${PROJECT_NAME} PRIVATE ${${PROJECT_NAME}_DRIVER_SOURCES})
 

@@ -4,6 +4,7 @@
  */
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "debug/jtag_general_gpio.hpp"

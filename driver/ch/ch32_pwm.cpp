@@ -1,6 +1,8 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-type-cstyle-cast,performance-no-int-to-ptr)
 #include "ch32_pwm.hpp"
 
+#include <algorithm>
+
 namespace LibXR
 {
 

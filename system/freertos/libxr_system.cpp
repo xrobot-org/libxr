@@ -1,4 +1,12 @@
-#include "libxr.hpp"
+#include "libxr_system.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <new>
+
+#include "libxr_def.hpp"
+#include "thread.hpp"
+#include "timebase.hpp"
 #include "timer.hpp"
 
 static_assert(configTICK_RATE_HZ == 1000, "configTICK_RATE_HZ must be 1000");

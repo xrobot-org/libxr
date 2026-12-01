@@ -75,59 +75,51 @@ target_compile_definitions(
   ${PROJECT_NAME} PUBLIC LIBXR_SINGLE_CORE=$<BOOL:${LIBXR_SINGLE_CORE}>
 )
 
-file(GLOB ${PROJECT_NAME}_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+set(${PROJECT_NAME}_CORE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/libxr_mem_cmp.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/libxr_mem_o3.cpp"
 )
-list(SORT ${PROJECT_NAME}_SOURCES)
 
-file(GLOB ${PROJECT_NAME}_CORE_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/core/*.cpp"
-)
-list(SORT ${PROJECT_NAME}_CORE_SOURCES)
+set(${PROJECT_NAME}_SYSTEM_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/system/timer.cpp")
 
-file(GLOB ${PROJECT_NAME}_SYSTEM_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/system/*.cpp"
+set(${PROJECT_NAME}_DRIVER_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/can.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/driver_async_condition.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/flash.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/power.cpp"
 )
-list(SORT ${PROJECT_NAME}_SYSTEM_SOURCES)
 
-file(GLOB ${PROJECT_NAME}_DRIVER_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/*.cpp"
-)
-list(SORT ${PROJECT_NAME}_DRIVER_SOURCES)
+set(${PROJECT_NAME}_UTILS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/utils/crc_o3.cpp")
 
-file(GLOB ${PROJECT_NAME}_UTILS_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/utils/*.cpp"
+set(${PROJECT_NAME}_STRUCTURE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/structure/double_buffer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/structure/lockfree_list.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/structure/slot_pool.cpp"
 )
-list(SORT ${PROJECT_NAME}_UTILS_SOURCES)
 
-file(GLOB ${PROJECT_NAME}_STRUCTURE_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/structure/*.cpp"
+set(${PROJECT_NAME}_STRUCTURE_SUBDIR_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/structure/queue/spsc_queue_base.cpp"
 )
-list(SORT ${PROJECT_NAME}_STRUCTURE_SOURCES)
 
-file(GLOB ${PROJECT_NAME}_STRUCTURE_SUBDIR_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/structure/*/*.cpp"
+set(${PROJECT_NAME}_MIDDLEWARE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/event.cpp"
 )
-list(SORT ${PROJECT_NAME}_STRUCTURE_SUBDIR_SOURCES)
 
-file(GLOB ${PROJECT_NAME}_MIDDLEWARE_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/*.cpp"
+set(${PROJECT_NAME}_MIDDLEWARE_SUBDIR_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/database/raw_sequential.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/logger/logger.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/message/publish.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/message/topic.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/ramfs/ramfs.cpp"
 )
-list(SORT ${PROJECT_NAME}_MIDDLEWARE_SOURCES)
 
-file(GLOB ${PROJECT_NAME}_MIDDLEWARE_SUBDIR_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/*/*.cpp"
+set(${PROJECT_NAME}_MIDDLEWARE_NESTED_SUBDIR_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/message/packet/packet.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/message/server/server.cpp"
 )
-list(SORT ${PROJECT_NAME}_MIDDLEWARE_SUBDIR_SOURCES)
-
-file(GLOB ${PROJECT_NAME}_MIDDLEWARE_NESTED_SUBDIR_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/*/*/*.cpp"
-)
-list(SORT ${PROJECT_NAME}_MIDDLEWARE_NESTED_SUBDIR_SOURCES)
 
 target_sources(
   ${PROJECT_NAME}
-  PRIVATE ${${PROJECT_NAME}_SOURCES}
   PRIVATE ${${PROJECT_NAME}_CORE_SOURCES}
   PRIVATE ${${PROJECT_NAME}_SYSTEM_SOURCES}
   PRIVATE ${${PROJECT_NAME}_DRIVER_SOURCES}
@@ -140,15 +132,10 @@ target_sources(
   PRIVATE ${${PROJECT_NAME}_MIDDLEWARE_NESTED_SUBDIR_SOURCES}
 )
 
-file(GLOB_RECURSE _xr_force_o3_sources CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/*_o3.cpp"
+set(_xr_force_o3_sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/libxr_mem_o3.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/utils/crc_o3.cpp"
 )
-list(SORT _xr_force_o3_sources)
-
-file(GLOB_RECURSE _xr_force_os_sources CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_SOURCE_DIR}/src/*_os.cpp"
-)
-list(SORT _xr_force_os_sources)
 
 if(_xr_force_o3_sources)
   if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
@@ -170,31 +157,6 @@ if(_xr_force_o3_sources)
   else()
     message(WARNING "LibXR file-level optimized sources are not configured for compiler: "
                     "${CMAKE_CXX_COMPILER_ID}"
-    )
-  endif()
-endif()
-
-if(_xr_force_os_sources)
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-    set_property(
-      SOURCE ${_xr_force_os_sources}
-      APPEND
-      PROPERTY COMPILE_OPTIONS "/O1"
-    )
-  elseif(
-    CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
-    OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
-    OR CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang"
-  )
-    set_property(
-      SOURCE ${_xr_force_os_sources}
-      APPEND
-      PROPERTY COMPILE_OPTIONS "-Os"
-    )
-  else()
-    message(
-      WARNING "LibXR file-level size-optimized sources are not configured for compiler: "
-              "${CMAKE_CXX_COMPILER_ID}"
     )
   endif()
 endif()
@@ -227,51 +189,16 @@ set(_xr_public_include_dirs
     ${CMAKE_CURRENT_SOURCE_DIR}/src/middleware
     ${CMAKE_CURRENT_SOURCE_DIR}/src/driver
     ${CMAKE_CURRENT_SOURCE_DIR}/system/${_xr_system}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core/assert
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core/print
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core/rw
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/structure/queue
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/database
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/logger
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/message
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/ramfs
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/terminal
 )
-
-file(
-  GLOB _xr_core_SUBDIRS CONFIGURE_DEPENDS
-  LIST_DIRECTORIES true
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/core/*"
-)
-foreach(_xr_core_SUBDIR IN LISTS _xr_core_SUBDIRS)
-  if(IS_DIRECTORY "${_xr_core_SUBDIR}")
-    get_filename_component(_xr_core_NAME "${_xr_core_SUBDIR}" NAME)
-    if(EXISTS "${_xr_core_SUBDIR}/${_xr_core_NAME}.hpp"
-       OR EXISTS "${_xr_core_SUBDIR}/libxr_${_xr_core_NAME}.hpp"
-    )
-      list(APPEND _xr_public_include_dirs "${_xr_core_SUBDIR}")
-    endif()
-  endif()
-endforeach()
-
-file(
-  GLOB _xr_middleware_SUBDIRS CONFIGURE_DEPENDS
-  LIST_DIRECTORIES true
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/middleware/*"
-)
-file(
-  GLOB _xr_structure_SUBDIRS CONFIGURE_DEPENDS
-  LIST_DIRECTORIES true
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/structure/*"
-)
-foreach(_xr_structure_SUBDIR IN LISTS _xr_structure_SUBDIRS)
-  if(IS_DIRECTORY "${_xr_structure_SUBDIR}")
-    get_filename_component(_xr_structure_NAME "${_xr_structure_SUBDIR}" NAME)
-    if(EXISTS "${_xr_structure_SUBDIR}/${_xr_structure_NAME}.hpp")
-      list(APPEND _xr_public_include_dirs "${_xr_structure_SUBDIR}")
-    endif()
-  endif()
-endforeach()
-
-foreach(_xr_middleware_SUBDIR IN LISTS _xr_middleware_SUBDIRS)
-  if(IS_DIRECTORY "${_xr_middleware_SUBDIR}")
-    get_filename_component(_xr_middleware_NAME "${_xr_middleware_SUBDIR}" NAME)
-    if(EXISTS "${_xr_middleware_SUBDIR}/${_xr_middleware_NAME}.hpp")
-      list(APPEND _xr_public_include_dirs "${_xr_middleware_SUBDIR}")
-    endif()
-  endif()
-endforeach()
 
 target_include_directories(${PROJECT_NAME} PUBLIC ${_xr_public_include_dirs})
 

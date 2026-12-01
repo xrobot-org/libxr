@@ -5,7 +5,6 @@
 #include <cstdlib>    // for system()
 #include <stdexcept>  // for std::runtime_error
 
-#include "libxr.hpp"
 #include "logger.hpp"
 #include "power.hpp"
 

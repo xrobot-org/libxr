@@ -1,14 +1,16 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 
-#include "libxr.hpp"
+#include "libxr_def.hpp"
 #include DEF2STR(LIBXR_CH32_CONFIG_FILE)
 
 #include "ch32_uart_def.hpp"
 #include "double_buffer.hpp"
-#include "libxr_def.hpp"
 #include "libxr_rw.hpp"
+#include "libxr_type.hpp"
 #include "serialized_service.hpp"
 #include "uart.hpp"
 

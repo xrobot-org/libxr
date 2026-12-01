@@ -1,9 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <cstring>
 
+#include "database.hpp"
 #include "esp_def.hpp"
-#include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "libxr_type.hpp"
 #include "nvs.h"

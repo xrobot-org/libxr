@@ -1,6 +1,8 @@
 #pragma once
 
-#include "libxr.hpp"
+#include <cstdint>
+
+#include "libxr_def.hpp"
 #include DEF2STR(LIBXR_CH32_CONFIG_FILE)
 
 #ifdef I2C
@@ -9,8 +11,8 @@
 
 #include "ch32_i2c_def.hpp"
 #include "i2c.hpp"
-#include "libxr_def.hpp"
 #include "libxr_rw.hpp"
+#include "libxr_type.hpp"
 #include "timebase.hpp"
 
 namespace LibXR

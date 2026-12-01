@@ -9,15 +9,32 @@ else()
   )
 endif()
 
-file(GLOB ${PROJECT_NAME}_DRIVER_CPP_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_LIST_DIR}/*.cpp"
+set(${PROJECT_NAME}_DRIVER_CPP_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_can.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_can_def.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_dma.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_flash.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_gpio.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_i2c.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_i2c_def.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_power.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_pwm.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_spi.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_spi_def.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_timebase.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_uart.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_uart_def.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_usb_endpoint_otgfs.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_usb_endpoint_otghs.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_usb_fsdev.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_usb_fsdev_iso.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_usb_otgfs.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_usb_otghs.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_usbcan_shared.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_watchdog.cpp"
 )
-list(SORT ${PROJECT_NAME}_DRIVER_CPP_SOURCES)
 
-file(GLOB ${PROJECT_NAME}_DRIVER_C_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_LIST_DIR}/*.c"
-)
-list(SORT ${PROJECT_NAME}_DRIVER_C_SOURCES)
+set(${PROJECT_NAME}_DRIVER_C_SOURCES "${CMAKE_CURRENT_LIST_DIR}/ch32_atomic_shim.c")
 
 target_sources(
   ${PROJECT_NAME}

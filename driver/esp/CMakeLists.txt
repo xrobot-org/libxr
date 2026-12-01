@@ -1,7 +1,20 @@
-file(GLOB ${PROJECT_NAME}_DRIVER_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_LIST_DIR}/*.cpp"
+set(${PROJECT_NAME}_DRIVER_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/esp_adc.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_adc_continuous.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_adc_oneshot.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_cdc_jtag.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_gpio.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_i2c.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_spi.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_tick.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_timebase.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_uart.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_uart_dma.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_uart_fifo.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_usb.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_watchdog.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_wifi_client.cpp"
 )
-list(SORT ${PROJECT_NAME}_DRIVER_SOURCES)
 
 target_sources(${PROJECT_NAME} PRIVATE ${${PROJECT_NAME}_DRIVER_SOURCES})
 

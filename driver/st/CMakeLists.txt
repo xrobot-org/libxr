@@ -1,12 +1,30 @@
-file(GLOB ${PROJECT_NAME}_DRIVER_CPP_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_LIST_DIR}/*.cpp"
+set(${PROJECT_NAME}_DRIVER_CPP_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_adc.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_adc_gpdma.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_can.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_canfd.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_dac.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_flash.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_gpio.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_hal_tick.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_i2c.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_power.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_pwm.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_spi.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_timebase.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_uart.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_uart_gpdma.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_usb_fsdev.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_usb_fsdev_iso.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_usb_otg.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_usb_wrap.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_watchdog.cpp"
 )
-list(SORT ${PROJECT_NAME}_DRIVER_CPP_SOURCES)
 
-file(GLOB ${PROJECT_NAME}_DRIVER_C_SOURCES CONFIGURE_DEPENDS
-     "${CMAKE_CURRENT_LIST_DIR}/*.c"
+set(${PROJECT_NAME}_DRIVER_C_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_atomic_shim.c"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_flash_nmi.c"
 )
-list(SORT ${PROJECT_NAME}_DRIVER_C_SOURCES)
 
 target_sources(
   ${PROJECT_NAME}

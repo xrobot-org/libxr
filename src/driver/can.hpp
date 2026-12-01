@@ -1,7 +1,10 @@
 #pragma once
 
-#include "libxr.hpp"
-#include "message.hpp"
+#include <cstdint>
+
+#include "libxr_cb.hpp"
+#include "libxr_def.hpp"
+#include "lockfree_list.hpp"
 
 namespace LibXR
 {

@@ -26,7 +26,9 @@
 
 #include "libxr_def.hpp"
 #include "libxr_rw.hpp"
+#include "logger.hpp"
 #include "semaphore.hpp"
+#include "thread.hpp"
 #include "uart.hpp"
 
 namespace LibXR
