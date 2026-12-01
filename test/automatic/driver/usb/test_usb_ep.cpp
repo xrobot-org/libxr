@@ -34,6 +34,7 @@
 
 #include "driver_async_condition.hpp"
 #include "ep.hpp"
+#include "fatal_hook.hpp"
 #include "libxr_assert.hpp"
 #include "test_assert.hpp"
 #include "usb_service.hpp"
@@ -106,9 +107,7 @@ bool EndsFatally(Func&& func)
   TEST_ASSERT(child >= 0);
   if (child == 0)
   {
-    auto cb = LibXR::Assert::FatalCallback::Create(
-        [](bool, int code, const char*, uint32_t) { _exit(code); }, EP_FATAL_EXIT);
-    LibXR::Assert::RegisterFatalErrorCallback(cb);
+    LibXR::TestFatalHook::ArmExitOnFatal(EP_FATAL_EXIT);
     func();
     _exit(0);
   }

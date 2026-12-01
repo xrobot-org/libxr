@@ -263,7 +263,7 @@ ErrorCode MSPM0SPI::CompleteDmaOperation(OperationRW& op, bool in_isr)
     return ErrorCode::OK;
   }
 
-  ASSERT(!in_isr);
+  ASSERT_FROM_CALLBACK(!in_isr, in_isr);
   const ErrorCode WAIT_ANS = op.data.sem_info.sem->Wait(op.data.sem_info.timeout);
   if (WAIT_ANS == ErrorCode::TIMEOUT)
   {
@@ -411,8 +411,8 @@ ErrorCode MSPM0SPI::Transfer(size_t size, OperationRW& op, bool in_isr)
   RawData rx = GetRxBuffer();
   RawData tx = GetTxBuffer();
 
-  ASSERT(rx.size_ >= size);
-  ASSERT(tx.size_ >= size);
+  ASSERT_FROM_CALLBACK(rx.size_ >= size, in_isr);
+  ASSERT_FROM_CALLBACK(tx.size_ >= size, in_isr);
 
   if (size > dma_enable_min_size_)
   {
@@ -464,8 +464,8 @@ ErrorCode MSPM0SPI::MemRead(uint16_t reg, RawData read_data, OperationRW& op, bo
   RawData rx = GetRxBuffer();
   RawData tx = GetTxBuffer();
 
-  ASSERT(rx.size_ >= (NEED_READ + 1));
-  ASSERT(tx.size_ >= (NEED_READ + 1));
+  ASSERT_FROM_CALLBACK(rx.size_ >= (NEED_READ + 1), in_isr);
+  ASSERT_FROM_CALLBACK(tx.size_ >= (NEED_READ + 1), in_isr);
 
   auto* tx_bytes = static_cast<uint8_t*>(tx.addr_);
   tx_bytes[0] = static_cast<uint8_t>(reg | 0x80);
@@ -526,7 +526,7 @@ ErrorCode MSPM0SPI::MemWrite(uint16_t reg, ConstRawData write_data, OperationRW&
   }
 
   RawData tx = GetTxBuffer();
-  ASSERT(tx.size_ >= (NEED_WRITE + 1));
+  ASSERT_FROM_CALLBACK(tx.size_ >= (NEED_WRITE + 1), in_isr);
 
   auto* tx_bytes = static_cast<uint8_t*>(tx.addr_);
   tx_bytes[0] = static_cast<uint8_t>(reg & 0x7F);

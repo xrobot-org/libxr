@@ -50,7 +50,8 @@ void LibXR::Detail::RegisterEspTickHook()
   // CPU 0 only: with two cores each has its own tick interrupt and a hook on both would
   // count twice; CPU 0 advances xTickCount (xPortSysTickHandler in IDF's
   // port_systick.c).
-  REQUIRE(esp_register_freertos_tick_hook_for_cpu(TickHook, 0) == ESP_OK);
+  const esp_err_t hook_result = esp_register_freertos_tick_hook_for_cpu(TickHook, 0);
+  REQUIRE(hook_result == ESP_OK);
   DriverAsyncCondition::RegisterTickSource();
 }
 

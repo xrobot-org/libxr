@@ -761,7 +761,8 @@ FSDevPool::FSDevPool(FSDevDevice& device, const MemoryMap& memory_map,
       (in ? in_ : out_)[i] = core;
       if (i != 0U)
       {
-        REQUIRE(Put(&core->ep_) == ErrorCode::OK);
+        const ErrorCode put_result = Put(&core->ep_);
+        REQUIRE(put_result == ErrorCode::OK);
       }
     }
   }
@@ -806,7 +807,8 @@ FSDevDevice::FSDevDevice(
     {
       if (table[i] != nullptr)
       {
-        REQUIRE(Register(table[i]->ep_) == ErrorCode::OK);
+        const ErrorCode reg_result = Register(table[i]->ep_);
+        REQUIRE(reg_result == ErrorCode::OK);
       }
     }
   }

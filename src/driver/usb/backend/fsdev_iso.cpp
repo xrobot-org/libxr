@@ -166,7 +166,7 @@ ErrorCode FSDevIsoEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   }
   // 排在已有的请求之后；IN 有空出的缓冲就拷进去。 / Queued behind the requests already
   // there; an IN is copied into a free buffer if there is one.
-  ASSERT(iso_count_ < ISO_REQUESTS);
+  ASSERT_FROM_CALLBACK(iso_count_ < ISO_REQUESTS, in_isr);
   IsoRequest& slot = iso_req_[(iso_head_ + iso_count_) % ISO_REQUESTS];
   slot.data = request.data;
   slot.length = request.length;

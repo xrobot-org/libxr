@@ -48,7 +48,7 @@ class SerializedService
   template <typename Handler>
   bool Invoke(uint32_t events, bool in_isr, Handler&& handler) noexcept
   {
-    ASSERT(IsEventMask(events));
+    ASSERT_FROM_CALLBACK(IsEventMask(events), in_isr);
 
     uint32_t observed = state_.fetch_or(events, std::memory_order_release) | events;
     while ((observed & OWNER_BIT) == 0U)

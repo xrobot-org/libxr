@@ -263,6 +263,7 @@ include(driver/usb/sim/usb_sim.cmake)
 add_executable(
   libxr_test
   main.cpp
+  fatal_hook.cpp
   core/assert/libxr_assert/test_assert.cpp
   core/libxr_cb/test_cb.cpp
   core/libxr_color/test_color.cpp
@@ -349,6 +350,24 @@ add_executable(
   utils/transform/test_transform_euler_orders.cpp
 )
 target_link_libraries(libxr_test PRIVATE xr)
+if(LIBXR_SHARED_BUILD)
+  target_compile_definitions(libxr_test PRIVATE LIBXR_TEST_FATAL_HOOK_SHARED)
+  target_link_libraries(libxr_test PRIVATE ${CMAKE_DL_LIBS})
+  target_link_options(xr PRIVATE -Wl,-Bno-symbolic)
+  set_target_properties(libxr_test PROPERTIES ENABLE_EXPORTS ON)
+else()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(
+      SOURCE fatal_hook.cpp
+      APPEND
+      PROPERTY COMPILE_OPTIONS "-fno-lto"
+    )
+  endif()
+  target_link_options(
+    libxr_test PRIVATE -Wl,--wrap=libxr_fatal_error
+    -Wl,--wrap=libxr_fatal_error_and_print
+  )
+endif()
 target_include_directories(
   libxr_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/.."
 )

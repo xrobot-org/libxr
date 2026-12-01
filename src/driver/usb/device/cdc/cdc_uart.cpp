@@ -74,11 +74,11 @@ void CDCUart::UnbindEndpoints(EndpointPool& pool, bool in_isr)
   CDCBase::UnbindEndpoints(pool, in_isr);
   // Close 使这些槽作废，交回得 OK 并释放它们。
   // Close made these slots stale; handing them back returns OK and frees them.
-  ASSERT(rx_count_ == 0U || out != nullptr);
+  ASSERT_FROM_CALLBACK(rx_count_ == 0U || out != nullptr, in_isr);
   for (; rx_count_ != 0U; --rx_count_)
   {
     const ErrorCode result = out->ReleaseSlot(rx_slots_[rx_head_]);
-    ASSERT(result == ErrorCode::OK);
+    ASSERT_FROM_CALLBACK(result == ErrorCode::OK, in_isr);
     UNUSED(result);
     rx_head_ = static_cast<uint8_t>((rx_head_ + 1U) % Endpoint::MAX_SLOTS);
   }
@@ -103,7 +103,7 @@ void CDCUart::OnDataOutComplete(bool in_isr, const Endpoint::Completion& complet
     ArmRx(in_isr);
     return;
   }
-  ASSERT(rx_count_ < Endpoint::MAX_SLOTS);
+  ASSERT_FROM_CALLBACK(rx_count_ < Endpoint::MAX_SLOTS, in_isr);
   rx_slots_[(rx_head_ + rx_count_) % Endpoint::MAX_SLOTS] = completion.slot;
   ++rx_count_;
   DrainRx(in_isr);
@@ -183,7 +183,7 @@ void CDCUart::PumpTx(bool in_isr)
     const ErrorCode result = ep->Submit(slot, size, last, in_isr);
     // ABORTED：端点在借出之后被关闭，槽已空闲，这些字节丢弃。
     // ABORTED: the endpoint closed after the lend; the slot is free, the bytes dropped.
-    ASSERT(result == ErrorCode::OK || result == ErrorCode::ABORTED);
+    ASSERT_FROM_CALLBACK(result == ErrorCode::OK || result == ErrorCode::ABORTED, in_isr);
     if (result != ErrorCode::OK)
     {
       return;
@@ -231,7 +231,7 @@ void CDCUart::DrainRx(bool in_isr)
       {
         const ErrorCode result = queue.PushBatch(
             static_cast<const uint8_t*>(slot.data.addr_) + rx_offset_, amount);
-        ASSERT(result == ErrorCode::OK);
+        ASSERT_FROM_CALLBACK(result == ErrorCode::OK, in_isr);
         UNUSED(result);
         rx_offset_ += amount;
       }
@@ -245,7 +245,7 @@ void CDCUart::DrainRx(bool in_isr)
       rx_waiting_.store(0U, std::memory_order_relaxed);
     }
     const ErrorCode result = ep->ReleaseSlot(slot);
-    ASSERT(result == ErrorCode::OK);
+    ASSERT_FROM_CALLBACK(result == ErrorCode::OK, in_isr);
     UNUSED(result);
     rx_head_ = static_cast<uint8_t>((rx_head_ + 1U) % Endpoint::MAX_SLOTS);
     --rx_count_;

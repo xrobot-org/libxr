@@ -761,7 +761,8 @@ LinuxCANFD::LinuxCANFD(const std::string& interface_name,
 
   REQUIRE(ValidateConfiguration(fd_config, false) == ErrorCode::OK);
   WaitForInterface();
-  REQUIRE(ApplyLinkConfig(fd_config, false) == ErrorCode::OK);
+  const ErrorCode config_result = ApplyLinkConfig(fd_config, false);
+  REQUIRE(config_result == ErrorCode::OK);
   StartRuntime();
 }
 
@@ -777,7 +778,8 @@ LinuxCANFD::LinuxCANFD(const std::string& interface_name,
   ValidateInterfaceName();
   REQUIRE(ValidateConfiguration(config, true) == ErrorCode::OK);
   WaitForInterface();
-  REQUIRE(ApplyLinkConfig(config, true) == ErrorCode::OK);
+  const ErrorCode config_result = ApplyLinkConfig(config, true);
+  REQUIRE(config_result == ErrorCode::OK);
   StartRuntime();
 }
 
@@ -804,8 +806,10 @@ void LinuxCANFD::StartRuntime()
 
   // 与 LinuxUART 一致：构造期完成等待与打开，调用方不再处理 down 状态。
   // Like LinuxUART: the constructor waits and opens, so callers never see down.
-  REQUIRE(OpenSocket() == ErrorCode::OK);
-  REQUIRE(StartReceiveThread() == ErrorCode::OK);
+  const ErrorCode open_result = OpenSocket();
+  REQUIRE(open_result == ErrorCode::OK);
+  const ErrorCode start_result = StartReceiveThread();
+  REQUIRE(start_result == ErrorCode::OK);
   open_.store(true, std::memory_order_release);
 }
 

@@ -343,7 +343,9 @@ class ObjectPool
    */
   ~ObjectPool()
   {
+#ifdef LIBXR_DEBUG_BUILD
     ASSERT(EmptySize() == slot_count_);
+#endif
 
     if (owns_slots_)
     {
@@ -373,8 +375,9 @@ class ObjectPool
     // Overlapping acquisitions cause ABA on the free stack and hand one slot to two
     // acquirers.
     uint32_t idle = 0U;
-    ASSERT(acquiring_.compare_exchange_strong(idle, 1U, std::memory_order_acquire,
-                                              std::memory_order_relaxed));
+    const bool acquired = acquiring_.compare_exchange_strong(
+        idle, 1U, std::memory_order_acquire, std::memory_order_relaxed);
+    ASSERT(acquired);
 #endif
 
     IndexType index = 0;

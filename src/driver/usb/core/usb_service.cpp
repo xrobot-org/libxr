@@ -16,7 +16,7 @@ void DeviceService::OnControllerInterrupt()
 
 void DeviceService::Request(uint32_t events, bool in_isr)
 {
-  ASSERT(events != 0U && (events & ~DEVICE_EVENTS) == 0U);
+  ASSERT_FROM_CALLBACK(events != 0U && (events & ~DEVICE_EVENTS) == 0U, in_isr);
   Enter(events, in_isr);
 }
 
@@ -87,7 +87,7 @@ void DeviceService::RequestPoll(bool in_isr)
   {
     return;
   }
-  ASSERT(!in_isr);
+  ASSERT_FROM_CALLBACK(!in_isr, in_isr);
   InvokeServe(POLL_EVENT, in_isr);
 }
 

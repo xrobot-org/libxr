@@ -315,6 +315,13 @@ target_compile_definitions(${PROJECT_NAME} PUBLIC EIGEN_NO_IO)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/XRobot.cmake)
 
 if(LIBXR_TEST_BUILD)
+  if(NOT LIBXR_SHARED_BUILD AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(
+      SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/core/assert/fatal_error.cpp"
+      APPEND
+      PROPERTY COMPILE_OPTIONS "-fno-lto"
+    )
+  endif()
   enable_testing()
   add_subdirectory(test)
 endif()

@@ -207,12 +207,15 @@ STM32OtgController::STM32OtgController(
       break;
   }
   cfg.vbus_sensing_enable = hw.vbus_sensing ? 1U : 0U;
-  REQUIRE(USB_CoreInit(core_, cfg) == HAL_OK);
+  const HAL_StatusTypeDef core_init_result = USB_CoreInit(core_, cfg);
+  REQUIRE(core_init_result == HAL_OK);
   // GSNPSID 紧跟在 CID 之后（偏移 0x40）；器件头文件没有这个成员，HAL 也这样读。
   // GSNPSID follows CID (offset 0x40); the device headers lack it, HAL reads it so too.
   core_id_ = *(reinterpret_cast<const volatile uint32_t*>(&core_->CID) + 1U);
-  REQUIRE(USB_SetCurrentMode(core_, USB_DEVICE_MODE) == HAL_OK &&
-          USB_DevInit(core_, cfg) == HAL_OK);
+  const HAL_StatusTypeDef mode_result = USB_SetCurrentMode(core_, USB_DEVICE_MODE);
+  REQUIRE(mode_result == HAL_OK);
+  const HAL_StatusTypeDef dev_init_result = USB_DevInit(core_, cfg);
+  REQUIRE(dev_init_result == HAL_OK);
   (void)USB_DevDisconnect(core_);
   core_->GINTMSK = 0U;
   core_->GINTSTS = 0xBFFFFFFFU;
@@ -231,7 +234,8 @@ STM32OtgController::STM32OtgController(
     auto* ep = new STM32OtgEndpoint(*this, num, dir, fifo, buf);
     if (num != Endpoint::EPNumber::EP0)
     {
-      REQUIRE(Put(ep) == ErrorCode::OK);
+      const ErrorCode put_result = Put(ep);
+      REQUIRE(put_result == ErrorCode::OK);
     }
     return ep;
   };
@@ -441,11 +445,13 @@ STM32USBOtgDevice::STM32USBOtgDevice(
   {
     if (in_[i] != nullptr)
     {
-      REQUIRE(Register(*in_[i]) == ErrorCode::OK);
+      const ErrorCode reg_result = Register(*in_[i]);
+      REQUIRE(reg_result == ErrorCode::OK);
     }
     if (out_[i] != nullptr)
     {
-      REQUIRE(Register(*out_[i]) == ErrorCode::OK);
+      const ErrorCode reg_result = Register(*out_[i]);
+      REQUIRE(reg_result == ErrorCode::OK);
     }
   }
   devices_[index_] = this;
@@ -1388,13 +1394,13 @@ void STM32OtgEndpoint::CloseHardware(bool in_isr)
 ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
 {
   UNUSED(in_isr);
-  ASSERT(!active_);
+  ASSERT_FROM_CALLBACK(!active_, in_isr);
   const uint8_t num = Num();
   const uint32_t packet = GetConfig().max_packet_size;
   const bool iso = GetConfig().type == Type::ISOCHRONOUS;
   // 核心按 HardwareLimits 保证长度。
   // The core keeps the length within HardwareLimits.
-  ASSERT(num == 0U || request.length <= MAX_BYTES);
+  ASSERT_FROM_CALLBACK(num == 0U || request.length <= MAX_BYTES, in_isr);
   const uint32_t length = static_cast<uint32_t>(request.length);
   const uint32_t packets = length == 0U ? 1U : (length + packet - 1U) / packet;
   hw_data_ = request.data;
@@ -1500,7 +1506,7 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
     // 长度是包长的整数倍（Endpoint::Receive）；OUT 大小按字对齐（RM0468 p.2801）。
     // The length is a packet multiple (Endpoint::Receive); OUT sizes are word aligned
     // (RM0468 p.2801).
-    ASSERT(length != 0U);
+    ASSERT_FROM_CALLBACK(length != 0U, in_isr);
     const uint32_t size = (length + 3U) & ~3U;
     hw_programmed_ = size;
     regs->DOEPTSIZ = (packets << PKTCNT_POS) | size;
@@ -1745,7 +1751,7 @@ void STM32OtgEndpoint::EndPending()
 
 bool STM32OtgEndpoint::FinishStop(bool in_isr, bool quiescent)
 {
-  ASSERT(stopping_);
+  ASSERT_FROM_CALLBACK(stopping_, in_isr);
   if (IsIn())
   {
     auto* regs = controller_.InEp(Num());

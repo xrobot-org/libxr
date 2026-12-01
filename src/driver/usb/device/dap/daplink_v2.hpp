@@ -471,7 +471,7 @@ class DapLinkV2Class : public DeviceClass
   {
     if (self->data_out_ == nullptr)
     {
-      ASSERT(!completion.slot.Valid());
+      ASSERT_FROM_CALLBACK(!completion.slot.Valid(), in_isr);
       return;
     }
     self->OnDataOutComplete(in_isr, completion);
@@ -522,7 +522,7 @@ class DapLinkV2Class : public DeviceClass
     const uint16_t size = static_cast<uint16_t>(completion.actual);
     if (held_n_ > 0u || !ConsumePacket(completion.slot, size, in_isr))
     {
-      ASSERT(held_n_ < HELD_RING_SIZE);
+      ASSERT_FROM_CALLBACK(held_n_ < HELD_RING_SIZE, in_isr);
       held_[RingAt(held_head_, held_n_, HELD_RING_SIZE)] = {completion.slot, size};
       ++held_n_;
     }
@@ -562,7 +562,7 @@ class DapLinkV2Class : public DeviceClass
         Memory::FastCopy(slot.data.addr_, response.payload, length);
         const ErrorCode result =
             data_in_->Submit(slot, length, length < GetDapPacketSize(), in_isr);
-        ASSERT(result == ErrorCode::OK);
+        ASSERT_FROM_CALLBACK(result == ErrorCode::OK, in_isr);
         UNUSED(result);
       }
       resp_pool_.Release(send_idx_);
@@ -859,7 +859,7 @@ class DapLinkV2Class : public DeviceClass
       {
         break;
       }
-      ASSERT(armed_n_ < ARMED_RING_SIZE);
+      ASSERT_FROM_CALLBACK(armed_n_ < ARMED_RING_SIZE, in_isr);
       armed_sz_[RingAt(armed_head_, armed_n_, ARMED_RING_SIZE)] = size;
       ++armed_n_;
     }

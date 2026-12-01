@@ -213,7 +213,7 @@ ErrorCode Endpoint::Receive(size_t bytes, bool in_isr)
 ErrorCode Endpoint::Configure(const Config& cfg, bool in_isr)
 {
   UNUSED(in_isr);
-  ASSERT(pool_ != nullptr);
+  ASSERT_FROM_CALLBACK(pool_ != nullptr, in_isr);
   // 停止失败的端点等控制器复位，之前不能再绑定。
   // An endpoint whose stop failed waits for the controller reset and cannot bind
   // before it.
@@ -260,12 +260,12 @@ ErrorCode Endpoint::Configure(const Config& cfg, bool in_isr)
     // 调用。
     // The stop of the last Close has not ended: CloseHardware and ConfigureHardware run
     // in this order when it ends.
-    ASSERT((deferred_ & DEFER_CLOSE) != 0U);
+    ASSERT_FROM_CALLBACK((deferred_ & DEFER_CLOSE) != 0U, in_isr);
   }
 
   const size_t limit = RequestLimit(hw.max_packets, hw.max_bytes, packet);
   const bool control = cfg.type == Type::CONTROL;
-  ASSERT(hw.max_requests >= 1U);
+  ASSERT_FROM_CALLBACK(hw.max_requests >= 1U, in_isr);
   SetMaxRequests(control ? uint8_t{1U} : hw.max_requests);
   // 等时类型的一个请求是一个服务区间；包数选定时已保证它放得进槽和后端的上限。
   // One request of the isochronous type is one service interval; the choice of the count

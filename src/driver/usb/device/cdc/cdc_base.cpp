@@ -308,12 +308,12 @@ void CDCBase::TrySendSerialState(bool in_isr)
   message.wLength = 2U;
   // bRxCarrier 和 bTxCarrier 随 DTR / bRxCarrier and bTxCarrier follow DTR
   message.serialState = IsDtrSet() ? 0x03U : 0U;
-  ASSERT(slot.data.size_ >= sizeof(message));
+  ASSERT_FROM_CALLBACK(slot.data.size_ >= sizeof(message), in_isr);
   std::memcpy(slot.data.addr_, &message, sizeof(message));
   // 10 字节不是 16 的倍数，不需要结尾零长度包；ABORTED 时槽已空闲。
   // 10 bytes is no multiple of 16, so no closing packet; on ABORTED the slot is free.
   const ErrorCode result = comm_in_->Submit(slot, sizeof(message), false, in_isr);
-  ASSERT(result == ErrorCode::OK || result == ErrorCode::ABORTED);
+  ASSERT_FROM_CALLBACK(result == ErrorCode::OK || result == ErrorCode::ABORTED, in_isr);
   UNUSED(result);
 }
 
@@ -325,7 +325,7 @@ void CDCBase::OnDataOutCompleteStatic(bool in_isr, CDCBase* self,
     // 未绑定时 OUT 只会以 ABORTED 结束，不借出槽（见 Endpoint::Close）。
     // While unbound an OUT only ends with ABORTED and lends no slot (see
     // Endpoint::Close).
-    ASSERT(!completion.slot.Valid());
+    ASSERT_FROM_CALLBACK(!completion.slot.Valid(), in_isr);
     return;
   }
   self->OnDataOutComplete(in_isr, completion);

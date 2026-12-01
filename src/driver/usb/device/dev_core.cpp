@@ -125,7 +125,8 @@ void DeviceCore::OnSetup(bool in_isr, const SetupPacket& setup)
 
 void DeviceCore::OnBusReset(bool in_isr, Speed speed)
 {
-  ASSERT(static_cast<uint8_t>(speed) <= static_cast<uint8_t>(max_speed_));
+  ASSERT_FROM_CALLBACK(static_cast<uint8_t>(speed) <= static_cast<uint8_t>(max_speed_),
+                       in_isr);
   Deinitialize(in_isr);
   service_.SetSpeed(speed);
   suspended_ = false;
@@ -870,7 +871,7 @@ void DeviceCore::OutComplete(bool in_isr, const Endpoint::Completion& completion
       ReceiveNextOut(in_isr);
       return;
     }
-    ASSERT(control_class_ != nullptr);
+    ASSERT_FROM_CALLBACK(control_class_ != nullptr, in_isr);
     if (control_class_->OnControlData(
             in_isr, setup_, {control_buffer_.addr_, transferred_}) != ErrorCode::OK)
     {

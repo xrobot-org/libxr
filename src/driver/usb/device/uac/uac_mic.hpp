@@ -753,7 +753,7 @@ ErrorCode UAC1MicrophoneQ<CHANNELS, BITS_PER_SAMPLE>::BindEndpoints(
   // succeeded, so the framing is feasible.
   Timing t;
   const bool feasible = TimingFor(block_speed_, t);
-  ASSERT(feasible);
+  ASSERT_FROM_CALLBACK(feasible, in_isr);
   UNUSED(feasible);
   const ErrorCode result = BindEndpoint(pool, iso_in_num_, IsoConfig(t),
                                         desc_block_.iso_ep.wMaxPacketSize, in_isr, ep_);
@@ -1141,7 +1141,7 @@ void UAC1MicrophoneQ<CHANNELS, BITS_PER_SAMPLE>::KickOneFrame(bool in_isr)
     frame_drops_.fetch_add(1U, std::memory_order_relaxed);
     return;
   }
-  ASSERT(amount <= timing_.packet && slot.data.size_ >= amount);
+  ASSERT_FROM_CALLBACK(amount <= timing_.packet && slot.data.size_ >= amount, in_isr);
   auto* out = static_cast<uint8_t*>(slot.data.addr_);
   if constexpr (FRAME_BYTES > 1U)
   {
@@ -1179,7 +1179,7 @@ void UAC1MicrophoneQ<CHANNELS, BITS_PER_SAMPLE>::KickOneFrame(bool in_isr)
   // Isochronous transfers have no closing zero-length packet; on ABORTED the slot is
   // free.
   const ErrorCode result = ep_->Submit(slot, amount, false, in_isr);
-  ASSERT(result == ErrorCode::OK || result == ErrorCode::ABORTED);
+  ASSERT_FROM_CALLBACK(result == ErrorCode::OK || result == ErrorCode::ABORTED, in_isr);
   UNUSED(result);
 }
 
