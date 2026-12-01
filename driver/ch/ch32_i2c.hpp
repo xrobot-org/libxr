@@ -11,7 +11,6 @@
 
 #include "ch32_i2c_def.hpp"
 #include "i2c.hpp"
-#include "libxr_assert.hpp"
 #include "libxr_rw.hpp"
 #include "libxr_type.hpp"
 #include "timebase.hpp"

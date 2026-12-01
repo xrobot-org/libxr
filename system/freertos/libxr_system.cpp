@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <new>
 
-#include "libxr_assert.hpp"
 #include "libxr_def.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"

@@ -15,7 +15,6 @@
 #endif
 
 #include "adc.hpp"
-#include "libxr_assert.hpp"
 #include "libxr_def.hpp"
 #include "libxr_type.hpp"
 #include "stm32_adc_gpdma.hpp"
