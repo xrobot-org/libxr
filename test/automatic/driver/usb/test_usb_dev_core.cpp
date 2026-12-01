@@ -1655,6 +1655,46 @@ void TestBosAndCompositionEdgeCases()
     TEST_ASSERT(!webusb.SetLandingPageUrl("ftp://a.b"));
     Refused(dev, hw, Make(0xC0U, 0x01U, 1U, 2U, 64U));
     TEST_ASSERT(!webusb.SetLandingPageUrl("http://"));
+
+    // WebUSB GET_URL 边界：252 B 最大主体跨 4 包、wLength=10 截断、253 B 拒绝、
+    // 64 B 整包描述符配合 wLength=128 返回 {64, 0} 结尾零包与状态 OUT 阶段。
+    // WebUSB GET_URL bounds: 252 B max body across 4 packets, wLength=10 short
+    // read, 253 B rejection, and exact 64 B descriptor with wLength=128 ZLP.
+    const std::string max_url = std::string("https://") + std::string(252U, 'x');
+    TEST_ASSERT(webusb.SetLandingPageUrl(max_url.c_str()));
+    std::vector<size_t> max_lengths;
+    const Bytes got_max =
+        ControlIn(dev, hw, Make(0xC0U, 0x01U, 1U, 2U, 255U), &max_lengths);
+    TEST_ASSERT(got_max.size() == 255U && got_max[0] == 255U && got_max[1] == 0x03U &&
+                got_max[2] == 0x01U);
+    TEST_ASSERT(max_lengths == (std::vector<size_t>{64U, 64U, 64U, 63U}));
+    for (size_t i = 3U; i < got_max.size(); ++i)
+    {
+      TEST_ASSERT(got_max[i] == 'x');
+    }
+
+    std::vector<size_t> short_lengths;
+    const Bytes got_short =
+        ControlIn(dev, hw, Make(0xC0U, 0x01U, 1U, 2U, 10U), &short_lengths);
+    TEST_ASSERT(got_short == Bytes(got_max.begin(), got_max.begin() + 10));
+    TEST_ASSERT(short_lengths == (std::vector<size_t>{10U}));
+
+    const std::string over_url = std::string("https://") + std::string(253U, 'y');
+    TEST_ASSERT(!webusb.SetLandingPageUrl(over_url.c_str()));
+    Refused(dev, hw, Make(0xC0U, 0x01U, 1U, 2U, 255U));
+
+    const std::string exact64_url = std::string("https://") + std::string(61U, 'z');
+    TEST_ASSERT(webusb.SetLandingPageUrl(exact64_url.c_str()));
+    std::vector<size_t> zlp_lengths;
+    const Bytes got_zlp =
+        ControlIn(dev, hw, Make(0xC0U, 0x01U, 1U, 2U, 128U), &zlp_lengths);
+    TEST_ASSERT(got_zlp.size() == 64U && got_zlp[0] == 64U && got_zlp[1] == 0x03U &&
+                got_zlp[2] == 0x01U);
+    TEST_ASSERT(zlp_lengths == (std::vector<size_t>{64U, 0U}));
+    for (size_t i = 3U; i < got_zlp.size(); ++i)
+    {
+      TEST_ASSERT(got_zlp[i] == 'z');
+    }
   }
 
   // 2) 独立禁用 WebUSB（无 WinUSB）仅补齐 7 字节 USB 2.0 扩展能力。
