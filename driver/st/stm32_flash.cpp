@@ -90,6 +90,22 @@ bool ReadFlashWord(uint8_t* dst, uint32_t address, size_t size)
 }
 #endif
 
+// 清除擦写前残留的粘滞错误标志 / Clear sticky error flags left before erase or program
+void ClearErrorFlags()
+{
+#if defined(FLASH_FLAG_ALL_ERRORS_BANK1) && defined(__HAL_FLASH_CLEAR_FLAG_BANK1)
+  __HAL_FLASH_CLEAR_FLAG_BANK1(FLASH_FLAG_ALL_ERRORS_BANK1);
+#if defined(DUAL_BANK) && defined(FLASH_FLAG_ALL_ERRORS_BANK2) && \
+    defined(__HAL_FLASH_CLEAR_FLAG_BANK2)
+  __HAL_FLASH_CLEAR_FLAG_BANK2(FLASH_FLAG_ALL_ERRORS_BANK2);
+#endif
+#elif defined(FLASH_FLAG_ALL_ERRORS) && defined(__HAL_FLASH_CLEAR_FLAG)
+  __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+#elif defined(LIBXR_STM32_FLASH_ECC_BUS_ERROR)
+  ClearEccFlags();
+#endif
+}
+
 /** @brief Flash 擦写期间的缓存状态与写锁管理 / Cache state and write lock for Flash
  * operations. */
 class FlashOperationGuard
@@ -129,9 +145,7 @@ class FlashOperationGuard
     if (d_cache_enabled_) SCB_DisableDCache();
 #endif
     HAL_FLASH_Unlock();
-#if defined(LIBXR_STM32_FLASH_ECC_BUS_ERROR)
-    ClearEccFlags();
-#endif
+    ClearErrorFlags();
   }
 
   ~FlashOperationGuard()

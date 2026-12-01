@@ -174,12 +174,16 @@ typename std::enable_if<HasFlashBank<T>::value>::type SetBanks(T& init, uint32_t
  * programming in `Write` reads the same way and returns `ErrorCode::CHECK_ERR` without
  * programming when the target word cannot be read; the word can be written again after
  * an erase. On other families `Read` is the plain copy of the base class.
- * @note 这两个系列的 ECC 标志（单位错误已纠正、双位错误）置位后一直保持，H7 的 HAL 把
- * 它们当作编程或擦除失败。驱动在每次读完一个 Flash 字之后、每次擦写开始之前清除这两个
- * 标志。
- * The ECC flags of both families (single error corrected, double error) stay set once
- * raised, and the H7 HAL takes them for a failed program or erase. The driver clears both
- * after each flash word it reads and before each erase or program.
+ * @note H7 和 H7R/S 上 ECC 标志（单位错误已纠正、双位错误）置位后一直保持，每次读完一个
+ * Flash 字后清除。同时，擦写前若状态寄存器仍留有先前读访问或调试访问触发的粘滞错误标志
+ * （如 H7 的 RDPERR、RDSERR、SNECCERR、DBECCERR），HAL 的状态检查会直接判失败；驱动在
+ * 每次擦写解锁后通过 HAL 的全错误掩码清除残留粘滞标志，擦写过程中新产生的错误仍正常检出。
+ * On H7 and H7R/S, ECC flags (single error corrected, double error) stay set once
+ * raised and are cleared after each flash word read. In addition, if prior reads or
+ * debug accesses leave sticky error flags in the status register (such as RDPERR, RDSERR,
+ * SNECCERR, and DBECCERR on H7), HAL's pre-operation status check fails immediately; the
+ * driver clears pre-existing sticky flags via HAL's all-errors mask after unlocking for
+ * each erase or program, while errors raised during the operation are still detected.
  * @note G0、G4、L4、L5、WB、WL、U0、U5、WBA、H5、U3 读到这样的单元时产生 NMI，读到的是
  * 写了一半的内容；`NMI_Handler` 需要调用 `libxr_stm32_flash_ecc_nmi()`
  * （stm32_flash_nmi.h），否则停在 CubeMX 生成的死循环里。
