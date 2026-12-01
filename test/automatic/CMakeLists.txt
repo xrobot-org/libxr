@@ -353,8 +353,16 @@ target_link_libraries(libxr_test PRIVATE xr)
 if(LIBXR_SHARED_BUILD)
   target_compile_definitions(libxr_test PRIVATE LIBXR_TEST_FATAL_HOOK_SHARED)
   target_link_libraries(libxr_test PRIVATE ${CMAKE_DL_LIBS})
+  target_link_options(xr PRIVATE -Wl,-Bno-symbolic)
   set_target_properties(libxr_test PROPERTIES ENABLE_EXPORTS ON)
 else()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(
+      SOURCE fatal_hook.cpp
+      APPEND
+      PROPERTY COMPILE_OPTIONS "-fno-lto"
+    )
+  endif()
   target_link_options(
     libxr_test PRIVATE -Wl,--wrap=libxr_fatal_error
     -Wl,--wrap=libxr_fatal_error_and_print

@@ -132,10 +132,8 @@ CH32CAN::CH32CAN(ch32_can_id_t id, uint32_t queue_size)
   {
     // 端点地址在 Stop 后仍有效，不能在分配 PMA 后扩大 CAN 过滤器占用。
     // Endpoint addresses survive Stop; reserve CAN filters before allocating PMA.
-#ifdef LIBXR_DEBUG_BUILD
-    ASSERT(LibXR::CH32UsbCanShared::usb_pma_configured.load(std::memory_order_acquire) ==
-           0U);
-#endif
+    REQUIRE(LibXR::CH32UsbCanShared::usb_pma_configured.load(std::memory_order_acquire) ==
+            0U);
   }
 
 #if LIBXR_CH32_HAS_CAN2

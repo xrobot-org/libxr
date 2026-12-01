@@ -16,6 +16,7 @@
 #include <cstdint>
 
 #include "fatal_hook.hpp"
+#include "test_assert.hpp"
 
 namespace
 {
@@ -26,6 +27,7 @@ namespace LibXR::TestFatalHook
 {
 void ArmExitOnFatal(int exit_code) noexcept
 {
+  TEST_ASSERT(exit_code > 0 && exit_code <= 255);
   g_exit_code.store(exit_code, std::memory_order_release);
 }
 

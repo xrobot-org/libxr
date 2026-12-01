@@ -17,8 +17,8 @@ namespace LibXR::TestFatalHook
 {
 /**
  * @brief 启用致命入口拦截，并在命中时以指定退出码退出 / Arm fatal-entry exit.
- * @param exit_code 命中时传递给 `_exit` 的非负退出码 / Non-negative exit code for
- * `_exit`.
+ * @param exit_code 命中时传递给 `_exit` 的退出码，范围为 `[1, 255]` / Exit code
+ *                  passed to `_exit` on fatal hit, in `[1, 255]`.
  */
 void ArmExitOnFatal(int exit_code) noexcept;
 
