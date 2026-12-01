@@ -1295,7 +1295,7 @@ class DapLinkV2Class : public DeviceClass
         return false;
       }
 
-      if (resp_off >= resp_cap || (resp_cap - resp_off) < 2u)
+      if (resp_off >= resp_cap || static_cast<uint16_t>(resp_cap - resp_off) < 2u)
       {
         return false;
       }
