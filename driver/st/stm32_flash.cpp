@@ -9,15 +9,15 @@ using namespace LibXR;
 namespace
 {
 #if defined(LIBXR_STM32_FLASH_ECC_BUS_ERROR)
-/**
- * @brief 清除 ECC 错误标志 / Clear the ECC error flags
- * @note 读到单位错误（已纠正）或双位错误的 Flash 字都会置位，直到软件清除。HAL 在编程和
- *       擦除前后把仍然置位的 ECC 标志当作操作失败，所以读完和擦写前都要清掉。
- *       Reading a flash word with a single error (corrected) or a double error sets a
- *       flag that stays until software clears it. The HAL takes an ECC flag that is
- *       still set before or after a program or erase for a failed operation, so the
- *       flags are cleared after a read and before an erase or program.
- */
+// 清除 ECC 错误标志：读到单位错误（已纠正）或双位错误的 Flash 字都会置位，直到软件清除。
+// HAL
+// 在编程和擦除前后把仍然置位的标志当作操作失败，所以每次读完后都清掉；擦写前的残留标志
+// 统一由 ClearErrorFlags() 清除，仅在未提供 HAL 清除宏时由本函数兜底。
+// Clear ECC error flags: reading a flash word with a single error (corrected) or a double
+// error sets a sticky flag until software clears it. The HAL treats a still-set flag
+// before or after program/erase as a failed operation, so ECC flags are cleared after
+// each read; pre-existing flags before erase or program are handled by ClearErrorFlags(),
+// with this helper only as a fallback when HAL clear macros are unavailable.
 void ClearEccFlags()
 {
 #if defined(FLASH_ICR_DBECCERRF)
@@ -90,6 +90,83 @@ bool ReadFlashWord(uint8_t* dst, uint32_t address, size_t size)
 }
 #endif
 
+// 清除擦写前残留的粘滞错误标志 / Clear sticky error flags left before erase or program
+void ClearErrorFlags()
+{
+#if defined(FLASH_FLAG_ALL_ERRORS_BANK1) && defined(__HAL_FLASH_CLEAR_FLAG_BANK1)
+  __HAL_FLASH_CLEAR_FLAG_BANK1(FLASH_FLAG_ALL_ERRORS_BANK1);
+#if defined(DUAL_BANK) && defined(FLASH_FLAG_ALL_ERRORS_BANK2) && \
+    defined(__HAL_FLASH_CLEAR_FLAG_BANK2)
+  __HAL_FLASH_CLEAR_FLAG_BANK2(FLASH_FLAG_ALL_ERRORS_BANK2);
+#endif
+#elif defined(FLASH_FLAG_ALL_ERRORS) && defined(__HAL_FLASH_CLEAR_FLAG)
+  __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+#if defined(__HAL_FLASH_CLEAR_FLAG_NS)
+  // TrustZone 安全构建上，__HAL_FLASH_CLEAR_FLAG 仅清 SECCCR；若此前有非安全操作留下
+  // NSSR 标志，HAL 前置检查仍会读取上一次安全域的状态位
+  // On TrustZone secure builds, __HAL_FLASH_CLEAR_FLAG clears only SECCCR; clear NSSR
+  // too in case the previous operation left sticky non-secure status bits
+  __HAL_FLASH_CLEAR_FLAG_NS(FLASH_FLAG_ALL_ERRORS);
+#endif
+#elif defined(FLASH_SR_ERRORS)
+  // G0/U0 等系列将标志编码为寄存器编号与位号，不可按位或传入 __HAL_FLASH_CLEAR_FLAG
+  // G0/U0 encode flags with register ID plus bit position and cannot be OR'd
+  WRITE_REG(FLASH->SR, FLASH_SR_ERRORS);
+#elif defined(__HAL_FLASH_CLEAR_FLAG)
+  // F1/F2/F3/F4 等老系列未定义 FLASH_FLAG_ALL_ERRORS，按状态寄存器位掩码合并清除
+  // Older families (F1/F2/F3/F4, etc.) lack FLASH_FLAG_ALL_ERRORS; combine SR bitmasks
+  uint32_t flags = 0U;
+#if defined(FLASH_FLAG_OPERR)
+  flags |= FLASH_FLAG_OPERR;
+#endif
+#if defined(FLASH_FLAG_WRPERR)
+  flags |= FLASH_FLAG_WRPERR;
+#endif
+#if defined(FLASH_FLAG_PGAERR)
+  flags |= FLASH_FLAG_PGAERR;
+#endif
+#if defined(FLASH_FLAG_PGPERR)
+  flags |= FLASH_FLAG_PGPERR;
+#endif
+#if defined(FLASH_FLAG_PGSERR)
+  flags |= FLASH_FLAG_PGSERR;
+#endif
+#if defined(FLASH_FLAG_RDERR)
+  flags |= FLASH_FLAG_RDERR;
+#endif
+#if defined(FLASH_FLAG_PGERR)
+  flags |= FLASH_FLAG_PGERR;
+#endif
+#if defined(FLASH_FLAG_PGERR_BANK2)
+  flags |= FLASH_FLAG_PGERR_BANK2;
+#endif
+#if defined(FLASH_FLAG_WRPERR_BANK2)
+  flags |= FLASH_FLAG_WRPERR_BANK2;
+#endif
+#if defined(FLASH_FLAG_SIZERR)
+  flags |= FLASH_FLAG_SIZERR;
+#endif
+#if defined(FLASH_FLAG_FWWERR)
+  flags |= FLASH_FLAG_FWWERR;
+#endif
+#if defined(FLASH_FLAG_NOTZEROERR)
+  flags |= FLASH_FLAG_NOTZEROERR;
+#endif
+#if defined(FLASH_FLAG_OPTVERRUSR)
+  flags |= FLASH_FLAG_OPTVERRUSR;
+#endif
+#if defined(FLASH_FLAG_OPTVERR) && !defined(FLASH_OBR_OPTERR)
+  flags |= FLASH_FLAG_OPTVERR;
+#endif
+  if (flags != 0U)
+  {
+    __HAL_FLASH_CLEAR_FLAG(flags);
+  }
+#elif defined(LIBXR_STM32_FLASH_ECC_BUS_ERROR)
+  ClearEccFlags();
+#endif
+}
+
 /** @brief Flash 擦写期间的缓存状态与写锁管理 / Cache state and write lock for Flash
  * operations. */
 class FlashOperationGuard
@@ -128,14 +205,15 @@ class FlashOperationGuard
     d_cache_enabled_ = (SCB->CCR & SCB_CCR_DC_Msk) != 0U;
     if (d_cache_enabled_) SCB_DisableDCache();
 #endif
-    HAL_FLASH_Unlock();
-#if defined(LIBXR_STM32_FLASH_ECC_BUS_ERROR)
-    ClearEccFlags();
-#endif
+    unlocked_ = (HAL_FLASH_Unlock() == HAL_OK);
   }
 
   ~FlashOperationGuard()
   {
+    // 双 Bank 型号上 HAL_FLASH_Unlock() 可能在解锁 Bank 1 后于 Bank 2 失败返回错误；
+    // 无条件加锁可确保已解锁的 Bank 仍被重新锁住。
+    // On dual-bank parts HAL_FLASH_Unlock() may unlock Bank 1 before failing on Bank 2;
+    // lock unconditionally so any partially unlocked bank is locked on exit.
     HAL_FLASH_Lock();
 #if defined(__ICACHE_PRESENT) && (__ICACHE_PRESENT == 1U)
     if (i_cache_enabled_) SCB_EnableICache();
@@ -157,7 +235,10 @@ class FlashOperationGuard
   FlashOperationGuard(const FlashOperationGuard&) = delete;
   FlashOperationGuard& operator=(const FlashOperationGuard&) = delete;
 
+  bool Unlocked() const { return unlocked_; }
+
  private:
+  bool unlocked_ = false;
 #if defined(ICACHE) && defined(ICACHE_CR_EN) && defined(ICACHE_SR_BUSYF)
   bool standalone_enabled_ = false;
 #endif
@@ -235,6 +316,10 @@ ErrorCode STM32Flash::Erase(size_t offset, size_t size)
   uint32_t end_addr = start_addr + size;
 
   FlashOperationGuard operation;
+  if (!operation.Unlocked())
+  {
+    return ErrorCode::FAILED;
+  }
 
   // 表按地址排列；index 是跨段的扇区序号，bank_entries 记录每个 bank 中已经走过的扇区
   // 数，即下一个扇区在该 bank 内的序号。bank 2 的起点由表给出，小容量型号上它与 bank 1
@@ -299,6 +384,7 @@ ErrorCode STM32Flash::Erase(size_t offset, size_t size)
       return ErrorCode::NOT_SUPPORT;
 #endif
 
+      ClearErrorFlags();
       uint32_t error = 0;
       HAL_StatusTypeDef status = HAL_FLASHEx_Erase(&erase_init, &error);
       if (status != HAL_OK || error != 0xFFFFFFFFU)
@@ -325,6 +411,10 @@ ErrorCode STM32Flash::Write(size_t offset, ConstRawData data)
   }
 
   FlashOperationGuard operation;
+  if (!operation.Unlocked())
+  {
+    return ErrorCode::FAILED;
+  }
 
   const uint8_t* src = reinterpret_cast<const uint8_t*>(data.addr_);
   size_t written = 0;
@@ -359,6 +449,7 @@ ErrorCode STM32Flash::Write(size_t offset, ConstRawData data)
     }
 #endif
 
+    ClearErrorFlags();
     if (HAL_FLASH_Program(program_type_, addr + written,
                           reinterpret_cast<uint32_t>(flash_word_buffer)) != HAL_OK)
     {
@@ -383,6 +474,7 @@ ErrorCode STM32Flash::Write(size_t offset, ConstRawData data)
     uint64_t word = 0xFFFFFFFFFFFFFFFF;
     Memory::FastCopy(&word, src + written, chunk_size);
 
+    ClearErrorFlags();
     if (HAL_FLASH_Program(program_type_, addr + written, word) != HAL_OK)
     {
       return ErrorCode::FAILED;
