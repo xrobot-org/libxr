@@ -1648,6 +1648,7 @@ void TestBosAndCompositionEdgeCases()
     Refused(dev, hw, Make(0xC0U, 0x01U, 1U, 3U, 64U));
     Refused(dev, hw, Make(0xC0U, 0x02U, 1U, 2U, 64U));
     Refused(dev, hw, Make(0xC1U, 0x01U, 1U, 2U, 64U));
+    Refused(dev, hw, Make(0xC0U, 0x01U, 1U, 2U, 0U));
 
     TEST_ASSERT(webusb.SetLandingPageUrl("http://a.b"));
     const Bytes url_http = ControlIn(dev, hw, Make(0xC0U, 0x01U, 1U, 2U, 64U));
@@ -1695,6 +1696,12 @@ void TestBosAndCompositionEdgeCases()
     {
       TEST_ASSERT(got_zlp[i] == 'z');
     }
+
+    std::vector<size_t> exact_lengths;
+    const Bytes got_exact =
+        ControlIn(dev, hw, Make(0xC0U, 0x01U, 1U, 2U, 64U), &exact_lengths);
+    TEST_ASSERT(got_exact == got_zlp);
+    TEST_ASSERT(exact_lengths == (std::vector<size_t>{64U}));
   }
 
   // 2) 独立禁用 WebUSB（无 WinUSB）仅补齐 7 字节 USB 2.0 扩展能力。
