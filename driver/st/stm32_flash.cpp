@@ -12,11 +12,14 @@ namespace
 /**
  * @brief 清除 ECC 错误标志 / Clear the ECC error flags
  * @note 读到单位错误（已纠正）或双位错误的 Flash 字都会置位，直到软件清除。HAL 在编程和
- *       擦除前后把仍然置位的 ECC 标志当作操作失败，所以读完和擦写前都要清掉。
+ *       擦除前后把仍然置位的标志当作操作失败，所以每次读完后都清掉；擦写前的残留标志
+ *       统一由 `ClearErrorFlags()` 清除，仅在未提供 HAL 清除宏时由本函数兜底。
  *       Reading a flash word with a single error (corrected) or a double error sets a
- *       flag that stays until software clears it. The HAL takes an ECC flag that is
- *       still set before or after a program or erase for a failed operation, so the
- *       flags are cleared after a read and before an erase or program.
+ *       flag that stays until software clears it. The HAL takes a flag that is still set
+ *       before or after a program or erase for a failed operation, so ECC flags are
+ *       cleared after each read; pre-existing flags before erase or program are handled
+ *       by `ClearErrorFlags()`, with this helper only as a fallback when HAL clear
+ *       macros are unavailable.
  */
 void ClearEccFlags()
 {
@@ -101,6 +104,48 @@ void ClearErrorFlags()
 #endif
 #elif defined(FLASH_FLAG_ALL_ERRORS) && defined(__HAL_FLASH_CLEAR_FLAG)
   __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+#elif defined(FLASH_SR_ERRORS)
+  // G0/U0 等系列将标志编码为寄存器编号与位号，不可按位或传入 __HAL_FLASH_CLEAR_FLAG
+  // G0/U0 encode flags with register ID plus bit position and cannot be OR'd
+  WRITE_REG(FLASH->SR, FLASH_SR_ERRORS);
+#elif defined(__HAL_FLASH_CLEAR_FLAG)
+  // F1/F2/F3/F4 等老系列未定义 FLASH_FLAG_ALL_ERRORS，按状态寄存器位掩码合并清除
+  // Older families (F1/F2/F3/F4, etc.) lack FLASH_FLAG_ALL_ERRORS; combine SR bitmasks
+  uint32_t flags = 0U;
+#if defined(FLASH_FLAG_OPERR)
+  flags |= FLASH_FLAG_OPERR;
+#endif
+#if defined(FLASH_FLAG_WRPERR)
+  flags |= FLASH_FLAG_WRPERR;
+#endif
+#if defined(FLASH_FLAG_PGAERR)
+  flags |= FLASH_FLAG_PGAERR;
+#endif
+#if defined(FLASH_FLAG_PGPERR)
+  flags |= FLASH_FLAG_PGPERR;
+#endif
+#if defined(FLASH_FLAG_PGSERR)
+  flags |= FLASH_FLAG_PGSERR;
+#endif
+#if defined(FLASH_FLAG_RDERR)
+  flags |= FLASH_FLAG_RDERR;
+#endif
+#if defined(FLASH_FLAG_PGERR)
+  flags |= FLASH_FLAG_PGERR;
+#endif
+#if defined(FLASH_FLAG_PGERR_BANK2)
+  flags |= FLASH_FLAG_PGERR_BANK2;
+#endif
+#if defined(FLASH_FLAG_WRPERR_BANK2)
+  flags |= FLASH_FLAG_WRPERR_BANK2;
+#endif
+#if defined(FLASH_FLAG_SIZERR)
+  flags |= FLASH_FLAG_SIZERR;
+#endif
+  if (flags != 0U)
+  {
+    __HAL_FLASH_CLEAR_FLAG(flags);
+  }
 #elif defined(LIBXR_STM32_FLASH_ECC_BUS_ERROR)
   ClearEccFlags();
 #endif
@@ -144,13 +189,15 @@ class FlashOperationGuard
     d_cache_enabled_ = (SCB->CCR & SCB_CCR_DC_Msk) != 0U;
     if (d_cache_enabled_) SCB_DisableDCache();
 #endif
-    HAL_FLASH_Unlock();
-    ClearErrorFlags();
+    unlocked_ = (HAL_FLASH_Unlock() == HAL_OK);
   }
 
   ~FlashOperationGuard()
   {
-    HAL_FLASH_Lock();
+    if (unlocked_)
+    {
+      HAL_FLASH_Lock();
+    }
 #if defined(__ICACHE_PRESENT) && (__ICACHE_PRESENT == 1U)
     if (i_cache_enabled_) SCB_EnableICache();
 #endif
@@ -171,7 +218,10 @@ class FlashOperationGuard
   FlashOperationGuard(const FlashOperationGuard&) = delete;
   FlashOperationGuard& operator=(const FlashOperationGuard&) = delete;
 
+  bool Unlocked() const { return unlocked_; }
+
  private:
+  bool unlocked_ = false;
 #if defined(ICACHE) && defined(ICACHE_CR_EN) && defined(ICACHE_SR_BUSYF)
   bool standalone_enabled_ = false;
 #endif
@@ -249,6 +299,10 @@ ErrorCode STM32Flash::Erase(size_t offset, size_t size)
   uint32_t end_addr = start_addr + size;
 
   FlashOperationGuard operation;
+  if (!operation.Unlocked())
+  {
+    return ErrorCode::FAILED;
+  }
 
   // 表按地址排列；index 是跨段的扇区序号，bank_entries 记录每个 bank 中已经走过的扇区
   // 数，即下一个扇区在该 bank 内的序号。bank 2 的起点由表给出，小容量型号上它与 bank 1
@@ -313,6 +367,7 @@ ErrorCode STM32Flash::Erase(size_t offset, size_t size)
       return ErrorCode::NOT_SUPPORT;
 #endif
 
+      ClearErrorFlags();
       uint32_t error = 0;
       HAL_StatusTypeDef status = HAL_FLASHEx_Erase(&erase_init, &error);
       if (status != HAL_OK || error != 0xFFFFFFFFU)
@@ -339,6 +394,10 @@ ErrorCode STM32Flash::Write(size_t offset, ConstRawData data)
   }
 
   FlashOperationGuard operation;
+  if (!operation.Unlocked())
+  {
+    return ErrorCode::FAILED;
+  }
 
   const uint8_t* src = reinterpret_cast<const uint8_t*>(data.addr_);
   size_t written = 0;
@@ -373,6 +432,7 @@ ErrorCode STM32Flash::Write(size_t offset, ConstRawData data)
     }
 #endif
 
+    ClearErrorFlags();
     if (HAL_FLASH_Program(program_type_, addr + written,
                           reinterpret_cast<uint32_t>(flash_word_buffer)) != HAL_OK)
     {
@@ -397,6 +457,7 @@ ErrorCode STM32Flash::Write(size_t offset, ConstRawData data)
     uint64_t word = 0xFFFFFFFFFFFFFFFF;
     Memory::FastCopy(&word, src + written, chunk_size);
 
+    ClearErrorFlags();
     if (HAL_FLASH_Program(program_type_, addr + written, word) != HAL_OK)
     {
       return ErrorCode::FAILED;

@@ -177,13 +177,13 @@ typename std::enable_if<HasFlashBank<T>::value>::type SetBanks(T& init, uint32_t
  * @note H7 和 H7R/S 上 ECC 标志（单位错误已纠正、双位错误）置位后一直保持，每次读完一个
  * Flash 字后清除。同时，擦写前若状态寄存器仍留有先前读访问或调试访问触发的粘滞错误标志
  * （如 H7 的 RDPERR、RDSERR、SNECCERR、DBECCERR），HAL 的状态检查会直接判失败；驱动在
- * 每次擦写解锁后通过 HAL 的全错误掩码清除残留粘滞标志，擦写过程中新产生的错误仍正常检出。
+ * 解锁后、每次底层擦除或编程调用前清除残留粘滞错误标志，擦写过程中新产生的错误仍正常检出。
  * On H7 and H7R/S, ECC flags (single error corrected, double error) stay set once
  * raised and are cleared after each flash word read. In addition, if prior reads or
  * debug accesses leave sticky error flags in the status register (such as RDPERR, RDSERR,
  * SNECCERR, and DBECCERR on H7), HAL's pre-operation status check fails immediately; the
- * driver clears pre-existing sticky flags via HAL's all-errors mask after unlocking for
- * each erase or program, while errors raised during the operation are still detected.
+ * driver clears pre-existing sticky error flags before each HAL erase or program call
+ * after unlocking, while errors raised during the operation are still detected.
  * @note G0、G4、L4、L5、WB、WL、U0、U5、WBA、H5、U3 读到这样的单元时产生 NMI，读到的是
  * 写了一半的内容；`NMI_Handler` 需要调用 `libxr_stm32_flash_ecc_nmi()`
  * （stm32_flash_nmi.h），否则停在 CubeMX 生成的死循环里。
