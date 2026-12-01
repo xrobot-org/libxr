@@ -1,5 +1,7 @@
 #include "stm32_dac.hpp"
 
+#include <algorithm>
+
 #if defined(HAL_DAC_MODULE_ENABLED)
 
 using namespace LibXR;
