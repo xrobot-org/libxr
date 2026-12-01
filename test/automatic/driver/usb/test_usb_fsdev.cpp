@@ -371,7 +371,10 @@ struct Ctl
   {
     if (drd)
     {
-      std::memcpy(pma + addr, src, len);
+      if (len > 0U)
+      {
+        std::memcpy(pma + addr, src, len);
+      }
       return;
     }
     // 数据字 k 在 APB 字节 (addr+2k)*2 / Data word k sits at APB byte (addr+2k)*2
@@ -386,7 +389,10 @@ struct Ctl
   {
     if (drd)
     {
-      std::memcpy(dst, pma + addr, len);
+      if (len > 0U)
+      {
+        std::memcpy(dst, pma + addr, len);
+      }
       return;
     }
     for (size_t i = 0; i < len; ++i)

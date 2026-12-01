@@ -219,8 +219,8 @@ class LimitedUart : public UART
 
   ErrorCode SetConfig(Configuration config, bool = false) override
   {
-    if (config.baudrate < 9600U || config.baudrate > 115200U || config.data_bits != 8U ||
-        config.stop_bits != 1U)
+    if (reject_all || config.baudrate < 9600U || config.baudrate > 115200U ||
+        config.data_bits != 8U || config.stop_bits != 1U)
     {
       return ErrorCode::NOT_SUPPORT;
     }
@@ -228,6 +228,7 @@ class LimitedUart : public UART
     return ErrorCode::OK;
   }
 
+  bool reject_all = false;
   Configuration applied{115200, Parity::NO_PARITY, 8, 1};
   LibXR::ReadPort rx;
   LibXR::Pipe tx_pipe;
@@ -377,6 +378,15 @@ void TestCdcToUart()
   TEST_ASSERT(GetLineCoding(dev, hw) == Coding(38400, 0, 0, 8));
   TEST_ASSERT(uart.applied.baudrate == 38400U);
 
+  // UART 拒绝全部候选编码时仍应答不 STALL，且保留上一次线路编码。
+  // When the UART refuses every candidate coding, ACK without stalling and keep prior
+  // coding.
+  uart.reject_all = true;
+  SetLineCoding(dev, hw, Coding(115200, 0, 0, 8));
+  TEST_ASSERT(GetLineCoding(dev, hw) == Coding(38400, 0, 0, 8));
+  TEST_ASSERT(uart.applied.baudrate == 38400U);
+  uart.reject_all = false;
+
   // 主机 -> CDC -> UART / Host -> CDC -> UART
   const Bytes hello{'h', 'e', 'l', 'l', 'o'};
   HostOut(dev, hw.ep2_out, hello);
@@ -399,11 +409,21 @@ void TestCdcToUart()
   Drain(dev, hw.ep1_in);
   TEST_ASSERT(hw.ep1_in.wire == world);
 
-  // 复位重新枚举后，两条桥接链不重复挂载且收发继续正常 / After bus reset + re-enumerate,
-  // chains do not duplicate and bridging still works
+  // 复位重新枚举后，两条桥接链不重复挂载且双向收发继续正常 / After bus reset +
+  // re-enumerate, chains do not duplicate and both directions still work
   dev.Reset();
   ControlNone(dev, hw, Make(0x00U, 5U, 7U, 0U, 0U));
   SetConfiguration(dev, hw, 1U);
+  {
+    const Bytes again_out{'b', 'a', 'c', 'k'};
+    HostOut(dev, hw.ep2_out, again_out);
+    TEST_ASSERT(uart_out.Size() == again_out.size());
+    Bytes got_out(again_out.size());
+    std::atomic<PollStatus> out_status{PollStatus::READY};
+    ReadOperation out_op(out_status);
+    TEST_ASSERT(uart_out({got_out.data(), got_out.size()}, out_op) == ErrorCode::OK);
+    TEST_ASSERT(got_out == again_out);
+  }
   {
     auto queue = uart.rx.GetReadQueue(false);
     const Bytes again{'a', 'g', 'a', 'i', 'n'};
@@ -415,6 +435,36 @@ void TestCdcToUart()
   Bytes expected_wire = world;
   expected_wire.insert(expected_wire.end(), {'a', 'g', 'a', 'i', 'n'});
   TEST_ASSERT(hw.ep1_in.wire == expected_wire);
+
+  // 超过单次中转缓冲（rx/tx_buffer_size = 128 B）的多轮分片双向桥接
+  // Multi-chunk bidirectional bridging exceeding the 128-byte staging buffers
+  {
+    const Bytes host_bulk = Pattern(300U, 21U);
+    for (size_t offset = 0U; offset < host_bulk.size(); offset += 64U)
+    {
+      const size_t rem = host_bulk.size() - offset;
+      const size_t n = rem < 64U ? rem : 64U;
+      HostOut(dev, hw.ep2_out,
+              Bytes(host_bulk.begin() + static_cast<ptrdiff_t>(offset),
+                    host_bulk.begin() + static_cast<ptrdiff_t>(offset + n)));
+    }
+    TEST_ASSERT(uart_out.Size() == host_bulk.size());
+    Bytes got_bulk(host_bulk.size());
+    std::atomic<PollStatus> bulk_status{PollStatus::READY};
+    ReadOperation bulk_op(bulk_status);
+    TEST_ASSERT(uart_out({got_bulk.data(), got_bulk.size()}, bulk_op) == ErrorCode::OK);
+    TEST_ASSERT(got_bulk == host_bulk);
+
+    const Bytes uart_bulk = Pattern(200U, 55U);
+    {
+      auto queue = uart.rx.GetReadQueue(false);
+      TEST_ASSERT(queue.PushBatch(uart_bulk.data(), uart_bulk.size()) == ErrorCode::OK);
+      queue.Publish();
+    }
+    Drain(dev, hw.ep1_in);
+    expected_wire.insert(expected_wire.end(), uart_bulk.begin(), uart_bulk.end());
+    TEST_ASSERT(hw.ep1_in.wire == expected_wire);
+  }
 
   // 构造前 UART 已有可读数据且尚未构造 FakeUsb：CDCToUart 构造不能提前触发读回调写
   // CDC（此时 service_ 仍为空），枚举后再把预存字节发往主机 / Pre-buffered UART RX

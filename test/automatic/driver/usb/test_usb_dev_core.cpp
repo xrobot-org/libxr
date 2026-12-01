@@ -1632,10 +1632,29 @@ void TestBosAndCompositionEdgeCases()
     dev.Reset();
     const Bytes bos_disabled = GetDescriptor(dev, hw, 15U, 0U, 255U);
     TEST_ASSERT(bos_disabled.size() == 5U + 28U + 7U && bos_disabled[4] == 2U);
+    Refused(dev, hw, Make(0xC0U, 0x01U, 1U, 2U, 64U));
 
     TEST_ASSERT(webusb.SetLandingPageUrl("https://example.com"));
     const Bytes bos_enabled = GetDescriptor(dev, hw, 15U, 0U, 255U);
     TEST_ASSERT(bos_enabled.size() == 5U + 28U + 24U + 7U && bos_enabled[4] == 3U);
+
+    // WebUSB GET_URL vendor request：https 前缀（scheme=0x01）与非法请求 STALL。
+    // WebUSB GET_URL vendor request: https prefix (scheme=0x01) and invalid STALLs.
+    const Bytes url_https = ControlIn(dev, hw, Make(0xC0U, 0x01U, 1U, 2U, 64U));
+    const Bytes expected_https = {14U, 0x03U, 0x01U, 'e', 'x', 'a', 'm',
+                                  'p', 'l',   'e',   '.', 'c', 'o', 'm'};
+    TEST_ASSERT(url_https == expected_https);
+    Refused(dev, hw, Make(0xC0U, 0x01U, 2U, 2U, 64U));
+    Refused(dev, hw, Make(0xC0U, 0x01U, 1U, 3U, 64U));
+    Refused(dev, hw, Make(0xC0U, 0x02U, 1U, 2U, 64U));
+    Refused(dev, hw, Make(0xC1U, 0x01U, 1U, 2U, 64U));
+
+    TEST_ASSERT(webusb.SetLandingPageUrl("http://a.b"));
+    const Bytes url_http = ControlIn(dev, hw, Make(0xC0U, 0x01U, 1U, 2U, 64U));
+    TEST_ASSERT(url_http == (Bytes{6U, 0x03U, 0x00U, 'a', '.', 'b'}));
+    TEST_ASSERT(!webusb.SetLandingPageUrl("ftp://a.b"));
+    Refused(dev, hw, Make(0xC0U, 0x01U, 1U, 2U, 64U));
+    TEST_ASSERT(!webusb.SetLandingPageUrl("http://"));
   }
 
   // 2) 独立禁用 WebUSB（无 WinUSB）仅补齐 7 字节 USB 2.0 扩展能力。
