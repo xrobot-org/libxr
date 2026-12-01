@@ -9,18 +9,15 @@ using namespace LibXR;
 namespace
 {
 #if defined(LIBXR_STM32_FLASH_ECC_BUS_ERROR)
-/**
- * @brief 清除 ECC 错误标志 / Clear the ECC error flags
- * @note 读到单位错误（已纠正）或双位错误的 Flash 字都会置位，直到软件清除。HAL 在编程和
- *       擦除前后把仍然置位的标志当作操作失败，所以每次读完后都清掉；擦写前的残留标志
- *       统一由 `ClearErrorFlags()` 清除，仅在未提供 HAL 清除宏时由本函数兜底。
- *       Reading a flash word with a single error (corrected) or a double error sets a
- *       flag that stays until software clears it. The HAL takes a flag that is still set
- *       before or after a program or erase for a failed operation, so ECC flags are
- *       cleared after each read; pre-existing flags before erase or program are handled
- *       by `ClearErrorFlags()`, with this helper only as a fallback when HAL clear
- *       macros are unavailable.
- */
+// 清除 ECC 错误标志：读到单位错误（已纠正）或双位错误的 Flash 字都会置位，直到软件清除。
+// HAL
+// 在编程和擦除前后把仍然置位的标志当作操作失败，所以每次读完后都清掉；擦写前的残留标志
+// 统一由 ClearErrorFlags() 清除，仅在未提供 HAL 清除宏时由本函数兜底。
+// Clear ECC error flags: reading a flash word with a single error (corrected) or a double
+// error sets a sticky flag until software clears it. The HAL treats a still-set flag
+// before or after program/erase as a failed operation, so ECC flags are cleared after
+// each read; pre-existing flags before erase or program are handled by ClearErrorFlags(),
+// with this helper only as a fallback when HAL clear macros are unavailable.
 void ClearEccFlags()
 {
 #if defined(FLASH_ICR_DBECCERRF)
@@ -104,6 +101,13 @@ void ClearErrorFlags()
 #endif
 #elif defined(FLASH_FLAG_ALL_ERRORS) && defined(__HAL_FLASH_CLEAR_FLAG)
   __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+#if defined(__HAL_FLASH_CLEAR_FLAG_NS)
+  // TrustZone 安全构建上，__HAL_FLASH_CLEAR_FLAG 仅清 SECCCR；若此前有非安全操作留下
+  // NSSR 标志，HAL 前置检查仍会读取上一次安全域的状态位
+  // On TrustZone secure builds, __HAL_FLASH_CLEAR_FLAG clears only SECCCR; clear NSSR
+  // too in case the previous operation left sticky non-secure status bits
+  __HAL_FLASH_CLEAR_FLAG_NS(FLASH_FLAG_ALL_ERRORS);
+#endif
 #elif defined(FLASH_SR_ERRORS)
   // G0/U0 等系列将标志编码为寄存器编号与位号，不可按位或传入 __HAL_FLASH_CLEAR_FLAG
   // G0/U0 encode flags with register ID plus bit position and cannot be OR'd
@@ -141,6 +145,18 @@ void ClearErrorFlags()
 #endif
 #if defined(FLASH_FLAG_SIZERR)
   flags |= FLASH_FLAG_SIZERR;
+#endif
+#if defined(FLASH_FLAG_FWWERR)
+  flags |= FLASH_FLAG_FWWERR;
+#endif
+#if defined(FLASH_FLAG_NOTZEROERR)
+  flags |= FLASH_FLAG_NOTZEROERR;
+#endif
+#if defined(FLASH_FLAG_OPTVERRUSR)
+  flags |= FLASH_FLAG_OPTVERRUSR;
+#endif
+#if defined(FLASH_FLAG_OPTVERR) && !defined(FLASH_OBR_OPTERR)
+  flags |= FLASH_FLAG_OPTVERR;
 #endif
   if (flags != 0U)
   {
@@ -194,10 +210,11 @@ class FlashOperationGuard
 
   ~FlashOperationGuard()
   {
-    if (unlocked_)
-    {
-      HAL_FLASH_Lock();
-    }
+    // 双 Bank 型号上 HAL_FLASH_Unlock() 可能在解锁 Bank 1 后于 Bank 2 失败返回错误；
+    // 无条件加锁可确保已解锁的 Bank 仍被重新锁住。
+    // On dual-bank parts HAL_FLASH_Unlock() may unlock Bank 1 before failing on Bank 2;
+    // lock unconditionally so any partially unlocked bank is locked on exit.
+    HAL_FLASH_Lock();
 #if defined(__ICACHE_PRESENT) && (__ICACHE_PRESENT == 1U)
     if (i_cache_enabled_) SCB_EnableICache();
 #endif
