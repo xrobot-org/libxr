@@ -123,19 +123,25 @@ void StdoThread(LibXR::WritePort* write_port)
               [&failed](const uint8_t* first, size_t first_size, const uint8_t* second,
                         size_t second_size) -> size_t
               {
-                const size_t first_written =
-                    fwrite(first, sizeof(char), first_size, stdout);
-                if (first_written != first_size)
+                size_t first_written = 0U;
+                if (first_size > 0U)
                 {
-                  failed = true;
-                  return first_written;
+                  first_written = fwrite(first, sizeof(char), first_size, stdout);
+                  if (first_written != first_size)
+                  {
+                    failed = true;
+                    return first_written;
+                  }
                 }
 
-                const size_t second_written =
-                    fwrite(second, sizeof(char), second_size, stdout);
-                if (second_written != second_size)
+                size_t second_written = 0U;
+                if (second_size > 0U)
                 {
-                  failed = true;
+                  second_written = fwrite(second, sizeof(char), second_size, stdout);
+                  if (second_written != second_size)
+                  {
+                    failed = true;
+                  }
                 }
                 return first_written + second_written;
               });

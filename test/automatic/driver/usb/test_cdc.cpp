@@ -219,8 +219,8 @@ class LimitedUart : public UART
 
   ErrorCode SetConfig(Configuration config, bool = false) override
   {
-    if (config.baudrate < 9600U || config.baudrate > 115200U || config.data_bits != 8U ||
-        config.stop_bits != 1U)
+    if (reject_all || config.baudrate < 9600U || config.baudrate > 115200U ||
+        config.data_bits != 8U || config.stop_bits != 1U)
     {
       return ErrorCode::NOT_SUPPORT;
     }
@@ -228,9 +228,55 @@ class LimitedUart : public UART
     return ErrorCode::OK;
   }
 
+  bool reject_all = false;
   Configuration applied{115200, Parity::NO_PARITY, 8, 1};
   LibXR::ReadPort rx;
   LibXR::Pipe tx_pipe;
+};
+
+/// 延迟完成 Write 的假 UART：写请求入队后暂不消费，直到显式调用 DrainOne，
+/// 用以触发 CDCToUart 下行背压并校验排空恢复与不丢不重。
+/// Fake UART whose queued Write requests stay pending until DrainOne,
+/// driving CDCToUart downstream backpressure and recovery checks.
+class DelayedWriteUart : public UART
+{
+ public:
+  DelayedWriteUart()
+      : UART(static_cast<LibXR::ReadPort*>(nullptr),
+             static_cast<LibXR::WritePort*>(nullptr)),
+        rx(256U),
+        tx(16U, 1024U)
+  {
+    tx = OnWrite;
+    read_port_ = &rx;
+    write_port_ = &tx;
+  }
+
+  ErrorCode SetConfig(Configuration config, bool = false) override
+  {
+    applied = config;
+    return ErrorCode::OK;
+  }
+
+  static void OnWrite(LibXR::WritePort&, bool) {}
+
+  bool DrainOne(Bytes& out)
+  {
+    auto queue = tx.GetWriteQueue(false);
+    if (queue.Empty())
+    {
+      return false;
+    }
+    const size_t n = queue.AvailableSize();
+    const size_t offset = out.size();
+    out.resize(offset + n);
+    queue.PopAll(out.data() + offset);
+    return true;
+  }
+
+  Configuration applied{115200U, Parity::NO_PARITY, 8U, 1U};
+  LibXR::ReadPort rx;
+  LibXR::WritePort tx;
 };
 
 /// 线路编码、控制线、通知、请求检查 / Line coding, control lines, notification, request
@@ -377,6 +423,15 @@ void TestCdcToUart()
   TEST_ASSERT(GetLineCoding(dev, hw) == Coding(38400, 0, 0, 8));
   TEST_ASSERT(uart.applied.baudrate == 38400U);
 
+  // UART 拒绝全部候选编码时仍应答不 STALL，且保留上一次线路编码。
+  // When the UART refuses every candidate coding, ACK without stalling and keep prior
+  // coding.
+  uart.reject_all = true;
+  SetLineCoding(dev, hw, Coding(115200, 0, 0, 8));
+  TEST_ASSERT(GetLineCoding(dev, hw) == Coding(38400, 0, 0, 8));
+  TEST_ASSERT(uart.applied.baudrate == 38400U);
+  uart.reject_all = false;
+
   // 主机 -> CDC -> UART / Host -> CDC -> UART
   const Bytes hello{'h', 'e', 'l', 'l', 'o'};
   HostOut(dev, hw.ep2_out, hello);
@@ -399,11 +454,21 @@ void TestCdcToUart()
   Drain(dev, hw.ep1_in);
   TEST_ASSERT(hw.ep1_in.wire == world);
 
-  // 复位重新枚举后，两条桥接链不重复挂载且收发继续正常 / After bus reset + re-enumerate,
-  // chains do not duplicate and bridging still works
+  // 复位重新枚举后，两条桥接链不重复挂载且双向收发继续正常 / After bus reset +
+  // re-enumerate, chains do not duplicate and both directions still work
   dev.Reset();
   ControlNone(dev, hw, Make(0x00U, 5U, 7U, 0U, 0U));
   SetConfiguration(dev, hw, 1U);
+  {
+    const Bytes again_out{'b', 'a', 'c', 'k'};
+    HostOut(dev, hw.ep2_out, again_out);
+    TEST_ASSERT(uart_out.Size() == again_out.size());
+    Bytes got_out(again_out.size());
+    std::atomic<PollStatus> out_status{PollStatus::READY};
+    ReadOperation out_op(out_status);
+    TEST_ASSERT(uart_out({got_out.data(), got_out.size()}, out_op) == ErrorCode::OK);
+    TEST_ASSERT(got_out == again_out);
+  }
   {
     auto queue = uart.rx.GetReadQueue(false);
     const Bytes again{'a', 'g', 'a', 'i', 'n'};
@@ -415,6 +480,36 @@ void TestCdcToUart()
   Bytes expected_wire = world;
   expected_wire.insert(expected_wire.end(), {'a', 'g', 'a', 'i', 'n'});
   TEST_ASSERT(hw.ep1_in.wire == expected_wire);
+
+  // 超过单次中转缓冲（rx/tx_buffer_size = 128 B）的多轮分片双向桥接
+  // Multi-chunk bidirectional bridging exceeding the 128-byte staging buffers
+  {
+    const Bytes host_bulk = Pattern(300U, 21U);
+    for (size_t offset = 0U; offset < host_bulk.size(); offset += 64U)
+    {
+      const size_t rem = host_bulk.size() - offset;
+      const size_t n = rem < 64U ? rem : 64U;
+      HostOut(dev, hw.ep2_out,
+              Bytes(host_bulk.begin() + static_cast<ptrdiff_t>(offset),
+                    host_bulk.begin() + static_cast<ptrdiff_t>(offset + n)));
+    }
+    TEST_ASSERT(uart_out.Size() == host_bulk.size());
+    Bytes got_bulk(host_bulk.size());
+    std::atomic<PollStatus> bulk_status{PollStatus::READY};
+    ReadOperation bulk_op(bulk_status);
+    TEST_ASSERT(uart_out({got_bulk.data(), got_bulk.size()}, bulk_op) == ErrorCode::OK);
+    TEST_ASSERT(got_bulk == host_bulk);
+
+    const Bytes uart_bulk = Pattern(200U, 55U);
+    {
+      auto queue = uart.rx.GetReadQueue(false);
+      TEST_ASSERT(queue.PushBatch(uart_bulk.data(), uart_bulk.size()) == ErrorCode::OK);
+      queue.Publish();
+    }
+    Drain(dev, hw.ep1_in);
+    expected_wire.insert(expected_wire.end(), uart_bulk.begin(), uart_bulk.end());
+    TEST_ASSERT(hw.ep1_in.wire == expected_wire);
+  }
 
   // 构造前 UART 已有可读数据且尚未构造 FakeUsb：CDCToUart 构造不能提前触发读回调写
   // CDC（此时 service_ 仍为空），枚举后再把预存字节发往主机 / Pre-buffered UART RX
@@ -435,6 +530,49 @@ void TestCdcToUart()
     TEST_ASSERT(pre_hw.ep1_in.inflight);
     Drain(pre_dev, pre_hw.ep1_in);
     TEST_ASSERT(pre_hw.ep1_in.wire == pre);
+  }
+
+  // 下行 UART Write 未完成时的背压与排空恢复：写端口保持首个请求未消费，
+  // 后续 HostOut 填满 CDC read_port_ 并耗尽 EP2 OUT 接收槽；逐次 DrainOne 排空
+  // 后校验字节保序不丢不重、AllReceiving(ep2_out) 恢复且新包正常透传。
+  // Downstream UART Write backpressure and recovery: hold UART writes pending
+  // while HostOut fills CDC read_port_ and exhausts EP2 OUT slots; drain and
+  // verify order, zero loss/duplication, AllReceiving recovery, and new traffic.
+  {
+    Hw bp_hw;
+    DelayedWriteUart bp_uart;
+    CDCToUart bp_cdc(EPNumber::EP1, EPNumber::EP2, EPNumber::EP3, bp_uart);
+    FakeUsb bp_dev(bp_hw, {{&bp_cdc}});
+    Enumerate(bp_dev, bp_hw);
+    TEST_ASSERT(bp_hw.ep2_out.inflight && AllReceiving(bp_hw.ep2_out));
+
+    Bytes sent;
+    size_t chunks = 0U;
+    while (bp_hw.ep2_out.inflight && chunks < 16U)
+    {
+      const Bytes chunk = Pattern(64U, static_cast<uint8_t>(0x30U + chunks));
+      HostOut(bp_dev, bp_hw.ep2_out, chunk);
+      sent.insert(sent.end(), chunk.begin(), chunk.end());
+      ++chunks;
+    }
+    TEST_ASSERT(chunks >= 3U);
+    TEST_ASSERT(!bp_hw.ep2_out.inflight);
+    TEST_ASSERT(bp_cdc.read_port_->Size() == bp_cdc.read_port_->Capacity());
+
+    Bytes received;
+    while (bp_uart.DrainOne(received))
+    {
+    }
+    TEST_ASSERT(received == sent);
+    TEST_ASSERT(bp_cdc.read_port_->Size() == 0U);
+    TEST_ASSERT(bp_hw.ep2_out.inflight && AllReceiving(bp_hw.ep2_out));
+
+    const Bytes tail = Pattern(33U, 0xA5U);
+    HostOut(bp_dev, bp_hw.ep2_out, tail);
+    sent.insert(sent.end(), tail.begin(), tail.end());
+    TEST_ASSERT(bp_uart.DrainOne(received));
+    TEST_ASSERT(!bp_uart.DrainOne(received));
+    TEST_ASSERT(received == sent);
   }
 }
 
