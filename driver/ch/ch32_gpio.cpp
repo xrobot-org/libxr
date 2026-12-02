@@ -5,35 +5,32 @@ using namespace LibXR;
 
 uint32_t LibXR::ch32_get_gpio_periph(GPIO_TypeDef* port)
 {
-  if (false)
-  {
-  }
 #if defined(GPIOA)
-  else if (port == GPIOA)
+  if (port == GPIOA)
   {
     return RCC_APB2Periph_GPIOA;
+  }
 #endif
 #if defined(GPIOB)
-  }
-  else if (port == GPIOB)
+  if (port == GPIOB)
   {
     return RCC_APB2Periph_GPIOB;
+  }
 #endif
 #if defined(GPIOC)
-  }
-  else if (port == GPIOC)
+  if (port == GPIOC)
   {
     return RCC_APB2Periph_GPIOC;
+  }
 #endif
 #if defined(GPIOD)
-  }
-  else if (port == GPIOD)
+  if (port == GPIOD)
   {
     return RCC_APB2Periph_GPIOD;
+  }
 #endif
 #if defined(GPIOE)
-  }
-  else if (port == GPIOE)
+  if (port == GPIOE)
   {
     return RCC_APB2Periph_GPIOE;
   }
@@ -187,52 +184,52 @@ void CH32GPIO::ConfigureEXTI(EXTITrigger_TypeDef trigger)
   if (port_ == GPIOA)
   {
     port_source = GPIO_PortSourceGPIOA;
+  }
 #endif
 #if defined(GPIOB)
-  }
-  else if (port_ == GPIOB)
+  if (port_ == GPIOB)
   {
     port_source = GPIO_PortSourceGPIOB;
   }
 #endif
 #if defined(GPIOC)
-  else if (port_ == GPIOC)
+  if (port_ == GPIOC)
   {
     port_source = GPIO_PortSourceGPIOC;
   }
 #endif
 #if defined(GPIOD)
-  else if (port_ == GPIOD)
+  if (port_ == GPIOD)
   {
     port_source = GPIO_PortSourceGPIOD;
   }
 #endif
 #if defined(GPIOE)
-  else if (port_ == GPIOE)
+  if (port_ == GPIOE)
   {
     port_source = GPIO_PortSourceGPIOE;
   }
 #endif
 #if defined(GPIOF)
-  else if (port_ == GPIOF)
+  if (port_ == GPIOF)
   {
     port_source = GPIO_PortSourceGPIOF;
   }
 #endif
 #if defined(GPIOG)
-  else if (port_ == GPIOG)
+  if (port_ == GPIOG)
   {
     port_source = GPIO_PortSourceGPIOG;
   }
 #endif
 #if defined(GPIOH)
-  else if (port_ == GPIOH)
+  if (port_ == GPIOH)
   {
     port_source = GPIO_PortSourceGPIOH;
   }
 #endif
 #if defined(GPIOI)
-  else if (port_ == GPIOI)
+  if (port_ == GPIOI)
   {
     port_source = GPIO_PortSourceGPIOI;
   }

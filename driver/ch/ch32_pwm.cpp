@@ -75,26 +75,39 @@ uint32_t CH32PWM::GetTimerClockHz(TIM_TypeDef* t)
 
 void CH32PWM::EnableGPIOClock(GPIO_TypeDef* gpio)
 {
+#if defined(GPIOA)
   if (gpio == GPIOA)
   {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+    return;
   }
-  else if (gpio == GPIOB)
+#endif
+#if defined(GPIOB)
+  if (gpio == GPIOB)
   {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
+    return;
   }
-  else if (gpio == GPIOC)
+#endif
+#if defined(GPIOC)
+  if (gpio == GPIOC)
   {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOC, ENABLE);
+    return;
   }
-  else if (gpio == GPIOD)
+#endif
+#if defined(GPIOD)
+  if (gpio == GPIOD)
   {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOD, ENABLE);
-#if defined(GPIOE)
+    return;
   }
-  else if (gpio == GPIOE)
+#endif
+#if defined(GPIOE)
+  if (gpio == GPIOE)
   {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOE, ENABLE);
+    return;
   }
 #endif
 }
@@ -432,7 +445,7 @@ void CH32PWM::EnableChannel(bool en)
       break;
   }
 #else
-    (void)en;
+  (void)en;
 #endif
 }
 
