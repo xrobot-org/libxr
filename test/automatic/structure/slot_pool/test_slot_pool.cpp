@@ -121,15 +121,18 @@ struct ProducerArg
 
 struct ConsumerArg
 {
-  Pool* pool;             ///< 共享槽池 / Shared pool instance.
-  size_t total_items;     ///< 目标总元素数 / Expected total item count.
-  size_t producer_count;  ///< 生产者总数 / Total number of producers.
+  Pool* pool;                 ///< 共享槽池 / Shared pool instance.
+  size_t total_items;         ///< 目标总元素数 / Expected total item count.
+  size_t producer_count;      ///< 生产者总数 / Total number of producers.
+  size_t items_per_producer;  ///< 每个生产者的元素数 / Items per producer.
   std::atomic<size_t>*
       produced_done_count;  ///< 生产者完成计数 / Producer completion counter.
   std::atomic<size_t>*
-      consumed_done_count;         ///< 消费者完成计数 / Consumer completion counter.
-  std::atomic<size_t>* pop_count;  ///< 已消费元素数 / Total consumed item count.
-  std::atomic<uint8_t>* seen;      ///< 去重标记表 / Deduplication mark table.
+      consumed_done_count;           ///< 消费者完成计数 / Consumer completion counter.
+  std::atomic<size_t>* pop_count;    ///< 已消费元素数 / Total consumed item count.
+  std::atomic<size_t>* max_claimed;  ///< 各路已认领最大序号(offset+1)
+                                     ///< Highest claimed seq (offset + 1) per producer.
+  std::atomic<uint8_t>* seen;        ///< 去重标记表 / Deduplication mark table.
 };
 
 void ProducerTask(ProducerArg arg)
@@ -147,15 +150,34 @@ void ProducerTask(ProducerArg arg)
   arg.done_count->fetch_add(1, std::memory_order_release);
 }
 
+template <size_t PRODUCER_COUNT>
 void ConsumerTask(ConsumerArg arg)
 {
   while (true)
   {
+    std::array<size_t, PRODUCER_COUNT> before{};
+    for (size_t producer = 0; producer < PRODUCER_COUNT; ++producer)
+    {
+      before[producer] = arg.max_claimed[producer].load(std::memory_order_acquire);
+    }
+
     uint32_t value = 0;
     const auto ec = arg.pool->Get(value);
     if (ec == LibXR::ErrorCode::OK)
     {
       TEST_ASSERT(value < arg.total_items);
+      const size_t producer = value / arg.items_per_producer;
+      const size_t seq = (value % arg.items_per_producer) + 1U;
+      TEST_ASSERT(producer < PRODUCER_COUNT);
+      TEST_ASSERT(seq > before[producer]);
+
+      size_t expected = before[producer];
+      while (seq > expected &&
+             !arg.max_claimed[producer].compare_exchange_weak(
+                 expected, seq, std::memory_order_release, std::memory_order_relaxed))
+      {
+      }
+
       const auto previous = arg.seen[value].exchange(1, std::memory_order_relaxed);
       TEST_ASSERT(previous == 0);
 
@@ -176,8 +198,9 @@ void ConsumerTask(ConsumerArg arg)
   arg.consumed_done_count->fetch_add(1, std::memory_order_release);
 }
 
-/// 多生产者多消费者压测：校验不丢、不重。
-/// Multi-producer/multi-consumer stress: no loss and no duplication.
+/// 多生产者多消费者压测：校验不丢、不重，以及单生产者内部的跨消费者因果 FIFO。
+/// Multi-producer/multi-consumer stress: checks no loss/duplication and
+/// per-producer causal FIFO across concurrent consumers.
 template <size_t PRODUCER_COUNT, size_t CONSUMER_COUNT, size_t ITEMS_PER_PRODUCER>
 void RunStress(size_t pool_capacity)
 {
@@ -188,6 +211,7 @@ void RunStress(size_t pool_capacity)
   std::atomic<size_t> produced_done_count = 0;
   std::atomic<size_t> consumed_done_count = 0;
   std::atomic<size_t> pop_count = 0;
+  std::array<std::atomic<size_t>, PRODUCER_COUNT> max_claimed{};
 
   // 线程数组长度依赖模板参数，用 std::array 让元素访问成为依赖类型。
   // The thread arrays have a template-parameter-dependent length; std::array
@@ -206,9 +230,11 @@ void RunStress(size_t pool_capacity)
   for (size_t index = 0; index < CONSUMER_COUNT; ++index)
   {
     consumers[index].template Create<ConsumerArg>(
-        ConsumerArg{&pool, TOTAL_ITEMS, PRODUCER_COUNT, &produced_done_count,
-                    &consumed_done_count, &pop_count, seen},
-        ConsumerTask, "slot_pool_cons", 1024, LibXR::Thread::Priority::REALTIME);
+        ConsumerArg{&pool, TOTAL_ITEMS, PRODUCER_COUNT, ITEMS_PER_PRODUCER,
+                    &produced_done_count, &consumed_done_count, &pop_count,
+                    max_claimed.data(), seen},
+        ConsumerTask<PRODUCER_COUNT>, "slot_pool_cons", 1024,
+        LibXR::Thread::Priority::REALTIME);
   }
 
   const uint32_t start_ms = LibXR::Thread::GetTime();
@@ -280,61 +306,6 @@ void OrderConsumerTask(OrderConsumerArg arg)
   }
 }
 
-struct CausalConsumerArg
-{
-  Pool* pool;          ///< 共享槽池 / Shared pool instance.
-  size_t total_items;  ///< 目标总元素数 / Expected total item count.
-  std::atomic<size_t>* produced_done_count;  ///< 生产者完成计数
-                                             ///< Producer completion counter.
-  std::atomic<size_t>* consumed_done_count;  ///< 消费者完成计数
-                                             ///< Consumer completion counter.
-  std::atomic<size_t>* pop_count;            ///< 已消费元素数 / Total consumed count.
-  std::atomic<uint32_t>* max_claimed;        ///< 已观察到的最大成功认领序号
-                                             ///< Highest claimed value published so far.
-  std::atomic<uint8_t>* seen;                ///< 去重标记表 / Deduplication mark table.
-};
-
-/// 单生产者三消费者因果保序任务：校验不丢、不重，且 Take 开始前已认领的最大值
-/// 严格小于本次认领值。
-/// 1P3C causal-FIFO consumer: checks no loss/duplication and that any value whose
-/// claim finished before this Take began is strictly smaller than the claimed value.
-void CausalConsumerTask(CausalConsumerArg arg)
-{
-  while (true)
-  {
-    const uint32_t before = arg.max_claimed->load(std::memory_order_acquire);
-    uint32_t value = 0U;
-    if (arg.pool->Get(value) == LibXR::ErrorCode::OK)
-    {
-      TEST_ASSERT(value >= 1U && value <= arg.total_items);
-      TEST_ASSERT(value > before);
-
-      uint32_t expected = before;
-      while (value > expected &&
-             !arg.max_claimed->compare_exchange_weak(
-                 expected, value, std::memory_order_release, std::memory_order_relaxed))
-      {
-      }
-
-      const auto previous = arg.seen[value - 1U].exchange(1U, std::memory_order_relaxed);
-      TEST_ASSERT(previous == 0U);
-      const size_t pop_index =
-          arg.pop_count->fetch_add(1U, std::memory_order_relaxed) + 1U;
-      TEST_ASSERT(pop_index <= arg.total_items);
-      continue;
-    }
-
-    if (arg.produced_done_count->load(std::memory_order_acquire) == 1U &&
-        arg.pop_count->load(std::memory_order_acquire) == arg.total_items)
-    {
-      break;
-    }
-
-    LibXR::Thread::Yield();
-  }
-
-  arg.consumed_done_count->fetch_add(1U, std::memory_order_release);
-}
 }  // namespace
 
 static_assert(std::is_trivially_copyable_v<NoDefaultPayload>);
@@ -543,53 +514,7 @@ void test_slot_pool()
 
   // One producer and three consumers on a 2-slot pool with causal FIFO check.
   {
-    constexpr size_t CONSUMER_COUNT = 3U;
-    constexpr size_t TOTAL_ITEMS = 20000U;
-
-    Pool pool(2);
-    std::array<std::atomic<uint8_t>, TOTAL_ITEMS> seen{};
-    std::atomic<size_t> produced_done_count = 0U;
-    std::atomic<size_t> consumed_done_count = 0U;
-    std::atomic<size_t> pop_count = 0U;
-    std::atomic<uint32_t> max_claimed = 0U;
-    LibXR::Thread producer;
-    std::array<LibXR::Thread, CONSUMER_COUNT> consumers;
-
-    producer.template Create<ProducerArg>(
-        ProducerArg{1U, TOTAL_ITEMS, &pool, &produced_done_count}, ProducerTask,
-        "slot_pool_1p", 1024, LibXR::Thread::Priority::REALTIME);
-
-    for (size_t index = 0U; index < CONSUMER_COUNT; ++index)
-    {
-      consumers[index].template Create<CausalConsumerArg>(
-          CausalConsumerArg{&pool, TOTAL_ITEMS, &produced_done_count,
-                            &consumed_done_count, &pop_count, &max_claimed, seen.data()},
-          CausalConsumerTask, "slot_pool_3c", 1024, LibXR::Thread::Priority::REALTIME);
-    }
-
-    const uint32_t start_ms = LibXR::Thread::GetTime();
-    while ((produced_done_count.load(std::memory_order_acquire) != 1U ||
-            consumed_done_count.load(std::memory_order_acquire) != CONSUMER_COUNT) &&
-           (LibXR::Thread::GetTime() - start_ms) < 5000U)
-    {
-      LibXR::Thread::Sleep(1);
-    }
-
-    TEST_ASSERT(produced_done_count.load(std::memory_order_acquire) == 1U);
-    TEST_ASSERT(consumed_done_count.load(std::memory_order_acquire) == CONSUMER_COUNT);
-    TEST_ASSERT(producer.Join() == LibXR::ErrorCode::OK);
-    for (auto& consumer : consumers)
-    {
-      TEST_ASSERT(consumer.Join() == LibXR::ErrorCode::OK);
-    }
-    TEST_ASSERT(pop_count.load(std::memory_order_acquire) == TOTAL_ITEMS);
-
-    uint32_t value = 0U;
-    TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::EMPTY);
-    for (size_t index = 0U; index < TOTAL_ITEMS; ++index)
-    {
-      TEST_ASSERT(seen[index].load(std::memory_order_relaxed) == 1U);
-    }
+    RunStress<1, 3, 20000>(2);
   }
 
   // Two producers and two consumers with the smallest legal capacity.

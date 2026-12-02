@@ -367,7 +367,7 @@ def slotpool_multi_consumer_stale_take_case(target):
         checked_m2 = False
         for m in range(1, 400):
             _, finished_m, res = _run_stale_take_probe(target, k, m)
-            high1_status, high2_status, high2_value, h2_reading_mask, _, _, low_val = res
+            _, high2_status, high2_value, h2_reading_mask, _, _, low_val = res
 
             if finished_m:
                 saw_returned = True
