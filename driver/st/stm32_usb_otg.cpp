@@ -1283,7 +1283,10 @@ STM32OtgEndpoint::STM32OtgEndpoint(STM32OtgController& controller, EPNumber numb
       controller_(controller),
       fifo_size_(fifo_size)
 {
-  if (Dma())
+  // EP0 OUT DMA 收进控制器自带的 ep0_dma_buffer 后由 CPU 拷入槽，其余 DMA 端点直写槽。
+  // EP0 OUT DMA receives into controller_.hw_.ep0_dma_buffer and the CPU copies it into
+  // the slot; all other DMA endpoints access their slot memory directly.
+  if (Dma() && !(number == EPNumber::EP0 && direction == Direction::OUT))
   {
 #if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
     constexpr size_t DMA_ALIGN = HW_CACHE_LINE_SIZE;
