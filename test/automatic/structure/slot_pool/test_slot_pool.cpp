@@ -43,19 +43,15 @@ class WrapPool : public LibXR::SlotPool<uint32_t>
     publish_seq_.store(value, std::memory_order_relaxed);
   }
 
-  /// 校验状态、序号与载荷三段按并发对齐隔离 / Verify states, seqs and slots separation.
+  /// 校验状态字与载荷两段按并发对齐隔离 / Verify states and slots separation.
   void CheckLayoutIsolation() const
   {
     const auto states_addr = reinterpret_cast<uintptr_t>(states_);
-    const auto seqs_addr = reinterpret_cast<uintptr_t>(seqs_);
     const auto slots_addr = reinterpret_cast<uintptr_t>(slots_);
     const size_t min_region =
         std::max(slot_count_ * sizeof(uint32_t), LibXR::CONCURRENCY_ALIGNMENT);
-    TEST_ASSERT(seqs_addr > states_addr);
-    TEST_ASSERT(slots_addr > seqs_addr);
-    TEST_ASSERT(seqs_addr - states_addr >= min_region);
-    TEST_ASSERT(slots_addr - seqs_addr >= min_region);
-    TEST_ASSERT(seqs_addr % LibXR::CONCURRENCY_ALIGNMENT == 0U);
+    TEST_ASSERT(slots_addr > states_addr);
+    TEST_ASSERT(slots_addr - states_addr >= min_region);
     TEST_ASSERT(slots_addr % LibXR::CONCURRENCY_ALIGNMENT == 0U);
   }
 };
@@ -125,15 +121,18 @@ struct ProducerArg
 
 struct ConsumerArg
 {
-  Pool* pool;             ///< 共享槽池 / Shared pool instance.
-  size_t total_items;     ///< 目标总元素数 / Expected total item count.
-  size_t producer_count;  ///< 生产者总数 / Total number of producers.
+  Pool* pool;                 ///< 共享槽池 / Shared pool instance.
+  size_t total_items;         ///< 目标总元素数 / Expected total item count.
+  size_t producer_count;      ///< 生产者总数 / Total number of producers.
+  size_t items_per_producer;  ///< 每个生产者的元素数 / Items per producer.
   std::atomic<size_t>*
       produced_done_count;  ///< 生产者完成计数 / Producer completion counter.
   std::atomic<size_t>*
-      consumed_done_count;         ///< 消费者完成计数 / Consumer completion counter.
-  std::atomic<size_t>* pop_count;  ///< 已消费元素数 / Total consumed item count.
-  std::atomic<uint8_t>* seen;      ///< 去重标记表 / Deduplication mark table.
+      consumed_done_count;           ///< 消费者完成计数 / Consumer completion counter.
+  std::atomic<size_t>* pop_count;    ///< 已消费元素数 / Total consumed item count.
+  std::atomic<size_t>* max_claimed;  ///< 各路已认领最大序号(offset+1)
+                                     ///< Highest claimed seq (offset + 1) per producer.
+  std::atomic<uint8_t>* seen;        ///< 去重标记表 / Deduplication mark table.
 };
 
 void ProducerTask(ProducerArg arg)
@@ -151,15 +150,34 @@ void ProducerTask(ProducerArg arg)
   arg.done_count->fetch_add(1, std::memory_order_release);
 }
 
+template <size_t PRODUCER_COUNT>
 void ConsumerTask(ConsumerArg arg)
 {
   while (true)
   {
+    std::array<size_t, PRODUCER_COUNT> before{};
+    for (size_t producer = 0; producer < PRODUCER_COUNT; ++producer)
+    {
+      before[producer] = arg.max_claimed[producer].load(std::memory_order_acquire);
+    }
+
     uint32_t value = 0;
     const auto ec = arg.pool->Get(value);
     if (ec == LibXR::ErrorCode::OK)
     {
       TEST_ASSERT(value < arg.total_items);
+      const size_t producer = value / arg.items_per_producer;
+      const size_t seq = (value % arg.items_per_producer) + 1U;
+      TEST_ASSERT(producer < PRODUCER_COUNT);
+      TEST_ASSERT(seq > before[producer]);
+
+      size_t expected = before[producer];
+      while (seq > expected &&
+             !arg.max_claimed[producer].compare_exchange_weak(
+                 expected, seq, std::memory_order_release, std::memory_order_relaxed))
+      {
+      }
+
       const auto previous = arg.seen[value].exchange(1, std::memory_order_relaxed);
       TEST_ASSERT(previous == 0);
 
@@ -180,8 +198,9 @@ void ConsumerTask(ConsumerArg arg)
   arg.consumed_done_count->fetch_add(1, std::memory_order_release);
 }
 
-/// 多生产者多消费者压测：校验不丢、不重。
-/// Multi-producer/multi-consumer stress: no loss and no duplication.
+/// 多生产者多消费者压测：校验不丢、不重，以及单生产者内部的跨消费者因果 FIFO。
+/// Multi-producer/multi-consumer stress: checks no loss/duplication and
+/// per-producer causal FIFO across concurrent consumers.
 template <size_t PRODUCER_COUNT, size_t CONSUMER_COUNT, size_t ITEMS_PER_PRODUCER>
 void RunStress(size_t pool_capacity)
 {
@@ -192,6 +211,7 @@ void RunStress(size_t pool_capacity)
   std::atomic<size_t> produced_done_count = 0;
   std::atomic<size_t> consumed_done_count = 0;
   std::atomic<size_t> pop_count = 0;
+  std::array<std::atomic<size_t>, PRODUCER_COUNT> max_claimed{};
 
   // 线程数组长度依赖模板参数，用 std::array 让元素访问成为依赖类型。
   // The thread arrays have a template-parameter-dependent length; std::array
@@ -210,9 +230,11 @@ void RunStress(size_t pool_capacity)
   for (size_t index = 0; index < CONSUMER_COUNT; ++index)
   {
     consumers[index].template Create<ConsumerArg>(
-        ConsumerArg{&pool, TOTAL_ITEMS, PRODUCER_COUNT, &produced_done_count,
-                    &consumed_done_count, &pop_count, seen},
-        ConsumerTask, "slot_pool_cons", 1024, LibXR::Thread::Priority::REALTIME);
+        ConsumerArg{&pool, TOTAL_ITEMS, PRODUCER_COUNT, ITEMS_PER_PRODUCER,
+                    &produced_done_count, &consumed_done_count, &pop_count,
+                    max_claimed.data(), seen},
+        ConsumerTask<PRODUCER_COUNT>, "slot_pool_cons", 1024,
+        LibXR::Thread::Priority::REALTIME);
   }
 
   const uint32_t start_ms = LibXR::Thread::GetTime();
@@ -283,6 +305,7 @@ void OrderConsumerTask(OrderConsumerArg arg)
     LibXR::Thread::Yield();
   }
 }
+
 }  // namespace
 
 static_assert(std::is_trivially_copyable_v<NoDefaultPayload>);
@@ -376,33 +399,65 @@ void test_slot_pool()
     TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::EMPTY);
   }
 
-  // Publish sequence wraparound: four ready slots whose sequences straddle 2^32
-  // and are published in reverse slot order, so only a wraparound-safe
-  // comparison drains them in publish order.
-  for (uint32_t start = 0xFFFFFFFCU; start != 0x00000002U; ++start)
+  // Aged-ticket regression: if a producer claims seq 0 (e.g. stalled in WRITING),
+  // 2^29+ publications occur elsewhere, and seq 0 then becomes READY with no
+  // further publications, Take() must claim seq 0 instead of rescanning forever.
+  for (uint32_t advanced_seq : {0x20000000U, 0x20000001U, 0x40000000U})
   {
-    WrapPool pool(4);
-    pool.PrimePublishSeq(start);
+    WrapPool pool(2);
+    size_t slot = 0U;
+    TEST_ASSERT(pool.Acquire(slot) == LibXR::ErrorCode::OK);
+    pool.At(slot) = 111U;
+    pool.PrimePublishSeq(0U);
+    pool.Publish(slot);
+    pool.PrimePublishSeq(advanced_seq);
 
-    std::array<size_t, 4> slots{};
-    for (auto& slot : slots)
-    {
-      TEST_ASSERT(pool.Acquire(slot) == LibXR::ErrorCode::OK);
-    }
-    for (uint32_t order = 0; order < slots.size(); ++order)
-    {
-      const size_t slot = slots[slots.size() - 1U - order];
-      pool.At(slot) = order;
-      pool.Publish(slot);
-    }
-
-    uint32_t value = 0;
-    for (uint32_t order = 0; order < slots.size(); ++order)
-    {
-      TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::OK);
-      TEST_ASSERT(value == order);
-    }
+    uint32_t value = 0U;
+    TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(value == 111U);
     TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::EMPTY);
+  }
+
+  // Publish sequence wraparound across half-cycle (2^29), 30-bit packed
+  // boundary (2^30), and 32-bit counter boundary (2^32): four ready slots
+  // published in reverse slot order must drain in publish order.
+  struct WrapRange
+  {
+    uint32_t begin;
+    uint32_t end;
+  };
+  constexpr WrapRange WRAP_RANGES[] = {
+      {0x1FFFFFFCU, 0x20000002U},
+      {0x3FFFFFFCU, 0x40000002U},
+      {0xFFFFFFFCU, 0x00000002U},
+  };
+  for (const auto& range : WRAP_RANGES)
+  {
+    for (uint32_t start = range.begin; start != range.end; ++start)
+    {
+      WrapPool pool(4);
+      pool.PrimePublishSeq(start);
+
+      std::array<size_t, 4> slots{};
+      for (auto& slot : slots)
+      {
+        TEST_ASSERT(pool.Acquire(slot) == LibXR::ErrorCode::OK);
+      }
+      for (uint32_t order = 0; order < slots.size(); ++order)
+      {
+        const size_t slot = slots[slots.size() - 1U - order];
+        pool.At(slot) = order;
+        pool.Publish(slot);
+      }
+
+      uint32_t value = 0;
+      for (uint32_t order = 0; order < slots.size(); ++order)
+      {
+        TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::OK);
+        TEST_ASSERT(value == order);
+      }
+      TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::EMPTY);
+    }
   }
 
   // Payloads without default constructors work on the raw-slot storage.
@@ -455,6 +510,11 @@ void test_slot_pool()
     layout_pool.CheckLayoutIsolation();
     CheckSlotShapeAlignmentAndIntegrity<OverAlignedSlotShape, 3>();
     CheckSlotShapeAlignmentAndIntegrity<OddByteSlotShape, 5>();
+  }
+
+  // One producer and three consumers on a 2-slot pool with causal FIFO check.
+  {
+    RunStress<1, 3, 20000>(2);
   }
 
   // Two producers and two consumers with the smallest legal capacity.
