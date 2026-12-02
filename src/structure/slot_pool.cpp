@@ -24,7 +24,6 @@ SlotPoolBase::SlotPoolBase(size_t slot_size, size_t slot_align, size_t slot_coun
       slot_stride_(AlignUp(slot_size_, slot_align)),
       alloc_align_(std::max({alignof(std::max_align_t), slot_align, WORD_ALIGN})),
       states_(nullptr),
-      seqs_(nullptr),
       slots_(nullptr),
       publish_seq_(0),
       release_count_(0)
@@ -39,11 +38,7 @@ SlotPoolBase::SlotPoolBase(size_t slot_size, size_t slot_align, size_t slot_coun
   REQUIRE(slot_count_ <= MAX_SIZE / sizeof(Word));
   const size_t words_bytes = slot_count_ * sizeof(Word);
 
-  const size_t seq_offset = AlignUp(words_bytes, WORD_ALIGN);
-  REQUIRE(seq_offset <= MAX_SIZE - words_bytes);
-  const size_t after_seqs = seq_offset + words_bytes;
-
-  const size_t slots_offset = AlignUp(after_seqs, std::max(slot_align, WORD_ALIGN));
+  const size_t slots_offset = AlignUp(words_bytes, std::max(slot_align, WORD_ALIGN));
   REQUIRE(slot_count_ <= MAX_SIZE / slot_stride_);
   const size_t slots_bytes = slot_stride_ * slot_count_;
   REQUIRE(slots_offset <= MAX_SIZE - slots_bytes);
@@ -55,15 +50,12 @@ SlotPoolBase::SlotPoolBase(size_t slot_size, size_t slot_align, size_t slot_coun
 
   void* const raw = ::operator new(total, std::align_val_t{alloc_align_});
   auto* const bytes = ::new (raw) std::byte[total];
-  void* const seq_raw = bytes + seq_offset;
   slots_ = ::new (bytes + slots_offset) std::byte[slots_bytes];
   states_ = ::new (raw) Word[slot_count_];
-  seqs_ = ::new (seq_raw) Word[slot_count_];
 
   for (size_t index = 0; index < slot_count_; ++index)
   {
     states_[index].store(SLOT_FREE, std::memory_order_relaxed);
-    seqs_[index].store(0, std::memory_order_relaxed);
   }
 }
 
@@ -115,15 +107,14 @@ void SlotPoolBase::Publish(size_t index)
 {
   ASSERT(index < slot_count_);
 
-  // 先取序号再置就绪：重扫的发布计数变化先于就绪状态可见。
-  // Take the sequence first, then publish: the counter change that drives the
-  // rescan becomes visible before the ready state itself.
+  // 先取序号再将 (seq << 2) | SLOT_READY 原子发布：重扫的发布计数变化先于就绪状态可见。
+  // Take the sequence first, then atomically publish (seq << 2) | SLOT_READY:
+  // the counter change that drives the rescan becomes visible before ready.
   const uint32_t seq = publish_seq_.fetch_add(1, std::memory_order_release);
-  seqs_[index].store(seq, std::memory_order_relaxed);
 
   uint32_t expected = SLOT_WRITING;
   const bool ok = states_[index].compare_exchange_strong(
-      expected, SLOT_READY, std::memory_order_release, std::memory_order_acquire);
+      expected, PackReady(seq), std::memory_order_release, std::memory_order_acquire);
   ASSERT(ok);
 }
 
@@ -137,68 +128,94 @@ ErrorCode SlotPoolBase::Take(size_t& index)
     // Publish count at the start of this pass: every item that was ready before
     // the pass began has a sequence before it.
     const uint32_t pass_begin = publish_seq_.load(std::memory_order_acquire);
+    const uint32_t pass_begin_shifted = pass_begin << SEQ_SHIFT;
     size_t best = INVALID_INDEX;
-    uint32_t best_seq = 0;
+    uint32_t best_word = 0;
+    uint32_t best_seq_shifted = 0;
+    size_t fallback = INVALID_INDEX;
+    uint32_t fallback_word = 0;
 
     for (size_t i = 0; i < slot_count_; ++i)
     {
-      if (states_[i].load(std::memory_order_acquire) != SLOT_READY)
+      const uint32_t word = states_[i].load(std::memory_order_acquire);
+      if ((word & STATE_MASK) != SLOT_READY)
       {
         continue;
       }
 
-      const uint32_t seq = seqs_[i].load(std::memory_order_relaxed);
-      if (best == INVALID_INDEX || SeqBefore(seq, best_seq))
+      const uint32_t seq_shifted = word & SEQ_MASK;
+      // 主候选仅保留严格早于 `pass_begin` 的条目，保证比较集合全部落在同一半圈全序
+      // 区间内，避免把本轮之后新发布的票混入比较而破坏传递性。
+      // Restrict primary candidates to tickets strictly before `pass_begin` so
+      // `SeqBefore` acts as a transitive total order without post-pass wraps.
+      if (SeqBefore(seq_shifted, pass_begin_shifted))
       {
-        best = i;
-        best_seq = seq;
+        if (best == INVALID_INDEX || SeqBefore(seq_shifted, best_seq_shifted))
+        {
+          best = i;
+          best_word = word;
+          best_seq_shifted = seq_shifted;
+        }
+      }
+      else if (fallback == INVALID_INDEX)
+      {
+        fallback = i;
+        fallback_word = word;
       }
     }
 
+    const uint32_t publish_end = publish_seq_.load(std::memory_order_acquire);
+    const uint32_t advance = publish_end - pass_begin;
+
     if (best != INVALID_INDEX)
     {
-      // 选中的条目在本轮开始后才取得序号时，同一发布者更早的条目可能在本轮
-      // 扫过它的槽之后才就绪而被漏掉：重新扫描，直到选中的条目早于本轮开始。
-      // 单核上中断里的扫描不会被低优先级上下文的发布插入，不会走到这里。
-      // When the chosen item took its sequence after this pass began, an earlier
-      // item of the same publisher may have become ready only after the pass had
-      // scanned its slot: rescan until the chosen item predates the pass. On a
-      // single core, a scan inside an interrupt cannot be interleaved with
-      // publications from lower-priority contexts, so it never gets here.
-      if (!SeqBefore(best_seq, pass_begin))
+      // `advance >= HALF_SEQ_RANGE` 说明 `pass_begin` 相对于当前发布已落后超半圈
+      // （捕获 C++20 首次 acquire 读到陈旧计数导致的假定序），强制重扫。
+      // `advance >= HALF_SEQ_RANGE` catches a stale initial acquire load of
+      // `publish_seq_` that lagged by >= half a 30-bit cycle: force a rescan.
+      if (advance >= HALF_SEQ_RANGE)
       {
         continue;
       }
 
-      uint32_t expected = SLOT_READY;
+      uint32_t expected = best_word;
       if (states_[best].compare_exchange_strong(expected, SLOT_READING,
                                                 std::memory_order_acq_rel,
                                                 std::memory_order_acquire))
       {
-        // CAS 成功后复读序号：扫描到 CAS 之间该槽若被取走、释放并重新发布，
-        // CAS 赢到的是新条目。撤销本次认领（读取中 → 就绪），把新条目留在
-        // 池里，重新扫描，保证选中的仍是最早发布项。
-        // Re-read the sequence after a winning CAS: if the slot was taken,
-        // released and re-published between the scan and the CAS, the CAS won
-        // the NEW item. Undo this claim (reading -> ready) to leave the new
-        // item in the pool, then rescan so the oldest item still wins.
-        if (seqs_[best].load(std::memory_order_relaxed) == best_seq)
-        {
-          index = best;
-          return ErrorCode::OK;
-        }
-        uint32_t reading = SLOT_READING;
-        const bool undone = states_[best].compare_exchange_strong(
-            reading, SLOT_READY, std::memory_order_release, std::memory_order_acquire);
-        ASSERT(undone);
-        continue;
+        index = best;
+        return ErrorCode::OK;
       }
-      // 该槽刚被其他消费者取走：重新扫描。
-      // Another consumer just claimed the slot: rescan.
+      // 该槽已被取走或复用：旧快照 CAS 原子失败，不破坏当前就绪态，直接重扫。
+      // Slot was taken or reused: stale-word CAS fails atomically without
+      // perturbing the ready state; rescan.
       continue;
     }
 
-    const uint32_t publish_end = publish_seq_.load(std::memory_order_acquire);
+    if (fallback != INVALID_INDEX)
+    {
+      // 仅有不早于 `pass_begin` 的条目（本轮新发布或取号后停顿导致的老化票据）：
+      // 只有扫描期间没有新发布（`advance == 0U`，由写-读一致性证明 `pass_begin`
+      // 已包含该票且全局计数未推进）才允许直接认领；否则重扫。
+      // Only post-`pass_begin` or aged tickets were seen: claim only when no
+      // new publication occurred across the pass (`advance == 0U`); otherwise
+      // rescan.
+      if (advance != 0U)
+      {
+        continue;
+      }
+
+      uint32_t expected = fallback_word;
+      if (states_[fallback].compare_exchange_strong(expected, SLOT_READING,
+                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_acquire))
+      {
+        index = fallback;
+        return ErrorCode::OK;
+      }
+      continue;
+    }
+
     if (publish_end == pass_begin || rescanned)
     {
       return ErrorCode::EMPTY;

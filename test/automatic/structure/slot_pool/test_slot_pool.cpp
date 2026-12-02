@@ -43,19 +43,15 @@ class WrapPool : public LibXR::SlotPool<uint32_t>
     publish_seq_.store(value, std::memory_order_relaxed);
   }
 
-  /// 校验状态、序号与载荷三段按并发对齐隔离 / Verify states, seqs and slots separation.
+  /// 校验状态字与载荷两段按并发对齐隔离 / Verify states and slots separation.
   void CheckLayoutIsolation() const
   {
     const auto states_addr = reinterpret_cast<uintptr_t>(states_);
-    const auto seqs_addr = reinterpret_cast<uintptr_t>(seqs_);
     const auto slots_addr = reinterpret_cast<uintptr_t>(slots_);
     const size_t min_region =
         std::max(slot_count_ * sizeof(uint32_t), LibXR::CONCURRENCY_ALIGNMENT);
-    TEST_ASSERT(seqs_addr > states_addr);
-    TEST_ASSERT(slots_addr > seqs_addr);
-    TEST_ASSERT(seqs_addr - states_addr >= min_region);
-    TEST_ASSERT(slots_addr - seqs_addr >= min_region);
-    TEST_ASSERT(seqs_addr % LibXR::CONCURRENCY_ALIGNMENT == 0U);
+    TEST_ASSERT(slots_addr > states_addr);
+    TEST_ASSERT(slots_addr - states_addr >= min_region);
     TEST_ASSERT(slots_addr % LibXR::CONCURRENCY_ALIGNMENT == 0U);
   }
 };
@@ -376,33 +372,65 @@ void test_slot_pool()
     TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::EMPTY);
   }
 
-  // Publish sequence wraparound: four ready slots whose sequences straddle 2^32
-  // and are published in reverse slot order, so only a wraparound-safe
-  // comparison drains them in publish order.
-  for (uint32_t start = 0xFFFFFFFCU; start != 0x00000002U; ++start)
+  // Aged-ticket regression: if a producer claims seq 0 (e.g. stalled in WRITING),
+  // 2^29+ publications occur elsewhere, and seq 0 then becomes READY with no
+  // further publications, Take() must claim seq 0 instead of rescanning forever.
+  for (uint32_t advanced_seq : {0x20000000U, 0x20000001U, 0x20000005U})
   {
-    WrapPool pool(4);
-    pool.PrimePublishSeq(start);
+    WrapPool pool(2);
+    size_t slot = 0U;
+    TEST_ASSERT(pool.Acquire(slot) == LibXR::ErrorCode::OK);
+    pool.At(slot) = 111U;
+    pool.PrimePublishSeq(0U);
+    pool.Publish(slot);
+    pool.PrimePublishSeq(advanced_seq);
 
-    std::array<size_t, 4> slots{};
-    for (auto& slot : slots)
-    {
-      TEST_ASSERT(pool.Acquire(slot) == LibXR::ErrorCode::OK);
-    }
-    for (uint32_t order = 0; order < slots.size(); ++order)
-    {
-      const size_t slot = slots[slots.size() - 1U - order];
-      pool.At(slot) = order;
-      pool.Publish(slot);
-    }
-
-    uint32_t value = 0;
-    for (uint32_t order = 0; order < slots.size(); ++order)
-    {
-      TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::OK);
-      TEST_ASSERT(value == order);
-    }
+    uint32_t value = 0U;
+    TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(value == 111U);
     TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::EMPTY);
+  }
+
+  // Publish sequence wraparound across half-cycle (2^29), 30-bit packed
+  // boundary (2^30), and 32-bit counter boundary (2^32): four ready slots
+  // published in reverse slot order must drain in publish order.
+  struct WrapRange
+  {
+    uint32_t begin;
+    uint32_t end;
+  };
+  constexpr WrapRange WRAP_RANGES[] = {
+      {0x1FFFFFFEU, 0x20000003U},
+      {0x3FFFFFFCU, 0x40000002U},
+      {0xFFFFFFFCU, 0x00000002U},
+  };
+  for (const auto& range : WRAP_RANGES)
+  {
+    for (uint32_t start = range.begin; start != range.end; ++start)
+    {
+      WrapPool pool(4);
+      pool.PrimePublishSeq(start);
+
+      std::array<size_t, 4> slots{};
+      for (auto& slot : slots)
+      {
+        TEST_ASSERT(pool.Acquire(slot) == LibXR::ErrorCode::OK);
+      }
+      for (uint32_t order = 0; order < slots.size(); ++order)
+      {
+        const size_t slot = slots[slots.size() - 1U - order];
+        pool.At(slot) = order;
+        pool.Publish(slot);
+      }
+
+      uint32_t value = 0;
+      for (uint32_t order = 0; order < slots.size(); ++order)
+      {
+        TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::OK);
+        TEST_ASSERT(value == order);
+      }
+      TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::EMPTY);
+    }
   }
 
   // Payloads without default constructors work on the raw-slot storage.
@@ -455,6 +483,12 @@ void test_slot_pool()
     layout_pool.CheckLayoutIsolation();
     CheckSlotShapeAlignmentAndIntegrity<OverAlignedSlotShape, 3>();
     CheckSlotShapeAlignmentAndIntegrity<OddByteSlotShape, 5>();
+  }
+
+  // One producer and three consumers on a 2-slot pool (high multi-consumer
+  // Take contention).
+  {
+    RunStress<1, 3, 20000>(2);
   }
 
   // Two producers and two consumers with the smallest legal capacity.

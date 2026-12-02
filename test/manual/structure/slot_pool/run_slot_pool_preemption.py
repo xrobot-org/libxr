@@ -21,8 +21,9 @@ SENTINEL = 0x9000
 
 FUNCTIONS = (
     'SpInit2Empty', 'SpInit2One', 'SpInit2Full', 'SpInit4TwoPublished', 'SpInit2FullWrap',
-    'SpLowAcquire', 'SpLowWrite', 'SpLowPublish', 'SpLowTake', 'SpLowRead', 'SpLowRelease',
-    'SpLowPut', 'SpLowGet', 'SpHighPut', 'SpHighGet', 'SpHighGetThenPut',
+    'SpInit4HalfCycleRing', 'SpLowAcquire', 'SpLowWrite', 'SpLowPublish', 'SpLowTake',
+    'SpLowRead', 'SpLowRelease', 'SpLowPut', 'SpLowGet', 'SpHighPut', 'SpHighGet',
+    'SpHighGetThenPut', 'SpHighTakeAThenPublishBC', 'SpHighTriggerHalfCycleRing',
     'SpHighPutThenDrain3', 'SpHighDrain2',
 )
 
@@ -111,6 +112,25 @@ class Target:
             self.active_high = False
         assert self.triggered, 'did not reach copy boundary'
         self.inject = None
+
+    def start_steps(self, name, max_steps):
+        self.inject = None
+        self.interrupt_now = False
+        self.stopped_at_return = False
+        self.cpu.reg_write(UC_ARM_REG_LR, SENTINEL | 1)
+        self.cpu.reg_write(UC_ARM_REG_PC, self.symbols[name] | 1)
+        self.cpu.emu_start(self.cpu.reg_read(UC_ARM_REG_PC) | 1, 0, count=max_steps)
+        return self.stopped_at_return
+
+    def resume_steps(self, max_steps):
+        self.stopped_at_return = False
+        self.cpu.emu_start(self.cpu.reg_read(UC_ARM_REG_PC) | 1, 0, count=max_steps)
+        return self.stopped_at_return
+
+    def finish_call(self, max_steps=2000000):
+        self.stopped_at_return = False
+        self.cpu.emu_start(self.cpu.reg_read(UC_ARM_REG_PC) | 1, 0, count=max_steps)
+        assert self.stopped_at_return, 'resumed call failed to return'
 
     def write(self, name, value):
         self.cpu.mem_write(self.symbols[name], struct.pack('<I', value & 0xFFFFFFFF))
@@ -251,6 +271,171 @@ def slotpool_preemption_cases(target):
     assert result['drain_status'] == [0, 0, 0] and result['drain_value'] == [1000, 1001, 1003], result
 
 
+def _run_stale_take_probe(target, k, m, m2=None):
+    target.call('SpInit2One')
+    if target.start_steps('SpLowTake', k):
+        return True, False, (0, 0, None, 0, -13, 0, None)
+
+    ctx1 = target.cpu.context_save()
+    target.cpu.reg_write(UC_ARM_REG_SP, target.cpu.reg_read(UC_ARM_REG_SP) - 256)
+    target.active_high = True
+    target.call('SpHighTakeAThenPublishBC')
+    target.active_high = False
+    high1_status = target.read('sp_high_get_status', signed=True)
+    target.cpu.context_restore(ctx1)
+
+    finished_m = target.resume_steps(m)
+
+    ctx2 = target.cpu.context_save()
+    target.cpu.reg_write(UC_ARM_REG_SP, target.cpu.reg_read(UC_ARM_REG_SP) - 256)
+    target.active_high = True
+    target.call('SpHighGet')
+    target.active_high = False
+    high2_status = target.read('sp_high_get_status', signed=True)
+    high2_value = target.read('sp_high_get_value')
+    h2_reading_mask = target.read('sp_reading_mask_before_get')
+    target.cpu.context_restore(ctx2)
+
+    high3_status = -13
+    high3_value = None
+    finished_m2 = finished_m
+    if m2 is not None and not finished_m:
+        finished_m2 = target.resume_steps(m2)
+        ctx3 = target.cpu.context_save()
+        target.cpu.reg_write(UC_ARM_REG_SP, target.cpu.reg_read(UC_ARM_REG_SP) - 256)
+        target.active_high = True
+        target.call('SpHighGet')
+        target.active_high = False
+        high3_status = target.read('sp_high_get_status', signed=True)
+        high3_value = target.read('sp_high_get_value')
+        target.cpu.context_restore(ctx3)
+
+    if not finished_m2:
+        target.finish_call()
+
+    low_status = target.read('sp_low_status', signed=True)
+    low_val = None
+    if low_status == 0:
+        target.call('SpLowRead')
+        low_val = target.read('sp_low_value')
+        target.call('SpLowRelease')
+
+    claimed = []
+    if high1_status == 0:
+        claimed.append(1000)
+    if high2_status == 0:
+        claimed.append(high2_value)
+    if high3_status == 0:
+        claimed.append(high3_value)
+    if low_val is not None:
+        claimed.append(low_val)
+
+    target.call('SpHighDrain2')
+    d_st = target.read('sp_drain_status', 2, signed=True)
+    d_val = target.read('sp_drain_value', 2)
+    for idx in range(2):
+        if d_st[idx] == 0:
+            claimed.append(d_val[idx])
+
+    expected = [1000, 2000, 3000] if high1_status == 0 else [1000]
+    assert sorted(claimed) == expected, (
+        f'k={k}, m={m}, m2={m2}: lost or duplicated item: {claimed} != {expected}')
+
+    return False, finished_m2, (
+        high1_status, high2_status, high2_value, h2_reading_mask, high3_status, high3_value, low_val)
+
+
+def slotpool_multi_consumer_stale_take_case(target):
+    # Preempt production SlotPoolBase::Take() at every instruction k in SpLowTake,
+    # recycle A=1000 -> reuse slot 0 with B=2000 and slot 1 with C=3000, then resume
+    # SpLowTake for m instructions before preempting with SpHighGet() (high2), and
+    # whenever high2 claims C=3000 also sweep m2 with another SpHighGet() (high3).
+    # In valid execution:
+    # - if high2 gets C=3000, SpLowTake must already hold/keep B=2000 (high3 never sees B=2000);
+    # - if SpLowTake finished before high2 ran, low_val must be B=2000 (never C=3000);
+    # - if high2 gets B=2000, slot 1 (C=3000) must not already be in SLOT_READING before high2.
+    saw_claimed_not_returned = False
+    saw_returned = False
+    for k in range(1, 300):
+        finished_k, _, _ = _run_stale_take_probe(target, k, 1)
+        if finished_k:
+            break
+
+        for m in range(1, 400):
+            _, finished_m, res = _run_stale_take_probe(target, k, m)
+            high1_status, high2_status, high2_value, h2_reading_mask, _, _, low_val = res
+
+            if high1_status == 0:
+                if finished_m:
+                    saw_returned = True
+                elif (h2_reading_mask & (1 << 0)) != 0:
+                    saw_claimed_not_returned = True
+
+            if high1_status == 0 and finished_m:
+                assert low_val == 2000, (
+                    f'k={k}, m={m}: low Take returned before high2 with {low_val} instead of B=2000')
+
+            if high1_status == 0 and high2_status == 0 and high2_value == 2000:
+                assert (h2_reading_mask & (1 << 1)) == 0, (
+                    f'k={k}, m={m}: low consumer had already claimed C=3000 (slot 1 READING, '
+                    f'mask={h2_reading_mask:#x}) before high2 claimed B=2000')
+
+            if high1_status == 0 and high2_status == 0 and high2_value == 3000:
+                assert low_val == 2000, (
+                    f'k={k}, m={m}: high2 claimed C=3000 while B=2000 was left unclaimed '
+                    f'(low_val={low_val})')
+                for m2 in range(1, 200):
+                    _, finished_m2, res3 = _run_stale_take_probe(target, k, m, m2)
+                    _, h2s, h2v, _, h3s, h3v, lv3 = res3
+                    assert not (h3s == 0 and h3v == 2000), (
+                        f'k={k}, m={m}, m2={m2}: out-of-order FIFO — high2 claimed C={h2v} '
+                        f'before high3 claimed B={h3v} (low_val={lv3})')
+                    if finished_m2:
+                        break
+
+            if finished_m:
+                break
+
+    assert saw_claimed_not_returned, 'never hit post-claim pre-return window under preemption'
+    assert saw_returned, 'never hit SpLowTake-returned window under preemption'
+
+
+def slotpool_half_cycle_ring_case(target):
+    # Preempt production SlotPoolBase::Take() at every instruction k across
+    # [X:0, A:H-3, WRITING, B:H-2] (pass_begin = H - 1): high priority takes X,
+    # publishes H - 1 into slot 0 and C:H into slot 2. Resumed Take() must claim
+    # A=2000 (if high took X) or X=1000 (if low already won X), never B=3000.
+    for k in range(1, 400):
+        target.call('SpInit4HalfCycleRing')
+        if target.start_steps('SpLowTake', k):
+            break
+
+        ctx = target.cpu.context_save()
+        target.cpu.reg_write(UC_ARM_REG_SP, target.cpu.reg_read(UC_ARM_REG_SP) - 256)
+        target.active_high = True
+        target.call('SpHighTriggerHalfCycleRing')
+        target.active_high = False
+        high_status = target.read('sp_high_get_status', signed=True)
+        high_val = target.read('sp_high_get_value')
+        target.cpu.context_restore(ctx)
+
+        target.finish_call()
+        low_status = target.read('sp_low_status', signed=True)
+        assert low_status == 0, f'k={k}: low Take returned {low_status}'
+        target.call('SpLowRead')
+        low_val = target.read('sp_low_value')
+        target.call('SpLowRelease')
+
+        if high_status == 0 and high_val == 1000:
+            assert low_val == 2000, (
+                f'k={k}: half-cycle non-transitive ring claimed B/other={low_val} before A=2000')
+        else:
+            assert low_val == 1000, f'k={k}: expected low_val=1000, got {low_val}'
+            if high_status == 0:
+                assert high_val == 2000, (
+                    f'k={k}: high claimed B/other={high_val} before A=2000')
+
+
 results = []
 for mode in ('debug', 'release'):
     build(mode)
@@ -263,6 +448,14 @@ for mode in ('debug', 'release'):
     target = Target(elf)
     slotpool_preemption_cases(target)
     results.append(dict(mode=mode, variant='slotpool', test='preempted_put_get', status='PASS'))
+
+    target = Target(elf)
+    slotpool_multi_consumer_stale_take_case(target)
+    results.append(dict(mode=mode, variant='slotpool', test='multi_consumer_stale_take', status='PASS'))
+
+    target = Target(elf)
+    slotpool_half_cycle_ring_case(target)
+    results.append(dict(mode=mode, variant='slotpool', test='half_cycle_ring', status='PASS'))
 
 print(json.dumps(dict(status='PASS', cases=len(results), output_dir=str(WORK), results=results), indent=2))
 (WORK / 'results.json').write_text(json.dumps(dict(status='PASS', cases=len(results), results=results), indent=2) + '\n')

@@ -82,11 +82,25 @@ class WrapSlotPool : public LibXR::SlotPool<uint32_t>
   {
     publish_seq_.store(value, std::memory_order_relaxed);
   }
+
+  uint32_t ReadingMask() const
+  {
+    uint32_t mask = 0U;
+    for (size_t i = 0; i < slot_count_; ++i)
+    {
+      if ((states_[i].load(std::memory_order_acquire) & 0x3U) == SLOT_READING)
+      {
+        mask |= (uint32_t{1} << i);
+      }
+    }
+    return mask;
+  }
 };
 
 alignas(WrapSlotPool) static unsigned char pool_storage[sizeof(WrapSlotPool)];
 static WrapSlotPool* pool;
 static size_t low_index;
+static size_t ring_writing_slot;
 
 extern "C"
 {
@@ -96,6 +110,7 @@ extern "C"
   volatile uint32_t sp_high_put_value;
   volatile int32_t sp_high_get_status;
   volatile uint32_t sp_high_get_value;
+  volatile uint32_t sp_reading_mask_before_get;
   volatile int32_t sp_drain_status[3];
   volatile uint32_t sp_drain_value[3];
 }
@@ -139,6 +154,22 @@ extern "C" void SpInit2FullWrap()
   low_index = 0;
   pool->Put(1000);
   pool->Put(1001);
+}
+
+extern "C" void SpInit4HalfCycleRing()
+{
+  arena_used = 0;
+  pool = new (pool_storage) WrapSlotPool(4);
+  low_index = 0;
+  ring_writing_slot = 0;
+  pool->PrimePublishSeq(0U);
+  (void)pool->Put(1000U);  // slot 0: X (seq 0)
+  pool->PrimePublishSeq(0x1FFFFFFDU);
+  (void)pool->Put(2000U);  // slot 1: A (seq H - 3)
+  (void)pool->Acquire(ring_writing_slot);
+  uint32_t c_val = 5000U;
+  LibXR::Memory::FastCopy(&pool->At(ring_writing_slot), &c_val, sizeof(c_val));
+  (void)pool->Put(3000U);  // slot 3: B (seq H - 2), publish_seq_ = H - 1
 }
 
 // Low-context steps: park the task between any two of them.
@@ -187,6 +218,7 @@ extern "C" void SpHighPut()
 }
 extern "C" void SpHighGet()
 {
+  sp_reading_mask_before_get = pool->ReadingMask();
   uint32_t value = 0;
   sp_high_get_status = static_cast<int32_t>(pool->Get(value));
   sp_high_get_value = value;
@@ -195,6 +227,24 @@ extern "C" void SpHighGetThenPut()
 {
   SpHighGet();
   SpHighPut();
+}
+extern "C" void SpHighTakeAThenPublishBC()
+{
+  SpHighGet();
+  if (sp_high_get_status == static_cast<int32_t>(LibXR::ErrorCode::OK))
+  {
+    (void)pool->Put(2000U);
+    (void)pool->Put(3000U);
+  }
+}
+extern "C" void SpHighTriggerHalfCycleRing()
+{
+  SpHighGet();
+  if (sp_high_get_status == static_cast<int32_t>(LibXR::ErrorCode::OK))
+  {
+    (void)pool->Put(4000U);            // slot 0 reused (seq H - 1)
+    pool->Publish(ring_writing_slot);  // slot 2: C (seq H)
+  }
 }
 extern "C" void SpHighPutThenDrain3()
 {
