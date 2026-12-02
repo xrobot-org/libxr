@@ -1283,6 +1283,17 @@ STM32OtgEndpoint::STM32OtgEndpoint(STM32OtgController& controller, EPNumber numb
       controller_(controller),
       fifo_size_(fifo_size)
 {
+  if (Dma())
+  {
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+    constexpr size_t DMA_ALIGN = HW_CACHE_LINE_SIZE;
+#else
+    constexpr size_t DMA_ALIGN = 4U;
+#endif
+    const size_t slots = (number == EPNumber::EP0) ? 1U : 2U;
+    REQUIRE(reinterpret_cast<uintptr_t>(buffer.addr_) % DMA_ALIGN == 0U);
+    REQUIRE((buffer.size_ / slots) % DMA_ALIGN == 0U);
+  }
   const uint8_t num = EPNumberToInt8(number);
   REQUIRE(num < controller.endpoint_count_);
   if (direction == Direction::IN)
@@ -1512,9 +1523,11 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
     regs->DOEPTSIZ = (packets << PKTCNT_POS) | size;
     if (Dma())
     {
-      // 先 clean：之后被换出的脏行不得覆盖已接收的字节。核心保证到缓存行的整数倍可写。
+      // 先
+      // clean：之后被换出的脏行不得覆盖已接收的字节。后端构造保证到缓存行的整数倍可写。
       // Clean first: a dirty line evicted later must not overwrite received bytes. The
-      // core promises the bytes up to a cache-line multiple are writable.
+      // backend constructor guarantees the bytes up to a cache-line multiple are
+      // writable.
       STM32_CleanDCacheByAddr(hw_data_, (size + HW_CACHE_LINE_SIZE - 1U) /
                                             HW_CACHE_LINE_SIZE * HW_CACHE_LINE_SIZE);
       regs->DOEPDMA = Address(hw_data_);

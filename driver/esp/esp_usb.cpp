@@ -1069,6 +1069,9 @@ ESP32USBEndpoint::ESP32USBEndpoint(ESP32USBController& controller, EPNumber numb
   // The slot is the DMA target (EP0 OUT excepted) and must be internal DMA-capable RAM.
   // Internal RAM bypasses the data cache, so no cache maintenance is done.
   REQUIRE(buffer.size_ > 0U);
+  const size_t slots = (number == EPNumber::EP0) ? 1U : 2U;
+  REQUIRE(reinterpret_cast<uintptr_t>(buffer.addr_) % 4U == 0U);
+  REQUIRE((buffer.size_ / slots) % 4U == 0U);
   const auto* start = static_cast<const uint8_t*>(buffer.addr_);
   REQUIRE(esp_ptr_dma_capable(start) && esp_ptr_dma_capable(start + buffer.size_ - 1U));
   const uint8_t num = EPNumberToInt8(number);

@@ -24,10 +24,10 @@ uint8_t SlotCount(Endpoint::EPNumber number, uint8_t slot_count)
   return number == Endpoint::EPNumber::EP0 ? 1U : 2U;
 }
 
-/// 每个槽的字节数，缓存行整数倍 / Bytes per slot, a cache-line multiple
+/// 每个槽的字节数 / Bytes per slot
 size_t SlotSize(size_t memory_size, uint8_t slot_count)
 {
-  return memory_size / slot_count / HW_CACHE_LINE_SIZE * HW_CACHE_LINE_SIZE;
+  return memory_size / slot_count;
 }
 
 /// 配置的方向是否可用 / Whether the configured direction is available
@@ -140,9 +140,7 @@ Endpoint::Endpoint(EPNumber number, Direction avail, RawData slots, uint8_t slot
   ASSERT(number < EPNumber::EP_MAX_NUM);
   ASSERT(slot_count <= MAX_SLOTS);
   ASSERT(slots.addr_ != nullptr);
-  ASSERT(reinterpret_cast<uintptr_t>(slots.addr_) % HW_CACHE_LINE_SIZE == 0U);
-  ASSERT(slots.size_ % HW_CACHE_LINE_SIZE == 0U);
-  ASSERT(slot_size_ != 0U);
+  REQUIRE(slot_size_ != 0U);
 }
 
 ErrorCode Endpoint::AcquireSlot(Slot& slot)
