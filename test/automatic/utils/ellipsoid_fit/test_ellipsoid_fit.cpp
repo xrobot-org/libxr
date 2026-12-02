@@ -119,8 +119,8 @@ void test_ellipsoid_fit()
     }
   }
 
-  // 3) float 能承受文档写的样本数
-  // 3) Float copes with the documented sample count
+  // 3) float 在 Kahan 补偿下能稳定承受 1e5 样本，半轴与残差不退化
+  // 3) Float copes with 1e5 samples cleanly via Kahan compensation without residual loss
   {
     Lcg rng;
     LibXR::EllipsoidFit<float> fit;
@@ -128,7 +128,8 @@ void test_ellipsoid_fit()
     LibXR::EllipsoidFit<float>::Result r;
     TEST_ASSERT(fit.Count() == 100000);
     TEST_ASSERT(fit.Solve(&r));
-    TEST_ASSERT(Matches<float>(r, center, radius, 2e-3));
+    TEST_ASSERT(Matches<float>(r, center, radius, 2e-4));
+    TEST_ASSERT(r.residual > 0.7e-3f && r.residual < 1.3e-3f);
   }
 
   // 4) 退化输入不写结果
@@ -207,9 +208,9 @@ void test_ellipsoid_fit()
     FeedSurface(clean, center, radius, 100, 0.0, a);
     FeedSurface(dirty, center, radius, 100, 0.0, b);
     const float inf = std::numeric_limits<float>::infinity();
-    dirty.Add(std::nanf(""), 0.0f, 0.0f);
-    dirty.Add(0.0f, inf, 0.0f);
-    dirty.Add(0.0f, 0.0f, -inf);
+    TEST_ASSERT(!dirty.Add(std::nanf(""), 0.0f, 0.0f));
+    TEST_ASSERT(!dirty.Add(0.0f, inf, 0.0f));
+    TEST_ASSERT(!dirty.Add(0.0f, 0.0f, -inf));
     TEST_ASSERT(dirty.Count() == clean.Count());
     LibXR::EllipsoidFit<float>::Result rc, rd;
     TEST_ASSERT(clean.Solve(&rc));
@@ -369,9 +370,9 @@ void test_ellipsoid_fit()
     LibXR::EllipsoidFit<float> clean_fit, overflow_fit;
     FeedSurface(clean_fit, center, radius, 100, 0.0, rng_clean);
     FeedSurface(overflow_fit, center, radius, 100, 0.0, rng_ov);
-    overflow_fit.Add(1e10f, 0.0f, 0.0f);
-    overflow_fit.Add(1e38f, 0.0f, 0.0f);
-    overflow_fit.Add(-1e25f, 0.0f, 0.0f);
+    TEST_ASSERT(!overflow_fit.Add(1e10f, 0.0f, 0.0f));
+    TEST_ASSERT(!overflow_fit.Add(1e38f, 0.0f, 0.0f));
+    TEST_ASSERT(!overflow_fit.Add(-1e25f, 0.0f, 0.0f));
     TEST_ASSERT(overflow_fit.Count() == clean_fit.Count());
     for (int i = 0; i < 3; i++)
     {
@@ -387,5 +388,13 @@ void test_ellipsoid_fit()
       TEST_ASSERT(rf.radius[i] == rc.radius[i]);
     }
     TEST_ASSERT(rf.residual == rc.residual);
+
+    // 超出 float 跨度上限 (R = 5e9f) 时，Add() 返回 false 让调用方感知部分四次溢出拒绝
+    // Past the float span limit (R = 5e9f), Add() returns false on partial quartic
+    // overflow
+    LibXR::EllipsoidFit<float> big_fit;
+    TEST_ASSERT(big_fit.Add(5e9f, 0.0f, 0.0f));
+    TEST_ASSERT(!big_fit.Add(-5e9f, 0.0f, 0.0f));
+    TEST_ASSERT(big_fit.Count() == 1U);
   }
 }

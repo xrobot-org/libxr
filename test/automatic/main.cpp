@@ -270,6 +270,7 @@ constexpr GroupedTestCase kMainTestCases[] = {
     {"utility_tests", {"cycle_value", &RunVoidEntry<test_cycle_value>, false}},
     {"utility_tests", {"print", &RunVoidEntry<test_print>, false}},
     {"utility_tests", {"lpfilter", &RunVoidEntry<test_lpfilter>, false}},
+    {"utility_tests", {"ellipsoid_fit", &RunVoidEntry<test_ellipsoid_fit>, false}},
 
     {"data_structure_tests", {"rbt", &RunVoidEntry<test_rbt>, false}},
     {"data_structure_tests", {"spsc_queue", &RunVoidEntry<test_spsc_queue>, false}},
@@ -296,7 +297,6 @@ constexpr GroupedTestCase kMainTestCases[] = {
     {"motion_tests", {"transform", &RunVoidEntry<test_transform>, false}},
 
     {"control_tests", {"pid", &RunVoidEntry<test_pid>, false}},
-    {"control_tests", {"ellipsoid_fit", &RunVoidEntry<test_ellipsoid_fit>, false}},
 
     {"system_tests", {"ramfs", &RunVoidEntry<test_ramfs>, false}},
     {"system_tests", {"power", &RunVoidEntry<test_power>, false}},

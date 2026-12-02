@@ -23,12 +23,18 @@ using DefaultScalar = LIBXR_DEFAULT_SCALAR;
  * semi-axes.
  *
  * 本类只做拟合：哪些样本可以参与、结果代表什么，都由调用方决定。比如加速度计只能喂静止时的
- * 样本，磁力计可以喂转动中的样本。累加的是普通求和，float 下样本数不要超过 1e5（double
- * 下可支持更多样本）。
+ * 样本，磁力计可以喂转动中的样本；调用方应在喂入前过滤上电离群毛刺，避免首个样本锚定
+ * 原点或最值扩张影响拟合。内部采用纯 Scalar Kahan 补偿求和（假设符合 IEEE-754 非结合律
+ * 浮点语义，全局开启 `-ffast-math` 会使补偿项失效），float 下可稳定累加至 1e5 样本；
+ * 为避免四次项局部溢出，请控制坐标跨度在 float 下远小于 1e8、在 double 下远小于 1e75。
  * This class only fits: which samples may take part and what the result means are up to
  * the caller. For example an accelerometer must feed still samples only, while a
- * magnetometer may feed samples taken while turning. The sums are plain, so keep the
- * count below 1e5 with float (double tolerates much larger counts).
+ * magnetometer may feed samples taken while turning; callers should filter transient
+ * outlier glitches before feeding, because the first sample anchors the shift origin
+ * and min/max bounds expand monotonically. Sums use Scalar Kahan compensation (assuming
+ * IEEE-754 non-associative arithmetic; `-ffast-math` defeats compensation), keeping float
+ * accurate up to 1e5 samples; keep coordinate span well below 1e8 for float
+ * (N * span^4 < FLT_MAX) and well below 1e75 for double to avoid quartic overflow.
  *
  * @tparam Scalar 浮点数值类型。
  *                Floating-point numeric type.
@@ -70,16 +76,20 @@ class EllipsoidFit
    *        Accumulate one sample. Skipped without modifying state if non-finite, if
    *        shifted terms or any accumulated sum overflow, or once Count() reaches
    *        UINT32_MAX.
+   *
+   * @return 样本被接受并累加时返回 true；被跳过且未修改状态时返回 false。
+   *         True when the sample is accepted and accumulated; false when skipped with
+   *         state unchanged.
    */
-  void Add(Scalar x, Scalar y, Scalar z)
+  bool Add(Scalar x, Scalar y, Scalar z)
   {
     if (count_ == std::numeric_limits<uint32_t>::max())
     {
-      return;
+      return false;
     }
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
     {
-      return;
+      return false;
     }
 
     const Scalar ox = (count_ == 0) ? x : origin_[0];
@@ -90,40 +100,52 @@ class EllipsoidFit
     const Scalar dz = z - oz;
     if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz))
     {
-      return;
+      return false;
     }
 
     const Scalar t = -dx * dx;
     const Scalar v[UNKNOWNS] = {dy * dy, dz * dz, dx, dy, dz, static_cast<Scalar>(1)};
     if (!std::isfinite(t) || !std::isfinite(v[0]) || !std::isfinite(v[1]))
     {
-      return;
+      return false;
     }
 
-    Scalar next_normal[UNKNOWNS][UNKNOWNS + 1];
+    Scalar next_mat[SYM_SIZE];
+    Scalar next_mat_c[SYM_SIZE];
+    Scalar next_rhs[UNKNOWNS];
+    Scalar next_rhs_c[UNKNOWNS];
+    for (size_t i = 0; i < SYM_SIZE; i++)
+    {
+      next_mat[i] = mat_[i];
+      next_mat_c[i] = mat_comp_[i];
+    }
+    for (size_t i = 0; i < UNKNOWNS; i++)
+    {
+      next_rhs[i] = rhs_[i];
+      next_rhs_c[i] = rhs_comp_[i];
+    }
+
     for (size_t r = 0; r < UNKNOWNS; r++)
     {
-      for (size_t c = 0; c < UNKNOWNS; c++)
+      for (size_t c = r; c < UNKNOWNS; c++)
       {
-        const Scalar sum = normal_[r][c] + v[r] * v[c];
-        if (!std::isfinite(sum))
+        const size_t idx = SymIndex(r, c);
+        if (!KahanAdd(next_mat[idx], next_mat_c[idx], v[r] * v[c]))
         {
-          return;
+          return false;
         }
-        next_normal[r][c] = sum;
       }
-      const Scalar rhs_sum = normal_[r][UNKNOWNS] + v[r] * t;
-      if (!std::isfinite(rhs_sum))
+      if (!KahanAdd(next_rhs[r], next_rhs_c[r], v[r] * t))
       {
-        return;
+        return false;
       }
-      next_normal[r][UNKNOWNS] = rhs_sum;
     }
 
-    const Scalar next_target_sum = target_sum_ + t * t;
-    if (!std::isfinite(next_target_sum))
+    Scalar next_target = target_sum_;
+    Scalar next_target_c = target_comp_;
+    if (!KahanAdd(next_target, next_target_c, t * t))
     {
-      return;
+      return false;
     }
 
     if (count_ == 0)
@@ -133,14 +155,18 @@ class EllipsoidFit
       origin_[2] = z;
     }
 
-    for (size_t r = 0; r < UNKNOWNS; r++)
+    for (size_t i = 0; i < SYM_SIZE; i++)
     {
-      for (size_t c = 0; c <= UNKNOWNS; c++)
-      {
-        normal_[r][c] = next_normal[r][c];
-      }
+      mat_[i] = next_mat[i];
+      mat_comp_[i] = next_mat_c[i];
     }
-    target_sum_ = next_target_sum;
+    for (size_t i = 0; i < UNKNOWNS; i++)
+    {
+      rhs_[i] = next_rhs[i];
+      rhs_comp_[i] = next_rhs_c[i];
+    }
+    target_sum_ = next_target;
+    target_comp_ = next_target_c;
 
     const Scalar sample[3] = {x, y, z};
     for (size_t i = 0; i < 3; i++)
@@ -155,6 +181,7 @@ class EllipsoidFit
       }
     }
     count_++;
+    return true;
   }
 
   /**
@@ -226,16 +253,17 @@ class EllipsoidFit
     Scalar rhs_norm[UNKNOWNS];
     for (size_t r = 0; r < UNKNOWNS; r++)
     {
-      for (size_t c = 0; c < UNKNOWNS; c++)
+      for (size_t c = r; c < UNKNOWNS; c++)
       {
-        const Scalar val = (normal_[r][c] * inv) * col_scale[r] * col_scale[c];
+        const Scalar val = (mat_[SymIndex(r, c)] * inv) * col_scale[r] * col_scale[c];
         if (!std::isfinite(val))
         {
           return false;
         }
         m_norm[r][c] = val;
+        m_norm[c][r] = val;
       }
-      const Scalar rhs_val = (normal_[r][UNKNOWNS] * inv) * col_scale[r] * inv_lx2;
+      const Scalar rhs_val = (rhs_[r] * inv) * col_scale[r] * inv_lx2;
       if (!std::isfinite(rhs_val))
       {
         return false;
@@ -326,8 +354,10 @@ class EllipsoidFit
                            ? std::sqrt(sse_norm) * lx * half / ru
                            : static_cast<Scalar>(0);
 
+    constexpr Scalar MIN_NORMAL = std::numeric_limits<Scalar>::min();
     if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) ||
-        !std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz) ||
+        !(rx >= MIN_NORMAL) || !std::isfinite(rx) || !(ry >= MIN_NORMAL) ||
+        !std::isfinite(ry) || !(rz >= MIN_NORMAL) || !std::isfinite(rz) ||
         !std::isfinite(res))
     {
       return false;
@@ -345,7 +375,27 @@ class EllipsoidFit
 
  private:
   static constexpr size_t UNKNOWNS = 6;
+  static constexpr size_t SYM_SIZE = UNKNOWNS * (UNKNOWNS + 1) / 2;
   static constexpr Scalar MIN_AXIS_RATIO = static_cast<Scalar>(1e-3);
+
+  static constexpr size_t SymIndex(size_t r, size_t c)
+  {
+    return r * (2 * UNKNOWNS - r - 1) / 2 + c;
+  }
+
+  static bool KahanAdd(Scalar& sum, Scalar& comp, Scalar term)
+  {
+    const Scalar y = term - comp;
+    const Scalar t = sum + y;
+    const Scalar next_comp = (t - sum) - y;
+    if (!std::isfinite(t) || !std::isfinite(next_comp))
+    {
+      return false;
+    }
+    sum = t;
+    comp = next_comp;
+    return true;
+  }
 
   /**
    * @brief 在按轴归一化并对称平衡后的矩阵上执行列主元高斯消元。
@@ -404,8 +454,12 @@ class EllipsoidFit
     return true;
   }
 
-  Scalar normal_[UNKNOWNS][UNKNOWNS + 1] = {};
+  Scalar mat_[SYM_SIZE] = {};
+  Scalar mat_comp_[SYM_SIZE] = {};
+  Scalar rhs_[UNKNOWNS] = {};
+  Scalar rhs_comp_[UNKNOWNS] = {};
   Scalar target_sum_ = static_cast<Scalar>(0);
+  Scalar target_comp_ = static_cast<Scalar>(0);
   Scalar origin_[3] = {};
   Scalar min_[3] = {};
   Scalar max_[3] = {};
