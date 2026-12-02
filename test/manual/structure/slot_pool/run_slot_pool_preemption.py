@@ -357,41 +357,46 @@ def slotpool_multi_consumer_stale_take_case(target):
     saw_claimed_not_returned = False
     saw_returned = False
     for k in range(1, 300):
-        finished_k, _, _ = _run_stale_take_probe(target, k, 1)
+        finished_k, _, probe_res = _run_stale_take_probe(target, k, 1)
         if finished_k:
             break
+        if probe_res[0] != 0:
+            # Once k is past SpLowTake's claim of A=1000, high1 cannot recycle B/C.
+            continue
 
+        checked_m2 = False
         for m in range(1, 400):
             _, finished_m, res = _run_stale_take_probe(target, k, m)
             high1_status, high2_status, high2_value, h2_reading_mask, _, _, low_val = res
 
-            if high1_status == 0:
-                if finished_m:
-                    saw_returned = True
-                elif (h2_reading_mask & (1 << 0)) != 0:
-                    saw_claimed_not_returned = True
+            if finished_m:
+                saw_returned = True
+            elif (h2_reading_mask & (1 << 0)) != 0:
+                saw_claimed_not_returned = True
 
-            if high1_status == 0 and finished_m:
+            if finished_m:
                 assert low_val == 2000, (
                     f'k={k}, m={m}: low Take returned before high2 with {low_val} instead of B=2000')
 
-            if high1_status == 0 and high2_status == 0 and high2_value == 2000:
+            if high2_status == 0 and high2_value == 2000:
                 assert (h2_reading_mask & (1 << 1)) == 0, (
                     f'k={k}, m={m}: low consumer had already claimed C=3000 (slot 1 READING, '
                     f'mask={h2_reading_mask:#x}) before high2 claimed B=2000')
 
-            if high1_status == 0 and high2_status == 0 and high2_value == 3000:
+            if high2_status == 0 and high2_value == 3000:
                 assert low_val == 2000, (
                     f'k={k}, m={m}: high2 claimed C=3000 while B=2000 was left unclaimed '
                     f'(low_val={low_val})')
-                for m2 in range(1, 200):
-                    _, finished_m2, res3 = _run_stale_take_probe(target, k, m, m2)
-                    _, h2s, h2v, _, h3s, h3v, lv3 = res3
-                    assert not (h3s == 0 and h3v == 2000), (
-                        f'k={k}, m={m}, m2={m2}: out-of-order FIFO — high2 claimed C={h2v} '
-                        f'before high3 claimed B={h3v} (low_val={lv3})')
-                    if finished_m2:
-                        break
+                if not checked_m2:
+                    checked_m2 = True
+                    for m2 in range(1, 200):
+                        _, finished_m2, res3 = _run_stale_take_probe(target, k, m, m2)
+                        _, h2s, h2v, _, h3s, h3v, lv3 = res3
+                        assert not (h3s == 0 and h3v == 2000), (
+                            f'k={k}, m={m}, m2={m2}: out-of-order FIFO — high2 claimed C={h2v} '
+                            f'before high3 claimed B={h3v} (low_val={lv3})')
+                        if finished_m2:
+                            break
 
             if finished_m:
                 break

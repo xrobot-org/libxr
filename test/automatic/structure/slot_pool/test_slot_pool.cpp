@@ -279,6 +279,62 @@ void OrderConsumerTask(OrderConsumerArg arg)
     LibXR::Thread::Yield();
   }
 }
+
+struct CausalConsumerArg
+{
+  Pool* pool;          ///< 共享槽池 / Shared pool instance.
+  size_t total_items;  ///< 目标总元素数 / Expected total item count.
+  std::atomic<size_t>* produced_done_count;  ///< 生产者完成计数
+                                             ///< Producer completion counter.
+  std::atomic<size_t>* consumed_done_count;  ///< 消费者完成计数
+                                             ///< Consumer completion counter.
+  std::atomic<size_t>* pop_count;            ///< 已消费元素数 / Total consumed count.
+  std::atomic<uint32_t>* max_claimed;        ///< 已观察到的最大成功认领序号
+                                             ///< Highest claimed value published so far.
+  std::atomic<uint8_t>* seen;                ///< 去重标记表 / Deduplication mark table.
+};
+
+/// 单生产者三消费者因果保序任务：校验不丢、不重，且 Take 开始前已认领的最大值
+/// 严格小于本次认领值。
+/// 1P3C causal-FIFO consumer: checks no loss/duplication and that any value whose
+/// claim finished before this Take began is strictly smaller than the claimed value.
+void CausalConsumerTask(CausalConsumerArg arg)
+{
+  while (true)
+  {
+    const uint32_t before = arg.max_claimed->load(std::memory_order_acquire);
+    uint32_t value = 0U;
+    if (arg.pool->Get(value) == LibXR::ErrorCode::OK)
+    {
+      TEST_ASSERT(value >= 1U && value <= arg.total_items);
+      TEST_ASSERT(value > before);
+
+      uint32_t expected = before;
+      while (value > expected &&
+             !arg.max_claimed->compare_exchange_weak(
+                 expected, value, std::memory_order_release, std::memory_order_relaxed))
+      {
+      }
+
+      const auto previous = arg.seen[value - 1U].exchange(1U, std::memory_order_relaxed);
+      TEST_ASSERT(previous == 0U);
+      const size_t pop_index =
+          arg.pop_count->fetch_add(1U, std::memory_order_relaxed) + 1U;
+      TEST_ASSERT(pop_index <= arg.total_items);
+      continue;
+    }
+
+    if (arg.produced_done_count->load(std::memory_order_acquire) == 1U &&
+        arg.pop_count->load(std::memory_order_acquire) == arg.total_items)
+    {
+      break;
+    }
+
+    LibXR::Thread::Yield();
+  }
+
+  arg.consumed_done_count->fetch_add(1U, std::memory_order_release);
+}
 }  // namespace
 
 static_assert(std::is_trivially_copyable_v<NoDefaultPayload>);
@@ -375,7 +431,7 @@ void test_slot_pool()
   // Aged-ticket regression: if a producer claims seq 0 (e.g. stalled in WRITING),
   // 2^29+ publications occur elsewhere, and seq 0 then becomes READY with no
   // further publications, Take() must claim seq 0 instead of rescanning forever.
-  for (uint32_t advanced_seq : {0x20000000U, 0x20000001U, 0x20000005U})
+  for (uint32_t advanced_seq : {0x20000000U, 0x20000001U, 0x40000000U})
   {
     WrapPool pool(2);
     size_t slot = 0U;
@@ -400,7 +456,7 @@ void test_slot_pool()
     uint32_t end;
   };
   constexpr WrapRange WRAP_RANGES[] = {
-      {0x1FFFFFFEU, 0x20000003U},
+      {0x1FFFFFFCU, 0x20000002U},
       {0x3FFFFFFCU, 0x40000002U},
       {0xFFFFFFFCU, 0x00000002U},
   };
@@ -485,10 +541,55 @@ void test_slot_pool()
     CheckSlotShapeAlignmentAndIntegrity<OddByteSlotShape, 5>();
   }
 
-  // One producer and three consumers on a 2-slot pool (high multi-consumer
-  // Take contention).
+  // One producer and three consumers on a 2-slot pool with causal FIFO check.
   {
-    RunStress<1, 3, 20000>(2);
+    constexpr size_t CONSUMER_COUNT = 3U;
+    constexpr size_t TOTAL_ITEMS = 20000U;
+
+    Pool pool(2);
+    std::array<std::atomic<uint8_t>, TOTAL_ITEMS> seen{};
+    std::atomic<size_t> produced_done_count = 0U;
+    std::atomic<size_t> consumed_done_count = 0U;
+    std::atomic<size_t> pop_count = 0U;
+    std::atomic<uint32_t> max_claimed = 0U;
+    LibXR::Thread producer;
+    std::array<LibXR::Thread, CONSUMER_COUNT> consumers;
+
+    producer.template Create<ProducerArg>(
+        ProducerArg{1U, TOTAL_ITEMS, &pool, &produced_done_count}, ProducerTask,
+        "slot_pool_1p", 1024, LibXR::Thread::Priority::REALTIME);
+
+    for (size_t index = 0U; index < CONSUMER_COUNT; ++index)
+    {
+      consumers[index].template Create<CausalConsumerArg>(
+          CausalConsumerArg{&pool, TOTAL_ITEMS, &produced_done_count,
+                            &consumed_done_count, &pop_count, &max_claimed, seen.data()},
+          CausalConsumerTask, "slot_pool_3c", 1024, LibXR::Thread::Priority::REALTIME);
+    }
+
+    const uint32_t start_ms = LibXR::Thread::GetTime();
+    while ((produced_done_count.load(std::memory_order_acquire) != 1U ||
+            consumed_done_count.load(std::memory_order_acquire) != CONSUMER_COUNT) &&
+           (LibXR::Thread::GetTime() - start_ms) < 5000U)
+    {
+      LibXR::Thread::Sleep(1);
+    }
+
+    TEST_ASSERT(produced_done_count.load(std::memory_order_acquire) == 1U);
+    TEST_ASSERT(consumed_done_count.load(std::memory_order_acquire) == CONSUMER_COUNT);
+    TEST_ASSERT(producer.Join() == LibXR::ErrorCode::OK);
+    for (auto& consumer : consumers)
+    {
+      TEST_ASSERT(consumer.Join() == LibXR::ErrorCode::OK);
+    }
+    TEST_ASSERT(pop_count.load(std::memory_order_acquire) == TOTAL_ITEMS);
+
+    uint32_t value = 0U;
+    TEST_ASSERT(pool.Get(value) == LibXR::ErrorCode::EMPTY);
+    for (size_t index = 0U; index < TOTAL_ITEMS; ++index)
+    {
+      TEST_ASSERT(seen[index].load(std::memory_order_relaxed) == 1U);
+    }
   }
 
   // Two producers and two consumers with the smallest legal capacity.
