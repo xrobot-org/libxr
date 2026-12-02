@@ -3,28 +3,45 @@
 This Guide is written in Chinese.
 
 ## 范围
-这些准则适用于整个存储库，除非被嵌套的 'AGENTS.md' 文件覆盖。 
+
+这些准则适用于整个仓库，除非被子目录中的 `AGENTS.md` 覆盖。
 
 ## 项目介绍
 
-这个项目是一个完全由c++实现的，可以在Linux、RTOS和bare-metal平台上运行的嵌入式软件框架，使用CMake构建。详细信息需要查看 [README.md](./README.md)。
+LibXR 是由 C++20 实现的嵌入式软件框架，运行于 Linux、RTOS 和裸机平台，使用 CMake 构建。项目概况见 [README.md](./README.md)，完整的设计规范与示例见 [架构与设计规范](https://xrobot.work/docs/con_guide/architecture)。
 
-## 命名约定
-- 'src/' 下的源代码应遵循项目的类、方法和自由函数的 PascalCase 命名样式。 
-- 目录 'driver/' 和 'system/' 包含供应商或平台代码，**不需要**遵循这些命名规则。
+## 命名与格式
 
-## 内存管理
-- 许多组件在初始化期间只分配一次内存，并且故意从不释放内存。不要纯粹将释放添加到平衡分配中。
+- `src/` 下的代码遵循 `PascalCase`（类型、方法、自由函数）、`snake_case`（局部变量、参数、带尾部 `_` 的数据成员）和全大写（宏、错误码、枚举值）命名样式，版式以根目录 `.clang-format` 为准。
+- `driver/` 和 `system/` 包含厂商或平台代码，不要求遵循 `src/` 的命名规则。
 
-## 运行测试
-1. 使用 CMake 进行配置和构建： 
-   ```sh
-    cmake -S . -B build -DLIBXR_TEST_BUILD=ON -DLIBXR_DEV_ASSERT_BUILD=ON -DCMAKE_BUILD_TYPE=Debug
-    cmake --build build --parallel 8
-   ```
-2. 执行测试套件： 
-   ```sh
-    ctest --test-dir build --output-on-failure --no-tests=error
-   ```
+## 代码与构建约定
+
+- 生产代码（`src/`、`driver/`、`system/`）不直接 `#include "libxr.hpp"`，按实际依赖引入所需头文件。
+- 根目录 `CMakeLists.txt` 与 `src/`、`driver/`、`system/`、`cmake/` 不使用 `file(GLOB)` 和 `file(GLOB_RECURSE)`，全部 `.c`/`.cpp` 源文件与 `_xr_public_include_dirs` 在对应构建文件中直接列出并配置编译属性。
+- `system/` 下的代码不直接包含芯片厂商 SDK 头文件。
+- 跨平台共享的原子状态使用 32 位存储，指针原子保持 `std::atomic<T*>`。LibXR 自有代码不新增小于 32 位的窄原子（第三方和外部 ABI 文件除外），也不在 `*_atomic_shim.c` 中恢复已废弃的 1/2 字节原子实现。
+- MCU 生产路径及共享代码的 MCU 可达分支不引入 `<stdexcept>`、`<iostream>`、`<sstream>` 和 `<regex>`。
+- 纯软件层（`src/core/`、`src/structure/`、`src/system/` 及纯软件 `src/middleware/`，含 `database/interface.hpp`）不直接依赖外设驱动接口 `src/driver/`（`timebase.hpp` 及同层无环边除外）；`src/structure/` 不新增 `#include "mutex.hpp"`；`src/` 不新增文件级循环包含。
+- `LIBXR_SINGLE_CORE` 按 `0/1` 值宏使用（`#if LIBXR_SINGLE_CORE`），普通生产分支不使用 `#ifdef` 或 `#if defined(LIBXR_SINGLE_CORE)`。
+- 许多组件只在初始化阶段分配一次内存并在运行周期内保持有效，不为了形式对称额外添加释放逻辑；实时路径不执行堆分配。
+- 必选且非空的单对象参数使用 `T&` 或 `const T&`，连续内存使用 `RawData`、`ConstRawData`、`std::span` 或写明前提与长度单位的指针加长度，可选单对象使用 `T*` 并说明 `nullptr` 含义，裸指针不移交 `delete` 责任。
+- 同一事务的多个步骤不通过两个及以上多语句局部 lambda 共享并修改游标、缓冲区或完成状态，改为栈上辅助结构体或显式传参的私有函数，并保持原有错误优先级与硬件副作用顺序。
+- 修改 `src/`、`driver/`、`system/` 生产代码触及以下阈值时，在 PR 说明中给出取舍：`.hpp > 400` NLOC、`.cpp > 1000` NLOC、控制流嵌套 `> 4`、认知复杂度 `> 25`、非模板 `.hpp` 实现体 `> 60` NLOC、单类可变状态字段 `> 4`。
+
+## 测试与验证
+
+新增或修改跨上下文并发原语时，附带可复跑的有界模型检查或穷举验证（含边界与负向对照）；修改含超时、取消、重入或恢复分支的单拥有者状态机（如 `src/driver/usb/` 传输路径）时，补充状态迁移说明与含中段事件注入的 `test/automatic/` 回归用例。涉及链接图、热路径、`-fno-lto` 垫片、中断向量或公共契约的改动，在最终 ELF/map 上核对符号解析与各段大小，并按需编译代表性 BSP。
+
+每次代码改动后在仓库根目录运行构建、测试和格式检查：
+
+```sh
+cmake -S . -B build -DLIBXR_TEST_BUILD=ON -DLIBXR_DEV_ASSERT_BUILD=ON -DCMAKE_BUILD_TYPE=Debug
+cmake --build build --parallel 8
+ctest --test-dir build --output-on-failure --no-tests=error
+tools/format_cpp_files.sh --check
+tools/format_cmake_files.sh --check
+tools/check_doxygen_warnings.sh
+```
+
 自动测试位于 `test/automatic/`；根 CTest 通过 util-linux `script` 提供运行测试所需的伪终端。
-每当进行代码更改时运行测试。
