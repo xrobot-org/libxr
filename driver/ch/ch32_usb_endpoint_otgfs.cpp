@@ -122,8 +122,8 @@ CH32EndpointOtgFs::CH32EndpointOtgFs(EPNumber ep_num, Direction dir, RawData buf
                                               : static_cast<uint8_t*>(buffer.addr_)),
       single_direction_(shared_block == nullptr && ep_num != EPNumber::EP0)
 {
-  const size_t slots = (shared_block == nullptr && ep_num != EPNumber::EP0) ? 2U : 1U;
-  REQUIRE(reinterpret_cast<uintptr_t>(buffer.addr_) % 4U == 0U);
+  const size_t slots = single_direction_ ? 2U : 1U;
+  REQUIRE(reinterpret_cast<uintptr_t>(block_dma_base_) % 4U == 0U);
   REQUIRE((buffer.size_ / slots) % 4U == 0U);
   map_[EPNumberToInt8(ep_num)][static_cast<uint8_t>(dir)] = this;
 }

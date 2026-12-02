@@ -591,11 +591,11 @@ class Endpoint
 
   /**
    * @brief 一个请求在硬件上的描述 / One request as seen by the backend
-   * @note 从 data 起，length 按缓存行大小向上取整的字节都可写，后端可以对这个范围做缓存
-   *       维护，DMA 按字写入超出 length 的几个字节也落在这个范围里。
-   *       From data on, length rounded up to the cache line size is writable; the
-   *       backend may do cache maintenance on that range, and the few bytes a DMA
-   *       writing whole words puts beyond length fall inside it too.
+   * @note 从 data 起的可写上界为当前槽大小 slot_size_；若后端需按字或按缓存行向上取整
+   *       做 DMA 写入或 Cache 维护，须由后端在构造时自行约束单槽对齐。
+   *       Writable bytes starting at data are bounded by slot_size_; any backend that
+   *       rounds length up to word or cache-line multiples for DMA or cache maintenance
+   *       must enforce the corresponding per-slot alignment in its own constructor.
    */
   struct HwRequest
   {

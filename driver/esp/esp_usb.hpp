@@ -63,8 +63,8 @@ class ESP32USBController : public USB::EndpointPool
 
     /**
      * @brief 端点内存 / Endpoint memory
-     * @note 内部 DMA 可达 RAM，起点和长度按 HW_CACHE_LINE_SIZE 对齐；两个方向时平分。
-     *       Internal DMA-capable RAM, start and length aligned to HW_CACHE_LINE_SIZE;
+     * @note 内部 DMA 可达 RAM，起点和单槽长度按 4 字节对齐；两个方向时平分。
+     *       Internal DMA-capable RAM, start and per-slot length 4-byte aligned;
      *       split in halves for two directions.
      */
     RawData buffer;

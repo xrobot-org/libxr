@@ -36,7 +36,7 @@ constexpr size_t SHARED_SLOT_SIZE = 64U;
 uint8_t* AllocateSlot(size_t size)
 {
   constexpr uintptr_t ALIGN = 4U;
-  auto* raw = new uint8_t[size + ALIGN]();
+  auto* raw = new uint8_t[size + ALIGN - 1U]();
   return reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(raw) + ALIGN - 1U) &
                                     ~(ALIGN - 1U));
 }

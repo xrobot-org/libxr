@@ -5078,14 +5078,16 @@ struct EndpointSuite
   /// 不按缓存行对齐的小缓冲与零槽 REQUIRE / Small unaligned slots and zero-slot REQUIRE
   static void CheckSmallUnalignedSlots()
   {
-    alignas(4) uint8_t raw32[36] = {};
-    uint8_t* const unaligned32 = raw32 + 1U;
+    alignas(4) uint8_t raw36[36] = {};
+    uint8_t* const unaligned32 = raw36 + 1U;
     alignas(4) uint8_t raw8[8] = {};
 
     FakeDevice dev(false);
     FakeEndpoint small_intr(EPNumber::EP2, Direction::IN, {unaligned32, 32U});
+    FakeEndpoint non_div_intr(EPNumber::EP3, Direction::IN, {unaligned32, 33U});
     FakeEndpoint small_ep0(EPNumber::EP0, Direction::IN, {raw8, sizeof(raw8)});
     dev.Add(small_intr);
+    dev.Add(non_div_intr);
     dev.Add(small_ep0);
     SetGate(dev, Gate::ALL);
 
@@ -5100,7 +5102,8 @@ struct EndpointSuite
       TEST_ASSERT(slot.data.size_ == 8U);
       TEST_ASSERT(slot.data.addr_ == raw8);
       TEST_ASSERT(small_ep0.Submit(slot, 8U, false, false) == ErrorCode::OK);
-      small_ep0.Report(false, 8U, ErrorCode::OK);
+      small_ep0.Later(8U, ErrorCode::OK);
+      dev.Irq();
       TEST_ASSERT(rec.seen.size() == 1U && rec.At(0).result == ErrorCode::OK &&
                   rec.At(0).actual == 8U);
     }
@@ -5113,14 +5116,25 @@ struct EndpointSuite
     TEST_ASSERT(small_intr.MaxTransferSize() == 16U);
     {
       Recorder rec(small_intr);
-      Slot slot;
-      TEST_ASSERT(small_intr.AcquireSlot(slot) == ErrorCode::OK);
-      TEST_ASSERT(slot.data.size_ == 16U);
-      TEST_ASSERT(slot.data.addr_ == unaligned32);
-      TEST_ASSERT(small_intr.Submit(slot, 16U, false, false) == ErrorCode::OK);
-      small_intr.Report(false, 16U, ErrorCode::OK);
-      TEST_ASSERT(rec.seen.size() == 1U && rec.At(0).result == ErrorCode::OK &&
-                  rec.At(0).actual == 16U);
+      Slot slot0;
+      Slot slot1;
+      Slot extra;
+      TEST_ASSERT(small_intr.AcquireSlot(slot0) == ErrorCode::OK);
+      TEST_ASSERT(slot0.data.size_ == 16U);
+      TEST_ASSERT(slot0.data.addr_ == unaligned32);
+      TEST_ASSERT(small_intr.AcquireSlot(slot1) == ErrorCode::OK);
+      TEST_ASSERT(slot1.data.size_ == 16U);
+      TEST_ASSERT(slot1.data.addr_ == unaligned32 + 16U);
+      TEST_ASSERT(small_intr.AcquireSlot(extra) == ErrorCode::BUSY);
+      TEST_ASSERT(small_intr.Submit(slot0, 16U, false, false) == ErrorCode::OK);
+      TEST_ASSERT(small_intr.Submit(slot1, 16U, false, false) == ErrorCode::OK);
+      small_intr.Later(16U, ErrorCode::OK);
+      dev.Irq();
+      small_intr.Later(16U, ErrorCode::OK);
+      dev.Irq();
+      TEST_ASSERT(rec.seen.size() == 2U);
+      TEST_ASSERT(rec.At(0).result == ErrorCode::OK && rec.At(0).actual == 16U);
+      TEST_ASSERT(rec.At(1).result == ErrorCode::OK && rec.At(1).actual == 16U);
     }
     Close(dev, small_intr);
 
@@ -5129,6 +5143,26 @@ struct EndpointSuite
     TEST_ASSERT(small_intr.MaxPacketSize() == 16U);
     TEST_ASSERT(small_intr.MaxTransferSize() == 16U);
     Close(dev, small_intr);
+
+    // 非整除总长度 33 B 分 2 槽仍得每槽 16 B 且槽 1 偏移 +16 B / Non-divisible 33 B
+    non_div_intr.limits.direct_memory = false;
+    TEST_ASSERT(Configure(dev, non_div_intr, Direction::IN, Type::INTR, 16U) ==
+                ErrorCode::OK);
+    TEST_ASSERT(non_div_intr.MaxPacketSize() == 16U);
+    TEST_ASSERT(non_div_intr.MaxTransferSize() == 16U);
+    {
+      Slot slot0;
+      Slot slot1;
+      Slot extra;
+      TEST_ASSERT(non_div_intr.AcquireSlot(slot0) == ErrorCode::OK);
+      TEST_ASSERT(slot0.data.size_ == 16U && slot0.data.addr_ == unaligned32);
+      TEST_ASSERT(non_div_intr.AcquireSlot(slot1) == ErrorCode::OK);
+      TEST_ASSERT(slot1.data.size_ == 16U && slot1.data.addr_ == unaligned32 + 16U);
+      TEST_ASSERT(non_div_intr.AcquireSlot(extra) == ErrorCode::BUSY);
+      TEST_ASSERT(non_div_intr.ReleaseSlot(slot0) == ErrorCode::OK);
+      TEST_ASSERT(non_div_intr.ReleaseSlot(slot1) == ErrorCode::OK);
+    }
+    Close(dev, non_div_intr);
 
     // 总字节数少于槽数触发 REQUIRE(slot_size_ != 0U) / Fewer bytes than slots hits
     // REQUIRE
