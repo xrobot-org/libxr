@@ -255,7 +255,7 @@ ESP32USBController::ESP32USBController(const std::initializer_list<EPConfig>& ep
   // EP0 的 OUT 与 IN 各占缓冲的一半，各自能放下一个 EP0 包。
   // EP0 OUT and IN each take half of the buffer, each half holds one EP0 packet.
   const size_t ep0_half = cfg->buffer.size_ / 2U;
-  REQUIRE(ep0_half >= packet_size && ep0_half % HW_CACHE_LINE_SIZE == 0U);
+  REQUIRE(ep0_half >= packet_size && ep0_half % 4U == 0U);
   auto* ep0_out =
       new ESP32USBEndpoint(*this, Endpoint::EPNumber::EP0, Endpoint::Direction::OUT,
                            {cfg->buffer.addr_, ep0_half});
@@ -278,7 +278,7 @@ ESP32USBController::ESP32USBController(const std::initializer_list<EPConfig>& ep
     if (has_in && has_out)
     {
       const size_t half = cfg->buffer.size_ / 2U;
-      REQUIRE(half % HW_CACHE_LINE_SIZE == 0U);
+      REQUIRE(half % 4U == 0U);
       out_memory = {cfg->buffer.addr_, half};
       in_memory = {static_cast<uint8_t*>(cfg->buffer.addr_) + half, half};
     }
@@ -1069,6 +1069,9 @@ ESP32USBEndpoint::ESP32USBEndpoint(ESP32USBController& controller, EPNumber numb
   // The slot is the DMA target (EP0 OUT excepted) and must be internal DMA-capable RAM.
   // Internal RAM bypasses the data cache, so no cache maintenance is done.
   REQUIRE(buffer.size_ > 0U);
+  const size_t slots = (number == EPNumber::EP0) ? 1U : 2U;
+  REQUIRE(reinterpret_cast<uintptr_t>(buffer.addr_) % 4U == 0U);
+  REQUIRE((buffer.size_ / slots) % 4U == 0U);
   const auto* start = static_cast<const uint8_t*>(buffer.addr_);
   REQUIRE(esp_ptr_dma_capable(start) && esp_ptr_dma_capable(start + buffer.size_ - 1U));
   const uint8_t num = EPNumberToInt8(number);
@@ -1246,11 +1249,11 @@ ErrorCode ESP32USBEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   }
   else
   {
-    // 长度是包长的整数倍（Endpoint::Receive）；OUT 大小按字对齐（RM0468 p.2801）。核心
-    // 保证到缓存行的整数倍可写，所以向上取到 4 字节不越界。
+    // 长度是包长的整数倍（Endpoint::Receive）；OUT 大小按字对齐（RM0468 p.2801）。后端
+    // 构造保证单槽为 4 字节整数倍，所以向上取到 4 字节不越界。
     // The length is a packet multiple (Endpoint::Receive); OUT sizes are word aligned
-    // (RM0468 p.2801). The core promises writable bytes up to a cache-line multiple, so
-    // rounding up to 4 bytes stays inside.
+    // (RM0468 p.2801). The backend constructor guarantees each slot is a 4-byte multiple,
+    // so rounding up to 4 bytes stays inside.
     ASSERT_FROM_CALLBACK(length != 0U, in_isr);
     const uint32_t size = (length + 3U) & ~3U;
     hw_programmed_ = size;

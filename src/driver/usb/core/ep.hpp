@@ -204,15 +204,16 @@ class Endpoint
    * @brief 构造端点 / Construct an endpoint
    * @param number 端点号 / Endpoint number
    * @param avail 硬件支持的方向 / Direction the hardware supports
-   * @param slots 槽内存，起点与长度按 HW_CACHE_LINE_SIZE 对齐。
-   *        Slot memory; start and length aligned to HW_CACHE_LINE_SIZE.
+   * @param slots 槽内存；地址及单槽对齐约束由具体后端各自保证，且每槽不得为空。
+   *        Slot memory; address and per-slot alignment requirements are enforced by each
+   *        backend, and every slot must be non-empty.
    * @param slot_count 槽数：1 到 MAX_SLOTS；0 表示端点号 0（默认控制管道）一个、其余
-   *        两个。内存平分给各个槽，每个槽按 HW_CACHE_LINE_SIZE 对齐。硬件直接读写槽的
-   *        端点（见 HwLimits::direct_memory），被停的槽到停止结束才能再借，只有一个槽时
+   *        两个。内存平分给各个槽（每槽 slots.size_ / 槽数）。硬件直接读写槽的端点
+   *        （见 HwLimits::direct_memory），被停的槽到停止结束才能再借，只有一个槽时
    *        在此期间借槽和 Receive 得到 BUSY；其余端点的被停槽在停止时就放回。
    *        Slot count, 1 to MAX_SLOTS; 0 means one for endpoint number 0 (the default
-   *        control pipe) and two for the others. The memory is split evenly, each slot
-   *        aligned to HW_CACHE_LINE_SIZE. On an endpoint whose hardware reads or writes
+   *        control pipe) and two for the others. The memory is split evenly into slots
+   *        (slots.size_ / count per slot). On an endpoint whose hardware reads or writes
    *        the slot directly (see HwLimits::direct_memory) a stopped slot can be lent
    *        again only when the stop ends, so with one slot AcquireSlot and Receive get
    *        BUSY meanwhile; other endpoints get the stopped slots back at the stop.
@@ -590,11 +591,11 @@ class Endpoint
 
   /**
    * @brief 一个请求在硬件上的描述 / One request as seen by the backend
-   * @note 从 data 起，length 按缓存行大小向上取整的字节都可写，后端可以对这个范围做缓存
-   *       维护，DMA 按字写入超出 length 的几个字节也落在这个范围里。
-   *       From data on, length rounded up to the cache line size is writable; the
-   *       backend may do cache maintenance on that range, and the few bytes a DMA
-   *       writing whole words puts beyond length fall inside it too.
+   * @note 从 data 起的可写上界为当前槽大小 slot_size_；若后端需按字或按缓存行向上取整
+   *       做 DMA 写入或 Cache 维护，须由后端在构造时自行约束单槽对齐。
+   *       Writable bytes starting at data are bounded by slot_size_; any backend that
+   *       rounds length up to word or cache-line multiples for DMA or cache maintenance
+   *       must enforce the corresponding per-slot alignment in its own constructor.
    */
   struct HwRequest
   {
@@ -1176,7 +1177,7 @@ class Endpoint
   EPNumber number_ = EPNumber::EP_INVALID;       ///< 端点号 / Endpoint number
   Direction avail_direction_ = Direction::BOTH;  ///< 可用方向 / Available direction
   RawData memory_;                               ///< 槽内存 / Slot memory
-  size_t slot_size_ = 0;  ///< 每个槽的字节数，缓存行整数倍 / Bytes per slot
+  size_t slot_size_ = 0;                         ///< 每个槽的字节数 / Bytes per slot
   /// 所属设备服务，Register 时写入 / Owning device service, set by Register
   DeviceService* pool_ = nullptr;
   /// 本端点在设备服务待处理掩码中的位 / This endpoint's bit in the service's pending mask

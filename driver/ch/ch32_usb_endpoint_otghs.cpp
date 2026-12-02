@@ -111,6 +111,9 @@ bool SieQuiet()
 CH32EndpointOtgHs::CH32EndpointOtgHs(EPNumber ep_num, Direction dir, RawData buffer)
     : SingleEndpoint(ep_num, dir, buffer), dma_base_(buffer.addr_)
 {
+  const size_t slots = (ep_num == EPNumber::EP0) ? 1U : 2U;
+  REQUIRE(reinterpret_cast<uintptr_t>(buffer.addr_) % 4U == 0U);
+  REQUIRE((buffer.size_ / slots) % 4U == 0U);
   map_[EPNumberToInt8(ep_num)][static_cast<uint8_t>(dir)] = this;
 }
 

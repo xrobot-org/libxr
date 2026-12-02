@@ -31,12 +31,12 @@ constexpr uint8_t OTG_FS_CLEARABLE_MASK = USBFS_UIF_FIFO_OV | USBFS_UIF_HST_SOF 
 /// 共享端点每个方向的槽字节数 / Slot bytes per direction of a shared endpoint
 constexpr size_t SHARED_SLOT_SIZE = 64U;
 
-/// 初始化时分配一段按缓存行对齐的槽内存，不释放 / Allocate cache-line aligned slot
+/// 初始化时分配一段按 4 字节对齐的槽内存，不释放 / Allocate 4-byte aligned slot
 /// memory at initialisation; never freed
 uint8_t* AllocateSlot(size_t size)
 {
-  constexpr uintptr_t ALIGN = HW_CACHE_LINE_SIZE;
-  auto* raw = new uint8_t[size + ALIGN]();
+  constexpr uintptr_t ALIGN = 4U;
+  auto* raw = new uint8_t[size + ALIGN - 1U]();
   return reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(raw) + ALIGN - 1U) &
                                     ~(ALIGN - 1U));
 }
