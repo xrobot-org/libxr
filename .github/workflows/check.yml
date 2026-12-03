@@ -79,4 +79,5 @@ jobs:
       shell: bash
       run: |
         cmake-format --version
+        git config --global --add safe.directory "${GITHUB_WORKSPACE}"
         tools/format_cmake_files.sh --check
