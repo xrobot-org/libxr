@@ -16,24 +16,31 @@ namespace LibXR
  *       The current `Server` does not restore old raw topic/cache semantics by
  *       itself; it relies only on each registered topic's `payload_size`,
  *       `payload_alignment`, and name CRC key.
- * @note 当前兼容规则：
- *       收到的 packet payload 短于 topic
- * 固定大小时，仅保证前缀部分有效，后半段保持未定义； 长于 topic
- * 固定大小时，仅保留前缀部分，其余字节直接截断。
- *       Current compatibility rule: when an incoming packet payload is shorter than the
- *       topic's fixed size, only the leading prefix is guaranteed valid and the remaining
- *       tail stays unspecified; when it is longer, only the prefix matching the topic
- *       size is kept and the rest is truncated.
+ * @note 严格长度校验：收到的 packet payload 长度必须严格等于目标已注册 topic 的
+ *       `payload_size`；任何偏短或偏长的真包（在缓冲区容量内且通过双 CRC）都会整包丢弃
+ *       （不发布，也不在其 payload 内部重新搜索前缀）。
+ *       Strict payload length check: an incoming packet payload length must match the
+ *       target registered topic's `payload_size` exactly; any shorter or longer real
+ *       packet (within buffer capacity and passing both CRCs) is discarded whole without
+ *       publishing or searching inside its payload.
+ * @note 字节流载体前提：注册到 `Server` 并通过 `PackData`/`PackRaw` 跨字节流传递的
+ *       topic 必须使用非多态（无虚表指针）、字节布局稳定且收发端 ABI/端序一致的
+ *       payload 类型（不得包含进程内指针或依赖非平凡内存状态）。
+ *       Wire payload precondition: topics registered with `Server` for byte-stream
+ *       transport via `PackData`/`PackRaw` must use non-polymorphic (no vptr),
+ *       byte-stable payload types with matching layout/endianness across peers (no
+ *       process-local pointers or non-trivial in-memory state).
  * @note 重新同步规则：包头和整包两个 CRC 都通过之前，字节只看不取；任一 CRC 不对，说明
  *       队首的前缀只是数据里碰巧出现的 0x5A，只丢这一个字节再接着找。两个 CRC 都通过的包
- *       是真包，版本不对或 topic 未注册时整包跳过。所以噪声、未注册的 topic 都不会连带
- *       丢掉后面的真包。
+ *       是真包，版本不对、topic 未注册或 payload 长度不匹配时整包跳过。所以噪声、未注册
+ *       topic 或长度不匹配的包都不会连带丢掉后面的真包。
  *       Resync rule: bytes are only peeked until both the header CRC and the packet CRC
  *       pass; if either fails, the prefix at the front is a 0x5A that merely occurs in
  *       the data, and only that one byte is dropped before searching on. A packet that
- *       passes both CRCs is real and is skipped whole when its version differs or its
- *       topic is not registered. Noise and unregistered topics therefore never take a
- *       following real packet with them.
+ *       passes both CRCs is real and is skipped whole when its version differs, its
+ *       topic is not registered, or its payload length mismatches. Noise, unregistered
+ *       topics, and length-mismatched packets therefore never take a following real
+ *       packet with them.
  */
 class Topic::Server
 {

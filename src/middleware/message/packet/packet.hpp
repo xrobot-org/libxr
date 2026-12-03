@@ -68,8 +68,14 @@ static_assert(offsetof(Topic::PackedDataHeader, pack_header_crc8) == 15);
  * @tparam Data payload 类型 / Payload type
  *
  * @note 这里暴露的是 packet 字节布局，不承诺 `raw.data_` 自身具备 `Data` 的自然对齐。
+ *       `Data` 须是非多态（无虚表指针）、字节布局稳定且端序/ABI 在收发端一致的类型；
+ *       只要字节布局稳定，不强制要求 `std::is_trivially_copyable_v<Data>`（例如部分
+ *       `Eigen` 类型）。
  *       This exposes packet byte layout only; it does not promise that
- *       `raw.data_` itself satisfies the natural alignment of `Data`.
+ *       `raw.data_` itself satisfies the natural alignment of `Data`. `Data` must be a
+ *       non-polymorphic (no vptr), byte-stable type with matching ABI and endianness
+ *       across peers; `std::is_trivially_copyable_v<Data>` is intentionally not required
+ *       when byte layout stays stable (for example some `Eigen` matrix types).
  */
 template <typename Data>
 class Topic::PackedData
