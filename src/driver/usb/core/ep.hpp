@@ -54,13 +54,16 @@ class DeviceService;
  *       own line, publishes an event and returns, and that thread handles the hardware
  *       events; the backend and the device do this, and the core takes no lock on the
  *       backend's behalf.
- * @note 每次借出都给句柄一个新戳，核心只接受当前这次借出的句柄；重复交回或用更早的
- *       句柄交回得到 STATE_ERR，不影响槽的当前持有者。Close 使借出的槽作废：持有者之后
- *       Submit 得到 ABORTED，ReleaseSlot 得到 OK。
+ * @note 每次借出都给句柄一个新戳，核心只接受当前这次借出的句柄；同一个 Slot 句柄不得在
+ *       两个上下文中同时用于 Submit 或 ReleaseSlot。顺序重复交回或用更早的句柄交回得到
+ *       STATE_ERR，不影响槽的当前持有者。Close 使借出的槽作废：持有者之后 Submit 得到
+ *       ABORTED，ReleaseSlot 得到 OK。
  *       Each lend gives the handle a new stamp and the core accepts only the handle of
- *       the current lend; a double hand-back or one through an older handle gets
- *       STATE_ERR and leaves the slot's current holder alone. Close marks lent slots
- *       stale: the holder's later Submit returns ABORTED and ReleaseSlot returns OK.
+ *       the current lend; one Slot handle must not be used concurrently from two
+ *       contexts in Submit or ReleaseSlot. A sequential double hand-back or one through
+ *       an older handle gets STATE_ERR and leaves the slot's current holder alone. Close
+ *       marks lent slots stale: the holder's later Submit returns ABORTED and
+ *       ReleaseSlot returns OK.
  * @note 停止不等待：Close、Flush、Stall 遇到在途请求时发出停止后就返回，每个请求在返回
  *       前都已回调。硬件直接读写槽的端点，被停请求的槽在硬件停稳之前不再借出，其余端点
  *       在停止时就放回。硬件动作（CloseHardware、ConfigureHardware、StallHardware、

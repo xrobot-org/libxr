@@ -220,11 +220,18 @@ void CheckDropAndDisable()
   first = LendIn(slots, 0U);
   second = LendIn(slots, 1U);
 
-  // 作废的槽 Release 返回 OK / Release of a stale slot returns OK
+  // 作废的槽 Release 返回 OK 且报告 was_stale / Release of a stale slot returns OK and
+  // reports was_stale
   TEST_ASSERT(slots.Disable() == 0U);
-  TEST_ASSERT(slots.Release(first) == ErrorCode::OK);
-  TEST_ASSERT(slots.Release(first) == ErrorCode::STATE_ERR);
-  TEST_ASSERT(slots.Release(second) == ErrorCode::OK);
+  bool stale = false;
+  TEST_ASSERT(slots.Release(first, &stale) == ErrorCode::OK);
+  TEST_ASSERT(stale);
+  stale = false;
+  TEST_ASSERT(slots.Release(first, &stale) == ErrorCode::STATE_ERR);
+  TEST_ASSERT(!stale);
+  stale = false;
+  TEST_ASSERT(slots.Release(second, &stale) == ErrorCode::OK);
+  TEST_ASSERT(stale);
 
   // 在途的槽不受 Disable 影响，由 FinishFree 结束 / An in-flight slot survives Disable
   // and ends with FinishFree
@@ -239,7 +246,9 @@ void CheckDropAndDisable()
   slots.Enable(true);
   first = LendIn(slots, 0U);
   second = LendIn(slots, 1U);
-  TEST_ASSERT(slots.Release(first) == ErrorCode::OK);
+  stale = true;
+  TEST_ASSERT(slots.Release(first, &stale) == ErrorCode::OK);
+  TEST_ASSERT(!stale);
   TEST_ASSERT(slots.Release(second) == ErrorCode::OK);
 }
 

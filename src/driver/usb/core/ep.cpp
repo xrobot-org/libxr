@@ -188,11 +188,15 @@ ErrorCode Endpoint::Receive(size_t bytes, bool in_isr)
   const size_t packet = static_cast<uint16_t>(word);
   const bool control = (word & CONTROL_TYPE_BIT) != 0U;
   const bool legal = bytes <= capacity_.load(std::memory_order_relaxed) &&
-                     (bytes == 0U ? control : bytes % packet == 0U);
+                     (bytes == 0U ? control : (packet != 0U && bytes % packet == 0U));
   if (!legal)
   {
-    (void)slot_states_.Release(lend);
-    return ErrorCode::SIZE_ERR;
+    bool was_stale = false;
+    (void)slot_states_.Release(lend, &was_stale);
+    // 若释放时槽已因 Close 作废，优先返回 STATE_ERR，与 Queue()->ABORTED 一致。
+    // If Close made the slot stale before Release completed, prefer STATE_ERR to match
+    // Queue()->ABORTED.
+    return was_stale ? ErrorCode::STATE_ERR : ErrorCode::SIZE_ERR;
   }
   result = slot_states_.Queue(lend, {bytes, false}, false);
   if (result == ErrorCode::ABORTED)
