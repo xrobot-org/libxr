@@ -164,7 +164,7 @@ LibXR::ErrorCode EndpointSlots::Queue(const Lend& lend, const Request& request,
   }
 }
 
-LibXR::ErrorCode EndpointSlots::Release(const Lend& lend, bool* was_stale)
+LibXR::ErrorCode EndpointSlots::Release(const Lend& lend)
 {
   if (!Holds(lend))
   {
@@ -188,11 +188,7 @@ LibXR::ErrorCode EndpointSlots::Release(const Lend& lend, bool* was_stale)
     state = StateOf(old, index);
     ASSERT(state == LENT || state == STALE);
   }
-  if (was_stale != nullptr)
-  {
-    *was_stale = (state == STALE);
-  }
-  return LibXR::ErrorCode::OK;
+  return (state == STALE) ? LibXR::ErrorCode::ABORTED : LibXR::ErrorCode::OK;
 }
 
 EndpointSlots::Queued EndpointSlots::TakeNext()

@@ -220,30 +220,15 @@ void CheckDropAndDisable()
   first = LendIn(slots, 0U);
   second = LendIn(slots, 1U);
 
-  // 作废的槽 Release 返回 OK 且报告 was_stale / Release of a stale slot returns OK and
-  // reports was_stale
+  // 作废的槽 Release 返回 ABORTED / Release of a stale slot returns ABORTED
   TEST_ASSERT(slots.Disable() == 0U);
-  bool stale = false;
-  TEST_ASSERT(slots.Release(first, &stale) == ErrorCode::OK);
-  TEST_ASSERT(stale);
-  stale = false;
-  TEST_ASSERT(slots.Release(first, &stale) == ErrorCode::STATE_ERR);
-  TEST_ASSERT(!stale);
-  stale = true;
-  TEST_ASSERT(slots.Release(first, &stale) == ErrorCode::STATE_ERR);
-  TEST_ASSERT(stale);
-  // FREE 状态但 stamp 与句柄一致时同样返回 STATE_ERR 且不改写 *was_stale / Matching stamp
-  // on FREE slot returns STATE_ERR and leaves *was_stale untouched
+  TEST_ASSERT(slots.Release(first) == ErrorCode::ABORTED);
+  TEST_ASSERT(slots.Release(first) == ErrorCode::STATE_ERR);
+  // FREE 状态但 stamp 与句柄一致时同样返回 STATE_ERR / Matching stamp on FREE slot
+  // returns STATE_ERR
   EndpointSlots fresh(1U);
-  stale = true;
-  TEST_ASSERT(fresh.Release({0U, 0U}, &stale) == ErrorCode::STATE_ERR);
-  TEST_ASSERT(stale);
-  stale = false;
-  TEST_ASSERT(fresh.Release({0U, 0U}, &stale) == ErrorCode::STATE_ERR);
-  TEST_ASSERT(!stale);
-  stale = false;
-  TEST_ASSERT(slots.Release(second, &stale) == ErrorCode::OK);
-  TEST_ASSERT(stale);
+  TEST_ASSERT(fresh.Release({0U, 0U}) == ErrorCode::STATE_ERR);
+  TEST_ASSERT(slots.Release(second) == ErrorCode::ABORTED);
 
   // 在途的槽不受 Disable 影响，由 FinishFree 结束 / An in-flight slot survives Disable
   // and ends with FinishFree
@@ -258,9 +243,7 @@ void CheckDropAndDisable()
   slots.Enable(true);
   first = LendIn(slots, 0U);
   second = LendIn(slots, 1U);
-  stale = true;
-  TEST_ASSERT(slots.Release(first, &stale) == ErrorCode::OK);
-  TEST_ASSERT(!stale);
+  TEST_ASSERT(slots.Release(first) == ErrorCode::OK);
   TEST_ASSERT(slots.Release(second) == ErrorCode::OK);
 }
 
@@ -296,7 +279,7 @@ void CheckStaleAcrossEnable()
   TEST_ASSERT(slots.ClaimForReceiving(claim) == ErrorCode::OK);
   TEST_ASSERT(claim.index == 1U);
   TEST_ASSERT(slots.ClaimForReceiving(lend) == ErrorCode::BUSY);
-  TEST_ASSERT(slots.Release(held) == ErrorCode::OK);
+  TEST_ASSERT(slots.Release(held) == ErrorCode::ABORTED);
   TEST_ASSERT(slots.ClaimForReceiving(lend) == ErrorCode::OK);
   TEST_ASSERT(lend.index == 0U);
   TEST_ASSERT(slots.Release(lend) == ErrorCode::OK);
@@ -759,9 +742,8 @@ void RunHolder(StressShared& shared, unsigned holder, HolderLog& log)
     if ((NextRandom(random) & 3U) == 0U)
     {
       ClearHeld(shared, lend.index, id);
-      bool was_stale = false;
-      TEST_ASSERT(shared.slots.Release(lend, &was_stale) == ErrorCode::OK);
-      (void)was_stale;
+      const ErrorCode released = shared.slots.Release(lend);
+      TEST_ASSERT(released == ErrorCode::OK || released == ErrorCode::ABORTED);
       ++log.released;
       continue;
     }

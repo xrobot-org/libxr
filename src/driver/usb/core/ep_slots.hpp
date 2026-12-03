@@ -117,10 +117,10 @@ class EndpointSlots
    * @return 由排队变为空闲的槽数 / Number of queued slots freed
    * @pre 仅 owner。 / Owner only.
    * @note 在途的槽不受影响，由 owner 之后以 FinishFree 结束。之后借出和认领返回
-   *       STATE_ERR；作废的槽交回时 Queue 返回 ABORTED，Release 返回 OK。
+   *       STATE_ERR；作废的槽交回时 Queue 与 Release 均返回 ABORTED。
    *       An in-flight slot is left alone; the owner ends it later with FinishFree.
    *       Afterwards lends and claims return STATE_ERR; a stale slot handed back gets
-   *       ABORTED from Queue and OK from Release.
+   *       ABORTED from both Queue and Release.
    */
   uint8_t Disable();
 
@@ -186,19 +186,15 @@ class EndpointSlots
   /**
    * @brief 交回借出或作废的槽，不排队 / Hand back a lent or stale slot without queuing
    * @param lend 当前这次借出 / The current lend
-   * @param was_stale 非空且返回 OK 时，若线性化交回时刻槽为 STALE 则写入 true，否则
-   *        写入 false；返回 STATE_ERR 时不修改
-   *
-   *        When non-null and returning OK, set to true if the slot was STALE at the
-   *        linearization point of the release, or false otherwise; untouched on
-   *        STATE_ERR.
-   * @return OK（包括作废的槽）；STATE_ERR：lend 不是当前这次借出，槽不受影响。
-   *         OK (a stale slot included); STATE_ERR: lend is not the current lend, and
-   *         the slot is left alone.
+   * @return OK：正常借出已交回并变空闲；ABORTED：槽在停用时被作废，现已空闲；
+   *         STATE_ERR：lend 不是当前这次借出，槽不受影响。
+   *         OK: the lent slot is handed back and now free; ABORTED: the slot was
+   *         marked stale by Disable and is now free; STATE_ERR: lend is not the
+   *         current lend, and the slot is left alone.
    * @note 任何上下文；同一个句柄不得在两个上下文中同时使用。
    *       Any context; one handle must not be used from two contexts at the same time.
    */
-  ErrorCode Release(const Lend& lend, bool* was_stale = nullptr);
+  ErrorCode Release(const Lend& lend);
 
   /**
    * @brief 取最早排队的槽转为在途 / Take the earliest queued slot and mark it in flight
