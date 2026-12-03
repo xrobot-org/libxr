@@ -170,7 +170,8 @@ ErrorCode Endpoint::Submit(const Slot& slot, size_t length, bool zlp, bool in_is
 
 ErrorCode Endpoint::ReleaseSlot(const Slot& slot)
 {
-  return slot_states_.Release({slot.index_, slot.stamp_});
+  const ErrorCode result = slot_states_.Release({slot.index_, slot.stamp_});
+  return result == ErrorCode::ABORTED ? ErrorCode::OK : result;
 }
 
 ErrorCode Endpoint::Receive(size_t bytes, bool in_isr)
@@ -181,25 +182,25 @@ ErrorCode Endpoint::Receive(size_t bytes, bool in_isr)
   {
     return result;
   }
-  // 认领成功之后才读随绑定变化的量；之后被停用则 Queue 返回 ABORTED。
+  // 认领成功之后才读随绑定变化的量；之后被停用则 Queue / Release 返回 ABORTED。
   // What changes with the binding is read only after the claim succeeded; a later
-  // disable makes Queue return ABORTED.
+  // disable makes Queue or Release return ABORTED.
   const uint32_t word = packet_.load(std::memory_order_relaxed);
   const size_t packet = static_cast<uint16_t>(word);
   const bool control = (word & CONTROL_TYPE_BIT) != 0U;
   const bool legal = bytes <= capacity_.load(std::memory_order_relaxed) &&
-                     (bytes == 0U ? control : bytes % packet == 0U);
-  if (!legal)
-  {
-    (void)slot_states_.Release(lend);
-    return ErrorCode::SIZE_ERR;
-  }
-  result = slot_states_.Queue(lend, {bytes, false}, false);
+                     (bytes == 0U ? control : (packet != 0U && bytes % packet == 0U));
+  result = legal ? slot_states_.Queue(lend, {bytes, false}, false)
+                 : slot_states_.Release(lend);
   if (result == ErrorCode::ABORTED)
   {
     // 认领之后端点被关闭，槽已空闲。
     // The endpoint was closed after the claim; the slot is free again.
     return ErrorCode::STATE_ERR;
+  }
+  if (!legal)
+  {
+    return ErrorCode::SIZE_ERR;
   }
   if (result == ErrorCode::OK)
   {

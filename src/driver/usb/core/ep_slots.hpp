@@ -35,16 +35,16 @@ namespace LibXR::USB
  *       only" are called by one serialized executor, never concurrently with each other,
  *       but concurrently with any-context operations.
  * @note 借出戳：每个槽一个 32 位计数。一次借出结束时（持有者在 Queue 或 Release 中交回）
- *       戳加一，写在槽状态改变之前；句柄只在戳等于该槽当前的戳时被接受，所以每次借出
- *       的句柄互不相同，交回之后立即失效。同一个句柄不得在两个上下文中同时使用：Queue
- *       和 Release 先推进戳、写请求参数，再做比较交换。
+ *       戳加一，写在槽状态改变之前；句柄只在戳等于该槽当前的戳时被接受，所以在 32 位戳
+ *       回绕前每次借出的句柄互不相同，交回之后立即失效。同一个句柄不得在两个上下文中同时
+ *       使用：Queue 和 Release 先推进戳、写请求参数，再做比较交换。
  *       Lend stamp: a 32-bit count per slot. It advances by one when a lend ends (the
  *       holder hands the slot back in Queue or Release), written before the slot state
  *       changes; a handle is accepted only while its stamp equals the slot's current
- *       one, so the handles of different lends differ and a handle stops being accepted
- *       the moment it is handed back. One handle must not be used from two contexts at
- *       the same time: Queue and Release advance the stamp and write the request
- *       parameters before their compare-and-swap.
+ *       one, so the handles of different lends differ until the 32-bit stamp wraps, and
+ *       a handle stops being accepted the moment it is handed back. One handle must not
+ *       be used from two contexts at the same time: Queue and Release advance the stamp
+ *       and write the request parameters before their compare-and-swap.
  * @note 状态字不记录绑定的代数。随绑定变化的量（包长、一次请求的上限）由调用者在借出
  *       或认领成功之后读取：此后端点若被停用，该槽作废，Queue 返回 ABORTED。
  *       The state word keeps no binding generation. The caller reads what changes with
@@ -117,10 +117,10 @@ class EndpointSlots
    * @return 由排队变为空闲的槽数 / Number of queued slots freed
    * @pre 仅 owner。 / Owner only.
    * @note 在途的槽不受影响，由 owner 之后以 FinishFree 结束。之后借出和认领返回
-   *       STATE_ERR；作废的槽交回时 Queue 返回 ABORTED，Release 返回 OK。
+   *       STATE_ERR；作废的槽交回时 Queue 与 Release 均返回 ABORTED。
    *       An in-flight slot is left alone; the owner ends it later with FinishFree.
    *       Afterwards lends and claims return STATE_ERR; a stale slot handed back gets
-   *       ABORTED from Queue and OK from Release.
+   *       ABORTED from both Queue and Release.
    */
   uint8_t Disable();
 
@@ -186,10 +186,13 @@ class EndpointSlots
   /**
    * @brief 交回借出或作废的槽，不排队 / Hand back a lent or stale slot without queuing
    * @param lend 当前这次借出 / The current lend
-   * @return OK（包括作废的槽）；STATE_ERR：lend 不是当前这次借出，槽不受影响。
-   *         OK (a stale slot included); STATE_ERR: lend is not the current lend, and
-   *         the slot is left alone.
-   * @note 任何上下文。 / Any context.
+   * @return OK：正常借出已交回并变空闲；ABORTED：槽在停用时被作废，现已空闲；
+   *         STATE_ERR：lend 不是当前这次借出，槽不受影响。
+   *         OK: the lent slot is handed back and now free; ABORTED: the slot was
+   *         marked stale by Disable and is now free; STATE_ERR: lend is not the
+   *         current lend, and the slot is left alone.
+   * @note 任何上下文；同一个句柄不得在两个上下文中同时使用。
+   *       Any context; one handle must not be used from two contexts at the same time.
    */
   ErrorCode Release(const Lend& lend);
 

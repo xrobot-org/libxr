@@ -220,11 +220,15 @@ void CheckDropAndDisable()
   first = LendIn(slots, 0U);
   second = LendIn(slots, 1U);
 
-  // 作废的槽 Release 返回 OK / Release of a stale slot returns OK
+  // 作废的槽 Release 返回 ABORTED / Release of a stale slot returns ABORTED
   TEST_ASSERT(slots.Disable() == 0U);
-  TEST_ASSERT(slots.Release(first) == ErrorCode::OK);
+  TEST_ASSERT(slots.Release(first) == ErrorCode::ABORTED);
   TEST_ASSERT(slots.Release(first) == ErrorCode::STATE_ERR);
-  TEST_ASSERT(slots.Release(second) == ErrorCode::OK);
+  // FREE 状态但 stamp 与句柄一致时同样返回 STATE_ERR / Matching stamp on FREE slot
+  // returns STATE_ERR
+  EndpointSlots fresh(1U);
+  TEST_ASSERT(fresh.Release({0U, 0U}) == ErrorCode::STATE_ERR);
+  TEST_ASSERT(slots.Release(second) == ErrorCode::ABORTED);
 
   // 在途的槽不受 Disable 影响，由 FinishFree 结束 / An in-flight slot survives Disable
   // and ends with FinishFree
@@ -275,7 +279,7 @@ void CheckStaleAcrossEnable()
   TEST_ASSERT(slots.ClaimForReceiving(claim) == ErrorCode::OK);
   TEST_ASSERT(claim.index == 1U);
   TEST_ASSERT(slots.ClaimForReceiving(lend) == ErrorCode::BUSY);
-  TEST_ASSERT(slots.Release(held) == ErrorCode::OK);
+  TEST_ASSERT(slots.Release(held) == ErrorCode::ABORTED);
   TEST_ASSERT(slots.ClaimForReceiving(lend) == ErrorCode::OK);
   TEST_ASSERT(lend.index == 0U);
   TEST_ASSERT(slots.Release(lend) == ErrorCode::OK);
@@ -738,7 +742,8 @@ void RunHolder(StressShared& shared, unsigned holder, HolderLog& log)
     if ((NextRandom(random) & 3U) == 0U)
     {
       ClearHeld(shared, lend.index, id);
-      TEST_ASSERT(shared.slots.Release(lend) == ErrorCode::OK);
+      const ErrorCode released = shared.slots.Release(lend);
+      TEST_ASSERT(released == ErrorCode::OK || released == ErrorCode::ABORTED);
       ++log.released;
       continue;
     }

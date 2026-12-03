@@ -17,15 +17,15 @@ using namespace LibXR::USB;
 // the exception: it reads the queueing order before its compare-and-swap, so its load
 // and its failure order are acquire.
 //
-// 戳不在状态字里。它只在一次借出结束时推进，由结束这次借出的一方（持有者在 Queue 或
-// Release 里，owner 在 FinishFree 里不需要，因为在途的槽没有句柄）在改变槽状态之前写入：
-// 所以槽处于 LENT 或 STALE 时，它的戳就是当前这次借出的戳，别人不会改。戳的读写用
-// acquire 和 release：过期句柄在任何上下文里读到的都不会是它自己的旧戳。
-// The stamps are not in the state word. A stamp advances only when a lend ends, written
-// by the party that ends it (the holder in Queue or Release) before the slot state
-// changes: so while a slot is LENT or STALE its stamp is that of the current lend and
-// nobody else changes it. Stamps are read with acquire and written with release, so an
-// expired handle never reads its own old stamp in any context.
+// 戳不在状态字里。由持有者独占使用当前句柄（同一句柄不得在两个上下文中同时使用）：
+// 一次借出结束时（持有者在 Queue 或 Release 里）先将戳加一再改变槽状态，所以在 32
+// 位戳回绕前，合法交回之后产生的过期句柄在任何上下文里都不会再读到自己的旧戳。
+//
+// The stamps are not in the state word. A handle is used exclusively by its holder (one
+// handle must not be used from two contexts at the same time): a stamp advances when a
+// lend ends (written by the holder in Queue or Release before the slot state changes), so
+// an expired handle after a hand-back never reads its own old stamp again in any context
+// until the 32-bit stamp wraps.
 
 EndpointSlots::EndpointSlots(uint8_t slot_count)
     : slot_count_(slot_count), records_(new Record[slot_count])
@@ -188,7 +188,7 @@ LibXR::ErrorCode EndpointSlots::Release(const Lend& lend)
     state = StateOf(old, index);
     ASSERT(state == LENT || state == STALE);
   }
-  return LibXR::ErrorCode::OK;
+  return (state == STALE) ? LibXR::ErrorCode::ABORTED : LibXR::ErrorCode::OK;
 }
 
 EndpointSlots::Queued EndpointSlots::TakeNext()

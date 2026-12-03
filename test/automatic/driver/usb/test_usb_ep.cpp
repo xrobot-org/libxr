@@ -2716,6 +2716,121 @@ struct EndpointSuite
     irq.join();
   }
 
+  /// Receive 并发 Close/rebind（含合法与非法长度）后不漏槽且状态收敛
+  /// Concurrent Close/rebind during Receive (with valid and illegal sizes) leaks no slots
+  static void CheckReceiveIllegalSizeAndRebind(bool pend)
+  {
+    // 并发交替 rebind (64 <-> 32) 与 Close，receiver 调用不同长度的 Receive
+    Memory mem;
+    ThreadDevice dev(pend);
+    FakeEndpoint ep(EPNumber::EP2, Direction::OUT, {mem.bytes, 256U});
+    TEST_ASSERT(dev.Register(ep) == ErrorCode::OK);
+
+    std::atomic<bool> stop_irq{false};
+    std::thread irq(
+        [&]()
+        {
+          while (!stop_irq.load(std::memory_order_acquire))
+          {
+            dev.Poll();
+          }
+        });
+    dev.RunInOwner([&](bool) { dev.SetStartGate(DeviceService::StartGate::ALL); });
+
+    uint32_t starts = 0U;
+    ep.on_start =
+        [&](FakeEndpoint& self, const FakeEndpoint::HwRequest& request, bool in_isr)
+    {
+      if ((starts++ & 1U) == 0U)
+      {
+        self.Report(in_isr, request.length, ErrorCode::OK);
+      }
+    };
+    struct Counter
+    {
+      FakeEndpoint* ep = nullptr;
+      uint32_t callbacks = 0U;
+      uint32_t outside_isr = 0U;
+    } count{&ep, 0U, 0U};
+    ep.SetOnComplete(Callback<const Completion&>::Create(
+        [](bool in_isr, Counter* c, const Completion& completion)
+        {
+          ++c->callbacks;
+          if (!in_isr)
+          {
+            ++c->outside_isr;
+          }
+          if (completion.slot.Valid())
+          {
+            TEST_ASSERT(c->ep->ReleaseSlot(completion.slot) == ErrorCode::OK);
+          }
+        },
+        &count));
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> accepted{0U};
+    std::atomic<uint32_t> odd{0U};
+    std::thread receiver(
+        [&]()
+        {
+          const size_t sizes[3] = {64U, 96U, 0U};
+          size_t idx = 0U;
+          while (!stop.load(std::memory_order_acquire))
+          {
+            const ErrorCode res = ep.Receive(sizes[idx % 3U], false);
+            ++idx;
+            if (res == ErrorCode::OK)
+            {
+              accepted.fetch_add(1U, std::memory_order_relaxed);
+            }
+            else if (res != ErrorCode::BUSY && res != ErrorCode::STATE_ERR &&
+                     res != ErrorCode::SIZE_ERR)
+            {
+              odd.fetch_add(1U, std::memory_order_relaxed);
+            }
+          }
+        });
+
+    for (uint32_t i = 0U; i < 1000U; ++i)
+    {
+      const uint16_t mps = (i % 2U == 0U) ? 64U : 32U;
+      ErrorCode res = ErrorCode::PENDING;
+      dev.RunInOwner([&](bool in_isr)
+                     { res = ep.Configure({Direction::OUT, Type::BULK, mps}, in_isr); });
+      TEST_ASSERT(res == ErrorCode::OK);
+      std::this_thread::yield();
+      dev.RunInOwner([&](bool in_isr) { ep.Close(in_isr); });
+    }
+    stop.store(true, std::memory_order_release);
+    receiver.join();
+
+    uint32_t callbacks = 0U;
+    uint32_t outside_isr = 0U;
+    dev.RunInOwner(
+        [&](bool)
+        {
+          callbacks = count.callbacks;
+          outside_isr = count.outside_isr;
+        });
+    TEST_ASSERT(odd.load() == 0U);
+    TEST_ASSERT(callbacks == accepted.load());
+    TEST_ASSERT(!pend || outside_isr == 0U);
+
+    ErrorCode res = ErrorCode::PENDING;
+    dev.RunInOwner(
+        [&](bool in_isr)
+        {
+          ep.on_start = nullptr;
+          res = ep.Configure({Direction::OUT, Type::BULK, 64U}, in_isr);
+        });
+    TEST_ASSERT(res == ErrorCode::OK);
+    TEST_ASSERT(ep.Receive(64U, false) == ErrorCode::OK);
+    TEST_ASSERT(ep.Receive(64U, false) == ErrorCode::OK);
+    TEST_ASSERT(ep.Receive(64U, false) == ErrorCode::BUSY);
+    stop_irq.store(true, std::memory_order_release);
+    irq.join();
+  }
+
   // ---------------------------------------------------------------------------
   // 不等待的停止 / Stops that do not wait
   // ---------------------------------------------------------------------------
@@ -5237,6 +5352,8 @@ struct EndpointSuite
     CheckThreads(true);
     CheckReceiveAgainstClose(false);
     CheckReceiveAgainstClose(true);
+    CheckReceiveIllegalSizeAndRebind(false);
+    CheckReceiveIllegalSizeAndRebind(true);
     for (const bool direct : {true, false})
     {
       CheckRowsWithoutStop(direct);
