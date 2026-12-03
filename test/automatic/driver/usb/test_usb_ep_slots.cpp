@@ -229,6 +229,18 @@ void CheckDropAndDisable()
   stale = false;
   TEST_ASSERT(slots.Release(first, &stale) == ErrorCode::STATE_ERR);
   TEST_ASSERT(!stale);
+  stale = true;
+  TEST_ASSERT(slots.Release(first, &stale) == ErrorCode::STATE_ERR);
+  TEST_ASSERT(stale);
+  // FREE 状态但 stamp 与句柄一致时同样返回 STATE_ERR 且不改写 *was_stale / Matching stamp
+  // on FREE slot returns STATE_ERR and leaves *was_stale untouched
+  EndpointSlots fresh(1U);
+  stale = true;
+  TEST_ASSERT(fresh.Release({0U, 0U}, &stale) == ErrorCode::STATE_ERR);
+  TEST_ASSERT(stale);
+  stale = false;
+  TEST_ASSERT(fresh.Release({0U, 0U}, &stale) == ErrorCode::STATE_ERR);
+  TEST_ASSERT(!stale);
   stale = false;
   TEST_ASSERT(slots.Release(second, &stale) == ErrorCode::OK);
   TEST_ASSERT(stale);
@@ -747,7 +759,9 @@ void RunHolder(StressShared& shared, unsigned holder, HolderLog& log)
     if ((NextRandom(random) & 3U) == 0U)
     {
       ClearHeld(shared, lend.index, id);
-      TEST_ASSERT(shared.slots.Release(lend) == ErrorCode::OK);
+      bool was_stale = false;
+      TEST_ASSERT(shared.slots.Release(lend, &was_stale) == ErrorCode::OK);
+      (void)was_stale;
       ++log.released;
       continue;
     }

@@ -2716,32 +2716,13 @@ struct EndpointSuite
     irq.join();
   }
 
-  /// Receive 非法长度不漏槽，并发 Close/rebind 后不漏槽且状态收敛
-  /// Receive illegal lengths leak no slots and converge cleanly across Close/rebind
-  static void CheckReceiveIllegalSizeAndRebind()
+  /// Receive 并发 Close/rebind（含合法与非法长度）后不漏槽且状态收敛
+  /// Concurrent Close/rebind during Receive (with valid and illegal sizes) leaks no slots
+  static void CheckReceiveIllegalSizeAndRebind(bool pend)
   {
-    {
-      Bench b(false, Direction::OUT, Type::BULK, 2U, 256U);
-      // capacity = 128, packet = 64: 0 (non-control), non-multiple, and > capacity ->
-      // SIZE_ERR
-      TEST_ASSERT(b.ep.Receive(0U, false) == ErrorCode::SIZE_ERR);
-      TEST_ASSERT(b.ep.Receive(65U, false) == ErrorCode::SIZE_ERR);
-      TEST_ASSERT(b.ep.Receive(256U, false) == ErrorCode::SIZE_ERR);
-      // 非法长度已归还槽，两个槽都仍可正常挂接收 / Illegal sizes released their slot
-      TEST_ASSERT(b.ep.Receive(64U, false) == ErrorCode::OK);
-      TEST_ASSERT(b.ep.Receive(64U, false) == ErrorCode::OK);
-      TEST_ASSERT(b.ep.Receive(64U, false) == ErrorCode::BUSY);
-      b.Report(ErrorCode::OK, 64U);
-      b.Report(ErrorCode::OK, 64U);
-      TEST_ASSERT(b.rec.seen.size() == 2U);
-      TEST_ASSERT(b.ep.ReleaseSlot(b.rec.At(0).slot) == ErrorCode::OK);
-      TEST_ASSERT(b.ep.ReleaseSlot(b.rec.At(1).slot) == ErrorCode::OK);
-      b.dev.AsOwner([&](bool in_isr) { b.ep.Close(in_isr); });
-    }
-
     // 并发交替 rebind (64 <-> 32) 与 Close，receiver 调用不同长度的 Receive
     Memory mem;
-    ThreadDevice dev(false);
+    ThreadDevice dev(pend);
     FakeEndpoint ep(EPNumber::EP2, Direction::OUT, {mem.bytes, 256U});
     TEST_ASSERT(dev.Register(ep) == ErrorCode::OK);
 
@@ -2769,11 +2750,16 @@ struct EndpointSuite
     {
       FakeEndpoint* ep = nullptr;
       uint32_t callbacks = 0U;
-    } count{&ep, 0U};
+      uint32_t outside_isr = 0U;
+    } count{&ep, 0U, 0U};
     ep.SetOnComplete(Callback<const Completion&>::Create(
-        [](bool, Counter* c, const Completion& completion)
+        [](bool in_isr, Counter* c, const Completion& completion)
         {
           ++c->callbacks;
+          if (!in_isr)
+          {
+            ++c->outside_isr;
+          }
           if (completion.slot.Valid())
           {
             TEST_ASSERT(c->ep->ReleaseSlot(completion.slot) == ErrorCode::OK);
@@ -2819,9 +2805,16 @@ struct EndpointSuite
     receiver.join();
 
     uint32_t callbacks = 0U;
-    dev.RunInOwner([&](bool) { callbacks = count.callbacks; });
+    uint32_t outside_isr = 0U;
+    dev.RunInOwner(
+        [&](bool)
+        {
+          callbacks = count.callbacks;
+          outside_isr = count.outside_isr;
+        });
     TEST_ASSERT(odd.load() == 0U);
     TEST_ASSERT(callbacks == accepted.load());
+    TEST_ASSERT(!pend || outside_isr == 0U);
 
     ErrorCode res = ErrorCode::PENDING;
     dev.RunInOwner(
@@ -5359,7 +5352,8 @@ struct EndpointSuite
     CheckThreads(true);
     CheckReceiveAgainstClose(false);
     CheckReceiveAgainstClose(true);
-    CheckReceiveIllegalSizeAndRebind();
+    CheckReceiveIllegalSizeAndRebind(false);
+    CheckReceiveIllegalSizeAndRebind(true);
     for (const bool direct : {true, false})
     {
       CheckRowsWithoutStop(direct);

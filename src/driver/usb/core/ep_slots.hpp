@@ -186,9 +186,12 @@ class EndpointSlots
   /**
    * @brief 交回借出或作废的槽，不排队 / Hand back a lent or stale slot without queuing
    * @param lend 当前这次借出 / The current lend
-   * @param was_stale 非空且返回 OK 时，若线性化交回时刻槽为 STALE 则写入 true，否则 false
+   * @param was_stale 非空且返回 OK 时，若线性化交回时刻槽为 STALE 则写入 true，否则
+   *        写入 false；返回 STATE_ERR 时不修改
+   *
    *        When non-null and returning OK, set to true if the slot was STALE at the
-   *        linearization point of the release, or false otherwise.
+   *        linearization point of the release, or false otherwise; untouched on
+   *        STATE_ERR.
    * @return OK（包括作废的槽）；STATE_ERR：lend 不是当前这次借出，槽不受影响。
    *         OK (a stale slot included); STATE_ERR: lend is not the current lend, and
    *         the slot is left alone.
