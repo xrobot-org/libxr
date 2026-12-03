@@ -321,7 +321,7 @@ void MSPM0UART::HandleService(uint32_t events, bool in_isr)
   if ((events & EVENT_EOT_DONE) != 0U)
   {
     tx_draining_ = false;
-    DL_UART_disableInterrupt(res_.instance, EOT_INTERRUPT_MASK);
+    DisableUartInterrupt(EOT_INTERRUPT_MASK);
   }
 
   if ((events & (EVENT_CONFIG | EVENT_DMA_DONE_TX | EVENT_EOT_DONE | EVENT_RX_WORK)) !=
@@ -418,7 +418,7 @@ void MSPM0UART::HandleTxDone(bool in_isr)
   }
   else
   {
-    DL_UART_disableInterrupt(res_.instance, TX_DONE_INTERRUPT_MASK);
+    DisableUartInterrupt(TX_DONE_INTERRUPT_MASK);
     DL_UART_disableDMATransmitEvent(res_.instance);
   }
 }
@@ -440,14 +440,14 @@ void MSPM0UART::HandleMainRx(bool in_isr)
   auto queue = _read_port.GetReadQueue(in_isr);
   if (queue.EmptySize() != 0U)
   {
-    DL_UART_enableInterrupt(res_.instance, RX_INTERRUPT_MASK);
+    EnableUartInterrupt(RX_INTERRUPT_MASK);
   }
 
   while (!DL_UART_isRXFIFOEmpty(res_.instance))
   {
     if (queue.EmptySize() == 0U)
     {
-      DL_UART_disableInterrupt(res_.instance, RX_INTERRUPT_MASK);
+      DisableUartInterrupt(RX_INTERRUPT_MASK);
       break;
     }
 
@@ -498,6 +498,46 @@ void MSPM0UART::HandleExtendRx(bool in_isr)
   queue.Publish();
 }
 
+void MSPM0UART::EnableUartInterrupt(uint32_t mask)
+{
+  // CPU_INT.IMASK 无硬件 ISET/ICLR 别名，临界区防止线程与 ISR 读改写互相覆盖。
+  // CPU_INT.IMASK has no ISET/ICLR alias; guard thread/ISR read-modify-write.
+  const uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  DL_UART_enableInterrupt(res_.instance, mask);
+  __set_PRIMASK(primask);
+}
+
+void MSPM0UART::DisableUartInterrupt(uint32_t mask)
+{
+  const uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  DL_UART_disableInterrupt(res_.instance, mask);
+  __set_PRIMASK(primask);
+}
+
+void MSPM0UART::DisarmRxGapToActivity()
+{
+  const uint16_t gap_compare = RxGapCompare();
+  const bool wrapped_before =
+      DL_UART_getRawInterruptStatus(res_.instance, RX_LIN_OVERFLOW_MASK) != 0U;
+  DisableUartInterrupt(RX_GAP_INTERRUPT_MASK);
+  DL_UART_clearInterruptStatus(res_.instance, RX_GAP_INTERRUPT_MASK |
+                                                  RX_ACTIVITY_INTERRUPT_MASK |
+                                                  RX_LIN_OVERFLOW_MASK);
+  EnableUartInterrupt(RX_ACTIVITY_INTERRUPT_MASK);
+  DL_UART_disableLINCounter(res_.instance);
+  const uint16_t count = DL_UART_getLINCounterValue(res_.instance);
+  const bool wrapped_after =
+      DL_UART_getRawInterruptStatus(res_.instance, RX_LIN_OVERFLOW_MASK) != 0U;
+  if (!wrapped_before && !wrapped_after && count < gap_compare)
+  {
+    DisableUartInterrupt(RX_ACTIVITY_INTERRUPT_MASK);
+    DL_UART_enableLINCounter(res_.instance);
+    EnableUartInterrupt(RX_GAP_INTERRUPT_MASK);
+  }
+}
+
 void MSPM0UART::HandleUartInterrupt()
 {
   constexpr uint32_t MASK = RX_ERROR_INTERRUPT_MASK | RX_INTERRUPT_MASK |
@@ -512,33 +552,24 @@ void MSPM0UART::HandleUartInterrupt()
 
   if ((pending & RX_TIMEOUT_INTERRUPT_MASK) != 0U)
   {
-    DL_UART_disableInterrupt(res_.instance, RX_TIMEOUT_INTERRUPT_MASK);
+    DisableUartInterrupt(RX_TIMEOUT_INTERRUPT_MASK);
   }
   DL_UART_clearInterruptStatus(res_.instance, pending & MASK);
 
   uint32_t events = 0U;
   if ((pending & RX_GAP_INTERRUPT_MASK) != 0U)
   {
-    DL_UART_disableInterrupt(res_.instance, RX_GAP_INTERRUPT_MASK);
-    DL_UART_clearInterruptStatus(res_.instance,
-                                 RX_GAP_INTERRUPT_MASK | RX_ACTIVITY_INTERRUPT_MASK);
-    DL_UART_enableInterrupt(res_.instance, RX_ACTIVITY_INTERRUPT_MASK);
-    if (DL_UART_getLINCounterValue(res_.instance) < rx_gap_compare_)
-    {
-      DL_UART_disableInterrupt(res_.instance, RX_ACTIVITY_INTERRUPT_MASK);
-      DL_UART_enableInterrupt(res_.instance, RX_GAP_INTERRUPT_MASK);
-    }
+    DisarmRxGapToActivity();
   }
   else if ((pending & RX_ACTIVITY_INTERRUPT_MASK) != 0U)
   {
-    DL_UART_disableInterrupt(res_.instance, RX_ACTIVITY_INTERRUPT_MASK);
-    DL_UART_clearInterruptStatus(res_.instance,
-                                 RX_ACTIVITY_INTERRUPT_MASK | RX_GAP_INTERRUPT_MASK);
-    DL_UART_enableInterrupt(res_.instance, RX_GAP_INTERRUPT_MASK);
-    if (DL_UART_getLINCounterValue(res_.instance) >= rx_gap_compare_)
-    {
-      events |= EVENT_RX_WORK;
-    }
+    DisableUartInterrupt(RX_ACTIVITY_INTERRUPT_MASK);
+    DL_UART_setLINCounterValue(res_.instance, 0U);
+    DL_UART_clearInterruptStatus(res_.instance, RX_ACTIVITY_INTERRUPT_MASK |
+                                                    RX_GAP_INTERRUPT_MASK |
+                                                    RX_LIN_OVERFLOW_MASK);
+    DL_UART_enableLINCounter(res_.instance);
+    EnableUartInterrupt(RX_GAP_INTERRUPT_MASK);
   }
 
   if ((pending &
@@ -709,29 +740,29 @@ void MSPM0UART::ApplyConfig(UART::Configuration config)
 
   if (res_.rx_mode == RxMode::EXTEND_DMA)
   {
-    rx_gap_compare_ = static_cast<uint16_t>(GapCompare(res_.clock_freq, config));
     DL_UART_setLINCounterValue(res_.instance, 0U);
-    DL_UART_setLINCounterCompareValue(res_.instance, rx_gap_compare_);
+    DL_UART_setLINCounterCompareValue(
+        res_.instance, static_cast<uint16_t>(GapCompare(res_.clock_freq, config)));
     DL_UART_enableLINCounterCompareMatch(res_.instance);
     DL_UART_disableLINCountWhileLow(res_.instance);
     DL_UART_enableLINCounterClearOnFallingEdge(res_.instance);
-    DL_UART_enableLINCounter(res_.instance);
+    DL_UART_disableLINCounter(res_.instance);
   }
 }
 
 void MSPM0UART::StartDataPath()
 {
-  DL_UART_disableInterrupt(res_.instance, 0xFFFFFFFFU);
+  DisableUartInterrupt(0xFFFFFFFFU);
   DL_UART_clearInterruptStatus(res_.instance, 0xFFFFFFFFU);
   DL_UART_clearDMATransmitEventStatus(res_.instance);
   DL_UART_clearDMAReceiveEventStatus(res_.instance, DL_UART_DMA_INTERRUPT_RX);
   DL_UART_disableDMAReceiveEvent(res_.instance, DL_UART_DMA_INTERRUPT_RX);
   DL_UART_disableDMATransmitEvent(res_.instance);
-  DL_UART_enableInterrupt(res_.instance, RX_ERROR_INTERRUPT_MASK);
+  EnableUartInterrupt(RX_ERROR_INTERRUPT_MASK);
 
   if (res_.rx_mode == RxMode::MAIN_BYTE_IRQ)
   {
-    DL_UART_enableInterrupt(res_.instance, RX_INTERRUPT_MASK);
+    EnableUartInterrupt(RX_INTERRUPT_MASK);
   }
   else
   {
@@ -739,7 +770,7 @@ void MSPM0UART::StartDataPath()
     DL_DMA_clearInterruptStatus(DMA, dma_mask);
     DL_DMA_enableInterrupt(DMA, dma_mask);
     DL_DMA_enableChannel(DMA, res_.dma_rx_channel);
-    DL_UART_enableInterrupt(res_.instance, RX_ACTIVITY_INTERRUPT_MASK);
+    EnableUartInterrupt(RX_ACTIVITY_INTERRUPT_MASK);
     DL_UART_enableDMAReceiveEvent(res_.instance, DL_UART_DMA_INTERRUPT_RX);
     rx_dma_cursor_ = 0U;
   }
@@ -750,15 +781,15 @@ void MSPM0UART::StartDataPath()
 
 void MSPM0UART::StopDataPath()
 {
-  DL_UART_disableInterrupt(res_.instance, RX_ERROR_INTERRUPT_MASK | RX_INTERRUPT_MASK |
-                                              RX_TIMEOUT_INTERRUPT_MASK |
-                                              TX_DONE_INTERRUPT_MASK |
-                                              EOT_INTERRUPT_MASK | RX_GAP_INTERRUPT_MASK |
-                                              RX_ACTIVITY_INTERRUPT_MASK);
+  DisableUartInterrupt(RX_ERROR_INTERRUPT_MASK | RX_INTERRUPT_MASK |
+                       RX_TIMEOUT_INTERRUPT_MASK | TX_DONE_INTERRUPT_MASK |
+                       EOT_INTERRUPT_MASK | RX_GAP_INTERRUPT_MASK |
+                       RX_ACTIVITY_INTERRUPT_MASK);
   DL_UART_disableDMAReceiveEvent(res_.instance, DL_UART_DMA_INTERRUPT_RX);
   DL_UART_disableDMATransmitEvent(res_.instance);
   if (res_.rx_mode == RxMode::EXTEND_DMA)
   {
+    DL_UART_disableLINCounter(res_.instance);
     DL_DMA_disableChannel(DMA, res_.dma_rx_channel);
     DL_DMA_disableInterrupt(DMA, DmaRawMask(res_.dma_rx_channel, res_.rx_half_interrupt));
   }
@@ -789,7 +820,7 @@ void MSPM0UART::StartTxDma(uint8_t half, size_t size)
   DL_UART_clearInterruptStatus(res_.instance,
                                TX_DONE_INTERRUPT_MASK | EOT_INTERRUPT_MASK);
   tx_draining_ = true;
-  DL_UART_enableInterrupt(res_.instance, TX_DONE_INTERRUPT_MASK);
+  EnableUartInterrupt(TX_DONE_INTERRUPT_MASK);
   DL_UART_enableDMATransmitEvent(res_.instance);
   __DMB();
   DL_DMA_enableChannel(DMA, res_.dma_tx_channel);
@@ -814,7 +845,7 @@ void MSPM0UART::TryApplyPublishedConfig(bool in_isr)
     // DMA has finished but the last bytes may still be shifting out; configure once
     // EOT is set, including when it was set before the interrupt is enabled. RX is
     // not considered; a byte being received is dropped with the configuration.
-    DL_UART_enableInterrupt(res_.instance, EOT_INTERRUPT_MASK);
+    EnableUartInterrupt(EOT_INTERRUPT_MASK);
     return;
   }
 

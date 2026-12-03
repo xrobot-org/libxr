@@ -236,6 +236,7 @@ class MSPM0UART : public UART
       DL_UART_INTERRUPT_RX_TIMEOUT_ERROR;
   static constexpr uint32_t RX_GAP_INTERRUPT_MASK = DL_UART_INTERRUPT_LINC0_MATCH;
   static constexpr uint32_t RX_ACTIVITY_INTERRUPT_MASK = DL_UART_INTERRUPT_RXD_NEG_EDGE;
+  static constexpr uint32_t RX_LIN_OVERFLOW_MASK = DL_UART_INTERRUPT_LIN_COUNTER_OVERFLOW;
   static constexpr uint32_t TX_DONE_INTERRUPT_MASK = DL_UART_INTERRUPT_DMA_DONE_TX;
   static constexpr uint32_t EOT_INTERRUPT_MASK = DL_UART_INTERRUPT_EOT_DONE;
 
@@ -253,6 +254,13 @@ class MSPM0UART : public UART
   void HandleExtendRx(bool in_isr);
   /// 通知接收空间释放 / Notify RX space release.
   void NotifyReadSpace(bool in_isr);
+  /// 原子开启 UART 中断掩码 / Atomically enable UART interrupt masks.
+  void EnableUartInterrupt(uint32_t mask);
+  /// 原子关闭 UART 中断掩码 / Atomically disable UART interrupt masks.
+  void DisableUartInterrupt(uint32_t mask);
+  /// 从突发间隔中断退回空闲起始位检测 / Disarm gap compare and return to idle RX edge
+  /// detection.
+  void DisarmRxGapToActivity();
   /// 确认 UART 中断快照并发布进展 / Acknowledge UART status and publish progress.
   void HandleUartInterrupt();
   /// 发布接收 DMA 进展 / Publish RX DMA progress.
@@ -286,6 +294,11 @@ class MSPM0UART : public UART
 
   /// 获取接收 DMA 环容量 / Get RX DMA ring capacity.
   [[nodiscard]] size_t RxCapacity() const { return rx_dma_storage_.size_; }
+  /// 读取当前配置的 LIN 间隔比较阈值 / Read configured LIN gap compare threshold.
+  [[nodiscard]] uint16_t RxGapCompare() const
+  {
+    return static_cast<uint16_t>(res_.instance->LINC0 & UART_LINC0_DATA_MASK);
+  }
 
   /// 生成 DMA 完成中断掩码 / Build a DMA completion mask.
   static uint32_t DmaCompleteMask(uint8_t channel)
@@ -322,8 +335,6 @@ class MSPM0UART : public UART
   bool tx_draining_ = false;
   /// 上次已处理的接收位置 / Last processed RX position.
   size_t rx_dma_cursor_ = 0U;
-  /// Extend 模式 LIN 间隔比较阈值 / Extend mode LIN gap compare threshold.
-  uint16_t rx_gap_compare_ = 0U;
 
   /// 唯一收发与配置处理器 / Sole I/O and configuration service.
   SerializedService service_{};
