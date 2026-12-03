@@ -50,3 +50,5 @@ RUN set -eux; \
     ln -sf /opt/ci-tools/bin/cmake-format /usr/local/bin/cmake-format; \
     clang-format --version; \
     cmake-format --version
+
+RUN git config --system --add safe.directory '*'

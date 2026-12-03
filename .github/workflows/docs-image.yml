@@ -7,12 +7,17 @@ on:
     paths:
       - "doc/ci.Dockerfile"
       - ".github/workflows/docs-image.yml"
+  pull_request:
+    branches: ["master", "dev"]
+    paths:
+      - "doc/ci.Dockerfile"
+      - ".github/workflows/docs-image.yml"
   # Allow manual rebuilds (e.g. to pick up a new base image).
   workflow_dispatch:
 
 concurrency:
-  group: "docs-image"
-  cancel-in-progress: true
+  group: "docs-image-${{ github.ref }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -24,21 +29,45 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # GHCR repository names must be lowercase; the owner login may not be.
+      - name: Compute image metadata
+        id: meta
+        shell: bash
+        env:
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/libxr-docs"
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            push="false"
+            tags="${image}:pr-${PR_NUM}"
+          elif [[ "${GITHUB_REF}" == "refs/heads/master" ]]; then
+            push="true"
+            tags="${image}:latest,${image}:master"
+          elif [[ "${GITHUB_REF}" == "refs/heads/dev" ]]; then
+            push="true"
+            tags="${image}:dev"
+          else
+            push="false"
+            tags="${image}:manual"
+          fi
+          {
+            echo "push=${push}"
+            echo "tags=${tags}"
+          } >> "${GITHUB_OUTPUT}"
+
       - name: Log in to GHCR
+        if: steps.meta.outputs.push == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # GHCR repository names must be lowercase; the owner login may not be.
-      - name: Compute image name
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/libxr-docs" >> "$GITHUB_ENV"
-
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: doc
           file: doc/ci.Dockerfile
-          push: true
-          tags: ${{ env.IMAGE }}:latest
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
