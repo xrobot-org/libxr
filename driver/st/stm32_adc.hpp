@@ -154,33 +154,52 @@ class STM32ADC
   {
   }
 
-  // 有 ConversionDataManagement 的时候，只看 ConversionDataManagement ==
-  // ADC_CONVERSIONDATA_DMA_CIRCULAR
+  // 有 ConversionDataManagement 时，对异构芯片中仍走 DMAContinuousRequests 的实例
+  // （如 STM32H723..735 的 ADC3、STM32U5 的 ADC4）按 hadc->Instance 分流；
+  // STM32H5 等未定义 ADC_CONVERSIONDATA_DMA_CIRCULAR 时回退检查 DMAContinuousRequests。
   template <typename T>
-  static typename std::enable_if<HasConversionDataManagement<T>::value>::type
-  AssertDMAContReqEnabled(T hadc)
+  static void AssertDMAContReqEnabled(T hadc)
   {
+    if constexpr (HasConversionDataManagement<T>::value)
+    {
 #ifdef ADC_CONVERSIONDATA_DMA_CIRCULAR
-    ASSERT(hadc->Init.ConversionDataManagement == ADC_CONVERSIONDATA_DMA_CIRCULAR);
-#else
-    UNUSED(hadc);
+      if constexpr (HasDMAContinuousRequests<T>::value)
+      {
+#if defined(ADC_VER_V5_V90) && defined(ADC3)
+        if (hadc->Instance == ADC3)
+        {
+          ASSERT(hadc->Init.DMAContinuousRequests == ENABLE);
+          return;
+        }
 #endif
-  }
-
-  // 没有 ConversionDataManagement，但有 DMAContinuousRequests => 维持原有检查
-  template <typename T>
-  static typename std::enable_if<!HasConversionDataManagement<T>::value &&
-                                 HasDMAContinuousRequests<T>::value>::type
-  AssertDMAContReqEnabled(T hadc)
-  {
-    ASSERT(hadc->Init.DMAContinuousRequests == ENABLE);
-  }
-
-  template <typename T>
-  static typename std::enable_if<!HasConversionDataManagement<T>::value &&
-                                 !HasDMAContinuousRequests<T>::value>::type
-  AssertDMAContReqEnabled(T)
-  {
+#if defined(ADC4) && defined(ADC4_CFGR1_DMACFG)
+        if (hadc->Instance == ADC4)
+        {
+          ASSERT(hadc->Init.DMAContinuousRequests == ENABLE);
+          return;
+        }
+#endif
+      }
+      ASSERT(hadc->Init.ConversionDataManagement == ADC_CONVERSIONDATA_DMA_CIRCULAR);
+#else
+      if constexpr (HasDMAContinuousRequests<T>::value)
+      {
+        ASSERT(hadc->Init.DMAContinuousRequests == ENABLE);
+      }
+      else
+      {
+        UNUSED(hadc);
+      }
+#endif
+    }
+    else if constexpr (HasDMAContinuousRequests<T>::value)
+    {
+      ASSERT(hadc->Init.DMAContinuousRequests == ENABLE);
+    }
+    else
+    {
+      UNUSED(hadc);
+    }
   }
 
   template <typename T>
