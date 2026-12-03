@@ -3,7 +3,7 @@ name: Build Docs Image
 on:
   # Rebuild when the image definition changes.
   push:
-    branches: ["master"]
+    branches: ["master", "dev"]
     paths:
       - "doc/ci.Dockerfile"
       - ".github/workflows/docs-image.yml"
