@@ -98,7 +98,12 @@ void CheckLinuxMachineIdParser()
   TEST_ASSERT(LibXR::LinuxHardwareID::ParseMachineIdHex(kValidCrlf, 34U, out));
 
   const char* kAllZero = "00000000000000000000000000000000\n";
+  std::memset(out, 0xA5U, sizeof(out));
   TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(kAllZero, 33U, out));
+  for (uint8_t b : out)
+  {
+    TEST_ASSERT(b == 0xA5U);
+  }
 
   const char* kUninit = "uninitialized\n";
   TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(kUninit, 14U, out));
@@ -110,7 +115,12 @@ void CheckLinuxMachineIdParser()
   TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(kMultiLine, 35U, out));
 
   const char* kBadHex = "0123456789abcdefABCDEF012345678g\n";
+  std::memset(out, 0xA5U, sizeof(out));
   TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(kBadHex, 33U, out));
+  for (uint8_t b : out)
+  {
+    TEST_ASSERT(b == 0xA5U);
+  }
 
   TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(nullptr, 32U, out));
   TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(kValidRaw, 32U, nullptr));

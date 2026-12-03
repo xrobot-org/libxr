@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstring>
 
 namespace LibXR
 {
@@ -83,6 +84,7 @@ bool LinuxHardwareID::ParseMachineIdHex(const char* text, size_t len,
     return false;
   }
 
+  uint8_t tmp[16]{};
   bool any_nonzero = false;
   for (size_t i = 0U; i < 16U; ++i)
   {
@@ -92,13 +94,18 @@ bool LinuxHardwareID::ParseMachineIdHex(const char* text, size_t len,
     {
       return false;
     }
-    out[i] = static_cast<uint8_t>((hi << 4) | lo);
-    if (out[i] != 0U)
+    tmp[i] = static_cast<uint8_t>((hi << 4) | lo);
+    if (tmp[i] != 0U)
     {
       any_nonzero = true;
     }
   }
-  return any_nonzero;
+  if (!any_nonzero)
+  {
+    return false;
+  }
+  std::memcpy(out, tmp, sizeof(tmp));
+  return true;
 }
 
 LinuxHardwareID::LinuxHardwareID() noexcept

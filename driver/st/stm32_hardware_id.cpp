@@ -20,6 +20,21 @@ STM32HardwareID::STM32HardwareID() noexcept
   }
 #endif
 
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U) && defined(SCB_CCR_DC_Msk) && \
+    defined(MPU_CTRL_ENABLE_Msk)
+  // STM32H7R/S 共享 0x08FFF800 且为 Cortex-M7 D-Cache；未启用 MPU Non-cacheable
+  // 区域时开启 D-Cache 直读可能触发 32 B cache linefill 双位 ECC BusFault。
+  // On STM32H7R/S (0x08FFF800 with Cortex-M7 D-Cache), abort safely if D-Cache is
+  // enabled without MPU enabled (cannot disable D-Cache at runtime due to DMA coherency).
+  if constexpr (UID_ADDR == 0x08FFF800UL)
+  {
+    if (((SCB->CCR & SCB_CCR_DC_Msk) != 0U) && ((MPU->CTRL & MPU_CTRL_ENABLE_Msk) == 0U))
+    {
+      return;
+    }
+  }
+#endif
+
   uint32_t words[3]{};
 
 #if defined(ICACHE) && defined(ICACHE_CR_EN)
