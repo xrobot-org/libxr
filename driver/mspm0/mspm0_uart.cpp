@@ -502,7 +502,8 @@ void MSPM0UART::HandleUartInterrupt()
 {
   constexpr uint32_t MASK = RX_ERROR_INTERRUPT_MASK | RX_INTERRUPT_MASK |
                             RX_TIMEOUT_INTERRUPT_MASK | TX_DONE_INTERRUPT_MASK |
-                            EOT_INTERRUPT_MASK | RX_GAP_INTERRUPT_MASK;
+                            EOT_INTERRUPT_MASK | RX_GAP_INTERRUPT_MASK |
+                            RX_ACTIVITY_INTERRUPT_MASK;
   const uint32_t pending = DL_UART_getEnabledInterruptStatus(res_.instance, MASK);
   if (pending == 0U)
   {
@@ -516,6 +517,30 @@ void MSPM0UART::HandleUartInterrupt()
   DL_UART_clearInterruptStatus(res_.instance, pending & MASK);
 
   uint32_t events = 0U;
+  if ((pending & RX_GAP_INTERRUPT_MASK) != 0U)
+  {
+    DL_UART_disableInterrupt(res_.instance, RX_GAP_INTERRUPT_MASK);
+    DL_UART_clearInterruptStatus(res_.instance,
+                                 RX_GAP_INTERRUPT_MASK | RX_ACTIVITY_INTERRUPT_MASK);
+    DL_UART_enableInterrupt(res_.instance, RX_ACTIVITY_INTERRUPT_MASK);
+    if (DL_UART_getLINCounterValue(res_.instance) < rx_gap_compare_)
+    {
+      DL_UART_disableInterrupt(res_.instance, RX_ACTIVITY_INTERRUPT_MASK);
+      DL_UART_enableInterrupt(res_.instance, RX_GAP_INTERRUPT_MASK);
+    }
+  }
+  else if ((pending & RX_ACTIVITY_INTERRUPT_MASK) != 0U)
+  {
+    DL_UART_disableInterrupt(res_.instance, RX_ACTIVITY_INTERRUPT_MASK);
+    DL_UART_clearInterruptStatus(res_.instance,
+                                 RX_ACTIVITY_INTERRUPT_MASK | RX_GAP_INTERRUPT_MASK);
+    DL_UART_enableInterrupt(res_.instance, RX_GAP_INTERRUPT_MASK);
+    if (DL_UART_getLINCounterValue(res_.instance) >= rx_gap_compare_)
+    {
+      events |= EVENT_RX_WORK;
+    }
+  }
+
   if ((pending &
        (RX_INTERRUPT_MASK | RX_TIMEOUT_INTERRUPT_MASK | RX_GAP_INTERRUPT_MASK)) != 0U)
   {
@@ -684,9 +709,9 @@ void MSPM0UART::ApplyConfig(UART::Configuration config)
 
   if (res_.rx_mode == RxMode::EXTEND_DMA)
   {
+    rx_gap_compare_ = static_cast<uint16_t>(GapCompare(res_.clock_freq, config));
     DL_UART_setLINCounterValue(res_.instance, 0U);
-    DL_UART_setLINCounterCompareValue(
-        res_.instance, static_cast<uint16_t>(GapCompare(res_.clock_freq, config)));
+    DL_UART_setLINCounterCompareValue(res_.instance, rx_gap_compare_);
     DL_UART_enableLINCounterCompareMatch(res_.instance);
     DL_UART_disableLINCountWhileLow(res_.instance);
     DL_UART_enableLINCounterClearOnFallingEdge(res_.instance);
@@ -714,7 +739,7 @@ void MSPM0UART::StartDataPath()
     DL_DMA_clearInterruptStatus(DMA, dma_mask);
     DL_DMA_enableInterrupt(DMA, dma_mask);
     DL_DMA_enableChannel(DMA, res_.dma_rx_channel);
-    DL_UART_enableInterrupt(res_.instance, RX_GAP_INTERRUPT_MASK);
+    DL_UART_enableInterrupt(res_.instance, RX_ACTIVITY_INTERRUPT_MASK);
     DL_UART_enableDMAReceiveEvent(res_.instance, DL_UART_DMA_INTERRUPT_RX);
     rx_dma_cursor_ = 0U;
   }
@@ -728,7 +753,8 @@ void MSPM0UART::StopDataPath()
   DL_UART_disableInterrupt(res_.instance, RX_ERROR_INTERRUPT_MASK | RX_INTERRUPT_MASK |
                                               RX_TIMEOUT_INTERRUPT_MASK |
                                               TX_DONE_INTERRUPT_MASK |
-                                              EOT_INTERRUPT_MASK | RX_GAP_INTERRUPT_MASK);
+                                              EOT_INTERRUPT_MASK | RX_GAP_INTERRUPT_MASK |
+                                              RX_ACTIVITY_INTERRUPT_MASK);
   DL_UART_disableDMAReceiveEvent(res_.instance, DL_UART_DMA_INTERRUPT_RX);
   DL_UART_disableDMATransmitEvent(res_.instance);
   if (res_.rx_mode == RxMode::EXTEND_DMA)

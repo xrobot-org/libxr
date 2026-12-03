@@ -235,6 +235,7 @@ class MSPM0UART : public UART
   static constexpr uint32_t RX_TIMEOUT_INTERRUPT_MASK =
       DL_UART_INTERRUPT_RX_TIMEOUT_ERROR;
   static constexpr uint32_t RX_GAP_INTERRUPT_MASK = DL_UART_INTERRUPT_LINC0_MATCH;
+  static constexpr uint32_t RX_ACTIVITY_INTERRUPT_MASK = DL_UART_INTERRUPT_RXD_NEG_EDGE;
   static constexpr uint32_t TX_DONE_INTERRUPT_MASK = DL_UART_INTERRUPT_DMA_DONE_TX;
   static constexpr uint32_t EOT_INTERRUPT_MASK = DL_UART_INTERRUPT_EOT_DONE;
 
@@ -321,6 +322,8 @@ class MSPM0UART : public UART
   bool tx_draining_ = false;
   /// 上次已处理的接收位置 / Last processed RX position.
   size_t rx_dma_cursor_ = 0U;
+  /// Extend 模式 LIN 间隔比较阈值 / Extend mode LIN gap compare threshold.
+  uint16_t rx_gap_compare_ = 0U;
 
   /// 唯一收发与配置处理器 / Sole I/O and configuration service.
   SerializedService service_{};
