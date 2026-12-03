@@ -1,6 +1,7 @@
 set(${PROJECT_NAME}_DRIVER_CPP_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/hpm_dma.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/hpm_gpio.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/hpm_hardware_id.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/hpm_i2c.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/hpm_power.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/hpm_pwm.cpp"

@@ -48,7 +48,8 @@ class DeviceComposition
    * @param languages 字符串语言包 / String language packs
    * @param configs 每个配置的类列表；同一个类可以出现在多个配置中 / Class list of each
    *        configuration; one class may appear in several
-   * @param uid 序列号字符串后缀，可为空 / Serial-number suffix, may be empty
+   * @param uid 序列号字符串后缀，可为空（构造期间拷贝，无需调用方保活） / Serial-number
+   *            suffix, may be empty (copied during construction)
    * @param bm_attributes 配置描述符 bmAttributes / bmAttributes of the configuration
    *        descriptors
    * @param max_power 配置描述符 bMaxPower（2 mA）/ bMaxPower (2 mA units)

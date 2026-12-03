@@ -39,6 +39,15 @@ template <size_t N>
 template <typename T>
 concept StdStringOrView = std::is_same_v<std::remove_cvref_t<T>, std::string> ||
                           std::is_same_v<std::remove_cvref_t<T>, std::string_view>;
+
+/**
+ * @brief 显式禁止隐式转为 `RawData` / `ConstRawData` 的自描述值类型（例如
+ * `HardwareID`）。 Value types (such as `HardwareID`) that opt out of implicit `RawData`
+ * / `ConstRawData` construction so callers must call `.Data()`.
+ */
+template <typename T>
+concept NonRawViewable =
+    requires { typename std::remove_cvref_t<T>::LibXRDisableRawView; };
 }  // namespace Detail
 
 /**
@@ -80,7 +89,7 @@ class RawData
   template <typename DataType>
     requires(!std::is_const_v<DataType> &&
              !std::is_same_v<std::remove_cvref_t<DataType>, RawData> &&
-             !Detail::StdStringOrView<DataType>)
+             !Detail::StdStringOrView<DataType> && !Detail::NonRawViewable<DataType>)
   RawData(DataType& data) : addr_(&data), size_(sizeof(DataType))
   {
   }
@@ -93,6 +102,14 @@ class RawData
   template <typename Text>
     requires(std::is_same_v<Text, std::string>)
   RawData(Text&) = delete;  // 用 RawData(text) / Use RawData(text)
+
+  /**
+   * @brief 禁止禁用原始对象视图的类型（如 `HardwareID`）转换为 `RawData`。
+   *        Disallow converting opt-out value types (such as `HardwareID`) to `RawData`.
+   */
+  template <typename T>
+    requires(Detail::NonRawViewable<T>)
+  RawData(T&) = delete;
 
   /**
    * @brief 拷贝构造函数。
@@ -195,7 +212,7 @@ class ConstRawData
     requires(!std::is_pointer_v<std::remove_cvref_t<DataType>> &&
              !std::is_same_v<std::remove_cvref_t<DataType>, ConstRawData> &&
              !std::is_same_v<std::remove_cvref_t<DataType>, RawData> &&
-             !Detail::StdStringOrView<DataType>)
+             !Detail::StdStringOrView<DataType> && !Detail::NonRawViewable<DataType>)
   ConstRawData(const DataType& data)
       : addr_(reinterpret_cast<const DataType*>(&data)), size_(sizeof(DataType))
   {
@@ -210,6 +227,16 @@ class ConstRawData
   template <typename Text>
     requires(Detail::StdStringOrView<Text>)
   ConstRawData(const Text&) = delete;  // 用 ConstRawData(text) / Use ConstRawData(text)
+
+  /**
+   * @brief 禁止禁用原始对象视图的类型（如 `HardwareID`）转换为 `ConstRawData`；须显式调用
+   *        `.Data()`。
+   *        Disallow converting opt-out value types (such as `HardwareID`) to
+   *        `ConstRawData`; call `.Data()` explicitly instead.
+   */
+  template <typename T>
+    requires(Detail::NonRawViewable<T>)
+  ConstRawData(const T&) = delete;
 
   /**
    * @brief 拷贝构造函数。

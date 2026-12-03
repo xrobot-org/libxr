@@ -288,6 +288,7 @@ add_executable(
   driver/debug/swd_general_gpio/test_swd_general_gpio.cpp
   driver/debug/swd_protocol/test_swd_protocol.cpp
   driver/driver_async_condition/test_driver_async_condition.cpp
+  driver/hardware_id/test_hardware_id.cpp
   driver/power/test_power.cpp
   driver/uart/test_uart.cpp
   driver/usb/test_usb_ep_slots.cpp

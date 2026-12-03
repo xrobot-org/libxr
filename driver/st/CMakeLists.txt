@@ -7,6 +7,7 @@ set(${PROJECT_NAME}_DRIVER_CPP_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/stm32_flash.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_gpio.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_hal_tick.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_hardware_id.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_i2c.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_power.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_pwm.cpp"

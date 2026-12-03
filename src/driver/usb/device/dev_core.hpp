@@ -104,7 +104,8 @@ class DeviceCore
    * @param bcd bcdDevice
    * @param languages 字符串语言包 / String language packs
    * @param configs 每个配置的类列表 / Class list of each configuration
-   * @param uid 序列号字符串后缀，可为空 / Serial-number suffix, may be empty
+   * @param uid 序列号字符串后缀，可为空（构造期间拷贝，无需调用方保活） / Serial-number
+   *            suffix, may be empty (copied during construction)
    * @note 调用者：后端设备构造，在控制器中断使能之前。建组合层、分配控制缓冲、写设备
    *       描述符，并向 service 设置设备事件处理程序。只在这里分配内存。
    *       Caller: the backend device's constructor, before the controller interrupt is

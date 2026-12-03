@@ -104,7 +104,9 @@ class DescriptorStrings
    *        USB descriptor string manager constructor
    *
    * @param lang_list 全局/静态 LanguagePack 对象指针表 / Pointer table of LanguagePack
-   * @param uid       UID 字节数组（可选） / UID byte array (optional)
+   * @param uid       UID 字节数组（可选，构造期间拷贝，无需调用方保活） / UID byte array
+   *                  (optional; copied during construction, caller buffer need not
+   * persist)
    * @param uid_len   UID 长度（单位字节，可选） / UID length (bytes, optional)
    *
    * @note Serial = SERIAL_NUMBER_STRING + UID

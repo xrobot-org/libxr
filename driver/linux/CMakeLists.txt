@@ -1,6 +1,7 @@
 set(${PROJECT_NAME}_DRIVER_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/linux_can.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/linux_gpio.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/linux_hardware_id.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/linux_timebase.cpp"
 )
 

@@ -15,6 +15,7 @@ set(${PROJECT_NAME}_DRIVER_CPP_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/ch32_dma.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ch32_flash.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ch32_gpio.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ch32_hardware_id.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ch32_i2c.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ch32_i2c_def.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ch32_power.cpp"
