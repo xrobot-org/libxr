@@ -541,6 +541,25 @@ bool ESP32SPI::CanUseDma(size_t size) const
          (size > dma_enable_min_size_) && (size <= dma_max_transfer_bytes_);
 }
 
+bool ESP32SPI::ShouldUseDma(size_t size, const OperationRW& op, bool in_isr) const
+{
+  if (!CanUseDma(size))
+  {
+    return false;
+  }
+  if ((op.type == OperationRW::OperationType::BLOCK) && !in_isr &&
+      (size <= MAX_POLLING_TRANSFER_BYTES))
+  {
+    const uint32_t bus_hz = GetBusSpeed();
+    if ((bus_hz > 0U) && ((static_cast<uint64_t>(size) * 8000000ULL) <=
+                          (static_cast<uint64_t>(bus_hz) * BLOCKING_POLLING_MAX_WIRE_US)))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 ErrorCode ESP32SPI::EnsureReadyAndAcquire()
 {
   if (!initialized_)
@@ -703,7 +722,18 @@ ErrorCode ESP32SPI::ExecuteChunk(const uint8_t* tx, uint8_t* rx, size_t size,
   }
 
   static constexpr std::array<uint8_t, MAX_POLLING_TRANSFER_BYTES> ZERO = {};
+  alignas(4) std::array<uint8_t, MAX_POLLING_TRANSFER_BYTES> tx_pad;
   const uint8_t* tx_data = (tx != nullptr) ? tx : ZERO.data();
+  if ((tx != nullptr) && ((size & 3U) != 0U))
+  {
+    // spi_ll_write_buffer 按 32 位字读取，需对非 4 字节对齐尾部补齐避免越界读取。
+    // spi_ll_write_buffer reads full 32-bit words; pad non-4-byte tails to avoid OOB
+    // read.
+    const size_t padded = (size + 3U) & ~static_cast<size_t>(3U);
+    std::memcpy(tx_pad.data(), tx, size);
+    std::memset(tx_pad.data() + size, 0, padded - size);
+    tx_data = tx_pad.data();
+  }
 
   ConfigureTransferRegisters(size);
   spi_ll_enable_mosi(hw_, 1);
@@ -783,7 +813,7 @@ ErrorCode ESP32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
     Memory::FastSet(tx_ptr + write_data.size_, 0x00, need - write_data.size_);
   }
 
-  if (CanUseDma(need))
+  if (ShouldUseDma(need, op, in_isr))
   {
     bool started = false;
     const ErrorCode ec = StartAsyncTransfer(tx_ptr, static_cast<uint8_t*>(rx.addr_), need,
@@ -830,7 +860,7 @@ ErrorCode ESP32SPI::MemRead(uint16_t reg, RawData read_data, OperationRW& op, bo
   tx_ptr[0] = static_cast<uint8_t>(reg | 0x80U);
   Memory::FastSet(tx_ptr + 1, 0x00, read_data.size_);
 
-  if (CanUseDma(total))
+  if (ShouldUseDma(total, op, in_isr))
   {
     bool started = false;
     const ErrorCode ec = StartAsyncTransfer(tx_ptr, static_cast<uint8_t*>(rx.addr_),
@@ -873,7 +903,7 @@ ErrorCode ESP32SPI::MemWrite(uint16_t reg, ConstRawData write_data, OperationRW&
   tx_ptr[0] = static_cast<uint8_t>(reg & 0x7FU);
   Memory::FastCopy(tx_ptr + 1, write_data.addr_, write_data.size_);
 
-  if (CanUseDma(total))
+  if (ShouldUseDma(total, op, in_isr))
   {
     bool started = false;
     const ErrorCode ec = StartAsyncTransfer(tx_ptr, nullptr, total, false, {nullptr, 0},
@@ -909,7 +939,7 @@ ErrorCode ESP32SPI::Transfer(size_t size, OperationRW& op, bool in_isr)
   ASSERT_FROM_CALLBACK(rx.size_ >= size, in_isr);
   ASSERT_FROM_CALLBACK(tx.size_ >= size, in_isr);
 
-  if (CanUseDma(size))
+  if (ShouldUseDma(size, op, in_isr))
   {
     bool started = false;
     const ErrorCode ec = StartAsyncTransfer(static_cast<const uint8_t*>(tx.addr_),

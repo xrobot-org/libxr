@@ -14,13 +14,8 @@ set(${PROJECT_NAME}_DRIVER_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/esp_uart_fifo.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/esp_usb.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/esp_watchdog.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_wifi_client.cpp"
 )
-
-if(CONFIG_ESP_WIFI_ENABLED OR CONFIG_ESP_HOST_WIFI_ENABLED)
-  list(APPEND ${PROJECT_NAME}_DRIVER_SOURCES
-       "${CMAKE_CURRENT_LIST_DIR}/esp_wifi_client.cpp"
-  )
-endif()
 
 target_sources(${PROJECT_NAME} PRIVATE ${${PROJECT_NAME}_DRIVER_SOURCES})
 
