@@ -4,6 +4,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "libxr_cb.hpp"
 #include "libxr_def.hpp"
@@ -25,8 +26,9 @@ class Mutex;
 template <typename Data>
 concept TopicPayload =
     !std::is_reference_v<Data> && !std::is_const_v<Data> && !std::is_volatile_v<Data> &&
-    std::is_object_v<Data> && std::is_default_constructible_v<Data> &&
-    std::is_copy_assignable_v<Data> && std::is_trivially_destructible_v<Data>;
+    std::is_object_v<Data> && !std::is_polymorphic_v<Data> &&
+    std::is_default_constructible_v<Data> && std::is_copy_assignable_v<Data> &&
+    std::is_trivially_destructible_v<Data>;
 
 /**
  * @brief 在模板上下文里断言 payload 类型满足 topic 契约 / Assert in template
@@ -37,8 +39,9 @@ template <typename Data>
 constexpr void CheckTopicPayload()
 {
   static_assert(TopicPayload<Data>,
-                "LibXR::Topic typed payload must be a non-cv/ref object type that is "
-                "default-constructible, copy-assignable, and trivially destructible.");
+                "LibXR::Topic typed payload must be a non-cv/ref, non-polymorphic "
+                "object type that is default-constructible, copy-assignable, and "
+                "trivially destructible.");
 }
 
 /**
@@ -596,6 +599,10 @@ class Topic
    * @param data 待打包 payload / Payload to pack
    * @param packet 输出 packet 对象 / Output packed message object
    * @return 操作结果错误码 / Error code
+   * @pre `Data`
+   * 须为非多态（无虚表指针）且字节布局稳定的类型，收发端需使用一致的布局与端序。 `Data`
+   * must be non-polymorphic (no vptr) and byte-stable, with matching memory layout and
+   * endianness between sender and receiver.
    */
   template <typename Data>
   ErrorCode PackData(const Data& data, PackedData<Data>& packet)
@@ -611,6 +618,10 @@ class Topic
    * @param packet 输出 packet 对象 / Output packed message object
    * @param timestamp 指定时间戳 / Explicit timestamp
    * @return 操作结果错误码 / Error code
+   * @pre `Data`
+   * 须为非多态（无虚表指针）且字节布局稳定的类型，收发端需使用一致的布局与端序。 `Data`
+   * must be non-polymorphic (no vptr) and byte-stable, with matching memory layout and
+   * endianness between sender and receiver.
    */
   template <typename Data>
   ErrorCode PackData(const Data& data, PackedData<Data>& packet,
@@ -623,6 +634,10 @@ class Topic
    * @param data 待打包 payload 字节 / Payload bytes to pack
    * @param packet 输出 packet 缓冲区 / Output packet buffer
    * @return 操作结果错误码 / Error code
+   * @pre 原始字节须对应非多态（无虚表指针）、字节布局稳定的 payload
+   * 对象，且收发端布局与端序一致。 The raw bytes must represent a non-polymorphic (no
+   * vptr), byte-stable payload object with matching layout and endianness between sender
+   * and receiver.
    */
   ErrorCode PackRaw(ConstRawData data, RawData packet)
   {
@@ -637,6 +652,10 @@ class Topic
    * @param packet 输出 packet 缓冲区 / Output packet buffer
    * @param timestamp 指定时间戳 / Explicit timestamp
    * @return 操作结果错误码 / Error code
+   * @pre 原始字节须对应非多态（无虚表指针）、字节布局稳定的 payload
+   * 对象，且收发端布局与端序一致。 The raw bytes must represent a non-polymorphic (no
+   * vptr), byte-stable payload object with matching layout and endianness between sender
+   * and receiver.
    */
   ErrorCode PackRaw(ConstRawData data, RawData packet, MicrosecondTimestamp timestamp)
   {

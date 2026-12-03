@@ -1,7 +1,5 @@
 #pragma once
 
-#include <type_traits>
-
 #include "../topic.hpp"
 
 namespace LibXR
@@ -83,8 +81,6 @@ template <typename Data>
 class Topic::PackedData
 {
   static_assert(TopicPayload<Data>);
-  static_assert(!std::is_polymorphic_v<Data>,
-                "LibXR::Topic::PackedData does not support polymorphic payload types.");
 
  public:
   /**
@@ -114,18 +110,12 @@ LIBXR_PACKED_END
  *        one packet using the current topic name and type contract
  * @tparam Data payload 类型 / Payload type
  * @return 操作结果错误码 / Error code
- * @pre `Data`
- * 须为非多态（无虚表指针）且字节布局稳定的类型，收发端需使用一致的布局与端序。 `Data`
- * must be non-polymorphic (no vptr) and byte-stable, with matching memory layout and
- * endianness between sender and receiver.
  */
 template <typename Data>
 ErrorCode Topic::PackData(const Data& data, PackedData<Data>& packet,
                           MicrosecondTimestamp timestamp)
 {
   CheckTopicPayload<Data>();
-  static_assert(!std::is_polymorphic_v<Data>,
-                "LibXR::Topic::PackData does not support polymorphic payload types.");
   ASSERT(block_ != nullptr);
   ASSERT(block_->payload_type_id == TypeID::GetID<Data>());
   ASSERT(block_->payload_size == sizeof(Data));

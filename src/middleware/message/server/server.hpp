@@ -17,11 +17,12 @@ namespace LibXR
  *       itself; it relies only on each registered topic's `payload_size`,
  *       `payload_alignment`, and name CRC key.
  * @note 严格长度校验：收到的 packet payload 长度必须严格等于目标已注册 topic 的
- *       `payload_size`；任何偏短或偏长的包都会整包丢弃（不发布，也不在其 payload
- *       内部重新搜索前缀）。
+ *       `payload_size`；任何偏短或偏长的真包（在缓冲区容量内且通过双 CRC）都会整包丢弃
+ *       （不发布，也不在其 payload 内部重新搜索前缀）。
  *       Strict payload length check: an incoming packet payload length must match the
  *       target registered topic's `payload_size` exactly; any shorter or longer real
- *       packet is discarded whole without publishing or searching inside its payload.
+ *       packet (within buffer capacity and passing both CRCs) is discarded whole without
+ *       publishing or searching inside its payload.
  * @note 字节流载体前提：注册到 `Server` 并通过 `PackData`/`PackRaw` 跨字节流传递的
  *       topic 必须使用非多态（无虚表指针）、字节布局稳定且收发端 ABI/端序一致的
  *       payload 类型（不得包含进程内指针或依赖非平凡内存状态）。

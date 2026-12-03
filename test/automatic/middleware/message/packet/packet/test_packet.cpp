@@ -311,6 +311,15 @@ void TestPacketAlignmentAndStrictLength()
   static_assert(LibXR::TopicPayload<NonVirtualDerivedPayload>);
   static_assert(!std::is_polymorphic_v<NonVirtualDerivedPayload>);
 
+  struct PolyTrivialDtor
+  {
+    virtual int Get() const { return x; }
+    int x = 0;
+  };
+  static_assert(std::is_trivially_destructible_v<PolyTrivialDtor>);
+  static_assert(std::is_polymorphic_v<PolyTrivialDtor>);
+  static_assert(!LibXR::TopicPayload<PolyTrivialDtor>);
+
   auto derived_topic = LibXR::Topic::CreateTopic<NonVirtualDerivedPayload>(
       "packet_non_virtual_derived_tp", &domain);
   static int32_t derived_sum = 0;
