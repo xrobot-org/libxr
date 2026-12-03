@@ -1,5 +1,7 @@
 #pragma once
 
+#include <type_traits>
+
 #include "../topic.hpp"
 
 namespace LibXR
@@ -68,13 +70,21 @@ static_assert(offsetof(Topic::PackedDataHeader, pack_header_crc8) == 15);
  * @tparam Data payload 类型 / Payload type
  *
  * @note 这里暴露的是 packet 字节布局，不承诺 `raw.data_` 自身具备 `Data` 的自然对齐。
+ *       `Data` 须是非多态（无虚表指针）、字节布局稳定且端序/ABI 在收发端一致的类型；
+ *       只要字节布局稳定，不强制要求 `std::is_trivially_copyable_v<Data>`（例如部分
+ *       `Eigen` 类型）。
  *       This exposes packet byte layout only; it does not promise that
- *       `raw.data_` itself satisfies the natural alignment of `Data`.
+ *       `raw.data_` itself satisfies the natural alignment of `Data`. `Data` must be a
+ *       non-polymorphic (no vptr), byte-stable type with matching ABI and endianness
+ *       across peers; `std::is_trivially_copyable_v<Data>` is intentionally not required
+ *       when byte layout stays stable (for example some `Eigen` matrix types).
  */
 template <typename Data>
 class Topic::PackedData
 {
   static_assert(TopicPayload<Data>);
+  static_assert(!std::is_polymorphic_v<Data>,
+                "LibXR::Topic::PackedData does not support polymorphic payload types.");
 
  public:
   /**
@@ -104,12 +114,18 @@ LIBXR_PACKED_END
  *        one packet using the current topic name and type contract
  * @tparam Data payload 类型 / Payload type
  * @return 操作结果错误码 / Error code
+ * @pre `Data`
+ * 须为非多态（无虚表指针）且字节布局稳定的类型，收发端需使用一致的布局与端序。 `Data`
+ * must be non-polymorphic (no vptr) and byte-stable, with matching memory layout and
+ * endianness between sender and receiver.
  */
 template <typename Data>
 ErrorCode Topic::PackData(const Data& data, PackedData<Data>& packet,
                           MicrosecondTimestamp timestamp)
 {
   CheckTopicPayload<Data>();
+  static_assert(!std::is_polymorphic_v<Data>,
+                "LibXR::Topic::PackData does not support polymorphic payload types.");
   ASSERT(block_ != nullptr);
   ASSERT(block_->payload_type_id == TypeID::GetID<Data>());
   ASSERT(block_->payload_size == sizeof(Data));

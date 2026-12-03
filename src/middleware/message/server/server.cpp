@@ -159,12 +159,12 @@ Topic::Server::Step Topic::Server::HandleFrontPacket(bool from_callback, bool in
     return Step::DISCARDED;
   }
 
-  // 3. 整包校验通过，是一个真包，从队列取走；后面的字节从下一个包开始。版本不对或 topic
-  //    没注册的真包整包跳过，不在它的 payload 里重新找前缀。
+  // 3. 整包校验通过，是一个真包，从队列取走；后面的字节从下一个包开始。版本不对、topic
+  //    未注册或 payload 长度不匹配的真包整包跳过，不在它的 payload 里重新找前缀。
   //    Both CRCs pass, so this is a real packet: remove it from the queue, and the
-  //    following bytes start at the next packet. A real packet with another version or
-  //    an unregistered topic is skipped whole, without searching its payload for a
-  //    prefix.
+  //    following bytes start at the next packet. A real packet with another version, an
+  //    unregistered topic, or a mismatched payload length is skipped whole, without
+  //    searching its payload for a prefix.
   queue_.PopBatchBytes(nullptr, packet_size);
   if (header->version != PACKET_VERSION)
   {
@@ -182,6 +182,11 @@ Topic::Server::Step Topic::Server::HandleFrontPacket(bool from_callback, bool in
   TopicHandle topic_handle = node->data_;
   const MicrosecondTimestamp timestamp = header->GetTimestamp();
   const auto target_size = topic_handle->payload_size;
+  if (data_len != target_size)
+  {
+    return Step::DISCARDED;
+  }
+
   auto* payload_addr = reinterpret_cast<uint8_t*>(parse_buff_.addr_) + HEADER_SIZE;
   void* publish_addr = payload_addr;
   if (reinterpret_cast<uintptr_t>(payload_addr) % topic_handle->payload_alignment != 0)
@@ -189,8 +194,7 @@ Topic::Server::Step Topic::Server::HandleFrontPacket(bool from_callback, bool in
     // 暂存缓冲区按缓存行对齐，挪到开头即满足对齐 / The staging buffer is cache-line
     // aligned, so moving to its start satisfies the alignment.
     publish_addr = parse_buff_.addr_;
-    LibXR::Memory::FastMove(publish_addr, payload_addr,
-                            data_len >= target_size ? target_size : data_len);
+    LibXR::Memory::FastMove(publish_addr, payload_addr, target_size);
   }
 
   auto topic = Topic(topic_handle);

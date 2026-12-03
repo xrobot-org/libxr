@@ -2,14 +2,15 @@
  * @file test_packet.cpp
  * @brief Topic 报文打包与解析测试 / Topic packet packing and parsing tests.
  *
- * 检查帧头、分段输入、时间戳、对齐与长度兼容，以及非法帧和打包错误。
- * Check headers, fragmented input, timestamps, alignment, length compatibility and
- * invalid packets.
+ * 检查帧头、分段输入、时间戳、对齐与严格长度校验，以及非法帧和打包错误。
+ * Check headers, fragmented input, timestamps, alignment, strict payload length
+ * validation and invalid packets.
  */
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include "crc.hpp"
@@ -27,9 +28,9 @@ inline uint64_t TimestampUs(const LibXR::MicrosecondTimestamp& timestamp)
 template <typename Packet>
 inline void RewritePacketPayloadLengthForTest(Packet& packet, size_t payload_len)
 {
-  // 构造长度改变但 CRC 正确的报文，让测试进入长度兼容处理，而不是先被 CRC 拒绝。
-  // Keep CRCs valid after changing length so the test reaches length handling rather than
-  // CRC rejection.
+  // 构造长度改变但 CRC 正确的报文，让测试进入严格长度校验，而不是先被 CRC 拒绝。
+  // Keep CRCs valid after changing length so the test reaches strict length validation
+  // rather than CRC rejection.
   auto* packet_bytes = reinterpret_cast<uint8_t*>(&packet);
   const auto crc_offset = sizeof(LibXR::Topic::PackedDataHeader) + payload_len;
 
@@ -37,6 +38,29 @@ inline void RewritePacketPayloadLengthForTest(Packet& packet, size_t payload_len
   packet.raw.header_.pack_header_crc8 = LibXR::CRC8::Calculate(
       &packet.raw, sizeof(LibXR::Topic::PackedDataHeader) - sizeof(uint8_t));
   packet_bytes[crc_offset] = LibXR::CRC8::Calculate(packet_bytes, crc_offset);
+}
+
+inline std::vector<uint8_t> BuildPacketWithPayloadBytesForTest(
+    uint32_t topic_crc32, const void* payload, size_t payload_len,
+    LibXR::MicrosecondTimestamp timestamp)
+{
+  std::vector<uint8_t> bytes(LibXR::Topic::PACK_BASE_SIZE + payload_len, 0U);
+  auto* header = reinterpret_cast<LibXR::Topic::PackedDataHeader*>(bytes.data());
+  header->prefix = LibXR::Topic::PACKET_PREFIX;
+  header->SetDataLen(static_cast<uint32_t>(payload_len));
+  header->topic_name_crc32 = topic_crc32;
+  header->SetTimestamp(timestamp);
+  header->version = LibXR::Topic::PACKET_VERSION;
+  header->pack_header_crc8 = LibXR::CRC8::Calculate(
+      bytes.data(), sizeof(LibXR::Topic::PackedDataHeader) - sizeof(uint8_t));
+  if (payload_len > 0U && payload != nullptr)
+  {
+    std::memcpy(bytes.data() + sizeof(LibXR::Topic::PackedDataHeader), payload,
+                payload_len);
+  }
+  const size_t crc_offset = sizeof(LibXR::Topic::PackedDataHeader) + payload_len;
+  bytes[crc_offset] = LibXR::CRC8::Calculate(bytes.data(), crc_offset);
+  return bytes;
 }
 
 namespace
@@ -169,11 +193,11 @@ void TestPacketHeaderAndServerParse()
                             raw_timestamp) == LibXR::ErrorCode::PTR_NULL);
 }
 
-void TestPacketAlignmentAndLengthCompatibility()
+void TestPacketAlignmentAndStrictLength()
 {
-  // 检查强对齐数据的回调访问，以及旧报文只带结构体前缀时仍能读取已有字段。
-  // Check callback access to aligned data and reading existing fields from a shorter
-  // prefix packet.
+  // 检查强对齐数据的回调访问、严格长度拒绝（短包/零长/超长整包跳过）及非多态载体兼容。
+  // Check callback access to aligned data, strict length rejection (short/zero/oversized
+  // whole-packet discard), and non-polymorphic byte-stable payload compatibility.
   auto domain = LibXR::Topic::Domain("message_packet_alignment_domain");
 
   auto aligned_topic =
@@ -201,9 +225,14 @@ void TestPacketAlignmentAndLengthCompatibility()
   auto prefix_topic =
       LibXR::Topic::CreateTopic<PrefixIntPayload>("prefix_int_tp", &domain);
   static PrefixIntPayload prefix_rx{};
-  auto prefix_cb =
-      LibXR::Topic::Callback::Create([](bool, void*, PrefixIntPayload& data)
-                                     { prefix_rx = data; }, reinterpret_cast<void*>(0));
+  static size_t prefix_rx_count = 0U;
+  auto prefix_cb = LibXR::Topic::Callback::Create(
+      [](bool, void*, PrefixIntPayload& data)
+      {
+        prefix_rx = data;
+        prefix_rx_count++;
+      },
+      reinterpret_cast<void*>(0));
   prefix_topic.RegisterCallback(prefix_cb);
   LibXR::Topic::Server prefix_server(512);
   prefix_server.Register(prefix_topic);
@@ -212,11 +241,92 @@ void TestPacketAlignmentAndLengthCompatibility()
   TEST_ASSERT(prefix_topic.PackData(prefix_tx, prefix_packet,
                                     LibXR::MicrosecondTimestamp(6116)) ==
               LibXR::ErrorCode::OK);
-  RewritePacketPayloadLengthForTest(prefix_packet, sizeof(int32_t));
+
+  // 短包（sizeof(int32_t) < sizeof(PrefixIntPayload)）应被静默整包丢弃。
+  auto short_packet = prefix_packet;
+  RewritePacketPayloadLengthForTest(short_packet, sizeof(int32_t));
   prefix_rx = PrefixIntPayload{-1, -1};
+  prefix_rx_count = 0U;
   TEST_ASSERT(prefix_server.ParseData(LibXR::ConstRawData(
-                  &prefix_packet, LibXR::Topic::PACK_BASE_SIZE + sizeof(int32_t))) == 1);
-  TEST_ASSERT(prefix_rx.value == prefix_tx.value);
+                  &short_packet, LibXR::Topic::PACK_BASE_SIZE + sizeof(int32_t))) == 0);
+  TEST_ASSERT(prefix_rx_count == 0U && prefix_rx.value == -1 && prefix_rx.reserved == -1);
+
+  // 零长 payload 报文同样应被拒绝。
+  const uint32_t prefix_crc = prefix_packet.raw.header_.topic_name_crc32;
+  const auto zero_len_packet = BuildPacketWithPayloadBytesForTest(
+      prefix_crc, nullptr, 0U, LibXR::MicrosecondTimestamp(6117));
+  TEST_ASSERT(prefix_server.ParseData(LibXR::ConstRawData(zero_len_packet.data(),
+                                                          zero_len_packet.size())) == 0);
+  TEST_ASSERT(prefix_rx_count == 0U && prefix_rx.value == -1 && prefix_rx.reserved == -1);
+
+  // 超长 payload 且内部末字节包含 0x5A 前缀：整包丢弃且不吞掉紧随其后的合法包。
+  const uint8_t oversized_payload[sizeof(PrefixIntPayload) + 4] = {
+      0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+      0x77, 0x88, 0x99, 0xAA, 0xBB, LibXR::Topic::PACKET_PREFIX};
+  const auto oversized_packet = BuildPacketWithPayloadBytesForTest(
+      prefix_crc, oversized_payload, sizeof(oversized_payload),
+      LibXR::MicrosecondTimestamp(6118));
+  TEST_ASSERT(prefix_server.ParseData(LibXR::ConstRawData(oversized_packet.data(),
+                                                          oversized_packet.size())) == 0);
+  TEST_ASSERT(prefix_rx_count == 0U && prefix_rx.value == -1 && prefix_rx.reserved == -1);
+
+  std::vector<uint8_t> mixed = oversized_packet;
+  const auto* exact_bytes = reinterpret_cast<const uint8_t*>(&prefix_packet);
+  mixed.insert(mixed.end(), exact_bytes, exact_bytes + sizeof(prefix_packet));
+  TEST_ASSERT(prefix_server.ParseData(LibXR::ConstRawData(mixed.data(), mixed.size())) ==
+              1);
+  TEST_ASSERT(prefix_rx_count == 1U && prefix_rx.value == prefix_tx.value &&
+              prefix_rx.reserved == prefix_tx.reserved);
+
+  // 非 trivially copyable 但字节布局稳定的类型（例如部分 Eigen 类型）以及无虚函数派生类
+  // 仍可直接通过 PackData/PackedData/Server 收发。
+  auto byte_stable_topic =
+      LibXR::Topic::CreateTopic<ByteStablePayload>("packet_byte_stable_tp", &domain);
+  static ByteStablePayload byte_stable_rx{};
+  static LibXR::MicrosecondTimestamp byte_stable_rx_ts(0);
+  auto byte_stable_cb = LibXR::Topic::Callback::Create(
+      [](bool, void*, LibXR::MicrosecondTimestamp ts, ByteStablePayload& data)
+      {
+        byte_stable_rx_ts = ts;
+        byte_stable_rx = data;
+      },
+      reinterpret_cast<void*>(0));
+  byte_stable_topic.RegisterCallback(byte_stable_cb);
+  prefix_server.Register(byte_stable_topic);
+  ByteStablePayload byte_stable_tx{1.25f, 2.5f, 3.75f, 5.0f};
+  LibXR::Topic::PackedData<ByteStablePayload> byte_stable_packet;
+  TEST_ASSERT(byte_stable_topic.PackData(byte_stable_tx, byte_stable_packet,
+                                         LibXR::MicrosecondTimestamp(6120)) ==
+              LibXR::ErrorCode::OK);
+  byte_stable_rx = ByteStablePayload{};
+  TEST_ASSERT(prefix_server.ParseData(LibXR::ConstRawData(byte_stable_packet)) == 1);
+  TEST_ASSERT(TimestampUs(byte_stable_rx_ts) == 6120ULL &&
+              byte_stable_rx.data[0] == 1.25f && byte_stable_rx.data[1] == 2.5f &&
+              byte_stable_rx.data[2] == 3.75f && byte_stable_rx.data[3] == 5.0f);
+
+  struct NonVirtualDerivedPayload : PrefixIntPayload
+  {
+    int32_t Sum() const { return value + reserved; }
+  };
+  static_assert(LibXR::TopicPayload<NonVirtualDerivedPayload>);
+  static_assert(!std::is_polymorphic_v<NonVirtualDerivedPayload>);
+
+  auto derived_topic = LibXR::Topic::CreateTopic<NonVirtualDerivedPayload>(
+      "packet_non_virtual_derived_tp", &domain);
+  static int32_t derived_sum = 0;
+  auto derived_cb = LibXR::Topic::Callback::Create(
+      [](bool, void*, NonVirtualDerivedPayload& data) { derived_sum = data.Sum(); },
+      reinterpret_cast<void*>(0));
+  derived_topic.RegisterCallback(derived_cb);
+  prefix_server.Register(derived_topic);
+  NonVirtualDerivedPayload derived_tx{PrefixIntPayload{17, 25}};
+  LibXR::Topic::PackedData<NonVirtualDerivedPayload> derived_packet;
+  TEST_ASSERT(derived_topic.PackData(derived_tx, derived_packet,
+                                     LibXR::MicrosecondTimestamp(6121)) ==
+              LibXR::ErrorCode::OK);
+  derived_sum = 0;
+  TEST_ASSERT(prefix_server.ParseData(LibXR::ConstRawData(derived_packet)) == 1);
+  TEST_ASSERT(derived_sum == 42);
 }
 
 void TestPacketValidationFailures()
@@ -264,8 +374,17 @@ void TestPacketValidationFailures()
   RewritePacketPayloadLengthForTest(truncated_packet, sizeof(double) - 1);
   rx_value = -1.0;
   TEST_ASSERT(topic_server.ParseData(
-                  LibXR::ConstRawData(&truncated_packet, PACKET_SIZE - 1)) == 1);
-  TEST_ASSERT(rx_value != 77.77);
+                  LibXR::ConstRawData(&truncated_packet, PACKET_SIZE - 1)) == 0);
+  TEST_ASSERT(rx_value == -1.0);
+
+  const uint8_t oversized_payload[sizeof(double) + 1] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  const auto oversized_packet = BuildPacketWithPayloadBytesForTest(
+      packed_data.raw.header_.topic_name_crc32, oversized_payload,
+      sizeof(oversized_payload), LibXR::MicrosecondTimestamp(123456));
+  rx_value = -1.0;
+  TEST_ASSERT(topic_server.ParseData(LibXR::ConstRawData(oversized_packet.data(),
+                                                         oversized_packet.size())) == 0);
+  TEST_ASSERT(rx_value == -1.0);
 
   auto legacy_prefix_packet = packed_data;
   legacy_prefix_packet.raw.header_.prefix = 0xA5;
@@ -411,6 +530,6 @@ void test_message_packet()
 {
   TestPacketHeaderAndServerParse();
   TestPacketValidationFailures();
-  TestPacketAlignmentAndLengthCompatibility();
+  TestPacketAlignmentAndStrictLength();
   TestPacketResync();
 }
