@@ -33,7 +33,9 @@ class ESP32SPI : public SPI
    * @param dma_rx RX DMA 缓冲区 / RX DMA buffer.
    * @param dma_tx TX DMA 缓冲区 / TX DMA buffer.
    * @param config 初始 SPI 总线配置 / Initial SPI bus configuration.
-   * @param dma_enable_min_size 启用 DMA 的最小传输字节数 / Minimum transfer size for DMA.
+   * @param dma_enable_min_size 启用 DMA 的最小传输字节数（默认
+   *        SOC_SPI_MAXIMUM_BUFFER_SIZE）/ Minimum transfer size for DMA (defaults to
+   *        SOC_SPI_MAXIMUM_BUFFER_SIZE).
    * @param enable_dma 是否允许使用 DMA / Whether DMA mode is enabled.
    */
   ESP32SPI(spi_host_device_t host, int sclk_pin, int miso_pin, int mosi_pin,
@@ -45,7 +47,8 @@ class ESP32SPI : public SPI
                    SPI::Prescaler::DIV_8,
                    false,
                },
-           uint32_t dma_enable_min_size = 3U, bool enable_dma = true);
+           uint32_t dma_enable_min_size = SOC_SPI_MAXIMUM_BUFFER_SIZE,
+           bool enable_dma = true);
 
   ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data, OperationRW& op,
                          bool in_isr = false) override;
@@ -152,7 +155,7 @@ class ESP32SPI : public SPI
 
   AtomicFlag busy_{};
   bool initialized_ = false;
-  uint32_t dma_enable_min_size_ = 3U;
+  uint32_t dma_enable_min_size_ = SOC_SPI_MAXIMUM_BUFFER_SIZE;
   bool dma_requested_ = true;
   RawData dma_rx_raw_ = {nullptr, 0};
   RawData dma_tx_raw_ = {nullptr, 0};
