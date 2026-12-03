@@ -11,9 +11,9 @@ There are two kinds of tests:
 
 ## 构建并运行 / Build and run
 
-需要支持 C++20 的编译器、CMake，以及 util-linux 提供的 `script`。Linux 开发包可参考 [CI 的安装步骤](../.github/workflows/check.yml)。在仓库根目录执行：
+需要支持 C++20 的编译器、CMake，以及 util-linux 提供的 `script`。Linux 开发包可参考 [CI 镜像定义](../doc/ci.Dockerfile)。在仓库根目录执行：
 
-You need a C++20 compiler, CMake and `script` from util-linux. See the [CI installation steps](../.github/workflows/check.yml) for Linux development packages. Run from the repository root:
+You need a C++20 compiler, CMake and `script` from util-linux. See the [CI image definition](../doc/ci.Dockerfile) for Linux development packages. Run from the repository root:
 
 ```sh
 cmake -S . -B build -DLIBXR_TEST_BUILD=ON -DLIBXR_DEV_ASSERT_BUILD=ON -DCMAKE_BUILD_TYPE=Debug

@@ -40,7 +40,6 @@ jobs:
       run: ctest --test-dir build --output-on-failure --no-tests=error
 
   clang-format:
-    needs: build
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/xrobot-org/libxr-docs:latest
