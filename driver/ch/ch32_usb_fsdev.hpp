@@ -229,7 +229,8 @@ class CH32USBDeviceFS : public USB::FSDevDevice
    * @param bcd bcdDevice
    * @param languages 字符串语言包 / String language packs
    * @param configs 每个配置的类列表 / Class list of each configuration
-   * @param uid 序列号字符串后缀，可为空 / Serial-number suffix, may be empty
+   * @param uid 序列号字符串后缀，可为空（构造期间拷贝，无需调用方保活） / Serial-number
+   *            suffix, may be empty (copied during construction)
    * @param pma_limit PMA 可用字节，0 为 CAN 留下的全部；不得超过它 / Usable PMA bytes,
    *        0 for all that CAN leaves; must not exceed it
    * @param slot_count 每个端点的槽数，0 为核心默认 / Slots per endpoint, 0 for default

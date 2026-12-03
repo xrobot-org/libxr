@@ -1,5 +1,7 @@
 #include "desc_str.hpp"
 
+#include <cstring>
+
 using namespace LibXR::USB;
 
 size_t DescriptorStrings::CheckedLangCount(
@@ -75,14 +77,26 @@ DescriptorStrings::DescriptorStrings(
     ++lang;
   }
 
+  const size_t stored_uid_len = (uid != nullptr) ? uid_len : 0U;
   REQUIRE(max_str_len <= MAX_DESCRIPTOR_BYTES - 2U);
   *header_ = (static_cast<uint16_t>(LANG_NUM * 2 + 2)) | (0x03 << 8);
-  buffer_.addr_ = new uint8_t[max_str_len + 2];
-  buffer_.size_ = max_str_len + 2;
-  static_cast<uint8_t*>(buffer_.addr_)[0] = 0U;
+  auto* raw_buf = new uint8_t[max_str_len + 2U + stored_uid_len];
+  buffer_.addr_ = raw_buf;
+  buffer_.size_ = max_str_len + 2U;
+  raw_buf[0] = 0U;
 
-  serial_uid_ = uid;
-  serial_uid_len_ = uid_len;
+  if (stored_uid_len > 0U)
+  {
+    uint8_t* uid_copy = raw_buf + max_str_len + 2U;
+    std::memcpy(uid_copy, uid, stored_uid_len);
+    serial_uid_ = uid_copy;
+    serial_uid_len_ = stored_uid_len;
+  }
+  else
+  {
+    serial_uid_ = nullptr;
+    serial_uid_len_ = 0U;
+  }
 }
 
 LibXR::ErrorCode DescriptorStrings::GenerateString(Index index, uint16_t lang)

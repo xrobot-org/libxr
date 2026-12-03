@@ -276,7 +276,8 @@ class STM32USBOtgDevice : public STM32OtgController,
    * @param bcd bcdDevice
    * @param lang_list 字符串语言包 / String language packs
    * @param configs 每个配置的类列表 / Class list of each configuration
-   * @param uid 序列号字符串后缀，可为空 / Serial-number suffix, may be empty
+   * @param uid 序列号字符串后缀，可为空（构造期间拷贝，无需调用方保活） / Serial-number
+   *            suffix, may be empty (copied during construction)
    * @note 登记全部端点，并在这里（而不是 Start）把自己写进 devices_，Start 之前挂起的
    *       中断也能找到设备。
    *       Registers every endpoint and enters itself into devices_ here rather than in

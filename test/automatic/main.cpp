@@ -49,6 +49,7 @@ void test_spsc_prefix();
 void test_serialized_service();
 void test_rbt();
 void test_ramfs();
+void test_hardware_id();
 void test_power();
 void test_semaphore();
 void test_jtag_general_gpio();
@@ -299,6 +300,7 @@ constexpr GroupedTestCase kMainTestCases[] = {
     {"control_tests", {"pid", &RunVoidEntry<test_pid>, false}},
 
     {"system_tests", {"ramfs", &RunVoidEntry<test_ramfs>, false}},
+    {"system_tests", {"hardware_id", &RunVoidEntry<test_hardware_id>, false}},
     {"system_tests", {"power", &RunVoidEntry<test_power>, false}},
     {"system_tests",
      {"driver_async_condition", &RunVoidEntry<test_driver_async_condition>, false}},

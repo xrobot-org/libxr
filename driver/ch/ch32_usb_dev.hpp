@@ -48,7 +48,8 @@ class CH32USBOtgFS : public USB::DeviceService,
    * @param bcd bcdDevice
    * @param languages 字符串语言包 / String language packs
    * @param configs 每个配置的类列表 / Class list of each configuration
-   * @param uid 序列号字符串后缀，可为空 / Serial-number suffix, may be empty
+   * @param uid 序列号字符串后缀，可为空（构造期间拷贝，无需调用方保活） / Serial-number
+   *            suffix, may be empty (copied during construction)
    * @note 端点号两个方向都有 = 共享（IN 块必须紧跟在 OUT 块 +64 处，两块各 ≥64 B）；只有
    *       一个方向 = 单向（块 ≥128 B，两个槽各占一半）；EP0 两个方向传同一块（≥64 B）。
    *       调用者：应用，初始化时一次。
@@ -187,7 +188,8 @@ class CH32USBOtgHS : public USB::DeviceService,
    * @param bcd bcdDevice
    * @param languages 字符串语言包 / String language packs
    * @param configs 每个配置的类列表 / Class list of each configuration
-   * @param uid 序列号字符串后缀，可为空 / Serial-number suffix, may be empty
+   * @param uid 序列号字符串后缀，可为空（构造期间拷贝，无需调用方保活） / Serial-number
+   *            suffix, may be empty (copied during construction)
    * @note EP1-15 两个方向的块互不相关（各 ≥64 B）；EP0 两个方向传同一块（≥64 B）。
    *       调用者：应用，初始化时一次。
    *       The two blocks of EP1-15 are unrelated (each at least 64 B); both EP0

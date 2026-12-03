@@ -4,6 +4,7 @@ set(${PROJECT_NAME}_DRIVER_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/esp_adc_oneshot.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/esp_cdc_jtag.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/esp_gpio.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/esp_hardware_id.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/esp_i2c.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/esp_spi.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/esp_tick.cpp"
