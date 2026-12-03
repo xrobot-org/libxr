@@ -526,15 +526,17 @@ void MSPM0UART::DisarmRxGapToActivity()
                                                   RX_ACTIVITY_INTERRUPT_MASK |
                                                   RX_LIN_OVERFLOW_MASK);
   EnableUartInterrupt(RX_ACTIVITY_INTERRUPT_MASK);
-  DL_UART_disableLINCounter(res_.instance);
   const uint16_t count = DL_UART_getLINCounterValue(res_.instance);
   const bool wrapped_after =
       DL_UART_getRawInterruptStatus(res_.instance, RX_LIN_OVERFLOW_MASK) != 0U;
   if (!wrapped_before && !wrapped_after && count < gap_compare)
   {
     DisableUartInterrupt(RX_ACTIVITY_INTERRUPT_MASK);
-    DL_UART_enableLINCounter(res_.instance);
     EnableUartInterrupt(RX_GAP_INTERRUPT_MASK);
+  }
+  else
+  {
+    DL_UART_disableLINCounter(res_.instance);
   }
 }
 
