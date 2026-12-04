@@ -57,15 +57,38 @@ class CheckArchitectureTests(unittest.TestCase):
         )
         self.write(
             "system/freertos/bad.cpp",
-            '#include "esp_attr.h"\n#include <stm32f4xx_hal.h>\n#include "ti/driverlib/dl_gpio.h"\n',
+            '#include "esp_attr.h"\n'
+            '#include "esp32s3/rom/usb/cdc_acm.h"\n'
+            '#include "nvs_flash.h"\n'
+            '#include <stm32f4xx.h>\n'
+            '#include "stm32h7xx_ll_rcc.h"\n'
+            '#include "ch32v30x.h"\n'
+            '#include "debug.h"\n'
+            '#include "hpm_soc.h"\n'
+            '#include "board.h"\n'
+            '#include "ti/devices/msp/msp.h"\n'
+            '#include "ti_msp_dl_config.h"\n'
+            '#include "ti/driverlib/dl_gpio.h"\n',
         )
-        counts = self.keys()
         self.assertEqual(
-            counts,
+            self.keys(),
             {
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "board.h"): 1,
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "ch32v30x.h"): 1,
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "debug.h"): 1,
+                (
+                    "no-vendor-sdk-in-system",
+                    "system/freertos/bad.cpp",
+                    "esp32s3/rom/usb/cdc_acm.h",
+                ): 1,
                 ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "esp_attr.h"): 1,
-                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "stm32f4xx_hal.h"): 1,
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "hpm_soc.h"): 1,
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "nvs_flash.h"): 1,
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "stm32f4xx.h"): 1,
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "stm32h7xx_ll_rcc.h"): 1,
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "ti/devices/msp/msp.h"): 1,
                 ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "ti/driverlib/dl_gpio.h"): 1,
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "ti_msp_dl_config.h"): 1,
             },
         )
 
@@ -73,6 +96,8 @@ class CheckArchitectureTests(unittest.TestCase):
         self.write(
             "driver/ch/ch32_atomic_shim.c",
             "/* __atomic_store_1 deprecated */\n"
+            'const char* msg = "__atomic_test_and_set libxr_atomic_foo_1";\n'
+            'const char* raw = R"(void __atomic_store_1() {})";\n'
             "unsigned int __atomic_load_4(const volatile void* ptr, int memorder) { return 0; }\n"
             "void __atomic_store_1(volatile void* ptr, unsigned char val, int m) {}\n"
             "int __atomic_test_and_set(volatile void* ptr, int m) { return 0; }\n",
@@ -89,6 +114,8 @@ class CheckArchitectureTests(unittest.TestCase):
         self.write(
             "src/core/atom.hpp",
             "#include <atomic>\n"
+            'const char* s = "std::atomic<bool>";\n'
+            'const char* r = R"(std::atomic<uint8_t>)";\n'
             "std::atomic<uint32_t> ok_u32{0};\n"
             "std::atomic<void*> ok_ptr{nullptr};\n"
             "std::atomic<bool> bad_bool{false};\n"
@@ -108,8 +135,14 @@ class CheckArchitectureTests(unittest.TestCase):
         self.write("driver/linux/host_ok.hpp", "#include <stdexcept>\n#include <sstream>\n")
         self.write(
             "src/core/guarded.hpp",
-            "#if defined(__linux__)\n#include <sstream>\n#endif\n"
-            "#if !defined(__linux__)\n#include <regex>\n#endif\n",
+            "#if defined(__linux__) || defined(__APPLE__)\n#include <sstream>\n#endif\n"
+            "#if defined(__linux__) && defined(SOME_FEATURE)\n#include <sstream>\n#endif\n"
+            "#if !defined(__linux__)\n#include <regex>\n#else\n#include <iostream>\n#endif\n"
+            "#if defined(__linux__)\n#elif defined(FOO_MCU)\n#include <stdexcept>\n#endif\n",
+        )
+        self.write(
+            "src/core/mixed.hpp",
+            "#if defined(__linux__) || defined(FOO_MCU)\n#include <sstream>\n#endif\n",
         )
         self.write("driver/st/bad_mcu.cpp", "#include <iostream>\n")
         self.write("src/core/bad_shared.cpp", "#include <stdexcept>\n")
@@ -119,6 +152,8 @@ class CheckArchitectureTests(unittest.TestCase):
                 ("no-heavy-stl-in-mcu", "driver/st/bad_mcu.cpp", "<iostream>"): 1,
                 ("no-heavy-stl-in-mcu", "src/core/bad_shared.cpp", "<stdexcept>"): 1,
                 ("no-heavy-stl-in-mcu", "src/core/guarded.hpp", "<regex>"): 1,
+                ("no-heavy-stl-in-mcu", "src/core/guarded.hpp", "<stdexcept>"): 1,
+                ("no-heavy-stl-in-mcu", "src/core/mixed.hpp", "<sstream>"): 1,
             },
         )
 
@@ -132,7 +167,8 @@ class CheckArchitectureTests(unittest.TestCase):
         self.write("system/none/ok.cpp", '#include "timebase.hpp"\n')
         self.write("src/middleware/database/raw/raw.hpp", '#pragma once\n#include "flash.hpp"\n')
 
-        # Disallowed driver include from pure software + structure/mutex
+        # Disallowed driver include from pure software + Windows backslash normalization + mutex
+        self.write("src/core/win_inc.hpp", '#pragma once\n#include "..\\\\driver\\\\spi.hpp"\n')
         self.write("src/middleware/database/interface.hpp", '#pragma once\n#include "spi.hpp"\n')
         self.write("src/structure/bad_struct.hpp", '#pragma once\n#include "mutex.hpp"\n')
 
@@ -141,7 +177,7 @@ class CheckArchitectureTests(unittest.TestCase):
         self.write("src/driver/ambig.hpp", "#pragma once\n")
         self.write("src/core/uses_ambig.hpp", '#pragma once\n#include "ambig.hpp"\n')
 
-        # Include-guarded 2-node unconditional cycle (must be detected!)
+        # Include-guarded 2-node unconditional cycle + 1-node self-include cycle
         self.write(
             "src/core/a.hpp",
             '#ifndef A_HPP\n#define A_HPP\n#include "b.hpp"\n#endif\n',
@@ -150,6 +186,10 @@ class CheckArchitectureTests(unittest.TestCase):
             "src/core/b.hpp",
             '#ifndef B_HPP\n#define B_HPP\n#include "a.hpp"\n#endif\n',
         )
+        self.write(
+            "src/core/self.hpp",
+            '#ifndef SELF_HPP\n#define SELF_HPP\n#include "self.hpp"\n#endif\n',
+        )
         # Conditional back-edge does not form an unconditional cycle
         self.write("src/core/c.hpp", '#pragma once\n#include "d.hpp"\n')
         self.write("src/core/d.hpp", '#pragma once\n#ifdef ENABLE_C\n#include "c.hpp"\n#endif\n')
@@ -157,9 +197,11 @@ class CheckArchitectureTests(unittest.TestCase):
         self.assertEqual(
             self.keys(),
             {
+                ("layer-no-driver", "src/core/win_inc.hpp", "src/driver/spi.hpp"): 1,
                 ("layer-no-driver", "src/middleware/database/interface.hpp", "src/driver/spi.hpp"): 1,
                 ("no-src-include-cycle", "src/core/a.hpp", "src/core/b.hpp"): 1,
                 ("no-src-include-cycle", "src/core/b.hpp", "src/core/a.hpp"): 1,
+                ("no-src-include-cycle", "src/core/self.hpp", "src/core/self.hpp"): 1,
                 ("structure-no-mutex", "src/structure/bad_struct.hpp", "src/system/mutex.hpp"): 1,
             },
         )
@@ -207,6 +249,40 @@ class CheckArchitectureTests(unittest.TestCase):
         self.assertEqual(payload.get("schema_version"), 1)
         rc = ca.main(["--repo-root", str(REPO_ROOT), "--baseline", str(baseline_path)])
         self.assertEqual(rc, 0)
+
+    def test_ctest_wrapper_propagates_negative_signal_rc(self) -> None:
+        import subprocess
+
+        wrapper = (
+            "import subprocess, sys; "
+            "[sys.exit(rc if rc > 0 else 1) for s in sys.argv[1:] "
+            "for rc in (subprocess.call([sys.executable, '-B', s]),) if rc != 0]"
+        )
+        ok_script = self.root / "ok.py"
+        fail_script = self.root / "fail.py"
+        ok_script.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+        fail_script.write_text("import sys; sys.exit(2)\n", encoding="utf-8")
+
+        res_sig = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                "import sys; [sys.exit(rc if rc > 0 else 1) for rc in (-11, 0) if rc != 0]",
+            ],
+            check=False,
+        )
+        self.assertEqual(res_sig.returncode, 1)
+        res_fail = subprocess.run(
+            [sys.executable, "-B", "-c", wrapper, str(fail_script), str(ok_script)],
+            check=False,
+        )
+        self.assertEqual(res_fail.returncode, 2)
+        res_ok = subprocess.run(
+            [sys.executable, "-B", "-c", wrapper, str(ok_script), str(ok_script)],
+            check=False,
+        )
+        self.assertEqual(res_ok.returncode, 0)
 
 
 if __name__ == "__main__":

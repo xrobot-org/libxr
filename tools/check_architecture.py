@@ -34,15 +34,19 @@ VENDOR_SDK_HEADER_RE = re.compile(
     r"stm32[a-z0-9_]*\.h|"
     r"core_cm[0-9+]+[a-z0-9_]*\.h|"
     r"ch32[a-z0-9_]*\.h|"
+    r"debug\.h|"
     r"hpm_[a-z0-9_]*\.h|"
+    r"board\.h|"
     r"ti/driverlib/.*|"
     r"ti/devices/.*|"
     r"ti_msp_dl_config\.h|"
     r"esp_[a-z0-9_./]*\.h|"
+    r"esp[a-z0-9_]+/[a-z0-9_./]*\.h|"
     r"driver/[a-z0-9_./]*\.h|"
     r"hal/[a-z0-9_./]*\.h|"
     r"soc/[a-z0-9_./]*\.h|"
     r"rom/[a-z0-9_./]*\.h|"
+    r"nvs(?:_flash)?\.h|"
     r"freertos/idf_additions\.h|"
     r"sdkconfig\.h"
     r")$",
@@ -67,13 +71,10 @@ NARROW_ATOMIC_ALIAS_RE = re.compile(
 )
 
 HEAVY_STL_HEADERS = frozenset({"stdexcept", "iostream", "sstream", "regex"})
-HOST_ONLY_COND_RE = re.compile(
-    r"\b(?:__linux__|__EMSCRIPTEN__|LIBXR_SYSTEM_POSIX_HOST|__APPLE__|_WIN32|WEBOTS)\b"
+HOST_ONLY_MACROS = frozenset(
+    {"__linux__", "__EMSCRIPTEN__", "LIBXR_SYSTEM_POSIX_HOST", "__APPLE__", "_WIN32", "WEBOTS"}
 )
-NEGATED_HOST_COND_RE = re.compile(
-    r"!\s*(?:defined\s*\(\s*|defined\s+)?"
-    r"(?:__linux__|__EMSCRIPTEN__|LIBXR_SYSTEM_POSIX_HOST|__APPLE__|_WIN32|WEBOTS)\b"
-)
+PP_TOKEN_RE = re.compile(r"\s*(\|\||&&|!|\(|\)|0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*|[A-Za-z_][A-Za-z0-9_]*|\S)")
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)')
 IFDEF_SINGLE_CORE_RE = re.compile(
     r"^\s*#\s*(?:ifdef\s+LIBXR_SINGLE_CORE\b|"
@@ -112,10 +113,17 @@ class Finding:
     detail: str
 
 
-def strip_c_comments(text: str) -> str:
-    """移除 C/C++ 注释并保留换行数量与原始行号，同时尊重字符串、字符及原始字符串字面量。
-    Strip C/C++ comments while preserving newline counts and exact line numbers, respecting
-    string, character, and C++ raw string literals.
+def _mask_preserving_newlines(segment: str) -> str:
+    """用空格屏蔽文本段中的非换行字符，保持精确行号不变。
+    Replace non-newline characters in segment with spaces to preserve exact line numbers.
+    """
+    return "".join("\n" if ch == "\n" else " " for ch in segment)
+
+
+def strip_c_comments(text: str, *, mask_literals: bool = False) -> str:
+    """移除 C/C++ 注释并保留换行数量与原始行号；可选同时屏蔽字符串与字符字面量内容。
+    Strip C/C++ comments while preserving newline counts and exact line numbers, optionally
+    masking string, character, and C++ raw string literals as spaces.
     """
     out: list[str] = []
     i = 0
@@ -130,9 +138,11 @@ def strip_c_comments(text: str) -> str:
                 start = i
                 end_idx = text.find(end_marker, m.end())
                 if end_idx == -1:
-                    out.append(text[start:])
+                    seg = text[start:]
+                    out.append(_mask_preserving_newlines(seg) if mask_literals else seg)
                     break
-                out.append(text[start : end_idx + len(end_marker)])
+                seg = text[start : end_idx + len(end_marker)]
+                out.append(_mask_preserving_newlines(seg) if mask_literals else seg)
                 i = end_idx + len(end_marker)
                 continue
         if ch == '"':
@@ -148,7 +158,8 @@ def strip_c_comments(text: str) -> str:
                 if text[i] == "\n":
                     break
                 i += 1
-            out.append(text[start:i])
+            seg = text[start:i]
+            out.append(_mask_preserving_newlines(seg) if mask_literals else seg)
             continue
         if ch == "'" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
             start = i
@@ -162,7 +173,8 @@ def strip_c_comments(text: str) -> str:
                         i += 1
                     break
                 i += 1
-            out.append(text[start:i])
+            seg = text[start:i]
+            out.append(_mask_preserving_newlines(seg) if mask_literals else seg)
             continue
         if ch == "/" and i + 1 < n:
             nxt = text[i + 1]
@@ -313,13 +325,127 @@ def detect_include_guard(logical_lines: list[tuple[int, str]], rel_path: str) ->
     return None
 
 
-def _is_host_only_expr(kw: str, expr: str) -> bool:
-    """判断预处理器条件表达式是否明显仅针对宿主平台分支。
-    Return True when a preprocessor condition clearly gates a host-only branch.
+def _eval_mcu_if_expr(expr: str) -> tuple[bool, bool]:
+    """保守求值 #if / #elif 表达式在 MCU 构造下的真假可达性：(may_be_true, may_be_false)。
+    Conservatively evaluate whether an #if/#elif expression can evaluate to true or false under
+    any MCU build configuration, returning (may_be_true_on_mcu, may_be_false_on_mcu).
     """
+    tokens = PP_TOKEN_RE.findall(expr)
+    pos = 0
+
+    def parse_or() -> tuple[bool, bool]:
+        nonlocal pos
+        t, f = parse_and()
+        while pos < len(tokens) and tokens[pos] == "||":
+            pos += 1
+            rt, rf = parse_and()
+            t, f = (t or rt), (f and rf)
+        return t, f
+
+    def parse_and() -> tuple[bool, bool]:
+        nonlocal pos
+        t, f = parse_unary()
+        while pos < len(tokens) and tokens[pos] == "&&":
+            pos += 1
+            rt, rf = parse_unary()
+            t, f = (t and rt), (f or rf)
+        return t, f
+
+    def parse_unary() -> tuple[bool, bool]:
+        nonlocal pos
+        if pos < len(tokens) and tokens[pos] == "!":
+            pos += 1
+            t, f = parse_unary()
+            return f, t
+        return parse_atom()
+
+    def parse_atom() -> tuple[bool, bool]:
+        nonlocal pos
+        if pos >= len(tokens):
+            return True, True
+        tok = tokens[pos]
+        if tok == "(":
+            pos += 1
+            val = parse_or()
+            depth = 1
+            while pos < len(tokens) and depth > 0:
+                if tokens[pos] == "(":
+                    depth += 1
+                elif tokens[pos] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        pos += 1
+                        break
+                else:
+                    val = (True, True)
+                pos += 1
+            if pos < len(tokens) and tokens[pos] not in ("||", "&&", ")"):
+                while pos < len(tokens) and tokens[pos] not in ("||", "&&", ")"):
+                    pos += 1
+                return True, True
+            return val
+        if tok == "defined":
+            pos += 1
+            if pos < len(tokens) and tokens[pos] == "(":
+                pos += 1
+                ident = tokens[pos] if pos < len(tokens) else ""
+                if pos < len(tokens):
+                    pos += 1
+                if pos < len(tokens) and tokens[pos] == ")":
+                    pos += 1
+                else:
+                    return True, True
+            elif pos < len(tokens):
+                ident = tokens[pos]
+                pos += 1
+            else:
+                return True, True
+            if pos < len(tokens) and tokens[pos] not in ("||", "&&", ")"):
+                while pos < len(tokens) and tokens[pos] not in ("||", "&&", ")"):
+                    pos += 1
+                return True, True
+            if ident in HOST_ONLY_MACROS:
+                return False, True
+            return True, True
+        pos += 1
+        # Consume trailing relational/arithmetic operators as opaque (may be true or false on MCU)
+        if pos < len(tokens) and tokens[pos] not in ("||", "&&", ")"):
+            while pos < len(tokens) and tokens[pos] not in ("||", "&&", ")"):
+                if tokens[pos] == "(":
+                    depth = 1
+                    pos += 1
+                    while pos < len(tokens) and depth > 0:
+                        if tokens[pos] == "(":
+                            depth += 1
+                        elif tokens[pos] == ")":
+                            depth -= 1
+                        pos += 1
+                else:
+                    pos += 1
+            return True, True
+        if re.fullmatch(r"(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*", tok):
+            num = int(tok.rstrip("uUlL"), 0)
+            return (True, False) if num != 0 else (False, True)
+        if tok in HOST_ONLY_MACROS:
+            return False, True
+        return True, True
+
+    res = parse_or()
+    if pos != len(tokens):
+        return True, True
+    return res
+
+
+def eval_mcu_reachability(kw: str, expr: str) -> tuple[bool, bool]:
+    """返回预处理器条件在 MCU 配置下是否可能为真与可能为假：(may_true, may_false)。
+    Return (may_be_true_on_mcu, may_be_false_on_mcu) for an #if/#ifdef/#ifndef/#elif condition.
+    """
+    ident = expr.strip()
+    if kw == "ifdef":
+        return (False, True) if ident in HOST_ONLY_MACROS else (True, True)
     if kw == "ifndef":
-        return False
-    return bool(HOST_ONLY_COND_RE.search(expr)) and not bool(NEGATED_HOST_COND_RE.search(expr))
+        return (True, False) if ident in HOST_ONLY_MACROS else (True, True)
+    return _eval_mcu_if_expr(expr)
 
 
 def is_host_platform_file(rel_path: str) -> bool:
@@ -404,7 +530,9 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
         full_path = repo_root / rel_path
         text = full_path.read_text(encoding="utf-8", errors="replace")
         stripped = strip_c_comments(text)
+        code_only = strip_c_comments(text, mask_literals=True)
         logical_lines = join_logical_lines(stripped)
+        code_logical_lines = join_logical_lines(code_only)
         guard_span = detect_include_guard(logical_lines, rel_path)
 
         is_shim = rel_path.startswith("driver/") and rel_path.endswith("_atomic_shim.c")
@@ -413,8 +541,43 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
         is_structure = rel_path.startswith("src/structure/")
         is_tick_cpp = rel_path.startswith("system/") and rel_path.endswith("/tick.cpp")
 
-        # Preprocessor state stacks: list of (is_guard, is_host_branch)
-        cond_stack: list[tuple[bool, bool]] = []
+        # Rules 3 & 4 run with both comments and string/char literals masked
+        for lineno, code_line in code_logical_lines:
+            if is_shim:
+                for m_shim in DEPRECATED_BYTE_SHIM_RE.finditer(code_line):
+                    findings.append(
+                        Finding(
+                            rule="no-byte-atomic-shim",
+                            path=rel_path,
+                            target=m_shim.group(0),
+                            line=lineno,
+                            detail=code_line.strip(),
+                        )
+                    )
+            for m_atomic in NARROW_ATOMIC_TMPL_RE.finditer(code_line):
+                inner = " ".join(m_atomic.group(1).split())
+                findings.append(
+                    Finding(
+                        rule="no-narrow-atomic",
+                        path=rel_path,
+                        target=f"std::atomic<{inner}>",
+                        line=lineno,
+                        detail=code_line.strip(),
+                    )
+                )
+            for m_alias in NARROW_ATOMIC_ALIAS_RE.finditer(code_line):
+                findings.append(
+                    Finding(
+                        rule="no-narrow-atomic",
+                        path=rel_path,
+                        target=f"std::atomic_{m_alias.group(1)}",
+                        line=lineno,
+                        detail=code_line.strip(),
+                    )
+                )
+
+        # Preprocessor state stack: list of (is_guard, may_true_on_mcu, remaining_may_true_on_mcu)
+        cond_stack: list[tuple[bool, bool, bool]] = []
 
         for idx, (lineno, line) in enumerate(logical_lines):
             # Rule 7: standalone #ifdef LIBXR_SINGLE_CORE / #if defined(LIBXR_SINGLE_CORE)
@@ -433,63 +596,28 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
             if m_open:
                 kw, expr = m_open.group(1), m_open.group(2)
                 is_guard = guard_span is not None and idx == guard_span[0]
-                is_host = _is_host_only_expr(kw, expr)
-                cond_stack.append((is_guard, is_host))
+                may_t, rem_t = eval_mcu_reachability(kw, expr)
+                cond_stack.append((is_guard, may_t, rem_t))
                 continue
             m_elif = ELIF_RE.match(line)
             if m_elif:
                 if cond_stack:
-                    is_guard, _ = cond_stack[-1]
-                    cond_stack[-1] = (is_guard, _is_host_only_expr("elif", m_elif.group(1)))
+                    is_guard, _, rem_t = cond_stack[-1]
+                    t2, f2 = eval_mcu_reachability("elif", m_elif.group(1))
+                    cond_stack[-1] = (is_guard, rem_t and t2, rem_t and f2)
                 continue
             if ELSE_RE.match(line):
                 if cond_stack:
-                    is_guard, was_host = cond_stack[-1]
-                    cond_stack[-1] = (is_guard, False if was_host else False)
+                    is_guard, _, rem_t = cond_stack[-1]
+                    cond_stack[-1] = (is_guard, rem_t, False)
                 continue
             if ENDIF_RE.match(line):
                 if cond_stack:
                     cond_stack.pop()
                 continue
 
-            in_conditional = any(not is_guard for is_guard, _ in cond_stack)
-            in_host_only_branch = any(is_host for _, is_host in cond_stack)
-
-            # Rule 3: deprecated 1/2-byte atomic helpers in *_atomic_shim.c
-            if is_shim:
-                for m_shim in DEPRECATED_BYTE_SHIM_RE.finditer(line):
-                    findings.append(
-                        Finding(
-                            rule="no-byte-atomic-shim",
-                            path=rel_path,
-                            target=m_shim.group(0),
-                            line=lineno,
-                            detail=line.strip(),
-                        )
-                    )
-
-            # Rule 4: deterministic narrow (< 32-bit) std::atomic in LibXR-owned files
-            for m_atomic in NARROW_ATOMIC_TMPL_RE.finditer(line):
-                inner = " ".join(m_atomic.group(1).split())
-                findings.append(
-                    Finding(
-                        rule="no-narrow-atomic",
-                        path=rel_path,
-                        target=f"std::atomic<{inner}>",
-                        line=lineno,
-                        detail=line.strip(),
-                    )
-                )
-            for m_alias in NARROW_ATOMIC_ALIAS_RE.finditer(line):
-                findings.append(
-                    Finding(
-                        rule="no-narrow-atomic",
-                        path=rel_path,
-                        target=f"std::atomic_{m_alias.group(1)}",
-                        line=lineno,
-                        detail=line.strip(),
-                    )
-                )
+            in_conditional = any(not is_guard for is_guard, _, _ in cond_stack)
+            in_host_only_branch = any(not may_t for _, may_t, _ in cond_stack)
 
             m_inc = INCLUDE_RE.match(line)
             if not m_inc:
@@ -573,14 +701,14 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
                         )
                     )
 
-            # Rule 6c: src/ unconditional include graph edge
-            if rel_path in src_nodes and resolved in src_nodes and resolved != rel_path:
+            # Rule 6c: src/ unconditional include graph edge (including direct self-loops)
+            if rel_path in src_nodes and resolved in src_nodes:
                 src_graph[rel_path].add(resolved)
                 src_edge_lines.setdefault((rel_path, resolved), lineno)
 
-    # Tarjan SCC for Rule 6c (ratcheted per directed edge inside each SCC)
+    # Tarjan SCC for Rule 6c (ratcheted per directed edge inside each cycle/SCC)
     for scc in tarjan_scc(src_nodes, src_graph):
-        if len(scc) <= 1:
+        if len(scc) == 1 and scc[0] not in src_graph.get(scc[0], ()):
             continue
         scc_set = set(scc)
         for src in sorted(scc):

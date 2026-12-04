@@ -439,7 +439,7 @@ add_test(
   NAME architecture_check
   COMMAND
     "${XR_TEST_PYTHON3_EXECUTABLE}" -c
-    "import subprocess, sys; sys.exit(max(subprocess.call([sys.executable, sys.argv[1]]), subprocess.call([sys.executable, sys.argv[2]])))"
+    "import subprocess, sys; [sys.exit(rc if rc > 0 else 1) for s in sys.argv[1:] for rc in (subprocess.call([sys.executable, '-B', s]),) if rc != 0]"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/check_architecture.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_architecture.py"
 )
