@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/check_architecture.py (7 Tier-1 static architecture boundaries)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import check_architecture as ca  # noqa: E402
+
+
+class CheckArchitectureTests(unittest.TestCase):
+    """Covers positive, negative, and ratcheted edge cases for all 7 Tier-1 checks."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write(self, rel_path: str, content: str) -> None:
+        full = self.root / rel_path
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(content, encoding="utf-8")
+
+    def keys(self) -> dict[tuple[str, str, str], int]:
+        return ca.count_findings(ca.analyze_repository(self.root))
+
+    def test_rule1_no_umbrella_include(self) -> None:
+        self.write("src/libxr.hpp", "#pragma once\n")
+        self.write(
+            "src/core/clean.hpp",
+            '#pragma once\n// #include "libxr.hpp"\nconst char* s = "#include \\"libxr.hpp\\"";\n',
+        )
+        self.write("src/driver/bad.hpp", '#pragma once\n#include "libxr.hpp"\n')
+        self.write("driver/st/bad2.hpp", '#pragma once\n#include "../../src/libxr.hpp"\n')
+        counts = self.keys()
+        self.assertEqual(
+            counts,
+            {
+                ("no-umbrella-include", "driver/st/bad2.hpp", "libxr.hpp"): 1,
+                ("no-umbrella-include", "src/driver/bad.hpp", "libxr.hpp"): 1,
+            },
+        )
+
+    def test_rule2_no_vendor_sdk_in_system(self) -> None:
+        self.write(
+            "system/freertos/good.hpp",
+            '#pragma once\n#include "FreeRTOS.h"\n#include "task.h"\n',
+        )
+        self.write(
+            "system/freertos/bad.cpp",
+            '#include "esp_attr.h"\n#include <stm32f4xx_hal.h>\n#include "ti/driverlib/dl_gpio.h"\n',
+        )
+        counts = self.keys()
+        self.assertEqual(
+            counts,
+            {
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "esp_attr.h"): 1,
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "stm32f4xx_hal.h"): 1,
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "ti/driverlib/dl_gpio.h"): 1,
+            },
+        )
+
+    def test_rule3_no_byte_atomic_shim(self) -> None:
+        self.write(
+            "driver/ch/ch32_atomic_shim.c",
+            "/* __atomic_store_1 deprecated */\n"
+            "unsigned int __atomic_load_4(const volatile void* ptr, int memorder) { return 0; }\n"
+            "void __atomic_store_1(volatile void* ptr, unsigned char val, int m) {}\n"
+            "int __atomic_test_and_set(volatile void* ptr, int m) { return 0; }\n",
+        )
+        self.assertEqual(
+            self.keys(),
+            {
+                ("no-byte-atomic-shim", "driver/ch/ch32_atomic_shim.c", "__atomic_store_1"): 1,
+                ("no-byte-atomic-shim", "driver/ch/ch32_atomic_shim.c", "__atomic_test_and_set"): 1,
+            },
+        )
+
+    def test_rule4_no_narrow_atomic(self) -> None:
+        self.write(
+            "src/core/atom.hpp",
+            "#include <atomic>\n"
+            "std::atomic<uint32_t> ok_u32{0};\n"
+            "std::atomic<void*> ok_ptr{nullptr};\n"
+            "std::atomic<bool> bad_bool{false};\n"
+            "std::atomic<uint8_t> bad_u8{0};\n"
+            "std::atomic_uint16_t bad_u16{0};\n",
+        )
+        self.assertEqual(
+            self.keys(),
+            {
+                ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic<bool>"): 1,
+                ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic<uint8_t>"): 1,
+                ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic_uint16_t"): 1,
+            },
+        )
+
+    def test_rule5_no_heavy_stl_in_mcu(self) -> None:
+        self.write("driver/linux/host_ok.hpp", "#include <stdexcept>\n#include <sstream>\n")
+        self.write(
+            "src/core/guarded.hpp",
+            "#if defined(__linux__)\n#include <sstream>\n#endif\n"
+            "#if !defined(__linux__)\n#include <regex>\n#endif\n",
+        )
+        self.write("driver/st/bad_mcu.cpp", "#include <iostream>\n")
+        self.write("src/core/bad_shared.cpp", "#include <stdexcept>\n")
+        self.assertEqual(
+            self.keys(),
+            {
+                ("no-heavy-stl-in-mcu", "driver/st/bad_mcu.cpp", "<iostream>"): 1,
+                ("no-heavy-stl-in-mcu", "src/core/bad_shared.cpp", "<stdexcept>"): 1,
+                ("no-heavy-stl-in-mcu", "src/core/guarded.hpp", "<regex>"): 1,
+            },
+        )
+
+    def test_rule6_include_dag_and_cycles(self) -> None:
+        self.write("src/system/mutex.hpp", "#pragma once\n")
+        self.write("src/driver/timebase.hpp", "#pragma once\n")
+        self.write("src/driver/spi.hpp", "#pragma once\n")
+        self.write("src/driver/flash.hpp", "#pragma once\n")
+
+        # Pure layer allowing timebase.hpp, Flash adapter allowing flash.hpp
+        self.write("system/none/ok.cpp", '#include "timebase.hpp"\n')
+        self.write("src/middleware/database/raw/raw.hpp", '#pragma once\n#include "flash.hpp"\n')
+
+        # Disallowed driver include from pure software + structure/mutex
+        self.write("src/middleware/database/interface.hpp", '#pragma once\n#include "spi.hpp"\n')
+        self.write("src/structure/bad_struct.hpp", '#pragma once\n#include "mutex.hpp"\n')
+
+        # Ambiguous header basename is skipped without false positive
+        self.write("system/linux/ambig.hpp", "#pragma once\n")
+        self.write("src/driver/ambig.hpp", "#pragma once\n")
+        self.write("src/core/uses_ambig.hpp", '#pragma once\n#include "ambig.hpp"\n')
+
+        # Include-guarded 2-node unconditional cycle (must be detected!)
+        self.write(
+            "src/core/a.hpp",
+            '#ifndef A_HPP\n#define A_HPP\n#include "b.hpp"\n#endif\n',
+        )
+        self.write(
+            "src/core/b.hpp",
+            '#ifndef B_HPP\n#define B_HPP\n#include "a.hpp"\n#endif\n',
+        )
+        # Conditional back-edge does not form an unconditional cycle
+        self.write("src/core/c.hpp", '#pragma once\n#include "d.hpp"\n')
+        self.write("src/core/d.hpp", '#pragma once\n#ifdef ENABLE_C\n#include "c.hpp"\n#endif\n')
+
+        self.assertEqual(
+            self.keys(),
+            {
+                ("layer-no-driver", "src/middleware/database/interface.hpp", "src/driver/spi.hpp"): 1,
+                ("no-src-include-cycle", "src/core/a.hpp", "src/core/b.hpp"): 1,
+                ("no-src-include-cycle", "src/core/b.hpp", "src/core/a.hpp"): 1,
+                ("structure-no-mutex", "src/structure/bad_struct.hpp", "src/system/mutex.hpp"): 1,
+            },
+        )
+
+    def test_rule7_no_ifdef_single_core(self) -> None:
+        self.write(
+            "src/core/libxr_def.hpp",
+            "#ifndef LIBXR_SINGLE_CORE\n#define LIBXR_SINGLE_CORE 0\n#endif\n"
+            "#if LIBXR_SINGLE_CORE\n#endif\n"
+            "#if defined(LIBXR_SINGLE_CORE) && LIBXR_SINGLE_CORE\n#endif\n",
+        )
+        self.write(
+            "src/core/bad_sc.hpp",
+            "#ifdef LIBXR_SINGLE_CORE\n#endif\n"
+            "#if defined(LIBXR_SINGLE_CORE)\n#endif\n",
+        )
+        self.assertEqual(
+            self.keys(),
+            {("no-ifdef-single-core", "src/core/bad_sc.hpp", "LIBXR_SINGLE_CORE"): 2},
+        )
+
+    def test_unified_ratchet_and_scc_new_edge(self) -> None:
+        self.write("src/core/a.hpp", '#ifndef A_H\n#define A_H\n#include "b.hpp"\n#endif\n')
+        self.write("src/core/b.hpp", '#ifndef B_H\n#define B_H\n#include "a.hpp"\n#endif\n')
+        baseline_file = self.root / "tools" / "architecture_baseline.json"
+        ca.write_baseline(baseline_file, self.keys())
+
+        # Equal to baseline passes
+        baseline = ca.load_baseline(baseline_file)
+        reg, shrink = ca.evaluate_ratchet(ca.analyze_repository(self.root), baseline)
+        self.assertEqual(reg, [])
+        self.assertEqual(shrink, [])
+
+        # Adding a 3rd edge into an existing SCC fails ratchet immediately
+        self.write("src/core/b.hpp", '#ifndef B_H\n#define B_H\n#include "c.hpp"\n#endif\n')
+        self.write("src/core/c.hpp", '#ifndef C_H\n#define C_H\n#include "a.hpp"\n#endif\n')
+        reg, _ = ca.evaluate_ratchet(ca.analyze_repository(self.root), baseline)
+        self.assertIn((("no-src-include-cycle", "src/core/b.hpp", "src/core/c.hpp"), 1, 0), reg)
+        self.assertIn((("no-src-include-cycle", "src/core/c.hpp", "src/core/a.hpp"), 1, 0), reg)
+
+    def test_real_repository_passes(self) -> None:
+        baseline_path = REPO_ROOT / "tools" / "architecture_baseline.json"
+        self.assertTrue(baseline_path.is_file(), f"Missing {baseline_path}")
+        payload = json.loads(baseline_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload.get("schema_version"), 1)
+        rc = ca.main(["--repo-root", str(REPO_ROOT), "--baseline", str(baseline_path)])
+        self.assertEqual(rc, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

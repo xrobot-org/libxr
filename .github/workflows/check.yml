@@ -80,3 +80,17 @@ jobs:
         cmake-format --version
         git config --global --add safe.directory "${GITHUB_WORKSPACE}"
         tools/format_cmake_files.sh --check
+
+  architecture:
+
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/xrobot-org/libxr-docs:${{ ((github.base_ref == 'master' || github.ref == 'refs/heads/master') && 'latest') || 'dev' }}
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: check static architecture boundaries
+      shell: bash
+      run: |
+        python3 tools/check_architecture.py
+        python3 test/automatic/tools/test_check_architecture.py -v
