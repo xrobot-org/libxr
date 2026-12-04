@@ -15,7 +15,7 @@ namespace LibXR::CH32UsbCanShared
  * and overwriting with a different handler/context are disallowed; unused legacy
  * `register_usb_irq` has been removed.
  */
-using IrqTable = SharedIrqTable<4U>;
+using IrqTable = SharedIrqTable<2U>;
 using IrqFn = IrqTable::Handler;
 
 /// 共享向量固定槽位：无论初始化先后，USB 始终在 CAN1 之前分发 /
@@ -90,10 +90,10 @@ constinit inline IrqTable hp_tx_irq_table{};
 
 // 非内联注册使静态库链接必须带入共享 ISR 所在的目标文件。
 // Out-of-line registration retains the shared ISR object when linking libxr.a.
-void register_usb_lp_irq(IrqFn fn, void* ctx = nullptr);
-void register_usb_hp_irq(IrqFn fn, void* ctx = nullptr);
-void register_can1_rx0(IrqFn fn, void* ctx = nullptr);
-void register_can1_tx(IrqFn fn, void* ctx = nullptr);
+void register_usb_lp_irq(IrqFn fn);
+void register_usb_hp_irq(IrqFn fn);
+void register_can1_rx0(IrqFn fn);
+void register_can1_tx(IrqFn fn);
 
 /**
  * @brief 查询 CAN1 在共享中断模式下是否已激活 / Return whether CAN1 is active in

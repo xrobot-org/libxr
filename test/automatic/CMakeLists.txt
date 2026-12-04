@@ -419,3 +419,14 @@ add_test(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/xrobot_freshness.cmake"
 )
 set_tests_properties(xrobot_freshness PROPERTIES TIMEOUT 60)
+
+find_program(XR_TEST_PYTHON3_EXECUTABLE python3)
+if(NOT XR_TEST_PYTHON3_EXECUTABLE)
+  message(FATAL_ERROR "Automatic tests require python3 for shared_resource_model.")
+endif()
+add_test(
+  NAME shared_resource_model
+  COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/driver/shared_resource/check_shared_irq_model.py"
+)
+set_tests_properties(shared_resource_model PROPERTIES TIMEOUT 30)

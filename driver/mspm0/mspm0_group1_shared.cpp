@@ -30,6 +30,12 @@ void EnableIRQ(IRQn_Type irqn)
 }
 }  // namespace
 
+void RegisterSource(uint32_t slot, IrqFn fn)
+{
+  group1_irq_table.RegisterAt(slot, fn);
+  EnableGroup1IRQ();
+}
+
 void EnableGroup1IRQ()
 {
 #if defined(GPIOA_BASE)
@@ -56,6 +62,6 @@ extern "C" void GROUP1_IRQHandler(void)
   const uint32_t IIDX = DL_Interrupt_getPendingGroup(DL_INTERRUPT_GROUP_1);
   if (IIDX != 0U)
   {
-    LibXR::MSPM0Group1Shared::group1_irq_table.Dispatch(IIDX);
+    LibXR::MSPM0Group1Shared::group1_irq_table.DispatchAt(IIDX - 1U);
   }
 }

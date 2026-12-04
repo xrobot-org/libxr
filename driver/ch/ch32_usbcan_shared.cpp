@@ -2,39 +2,31 @@
 
 namespace LibXR::CH32UsbCanShared
 {
-void register_usb_lp_irq(IrqFn fn, void* ctx)
-{
-  lp_rx0_irq_table.RegisterAt(USB_IRQ_SLOT, fn, ctx);
-}
+void register_usb_lp_irq(IrqFn fn) { lp_rx0_irq_table.RegisterAt(USB_IRQ_SLOT, fn); }
 
-void register_usb_hp_irq(IrqFn fn, void* ctx)
-{
-  hp_tx_irq_table.RegisterAt(USB_IRQ_SLOT, fn, ctx);
-}
+void register_usb_hp_irq(IrqFn fn) { hp_tx_irq_table.RegisterAt(USB_IRQ_SLOT, fn); }
 
-void register_can1_rx0(IrqFn fn, void* ctx)
+void register_can1_rx0(IrqFn fn)
 {
   if constexpr (K_USB_CAN_IRQ_SHARE)
   {
-    lp_rx0_irq_table.RegisterAt(CAN1_IRQ_SLOT, fn, ctx);
+    lp_rx0_irq_table.RegisterAt(CAN1_IRQ_SLOT, fn);
   }
   else
   {
     (void)fn;
-    (void)ctx;
   }
 }
 
-void register_can1_tx(IrqFn fn, void* ctx)
+void register_can1_tx(IrqFn fn)
 {
   if constexpr (K_USB_CAN_IRQ_SHARE)
   {
-    hp_tx_irq_table.RegisterAt(CAN1_IRQ_SLOT, fn, ctx);
+    hp_tx_irq_table.RegisterAt(CAN1_IRQ_SLOT, fn);
   }
   else
   {
     (void)fn;
-    (void)ctx;
   }
 }
 }  // namespace LibXR::CH32UsbCanShared

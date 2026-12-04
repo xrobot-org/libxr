@@ -1,16 +1,23 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-type-cstyle-cast,performance-no-int-to-ptr)
 #include "ch32_dma.hpp"
 
+#include "shared_resource.hpp"
+
 static struct
 {
   ch32_dma_callback_t fun;
   void* arg;
 } ch32_dma_callback_map[CH32_DMA_CHANNEL_NUMBER] = {};
 
+static constinit LibXR::IndexedResourceRegistry<CH32_DMA_CHANNEL_NUMBER>
+    g_ch32_dma_channels{};
+
 void ch32_dma_register_callback(ch32_dma_channel_t id, ch32_dma_callback_t callback,
                                 void* arg)
 {
-  ASSERT(id < CH32_DMA_CHANNEL_NUMBER);
+  REQUIRE(static_cast<uint32_t>(id) < static_cast<uint32_t>(CH32_DMA_CHANNEL_NUMBER));
+  REQUIRE(callback != nullptr);
+  g_ch32_dma_channels.Claim(static_cast<uint32_t>(id), LibXR::ResourceMode::EXCLUSIVE);
   ch32_dma_callback_map[id] = {callback, arg};
 }
 

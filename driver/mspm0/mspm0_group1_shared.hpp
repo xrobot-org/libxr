@@ -10,76 +10,34 @@
 namespace LibXR::MSPM0Group1Shared
 {
 /**
- * @brief MSPM0 INT_GROUP1 共享中断登记表 / MSPM0 INT_GROUP1 shared-IRQ registry.
+ * @brief MSPM0 INT_GROUP1 共享中断分发表 / MSPM0 INT_GROUP1 shared-IRQ dispatch table.
  *
- * 内部共享中断包装层，采用固定硬件槽位永久登记语义：每个硬件子源（GPIOA/GPIOB/GPIOC/
- * COMP0..2/TRNG）拥有各自独立的固定槽位，通过 32 位原子 `fetch_or(..., release)` 发布，
- * 不同硬件子源（如不同 GPIO 端口）之间的并发构造无数据竞争；同一子源键只允许重复注册
- * 完全相同的 `(fn, ctx)`（同一端口的多线程并发构造仍须由调用方串行化），不支持空指针
- * 注销或覆盖为其他回调。
- * Internal shared-IRQ wrapper using permanent fixed-slot registration: each hardware
- * sub-source (GPIOA/GPIOB/GPIOC/COMP0..2/TRNG) owns an independent fixed slot published
- * with atomic 32-bit `fetch_or(..., release)`, so concurrent construction across
- * different ports/sources is race-free. Re-registering the same source requires identical
- * `(fn, ctx)` (concurrent calls targeting the same port/source still require external
- * serialization); null-pointer unregistration and overwriting with a different
- * handler/context are disallowed.
+ * 直接以硬件子向量索引 `IIDX - 1U`（0..6）作为固定槽位，在 `GROUP1_IRQHandler` 中按
+ * $O(1)$ 直取分发；采用永久登记语义：同槽位相同回调可安全并发幂等登记，空指针或冲突
+ * 回调触发 `REQUIRE`。
+ * Maps hardware sub-vector indices `IIDX - 1U` (`0..6`) directly to fixed slots for
+ * $O(1)$ dispatch in `GROUP1_IRQHandler`. Uses permanent registration: same-slot
+ * identical handlers register idempotently across concurrent callers, while null or
+ * conflicting handlers fail fatally via `REQUIRE`.
  */
-using IrqTable = KeyedSharedIrqTable<uint32_t, 7U>;
+using IrqTable = SharedIrqTable<7U>;
 using IrqFn = IrqTable::Handler;
-
-inline constexpr uint32_t GPIOA_SLOT = 0U;
-inline constexpr uint32_t GPIOB_SLOT = 1U;
-inline constexpr uint32_t GPIOC_SLOT = 2U;
-inline constexpr uint32_t COMP0_SLOT = 3U;
-inline constexpr uint32_t COMP1_SLOT = 4U;
-inline constexpr uint32_t COMP2_SLOT = 5U;
-inline constexpr uint32_t TRNG_SLOT = 6U;
-
-#if defined(GPIOA_BASE)
-inline constexpr bool K_HAS_GPIOA = true;
-#else
-inline constexpr bool K_HAS_GPIOA = false;
-#endif
-
-#if defined(GPIOB_BASE)
-inline constexpr bool K_HAS_GPIOB = true;
-#else
-inline constexpr bool K_HAS_GPIOB = false;
-#endif
-
-#if defined(GPIOC_BASE)
-inline constexpr bool K_HAS_GPIOC = true;
-#else
-inline constexpr bool K_HAS_GPIOC = false;
-#endif
-
-#if defined(COMP0_BASE)
-inline constexpr bool K_HAS_COMP0 = true;
-#else
-inline constexpr bool K_HAS_COMP0 = false;
-#endif
-
-#if defined(COMP1_BASE)
-inline constexpr bool K_HAS_COMP1 = true;
-#else
-inline constexpr bool K_HAS_COMP1 = false;
-#endif
-
-#if defined(COMP2_BASE)
-inline constexpr bool K_HAS_COMP2 = true;
-#else
-inline constexpr bool K_HAS_COMP2 = false;
-#endif
-
-#if defined(TRNG_BASE)
-inline constexpr bool K_HAS_TRNG = true;
-#else
-inline constexpr bool K_HAS_TRNG = false;
-#endif
 
 constinit inline IrqTable group1_irq_table{};
 constinit inline std::atomic<uint32_t> group1_irq_priority_initialized{0U};
+
+/**
+ * @brief 在指定固定槽位登记 GROUP1 回调并使能 GROUP1 中断线 /
+ *        Register a GROUP1 handler at fixed `slot` and enable `GROUP1_IRQn`.
+ *
+ * 非内联定义使静态库 `libxr.a` 链接时必然保留 `GROUP1_IRQHandler` 所在目标文件。
+ * Out-of-line definition ensures static library linking retains the object containing
+ * `GROUP1_IRQHandler`.
+ *
+ * @param slot 固定硬件槽位下标（`IIDX - 1U`） / Fixed hardware slot index (`IIDX - 1U`).
+ * @param fn 中断回调函数（不可为空） / Non-null IRQ callback.
+ */
+void RegisterSource(uint32_t slot, IrqFn fn);
 
 /**
  * @brief 首次设置 GROUP1 NVIC 优先级，并在每次调用时使能 GROUP1 中断线 /
@@ -97,93 +55,86 @@ constinit inline std::atomic<uint32_t> group1_irq_priority_initialized{0U};
 void EnableGroup1IRQ();
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-inline void RegisterGPIOA(IrqFn fn, void* ctx = nullptr)
+inline void RegisterGPIOA(IrqFn fn)
 {
 #if defined(GPIOA_BASE)
-  group1_irq_table.RegisterAt(
-      GPIOA_SLOT, static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_GPIOA), fn, ctx);
-  EnableGroup1IRQ();
+  static_assert(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_GPIOA) >= 1U &&
+                static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_GPIOA) <= 7U);
+  RegisterSource(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_GPIOA) - 1U, fn);
 #else
   (void)fn;
-  (void)ctx;
 #endif
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-inline void RegisterGPIOB(IrqFn fn, void* ctx = nullptr)
+inline void RegisterGPIOB(IrqFn fn)
 {
 #if defined(GPIOB_BASE)
-  group1_irq_table.RegisterAt(
-      GPIOB_SLOT, static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_GPIOB), fn, ctx);
-  EnableGroup1IRQ();
+  static_assert(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_GPIOB) >= 1U &&
+                static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_GPIOB) <= 7U);
+  RegisterSource(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_GPIOB) - 1U, fn);
 #else
   (void)fn;
-  (void)ctx;
 #endif
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-inline void RegisterGPIOC(IrqFn fn, void* ctx = nullptr)
+inline void RegisterGPIOC(IrqFn fn)
 {
 #if defined(GPIOC_BASE)
-  group1_irq_table.RegisterAt(
-      GPIOC_SLOT, static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_GPIOC), fn, ctx);
-  EnableGroup1IRQ();
+  static_assert(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_GPIOC) >= 1U &&
+                static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_GPIOC) <= 7U);
+  RegisterSource(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_GPIOC) - 1U, fn);
 #else
   (void)fn;
-  (void)ctx;
 #endif
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-inline void RegisterCOMP0(IrqFn fn, void* ctx = nullptr)
+inline void RegisterCOMP0(IrqFn fn)
 {
 #if defined(COMP0_BASE)
-  group1_irq_table.RegisterAt(
-      COMP0_SLOT, static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_COMP0), fn, ctx);
-  EnableGroup1IRQ();
+  static_assert(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_COMP0) >= 1U &&
+                static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_COMP0) <= 7U);
+  RegisterSource(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_COMP0) - 1U, fn);
 #else
   (void)fn;
-  (void)ctx;
 #endif
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-inline void RegisterCOMP1(IrqFn fn, void* ctx = nullptr)
+inline void RegisterCOMP1(IrqFn fn)
 {
 #if defined(COMP1_BASE)
-  group1_irq_table.RegisterAt(
-      COMP1_SLOT, static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_COMP1), fn, ctx);
-  EnableGroup1IRQ();
+  static_assert(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_COMP1) >= 1U &&
+                static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_COMP1) <= 7U);
+  RegisterSource(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_COMP1) - 1U, fn);
 #else
   (void)fn;
-  (void)ctx;
 #endif
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-inline void RegisterCOMP2(IrqFn fn, void* ctx = nullptr)
+inline void RegisterCOMP2(IrqFn fn)
 {
 #if defined(COMP2_BASE)
-  group1_irq_table.RegisterAt(
-      COMP2_SLOT, static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_COMP2), fn, ctx);
-  EnableGroup1IRQ();
+  static_assert(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_COMP2) >= 1U &&
+                static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_COMP2) <= 7U);
+  RegisterSource(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_COMP2) - 1U, fn);
 #else
   (void)fn;
-  (void)ctx;
 #endif
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-inline void RegisterTRNG(IrqFn fn, void* ctx = nullptr)
+inline void RegisterTRNG(IrqFn fn)
 {
 #if defined(TRNG_BASE)
-  group1_irq_table.RegisterAt(
-      TRNG_SLOT, static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_TRNG), fn, ctx);
-  EnableGroup1IRQ();
+  static_assert(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_TRNG) >= 1U &&
+                static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_TRNG) <= 7U);
+  RegisterSource(static_cast<uint32_t>(DL_INTERRUPT_GROUP1_IIDX_TRNG) - 1U, fn);
 #else
   (void)fn;
-  (void)ctx;
 #endif
 }
 }  // namespace LibXR::MSPM0Group1Shared

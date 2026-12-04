@@ -36,15 +36,15 @@ static constexpr uint32_t MSPM0_GPIO_GetPolarityMask(uint8_t pin,  // NOLINT
   return config_bits << shift;
 }
 #ifdef GPIOA_BASE
-static void gpioa_irq_thunk(void*) { LibXR::MSPM0GPIO::OnInterrupt(GPIOA); }
+static void gpioa_irq_thunk() { LibXR::MSPM0GPIO::OnInterrupt(GPIOA); }
 #endif
 
 #ifdef GPIOB_BASE
-static void gpiob_irq_thunk(void*) { LibXR::MSPM0GPIO::OnInterrupt(GPIOB); }
+static void gpiob_irq_thunk() { LibXR::MSPM0GPIO::OnInterrupt(GPIOB); }
 #endif
 
 #ifdef GPIOC_BASE
-static void gpioc_irq_thunk(void*) { LibXR::MSPM0GPIO::OnInterrupt(GPIOC); }
+static void gpioc_irq_thunk() { LibXR::MSPM0GPIO::OnInterrupt(GPIOC); }
 #endif
 
 MSPM0GPIO::MSPM0GPIO(GPIO_Regs* port, uint32_t pin_mask, uint32_t pincm)
