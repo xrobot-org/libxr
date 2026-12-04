@@ -3,13 +3,25 @@
 #include <cstdint>
 
 #include "ch32_can_caps.hpp"
+#include "shared_resource.hpp"
 
 namespace LibXR::CH32UsbCanShared
 {
 /**
  * @brief USB/CAN 共享中断与资源状态 / Shared USB/CAN IRQ and resource state
+ *
+ * 内部共享中断包装层，采用永久登记语义：不支持空指针注销或覆盖已有不同回调。
+ * Internal shared-IRQ wrapper using permanent registration: null-pointer unregistration
+ * and overwriting with a different handler/context are disallowed; unused legacy
+ * `register_usb_irq` has been removed.
  */
-using IrqFn = void (*)();
+using IrqTable = SharedIrqTable<2U>;
+using IrqFn = IrqTable::Handler;
+
+/// 共享向量固定槽位：无论初始化先后，USB 始终在 CAN1 之前分发 /
+/// Fixed dispatch slots: USB always runs before CAN1 regardless of init order.
+inline constexpr uint32_t USB_IRQ_SLOT = 0U;
+inline constexpr uint32_t CAN1_IRQ_SLOT = 1U;
 
 inline std::atomic<uint32_t> usb_inited{0U};
 inline std::atomic<uint32_t> can1_inited{0U};
@@ -73,36 +85,31 @@ inline uint16_t usb_pma_limit_bytes()
                                                            : USBD_PMA_BYTES_SOLO;
 }
 
-inline std::atomic<IrqFn> usb_irq_cb{nullptr};
-// 只在低优先级向量里调用的 USB 入口：USBD 设备只从这一条线进入。
-// USB entry called from the low-priority vector only: the USBD device is entered
-// from this line alone.
-inline std::atomic<IrqFn> usb_lp_irq_cb{nullptr};
-// 只在高优先级向量里调用的 USB 入口：USBD 的等时完成只报在这条线上（CH32V203 实测，见
-// CH32USBDeviceFS）。两条线优先级相同，USBD 设备仍是一次只从一条线进入。
-// USB entry called from the high-priority vector only: USBD reports isochronous
-// completions on this line only (measured on a CH32V203, see CH32USBDeviceFS). Both
-// lines have the same priority, so the USBD device is still entered from one line at a
-// time.
-inline std::atomic<IrqFn> usb_hp_irq_cb{nullptr};
-inline std::atomic<IrqFn> can1_rx0_cb{nullptr};
-inline std::atomic<IrqFn> can1_tx_cb{nullptr};
+constinit inline IrqTable lp_rx0_irq_table{};
+constinit inline IrqTable hp_tx_irq_table{};
 
 // 非内联注册使静态库链接必须带入共享 ISR 所在的目标文件。
 // Out-of-line registration retains the shared ISR object when linking libxr.a.
-void register_usb_irq(IrqFn fn);
 void register_usb_lp_irq(IrqFn fn);
 void register_usb_hp_irq(IrqFn fn);
 void register_can1_rx0(IrqFn fn);
 void register_can1_tx(IrqFn fn);
 
+/**
+ * @brief 查询 CAN1 在共享中断模式下是否已激活 / Return whether CAN1 is active in
+ *        shared-IRQ mode.
+ *
+ * 以 `can1_inited` 标志为准，该标志在 `CH32CAN::Init()` 完成 RX0 与 TX
+ * 共享中断回调注册后置位。
+ * Reflects `can1_inited`, which is published after `CH32CAN::Init()` registers both
+ * RX0 and TX shared-IRQ callbacks.
+ */
 inline bool can1_active()
 {
   if constexpr (!K_USB_CAN_IRQ_SHARE)
   {
     return false;
   }
-  return (can1_rx0_cb.load(std::memory_order_acquire) != nullptr) ||
-         (can1_tx_cb.load(std::memory_order_acquire) != nullptr);
+  return can1_inited.load(std::memory_order_acquire) != 0U;
 }
 }  // namespace LibXR::CH32UsbCanShared

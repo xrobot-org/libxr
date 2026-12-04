@@ -51,6 +51,7 @@ void test_rbt();
 void test_ramfs();
 void test_hardware_id();
 void test_power();
+void test_shared_resource();
 void test_semaphore();
 void test_jtag_general_gpio();
 void test_jtag_protocol();
@@ -302,6 +303,8 @@ constexpr GroupedTestCase kMainTestCases[] = {
     {"system_tests", {"ramfs", &RunVoidEntry<test_ramfs>, false}},
     {"system_tests", {"hardware_id", &RunVoidEntry<test_hardware_id>, false}},
     {"system_tests", {"power", &RunVoidEntry<test_power>, false}},
+    {"system_tests",
+     {"shared_resource", &RunVoidEntry<test_shared_resource>, true, false}},
     {"system_tests",
      {"driver_async_condition", &RunVoidEntry<test_driver_async_condition>, false}},
     {"system_tests", {"event", &RunVoidEntry<test_event>, false}},

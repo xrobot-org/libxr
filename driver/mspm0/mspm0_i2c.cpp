@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "mspm0_dma_shared.hpp"
+
 using namespace LibXR;
 
 namespace
@@ -136,6 +138,16 @@ MSPM0I2C::MSPM0I2C(Resources res, RawData stage_buffer, uint32_t dma_enable_min_
   {
     config.clock_speed = res_.default_bus_speed_hz;
   }
+
+  uint8_t dma_tx_trigger = 0U;
+  uint8_t dma_rx_trigger = 0U;
+  if (I2C_DMA_CONFIGURED &&
+      mspm0_i2c_resolve_dma_triggers(res_.instance, dma_tx_trigger, dma_rx_trigger))
+  {
+    MSPM0DmaShared::ClaimChannel(I2C_DMA_TX_CHANNEL);
+    MSPM0DmaShared::ClaimChannel(I2C_DMA_RX_CHANNEL);
+  }
+
   const ErrorCode SET_CFG_ANS = SetConfig(config);
   REQUIRE(SET_CFG_ANS == ErrorCode::OK);
 }
