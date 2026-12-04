@@ -118,15 +118,28 @@ class CheckArchitectureTests(unittest.TestCase):
             'const char* r = R"(std::atomic<uint8_t>)";\n'
             "std::atomic<uint32_t> ok_u32{0};\n"
             "std::atomic<void*> ok_ptr{nullptr};\n"
+            "std::atomic<bool*> ok_bptr{nullptr};\n"
+            "std::atomic_ref<uint32_t> ok_ref_u32{val};\n"
+            "std::atomic<\n  bool\n> bad_multi_bool{false};\n"
             "std::atomic<bool> bad_bool{false};\n"
             "std::atomic<uint8_t> bad_u8{0};\n"
-            "std::atomic_uint16_t bad_u16{0};\n",
+            "std::atomic_ref<volatile uint8_t> bad_ref_u8{v};\n"
+            "std::atomic_ref<const short unsigned int> bad_ref_short{sval};\n"
+            "std::atomic_uint16_t bad_u16{0};\n"
+            "std::atomic_flag bad_flag = ATOMIC_FLAG_INIT;\n"
+            "wchar_t q1 = L'\"'; std::atomic<char> bad_after_lchar{0};\n"
+            "auto q2 = u8'\"'; auto num = 1'000; std::atomic<char8_t> bad_after_u8char{0};\n",
         )
         self.assertEqual(
             self.keys(),
             {
-                ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic<bool>"): 1,
+                ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic<bool>"): 2,
+                ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic<char8_t>"): 1,
+                ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic<char>"): 1,
                 ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic<uint8_t>"): 1,
+                ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic_flag"): 1,
+                ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic_ref<const short unsigned int>"): 1,
+                ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic_ref<volatile uint8_t>"): 1,
                 ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic_uint16_t"): 1,
             },
         )
@@ -138,11 +151,19 @@ class CheckArchitectureTests(unittest.TestCase):
             "#if defined(__linux__) || defined(__APPLE__)\n#include <sstream>\n#endif\n"
             "#if defined(__linux__) && defined(SOME_FEATURE)\n#include <sstream>\n#endif\n"
             "#if !defined(__linux__)\n#include <regex>\n#else\n#include <iostream>\n#endif\n"
-            "#if defined(__linux__)\n#elif defined(FOO_MCU)\n#include <stdexcept>\n#endif\n",
+            "#if defined(__linux__)\n#elif defined(FOO_MCU)\n#include <stdexcept>\n#endif\n"
+            "#if !((FOO) == (BAR)) && defined(__linux__)\n#include <sstream>\n#endif\n"
+            "#if ((FOO) + (BAR)) && defined(__linux__)\n#include <sstream>\n#endif\n"
+            "#if 010 && defined(__linux__)\n#include <sstream>\n#endif\n"
+            "#if 00\n#include <regex>\n#endif\n"
+            'const char* multi_raw = R"(\n#include <regex>\n#if defined(__linux__)\n)";\n'
+            "#if 0777\n#include <iostream>\n#endif\n",
         )
         self.write(
             "src/core/mixed.hpp",
-            "#if defined(__linux__) || defined(FOO_MCU)\n#include <sstream>\n#endif\n",
+            "#if defined(__linux__) || defined(FOO_MCU)\n#include <sstream>\n#endif\n"
+            "#if 0b1010'0101u\n#include <regex>\n#endif\n"
+            "#if !((FOO) == (BAR)) || defined(FOO_MCU)\n#include <iostream>\n#endif\n",
         )
         self.write("driver/st/bad_mcu.cpp", "#include <iostream>\n")
         self.write("src/core/bad_shared.cpp", "#include <stdexcept>\n")
@@ -151,8 +172,11 @@ class CheckArchitectureTests(unittest.TestCase):
             {
                 ("no-heavy-stl-in-mcu", "driver/st/bad_mcu.cpp", "<iostream>"): 1,
                 ("no-heavy-stl-in-mcu", "src/core/bad_shared.cpp", "<stdexcept>"): 1,
+                ("no-heavy-stl-in-mcu", "src/core/guarded.hpp", "<iostream>"): 1,
                 ("no-heavy-stl-in-mcu", "src/core/guarded.hpp", "<regex>"): 1,
                 ("no-heavy-stl-in-mcu", "src/core/guarded.hpp", "<stdexcept>"): 1,
+                ("no-heavy-stl-in-mcu", "src/core/mixed.hpp", "<iostream>"): 1,
+                ("no-heavy-stl-in-mcu", "src/core/mixed.hpp", "<regex>"): 1,
                 ("no-heavy-stl-in-mcu", "src/core/mixed.hpp", "<sstream>"): 1,
             },
         )
@@ -165,19 +189,33 @@ class CheckArchitectureTests(unittest.TestCase):
 
         # Pure layer allowing timebase.hpp, Flash adapter allowing flash.hpp
         self.write("system/none/ok.cpp", '#include "timebase.hpp"\n')
+        self.write("src/system/ok_sys.hpp", '#pragma once\n#include "timebase.hpp"\n')
         self.write("src/middleware/database/raw/raw.hpp", '#pragma once\n#include "flash.hpp"\n')
+        self.write("driver/esp/ok_sdk.hpp", "#pragma once\n#include <driver/gpio.h>\n")
 
-        # Disallowed driver include from pure software + Windows backslash normalization + mutex
+        # Disallowed driver include from pure software + src/system + angle includes + mutex
         self.write("src/core/win_inc.hpp", '#pragma once\n#include "..\\\\driver\\\\spi.hpp"\n')
+        self.write("src/system/bad_sys.hpp", '#pragma once\n#include "../driver/spi.hpp"\n')
+        self.write("src/core/angle_bad.hpp", "#pragma once\n#include <spi.hpp>\n")
         self.write("src/middleware/database/interface.hpp", '#pragma once\n#include "spi.hpp"\n')
         self.write("src/structure/bad_struct.hpp", '#pragma once\n#include "mutex.hpp"\n')
+        self.write(
+            "src/structure/angle_mutex.hpp",
+            "#pragma once\n#include <mutex.hpp>\n#include <mutex>\n",
+        )
+
+        # #ifndef ... #else ... #endif is not a pure include guard (stays conditional)
+        self.write(
+            "src/core/non_guard.hpp",
+            '#ifndef NON_GUARD_HPP\n#define NON_GUARD_HPP\n#include "spi.hpp"\n#else\n#endif\n',
+        )
 
         # Ambiguous header basename is skipped without false positive
         self.write("system/linux/ambig.hpp", "#pragma once\n")
         self.write("src/driver/ambig.hpp", "#pragma once\n")
         self.write("src/core/uses_ambig.hpp", '#pragma once\n#include "ambig.hpp"\n')
 
-        # Include-guarded 2-node unconditional cycle + 1-node self-include cycle
+        # Include-guarded 2-node unconditional cycle + 1-node self-include cycle + angle cycle
         self.write(
             "src/core/a.hpp",
             '#ifndef A_HPP\n#define A_HPP\n#include "b.hpp"\n#endif\n',
@@ -186,6 +224,8 @@ class CheckArchitectureTests(unittest.TestCase):
             "src/core/b.hpp",
             '#ifndef B_HPP\n#define B_HPP\n#include "a.hpp"\n#endif\n',
         )
+        self.write("src/core/aa.hpp", "#pragma once\n#include <core/bb.hpp>\n")
+        self.write("src/core/bb.hpp", "#pragma once\n#include <aa.hpp>\n")
         self.write(
             "src/core/self.hpp",
             '#ifndef SELF_HPP\n#define SELF_HPP\n#include "self.hpp"\n#endif\n',
@@ -197,11 +237,16 @@ class CheckArchitectureTests(unittest.TestCase):
         self.assertEqual(
             self.keys(),
             {
+                ("layer-no-driver", "src/core/angle_bad.hpp", "src/driver/spi.hpp"): 1,
                 ("layer-no-driver", "src/core/win_inc.hpp", "src/driver/spi.hpp"): 1,
                 ("layer-no-driver", "src/middleware/database/interface.hpp", "src/driver/spi.hpp"): 1,
+                ("layer-no-driver", "src/system/bad_sys.hpp", "src/driver/spi.hpp"): 1,
                 ("no-src-include-cycle", "src/core/a.hpp", "src/core/b.hpp"): 1,
+                ("no-src-include-cycle", "src/core/aa.hpp", "src/core/bb.hpp"): 1,
                 ("no-src-include-cycle", "src/core/b.hpp", "src/core/a.hpp"): 1,
+                ("no-src-include-cycle", "src/core/bb.hpp", "src/core/aa.hpp"): 1,
                 ("no-src-include-cycle", "src/core/self.hpp", "src/core/self.hpp"): 1,
+                ("structure-no-mutex", "src/structure/angle_mutex.hpp", "src/system/mutex.hpp"): 1,
                 ("structure-no-mutex", "src/structure/bad_struct.hpp", "src/system/mutex.hpp"): 1,
             },
         )
@@ -211,16 +256,20 @@ class CheckArchitectureTests(unittest.TestCase):
             "src/core/libxr_def.hpp",
             "#ifndef LIBXR_SINGLE_CORE\n#define LIBXR_SINGLE_CORE 0\n#endif\n"
             "#if LIBXR_SINGLE_CORE\n#endif\n"
-            "#if defined(LIBXR_SINGLE_CORE) && LIBXR_SINGLE_CORE\n#endif\n",
+            "#if defined(LIBXR_SINGLE_CORE) && LIBXR_SINGLE_CORE\n#endif\n"
+            "#if 0\n#elif defined(LIBXR_SINGLE_CORE) && LIBXR_SINGLE_CORE\n#endif\n",
         )
         self.write(
             "src/core/bad_sc.hpp",
             "#ifdef LIBXR_SINGLE_CORE\n#endif\n"
-            "#if defined(LIBXR_SINGLE_CORE)\n#endif\n",
+            "#ifndef LIBXR_SINGLE_CORE\n#endif\n"
+            "#if defined(LIBXR_SINGLE_CORE)\n#elif defined(LIBXR_SINGLE_CORE)\n#endif\n"
+            "#if defined(LIBXR_SINGLE_CORE) && defined(OTHER)\n#endif\n"
+            "#if 0\n#elifdef LIBXR_SINGLE_CORE\n#elifndef LIBXR_SINGLE_CORE\n#endif\n",
         )
         self.assertEqual(
             self.keys(),
-            {("no-ifdef-single-core", "src/core/bad_sc.hpp", "LIBXR_SINGLE_CORE"): 2},
+            {("no-ifdef-single-core", "src/core/bad_sc.hpp", "LIBXR_SINGLE_CORE"): 7},
         )
 
     def test_unified_ratchet_and_scc_new_edge(self) -> None:
@@ -241,6 +290,19 @@ class CheckArchitectureTests(unittest.TestCase):
         reg, _ = ca.evaluate_ratchet(ca.analyze_repository(self.root), baseline)
         self.assertIn((("no-src-include-cycle", "src/core/b.hpp", "src/core/c.hpp"), 1, 0), reg)
         self.assertIn((("no-src-include-cycle", "src/core/c.hpp", "src/core/a.hpp"), 1, 0), reg)
+
+    def test_cli_baseline_paths(self) -> None:
+        self.write("src/core/clean.hpp", "#pragma once\n")
+        with tempfile.TemporaryDirectory() as ext_dir:
+            ext_baseline = Path(ext_dir) / "outside_baseline.json"
+            rc_update = ca.main(
+                ["--repo-root", str(self.root), "--baseline", str(ext_baseline), "--update-baseline"]
+            )
+            self.assertEqual(rc_update, 0)
+            self.assertTrue(ext_baseline.is_file())
+            missing = Path(ext_dir) / "does_not_exist.json"
+            rc_missing = ca.main(["--repo-root", str(self.root), "--baseline", str(missing)])
+            self.assertEqual(rc_missing, 2)
 
     def test_real_repository_passes(self) -> None:
         baseline_path = REPO_ROOT / "tools" / "architecture_baseline.json"

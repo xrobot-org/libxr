@@ -9,6 +9,12 @@
     },
     {
       "rule": "no-narrow-atomic",
+      "path": "driver/hpm/hpm_gpio.cpp",
+      "target": "std::atomic_flag",
+      "count": 1
+    },
+    {
+      "rule": "no-narrow-atomic",
       "path": "driver/hpm/hpm_i2c.hpp",
       "target": "std::atomic<bool>",
       "count": 3
@@ -29,6 +35,18 @@
       "rule": "no-narrow-atomic",
       "path": "driver/linux/linux_uart.hpp",
       "target": "std::atomic<uint8_t>",
+      "count": 1
+    },
+    {
+      "rule": "no-narrow-atomic",
+      "path": "system/linux/thread.hpp",
+      "target": "std::atomic_flag",
+      "count": 1
+    },
+    {
+      "rule": "no-narrow-atomic",
+      "path": "system/webots/thread.hpp",
+      "target": "std::atomic_flag",
       "count": 1
     },
     {

@@ -7,10 +7,10 @@ Zero-build Tier-1 static architecture boundary checker for LibXR.
 1. no-umbrella-include: 生产代码（src/、driver/、system/）禁止直接 #include "libxr.hpp"；
 2. no-vendor-sdk-in-system: system/* 禁止直接包含已登记的厂商芯片 SDK 头文件；
 3. no-byte-atomic-shim: *_atomic_shim.c 禁止恢复 1/2 字节或 __atomic_test_and_set 兼容垫片；
-4. no-narrow-atomic: 禁止新增小于 32 位的窄原子类型（std::atomic<bool>/8/16-bit）；
+4. no-narrow-atomic: 禁止新增小于 32 位的窄原子类型（std::atomic<bool>/8/16-bit、std::atomic_ref 及 std::atomic_flag）；
 5. no-heavy-stl-in-mcu: MCU 生产文件及非纯宿主分支禁止包含 <stdexcept>/<iostream>/<sstream>/<regex>；
 6. include-dag: 强制无条件头文件有向无环图（layer-no-driver、structure-no-mutex、no-src-include-cycle）；
-7. no-ifdef-single-core: 禁止独立的 #ifdef LIBXR_SINGLE_CORE / #if defined(LIBXR_SINGLE_CORE) 存在性分支。
+7. no-ifdef-single-core: 禁止独立的 LIBXR_SINGLE_CORE 存在性判断分支（#ifdef/#elifdef/#elifndef/纯 defined(LIBXR_SINGLE_CORE)）。
 """
 
 from __future__ import annotations
@@ -61,33 +61,53 @@ DEPRECATED_BYTE_SHIM_RE = re.compile(
     r")\b"
 )
 
-NARROW_ATOMIC_TMPL_RE = re.compile(
-    r"\bstd::atomic\s*<\s*"
-    r"(?:std::)?(bool|u?int(?:8|16)_t|(?:(?:unsigned|signed)\s+)?(?:char|short(?:\s+int)?)|char8_t|char16_t)"
-    r"\s*>"
+ATOMIC_TMPL_CANDIDATE_RE = re.compile(r"\bstd::(atomic(?:_ref)?)\s*<([^<>]+)>")
+NARROW_SCALAR_SINGLE = frozenset(
+    {"bool", "char", "char8_t", "char16_t", "short", "int8_t", "uint8_t", "int16_t", "uint16_t"}
 )
+INT_SPECIFIER_TOKENS = frozenset({"signed", "unsigned", "char", "short", "int"})
 NARROW_ATOMIC_ALIAS_RE = re.compile(
     r"\bstd::atomic_(bool|s?char|uchar|u?short|u?int(?:8|16)_t)\b"
 )
+ATOMIC_FLAG_RE = re.compile(r"\bstd::atomic_flag\b")
 
 HEAVY_STL_HEADERS = frozenset({"stdexcept", "iostream", "sstream", "regex"})
 HOST_ONLY_MACROS = frozenset(
     {"__linux__", "__EMSCRIPTEN__", "LIBXR_SYSTEM_POSIX_HOST", "__APPLE__", "_WIN32", "WEBOTS"}
 )
-PP_TOKEN_RE = re.compile(r"\s*(\|\||&&|!|\(|\)|0[xX][0-9A-Fa-f]+[uUlL]*|\d+[uUlL]*|[A-Za-z_][A-Za-z0-9_]*|\S)")
-INCLUDE_RE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)')
-IFDEF_SINGLE_CORE_RE = re.compile(
-    r"^\s*#\s*(?:ifdef\s+LIBXR_SINGLE_CORE\b|"
-    r"if\s+!?\s*defined\s*(?:\(\s*LIBXR_SINGLE_CORE\s*\)|\s+LIBXR_SINGLE_CORE\b)\s*$)"
+PP_TOKEN_RE = re.compile(
+    r"\s*(\|\||&&|!|\(|\)|0[xX][0-9A-Fa-f']+[uUlL]*|0[bB][01']+[uUlL]*|\d[\d']*[uUlL]*|[A-Za-z_][A-Za-z0-9_]*|\S)"
 )
+INT_LITERAL_RE = re.compile(r"^(?:0[xX][0-9A-Fa-f']+|0[bB][01']+|\d[\d']*)[uUlL]*$")
+INCLUDE_RE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)')
+SINGLE_CORE_EXISTS_DIRECTIVE_RE = re.compile(r"^\s*#\s*(ifdef|ifndef|elifdef|elifndef)\s+LIBXR_SINGLE_CORE\b")
 IF_OPEN_RE = re.compile(r"^\s*#\s*(if|ifdef|ifndef)\b(.*)$")
-ELIF_RE = re.compile(r"^\s*#\s*elif\b(.*)$")
+ELIF_RE = re.compile(r"^\s*#\s*(elif|elifdef|elifndef)\b(.*)$")
 ELSE_RE = re.compile(r"^\s*#\s*else\b")
 ENDIF_RE = re.compile(r"^\s*#\s*endif\b")
 IFNDEF_GUARD_RE = re.compile(r"^\s*#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
 DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s|$)")
 
 RAW_STRING_PREFIX_RE = re.compile(r'(?:u8|u|U|L)?R"([^()\\\s]{0,16})\(')
+CHAR_LITERAL_PREFIX_RE = re.compile(r"(?:u8|u|U|L)?'")
+
+PUBLIC_INCLUDE_ROOTS = (
+    "",
+    "src",
+    "src/core",
+    "src/system",
+    "src/utils",
+    "src/structure",
+    "src/middleware",
+    "src/driver",
+    "src/core/assert",
+    "src/core/print",
+    "src/core/rw",
+    "src/structure/queue",
+    "src/middleware/database",
+    "src/middleware/logger",
+    "src/middleware/message",
+)
 
 FLASH_MIDDLEWARE_PREFIXES = ("src/middleware/database/raw/",)
 FLASH_MIDDLEWARE_FILES = frozenset(
@@ -130,7 +150,7 @@ def strip_c_comments(text: str, *, mask_literals: bool = False) -> str:
     n = len(text)
     while i < n:
         ch = text[i]
-        # Raw string literal: R"delim(...)delim"
+        # Raw string literal: R"delim(...)delim" (always masked so multiline raw literals cannot spoof directives)
         if ch in ("R", "u", "U", "L"):
             m = RAW_STRING_PREFIX_RE.match(text, i)
             if m and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
@@ -139,11 +159,28 @@ def strip_c_comments(text: str, *, mask_literals: bool = False) -> str:
                 end_idx = text.find(end_marker, m.end())
                 if end_idx == -1:
                     seg = text[start:]
-                    out.append(_mask_preserving_newlines(seg) if mask_literals else seg)
+                    out.append(_mask_preserving_newlines(seg))
                     break
                 seg = text[start : end_idx + len(end_marker)]
-                out.append(_mask_preserving_newlines(seg) if mask_literals else seg)
+                out.append(_mask_preserving_newlines(seg))
                 i = end_idx + len(end_marker)
+                continue
+        if ch in ("u", "U", "L", "'") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            m_char = CHAR_LITERAL_PREFIX_RE.match(text, i)
+            if m_char:
+                start = i
+                i = m_char.end()
+                while i < n:
+                    if text[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if text[i] == "'" or text[i] == "\n":
+                        if text[i] == "'":
+                            i += 1
+                        break
+                    i += 1
+                seg = text[start:i]
+                out.append(_mask_preserving_newlines(seg) if mask_literals else seg)
                 continue
         if ch == '"':
             start = i
@@ -156,21 +193,6 @@ def strip_c_comments(text: str, *, mask_literals: bool = False) -> str:
                     i += 1
                     break
                 if text[i] == "\n":
-                    break
-                i += 1
-            seg = text[start:i]
-            out.append(_mask_preserving_newlines(seg) if mask_literals else seg)
-            continue
-        if ch == "'" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            start = i
-            i += 1
-            while i < n:
-                if text[i] == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if text[i] == "'" or text[i] == "\n":
-                    if text[i] == "'":
-                        i += 1
                     break
                 i += 1
             seg = text[start:i]
@@ -266,14 +288,27 @@ def build_header_index(prod_files: list[str]) -> tuple[set[str], dict[str, list[
 
 
 def resolve_include(
-    importer: str, include_str: str, headers: set[str], by_basename: dict[str, list[str]]
+    importer: str,
+    include_str: str,
+    headers: set[str],
+    by_basename: dict[str, list[str]],
+    *,
+    is_angle: bool = False,
 ) -> str | None:
-    """解析双引号 #include 对应的仓库内头文件；若缺失或存在同名歧义则返回 None。
-    Resolve a quoted #include to a unique repository header path, returning None if missing or ambiguous.
+    """解析 #include 对应的仓库内头文件；双引号优先相对路径与唯一后缀/文件名，尖括号仅按公开 include 搜索根目录解析。
+    Resolve an #include to a unique repository header path, using public include roots for angle includes.
     """
     norm_inc = include_str.replace("\\", "/").strip()
     if not norm_inc:
         return None
+    if is_angle:
+        candidates: list[str] = []
+        for root in PUBLIC_INCLUDE_ROOTS:
+            raw_path = f"{root}/{norm_inc}" if root else norm_inc
+            resolved = Path(os.path.normpath(raw_path)).as_posix()
+            if resolved in headers and resolved not in candidates:
+                candidates.append(resolved)
+        return candidates[0] if len(candidates) == 1 else None
     rel_candidate = Path(importer).parent / norm_inc
     resolved_rel = Path(os.path.normpath(rel_candidate.as_posix())).as_posix()
     if resolved_rel in headers:
@@ -316,6 +351,8 @@ def detect_include_guard(logical_lines: list[tuple[int, str]], rel_path: str) ->
         line = logical_lines[idx][1]
         if IF_OPEN_RE.match(line):
             depth += 1
+        elif depth == 1 and (ELIF_RE.match(line) or ELSE_RE.match(line)):
+            return None
         elif ENDIF_RE.match(line):
             depth -= 1
             if depth == 0:
@@ -325,6 +362,27 @@ def detect_include_guard(logical_lines: list[tuple[int, str]], rel_path: str) ->
     return None
 
 
+def _parse_cpp_int(tok: str) -> int | None:
+    """按 C/C++ 整数前缀（十六进制/二进制/八进制/十进制与单引号分隔符）安全解析整数字面量。
+    Safely parse a C/C++ integer literal (hex/bin/oct/dec with optional ' separators and u/l suffixes).
+    """
+    if not INT_LITERAL_RE.fullmatch(tok):
+        return None
+    core = tok.rstrip("uUlL").replace("'", "")
+    if not core:
+        return None
+    try:
+        if core.startswith(("0x", "0X")):
+            return int(core[2:], 16)
+        if core.startswith(("0b", "0B")):
+            return int(core[2:], 2)
+        if len(core) > 1 and core.startswith("0"):
+            return int(core, 8)
+        return int(core, 10)
+    except ValueError:
+        return None
+
+
 def _eval_mcu_if_expr(expr: str) -> tuple[bool, bool]:
     """保守求值 #if / #elif 表达式在 MCU 构造下的真假可达性：(may_be_true, may_be_false)。
     Conservatively evaluate whether an #if/#elif expression can evaluate to true or false under
@@ -332,6 +390,21 @@ def _eval_mcu_if_expr(expr: str) -> tuple[bool, bool]:
     """
     tokens = PP_TOKEN_RE.findall(expr)
     pos = 0
+
+    def _skip_opaque_tail() -> None:
+        nonlocal pos
+        depth = 0
+        while pos < len(tokens):
+            t = tokens[pos]
+            if t == "(":
+                depth += 1
+            elif t == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and t in ("||", "&&"):
+                break
+            pos += 1
 
     def parse_or() -> tuple[bool, bool]:
         nonlocal pos
@@ -380,8 +453,7 @@ def _eval_mcu_if_expr(expr: str) -> tuple[bool, bool]:
                     val = (True, True)
                 pos += 1
             if pos < len(tokens) and tokens[pos] not in ("||", "&&", ")"):
-                while pos < len(tokens) and tokens[pos] not in ("||", "&&", ")"):
-                    pos += 1
+                _skip_opaque_tail()
                 return True, True
             return val
         if tok == "defined":
@@ -401,8 +473,7 @@ def _eval_mcu_if_expr(expr: str) -> tuple[bool, bool]:
             else:
                 return True, True
             if pos < len(tokens) and tokens[pos] not in ("||", "&&", ")"):
-                while pos < len(tokens) and tokens[pos] not in ("||", "&&", ")"):
-                    pos += 1
+                _skip_opaque_tail()
                 return True, True
             if ident in HOST_ONLY_MACROS:
                 return False, True
@@ -410,22 +481,11 @@ def _eval_mcu_if_expr(expr: str) -> tuple[bool, bool]:
         pos += 1
         # Consume trailing relational/arithmetic operators as opaque (may be true or false on MCU)
         if pos < len(tokens) and tokens[pos] not in ("||", "&&", ")"):
-            while pos < len(tokens) and tokens[pos] not in ("||", "&&", ")"):
-                if tokens[pos] == "(":
-                    depth = 1
-                    pos += 1
-                    while pos < len(tokens) and depth > 0:
-                        if tokens[pos] == "(":
-                            depth += 1
-                        elif tokens[pos] == ")":
-                            depth -= 1
-                        pos += 1
-                else:
-                    pos += 1
+            _skip_opaque_tail()
             return True, True
-        if re.fullmatch(r"(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*", tok):
-            num = int(tok.rstrip("uUlL"), 0)
-            return (True, False) if num != 0 else (False, True)
+        parsed_int = _parse_cpp_int(tok)
+        if parsed_int is not None:
+            return (True, False) if parsed_int != 0 else (False, True)
         if tok in HOST_ONLY_MACROS:
             return False, True
         return True, True
@@ -456,11 +516,88 @@ def is_host_platform_file(rel_path: str) -> bool:
     return len(parts) >= 2 and parts[0] in ("driver", "system") and parts[1] in HOST_PLATFORMS
 
 
+def _normalize_narrow_atomic_inner(raw_inner: str) -> str | None:
+    """若模板实参属于小于 32 位的窄标量类型，返回规范化类型字符串；否则返回 None。
+    Return a normalized inner type string if raw_inner is a sub-32-bit scalar type, else None.
+    """
+    tokens = [tok[5:] if tok.startswith("std::") else tok for tok in raw_inner.split()]
+    if not tokens:
+        return None
+    base = [tok for tok in tokens if tok not in ("const", "volatile")]
+    if not base:
+        return None
+    if len(base) == 1:
+        return " ".join(tokens) if base[0] in NARROW_SCALAR_SINGLE else None
+    if len(base) != len(set(base)) or any(tok not in INT_SPECIFIER_TOKENS for tok in base):
+        return None
+    base_set = set(base)
+    if "signed" in base_set and "unsigned" in base_set:
+        return None
+    if "char" in base_set and base_set <= {"signed", "unsigned", "char"}:
+        return " ".join(tokens)
+    if "short" in base_set and base_set <= {"signed", "unsigned", "short", "int"}:
+        return " ".join(tokens)
+    return None
+
+
+def _line_snippet(text: str, pos: int) -> str:
+    """提取包含偏移 pos 的单行首尾去空白片段，用于构建告警 detail。
+    Extract the stripped line containing byte/char offset pos for compact Finding detail strings.
+    """
+    line_start = text.rfind("\n", 0, pos) + 1
+    line_end = text.find("\n", pos)
+    if line_end == -1:
+        line_end = len(text)
+    return text[line_start:line_end].strip()
+
+
+def _is_invalid_single_core_directive(rel_path: str, line: str) -> bool:
+    """判断预处理器行是否违反 Rule 7（禁止 LIBXR_SINGLE_CORE 存在性分支）。
+    Return True if a preprocessor directive uses LIBXR_SINGLE_CORE existence instead of value checks.
+    """
+    m_exist = SINGLE_CORE_EXISTS_DIRECTIVE_RE.match(line)
+    if m_exist:
+        kw = m_exist.group(1)
+        if kw == "ifndef" and rel_path == "src/core/libxr_def.hpp":
+            return False
+        return True
+    m_if = IF_OPEN_RE.match(line)
+    if m_if and m_if.group(1) == "if":
+        expr = m_if.group(2)
+    else:
+        m_elif = ELIF_RE.match(line)
+        if not m_elif or m_elif.group(1) != "elif":
+            return False
+        expr = m_elif.group(2)
+    tokens = PP_TOKEN_RE.findall(expr)
+    has_defined_sc = False
+    has_value_sc = False
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "defined":
+            if i + 3 < n and tokens[i + 1] == "(" and tokens[i + 3] == ")":
+                if tokens[i + 2] == "LIBXR_SINGLE_CORE":
+                    has_defined_sc = True
+                i += 4
+                continue
+            if i + 1 < n and tokens[i + 1] != "(":
+                if tokens[i + 1] == "LIBXR_SINGLE_CORE":
+                    has_defined_sc = True
+                i += 2
+                continue
+        elif tok == "LIBXR_SINGLE_CORE":
+            has_value_sc = True
+        i += 1
+    return has_defined_sc and not has_value_sc
+
+
 def is_pure_software_layer(rel_path: str) -> bool:
     """判断文件是否属于禁止直接包含外设驱动头文件（timebase.hpp 等豁免除外）的纯软件层。
     Return True when rel_path belongs to a pure software layer forbidden from depending on peripheral drivers.
     """
-    if rel_path.startswith(("src/core/", "src/structure/", "system/")):
+    if rel_path.startswith(("src/core/", "src/structure/", "src/system/", "system/")):
         return True
     if rel_path.startswith("src/middleware/"):
         if rel_path in FLASH_MIDDLEWARE_FILES or rel_path.startswith(FLASH_MIDDLEWARE_PREFIXES):
@@ -530,9 +667,8 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
         full_path = repo_root / rel_path
         text = full_path.read_text(encoding="utf-8", errors="replace")
         stripped = strip_c_comments(text)
-        code_only = strip_c_comments(text, mask_literals=True)
+        code_only = re.sub(r"\\\r?\n", " \n", strip_c_comments(text, mask_literals=True))
         logical_lines = join_logical_lines(stripped)
-        code_logical_lines = join_logical_lines(code_only)
         guard_span = detect_include_guard(logical_lines, rel_path)
 
         is_shim = rel_path.startswith("driver/") and rel_path.endswith("_atomic_shim.c")
@@ -541,47 +677,61 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
         is_structure = rel_path.startswith("src/structure/")
         is_tick_cpp = rel_path.startswith("system/") and rel_path.endswith("/tick.cpp")
 
-        # Rules 3 & 4 run with both comments and string/char literals masked
-        for lineno, code_line in code_logical_lines:
-            if is_shim:
-                for m_shim in DEPRECATED_BYTE_SHIM_RE.finditer(code_line):
-                    findings.append(
-                        Finding(
-                            rule="no-byte-atomic-shim",
-                            path=rel_path,
-                            target=m_shim.group(0),
-                            line=lineno,
-                            detail=code_line.strip(),
-                        )
+        # Rules 3 & 4 run over multiline code_only with comments and literals masked
+        if is_shim:
+            for m_shim in DEPRECATED_BYTE_SHIM_RE.finditer(code_only):
+                lineno = 1 + code_only.count("\n", 0, m_shim.start())
+                findings.append(
+                    Finding(
+                        rule="no-byte-atomic-shim",
+                        path=rel_path,
+                        target=m_shim.group(0),
+                        line=lineno,
+                        detail=_line_snippet(code_only, m_shim.start()),
                     )
-            for m_atomic in NARROW_ATOMIC_TMPL_RE.finditer(code_line):
-                inner = " ".join(m_atomic.group(1).split())
+                )
+        for m_atomic in ATOMIC_TMPL_CANDIDATE_RE.finditer(code_only):
+            inner = _normalize_narrow_atomic_inner(m_atomic.group(2))
+            if inner is not None:
+                lineno = 1 + code_only.count("\n", 0, m_atomic.start())
                 findings.append(
                     Finding(
                         rule="no-narrow-atomic",
                         path=rel_path,
-                        target=f"std::atomic<{inner}>",
+                        target=f"std::{m_atomic.group(1)}<{inner}>",
                         line=lineno,
-                        detail=code_line.strip(),
+                        detail=_line_snippet(code_only, m_atomic.start()),
                     )
                 )
-            for m_alias in NARROW_ATOMIC_ALIAS_RE.finditer(code_line):
-                findings.append(
-                    Finding(
-                        rule="no-narrow-atomic",
-                        path=rel_path,
-                        target=f"std::atomic_{m_alias.group(1)}",
-                        line=lineno,
-                        detail=code_line.strip(),
-                    )
+        for m_alias in NARROW_ATOMIC_ALIAS_RE.finditer(code_only):
+            lineno = 1 + code_only.count("\n", 0, m_alias.start())
+            findings.append(
+                Finding(
+                    rule="no-narrow-atomic",
+                    path=rel_path,
+                    target=f"std::atomic_{m_alias.group(1)}",
+                    line=lineno,
+                    detail=_line_snippet(code_only, m_alias.start()),
                 )
+            )
+        for m_flag in ATOMIC_FLAG_RE.finditer(code_only):
+            lineno = 1 + code_only.count("\n", 0, m_flag.start())
+            findings.append(
+                Finding(
+                    rule="no-narrow-atomic",
+                    path=rel_path,
+                    target="std::atomic_flag",
+                    line=lineno,
+                    detail=_line_snippet(code_only, m_flag.start()),
+                )
+            )
 
         # Preprocessor state stack: list of (is_guard, may_true_on_mcu, remaining_may_true_on_mcu)
         cond_stack: list[tuple[bool, bool, bool]] = []
 
         for idx, (lineno, line) in enumerate(logical_lines):
-            # Rule 7: standalone #ifdef LIBXR_SINGLE_CORE / #if defined(LIBXR_SINGLE_CORE)
-            if IFDEF_SINGLE_CORE_RE.match(line):
+            # Rule 7: LIBXR_SINGLE_CORE existence checks (#ifdef/#elifdef/#elifndef/defined without value)
+            if _is_invalid_single_core_directive(rel_path, line):
                 findings.append(
                     Finding(
                         rule="no-ifdef-single-core",
@@ -603,7 +753,9 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
             if m_elif:
                 if cond_stack:
                     is_guard, _, rem_t = cond_stack[-1]
-                    t2, f2 = eval_mcu_reachability("elif", m_elif.group(1))
+                    elif_kw, elif_expr = m_elif.group(1), m_elif.group(2)
+                    eval_kw = {"elifdef": "ifdef", "elifndef": "ifndef"}.get(elif_kw, "elif")
+                    t2, f2 = eval_mcu_reachability(eval_kw, elif_expr)
                     cond_stack[-1] = (is_guard, rem_t and t2, rem_t and f2)
                 continue
             if ELSE_RE.match(line):
@@ -624,10 +776,12 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
                 continue
             quoted_inc, system_inc = m_inc.group(1), m_inc.group(2)
             inc_name = (quoted_inc if quoted_inc is not None else system_inc).replace("\\", "/")
-            resolved = (
-                resolve_include(rel_path, quoted_inc, headers, by_basename)
-                if quoted_inc is not None
-                else None
+            resolved = resolve_include(
+                rel_path,
+                inc_name,
+                headers,
+                by_basename,
+                is_angle=(quoted_inc is None),
             )
 
             # Rule 1: direct #include "libxr.hpp" / <libxr.hpp> in production code
@@ -666,12 +820,15 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
                     )
                 )
 
-            # Rule 6: unconditional resolved #include DAG checks
-            if quoted_inc is None or in_conditional:
+            # Rule 6: unconditional resolved #include DAG checks (quoted + public-root angle includes)
+            if in_conditional:
                 continue
 
             # Rule 6b: L0 src/structure/ must not include mutex.hpp
-            if is_structure and (resolved == "src/system/mutex.hpp" or Path(quoted_inc).name == "mutex.hpp"):
+            if is_structure and (
+                resolved == "src/system/mutex.hpp"
+                or Path(inc_name).name == "mutex.hpp"
+            ):
                 findings.append(
                     Finding(
                         rule="structure-no-mutex",
@@ -765,7 +922,9 @@ def write_baseline(baseline_path: Path, counts: dict[tuple[str, str, str], int])
         ],
     }
     baseline_path.parent.mkdir(parents=True, exist_ok=True)
-    baseline_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    baseline_path.write_text(
+        json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
 
 
 def evaluate_ratchet(
@@ -841,11 +1000,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         else:
+            display_path = (
+                baseline_path.relative_to(repo_root).as_posix()
+                if baseline_path.is_relative_to(repo_root)
+                else baseline_path.as_posix()
+            )
             print(
-                f"Updated {baseline_path.relative_to(repo_root).as_posix()}: "
+                f"Updated {display_path}: "
                 f"{len(counts)} entries, {sum(counts.values())} total findings."
             )
         return 0
+
+    if args.baseline is not None and not baseline_path.is_file():
+        print(f"Baseline file not found: {baseline_path.as_posix()}", file=sys.stderr)
+        return 2
 
     baseline = load_baseline(baseline_path)
     regressions, shrinks = evaluate_ratchet(findings, baseline)
