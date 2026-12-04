@@ -1,4 +1,4 @@
-﻿#include "hpm_pwm.hpp"
+#include "hpm_pwm.hpp"
 
 using namespace LibXR;
 
@@ -28,7 +28,7 @@ HPMPWM::HPMPWM(LibXRHpmPwmType* pwm, clock_name_t clock, uint8_t pwm_index,
       clock_(clock),
       pwm_index_(pwm_index),
       cmp_index_(cmp_index),
-      invert_(polarity == Polarity::ACTIVE_LOW),
+      polarity_(polarity),
       reload_(0),
       configured_(false)
 {
@@ -108,7 +108,7 @@ ErrorCode HPMPWM::SetConfig(Configuration config)
   pwm_get_default_cmp_config(pwm_, &cmp_config);
 
   pwm_config.enable_output = true;
-  pwm_config.invert_output = invert_;
+  pwm_config.invert_output = (polarity_ == Polarity::ACTIVE_LOW);
   pwm_config.dead_zone_in_half_cycle = 0;
 
   pwm_set_reload(pwm_, 0, reload_);
@@ -144,7 +144,7 @@ ErrorCode HPMPWM::SetConfig(Configuration config)
   gptmr_channel_config_t cfg;
   gptmr_channel_get_default_config(gptmr_, &cfg);
   cfg.mode = gptmr_work_mode_no_capture;
-  cfg.cmp_initial_polarity_high = invert_;
+  cfg.cmp_initial_polarity_high = (polarity_ == Polarity::ACTIVE_HIGH);
   cfg.enable_cmp_output = true;
   cfg.reload = reload_;
   cfg.cmp[cmp_index_] = reload_ / 2u;

@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "hpm_clock_drv.h"
 #include "hpm_gptmr_drv.h"
@@ -81,7 +81,7 @@ class HPMPWM : public PWM
   clock_name_t clock_;
   uint8_t pwm_index_;
   uint8_t cmp_index_;
-  bool invert_;
+  Polarity polarity_;
   uint32_t reload_;
   bool configured_;
 };
