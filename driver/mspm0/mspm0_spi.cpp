@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "libxr_mem.hpp"
+#include "mspm0_dma_shared.hpp"
 #include "timebase.hpp"
 
 using namespace LibXR;
@@ -31,6 +32,9 @@ MSPM0SPI::MSPM0SPI(Resources res, RawData dma_rx_buffer, RawData dma_tx_buffer,
   ASSERT(dma_tx_buffer.addr_ != nullptr);
   ASSERT(dma_rx_buffer.size_ > 0);
   ASSERT(dma_tx_buffer.size_ > 0);
+
+  MSPM0DmaShared::ClaimChannel(res_.dma_rx_channel);
+  MSPM0DmaShared::ClaimChannel(res_.dma_tx_channel);
 
   instance_map_[res_.index] = this;
 

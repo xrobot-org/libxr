@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <limits>
 
+#include "mspm0_dma_shared.hpp"
+
 using namespace LibXR;
 
 namespace
@@ -153,27 +155,10 @@ MSPM0UART::MSPM0UART(Resources res, RawData tx_dma_storage, RawData rx_dma_stora
     ASSERT(!res_.rx_half_interrupt || res_.dma_rx_channel < 8U);
   }
 
-  for (const MSPM0UART* other : instance_map_)
+  MSPM0DmaShared::ClaimChannel(res_.dma_tx_channel);
+  if (res_.rx_mode == RxMode::EXTEND_DMA)
   {
-    if (other == nullptr)
-    {
-      continue;
-    }
-
-    ASSERT(res_.dma_tx_channel != other->res_.dma_tx_channel);
-    if (other->res_.rx_mode == RxMode::EXTEND_DMA)
-    {
-      ASSERT(res_.dma_tx_channel != other->res_.dma_rx_channel);
-    }
-
-    if (res_.rx_mode == RxMode::EXTEND_DMA)
-    {
-      ASSERT(res_.dma_rx_channel != other->res_.dma_tx_channel);
-      if (other->res_.rx_mode == RxMode::EXTEND_DMA)
-      {
-        ASSERT(res_.dma_rx_channel != other->res_.dma_rx_channel);
-      }
-    }
+    MSPM0DmaShared::ClaimChannel(res_.dma_rx_channel);
   }
 
   ASSERT(ValidateConfig(config) == ErrorCode::OK);

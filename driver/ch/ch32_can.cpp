@@ -7,7 +7,7 @@ using namespace LibXR;
 CH32CAN* CH32CAN::map[CH32_CAN_NUMBER] = {nullptr};
 
 #if defined(CAN1) && defined(RCC_APB1Periph_USB)
-static void can1_rx0_thunk()
+static void can1_rx0_thunk(void*)
 {
   if (auto* can = LibXR::CH32CAN::map[CH32_CAN1])
   {
@@ -15,7 +15,7 @@ static void can1_rx0_thunk()
   }
 }
 
-static void can1_tx_thunk()
+static void can1_tx_thunk(void*)
 {
   if (auto* can = LibXR::CH32CAN::map[CH32_CAN1])
   {

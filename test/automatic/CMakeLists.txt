@@ -290,6 +290,7 @@ add_executable(
   driver/driver_async_condition/test_driver_async_condition.cpp
   driver/hardware_id/test_hardware_id.cpp
   driver/power/test_power.cpp
+  driver/shared_resource/test_shared_resource.cpp
   driver/uart/test_uart.cpp
   driver/usb/test_usb_ep_slots.cpp
   driver/usb/test_usb_ep.cpp

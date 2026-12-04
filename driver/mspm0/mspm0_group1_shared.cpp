@@ -1,15 +1,31 @@
 #include "mspm0_group1_shared.hpp"
 
+#include <ti/devices/msp/msp.h>
+
 namespace LibXR::MSPM0Group1Shared
 {
 namespace
 {
 // INT_GROUP1 的成员共用一个中断号；优先级低于 SysTick 时基。
+// 首次优先级设置与标志发布置于单核 Cortex-M0+ PRIMASK 临界区内，避免多任务并发构造时
+// 后恢复任务覆盖应用已调整的中断优先级；退出临界区后无条件使能中断线。
 // The INT_GROUP1 members share one interrupt number; the priority stays below the
-// SysTick timebase.
+// SysTick timebase. First-time priority setup and flag publication run inside a
+// single-core Cortex-M0+ PRIMASK critical section so preempted initializers cannot
+// overwrite an application-customized priority later.
 void EnableIRQ(IRQn_Type irqn)
 {
-  NVIC_SetPriority(irqn, 1U);
+  if (group1_irq_priority_initialized.load(std::memory_order_acquire) == 0U)
+  {
+    const uint32_t PRIMASK = __get_PRIMASK();
+    __disable_irq();
+    if (group1_irq_priority_initialized.load(std::memory_order_relaxed) == 0U)
+    {
+      NVIC_SetPriority(irqn, 1U);
+      group1_irq_priority_initialized.store(1U, std::memory_order_release);
+    }
+    __set_PRIMASK(PRIMASK);
+  }
   NVIC_EnableIRQ(irqn);
 }
 }  // namespace
@@ -37,68 +53,9 @@ void EnableGroup1IRQ()
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void GROUP1_IRQHandler(void)
 {
-  uint32_t iidx = DL_Interrupt_getPendingGroup(DL_INTERRUPT_GROUP_1);
-  using namespace LibXR::MSPM0Group1Shared;
-
-  switch (iidx)
+  const uint32_t IIDX = DL_Interrupt_getPendingGroup(DL_INTERRUPT_GROUP_1);
+  if (IIDX != 0U)
   {
-#if defined(GPIOA_BASE)
-    case DL_INTERRUPT_GROUP1_IIDX_GPIOA:
-      if (auto fn = gpioa_irq_cb)
-      {
-        fn();
-      }
-      break;
-#endif
-#if defined(GPIOB_BASE)
-    case DL_INTERRUPT_GROUP1_IIDX_GPIOB:
-      if (auto fn = gpiob_irq_cb)
-      {
-        fn();
-      }
-      break;
-#endif
-#if defined(COMP0_BASE)
-    case DL_INTERRUPT_GROUP1_IIDX_COMP0:
-      if (auto fn = comp0_irq_cb)
-      {
-        fn();
-      }
-      break;
-#endif
-#if defined(COMP1_BASE)
-    case DL_INTERRUPT_GROUP1_IIDX_COMP1:
-      if (auto fn = comp1_irq_cb)
-      {
-        fn();
-      }
-      break;
-#endif
-#if defined(COMP2_BASE)
-    case DL_INTERRUPT_GROUP1_IIDX_COMP2:
-      if (auto fn = comp2_irq_cb)
-      {
-        fn();
-      }
-      break;
-#endif
-#if defined(TRNG_BASE)
-    case DL_INTERRUPT_GROUP1_IIDX_TRNG:
-      if (auto fn = trng_irq_cb)
-      {
-        fn();
-      }
-      break;
-#endif
-#if defined(GPIOC_BASE)
-    case DL_INTERRUPT_GROUP1_IIDX_GPIOC:
-      if (auto fn = gpioc_irq_cb)
-      {
-        fn();
-      }
-      break;
-#endif
-    default:
-      break;
+    LibXR::MSPM0Group1Shared::group1_irq_table.Dispatch(IIDX);
   }
 }

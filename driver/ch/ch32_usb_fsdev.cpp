@@ -37,9 +37,9 @@ constexpr uint8_t PMA_ALIGNMENT = 2U;
 static_assert(PACKET_MEMORY_SIZE == CH32UsbCanShared::USBD_PMA_BYTES_SOLO,
               "the PMA size differs from the size shared with CAN");
 
-void OnLowPriorityInterrupt() { FSDevDevice::Dispatch(); }
+void OnLowPriorityInterrupt(void*) { FSDevDevice::Dispatch(); }
 
-void OnHighPriorityInterrupt() { FSDevDevice::Dispatch(); }
+void OnHighPriorityInterrupt(void*) { FSDevDevice::Dispatch(); }
 
 /// 高优先级线取低优先级线的优先级 / The high-priority line takes the low-priority line's
 /// priority
