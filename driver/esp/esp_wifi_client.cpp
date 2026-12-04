@@ -1,5 +1,9 @@
 #include "esp_wifi_client.hpp"
 
+#if (defined(CONFIG_ESP_WIFI_ENABLED) && CONFIG_ESP_WIFI_ENABLED) ||           \
+    (defined(CONFIG_ESP_HOST_WIFI_ENABLED) && CONFIG_ESP_HOST_WIFI_ENABLED) || \
+    (defined(CONFIG_ESP_WIFI_REMOTE_ENABLED) && CONFIG_ESP_WIFI_REMOTE_ENABLED)
+
 #include <cstring>
 
 #include "esp_event.h"
@@ -447,3 +451,5 @@ void ESP32WifiClient::DrainEvents()
 }
 
 }  // namespace LibXR
+
+#endif

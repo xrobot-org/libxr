@@ -33,7 +33,11 @@ class ESP32SPI : public SPI
    * @param dma_rx RX DMA 缓冲区 / RX DMA buffer.
    * @param dma_tx TX DMA 缓冲区 / TX DMA buffer.
    * @param config 初始 SPI 总线配置 / Initial SPI bus configuration.
-   * @param dma_enable_min_size 启用 DMA 的最小传输字节数 / Minimum transfer size for DMA.
+   * @param dma_enable_min_size 轮询路径传输上限字节数（`size > dma_enable_min_size`
+   *        时允许启用 DMA；非中断 `BLOCK` 短传输在单次 FIFO 且线长 <= 50 us 时
+   *        优先走轮询）/ Polling upper bound in bytes (`size > dma_enable_min_size`
+   *        permits DMA; task `BLOCK` transfers within one hardware FIFO and <= 50 us
+   *        wire time prefer polling).
    * @param enable_dma 是否允许使用 DMA / Whether DMA mode is enabled.
    */
   ESP32SPI(spi_host_device_t host, int sclk_pin, int miso_pin, int mosi_pin,
@@ -79,6 +83,7 @@ class ESP32SPI : public SPI
  private:
   static constexpr size_t MAX_POLLING_TRANSFER_BYTES = SOC_SPI_MAXIMUM_BUFFER_SIZE;
   static constexpr size_t MAX_DMA_TRANSFER_BYTES = SPI_LL_DMA_MAX_BIT_LEN / 8U;
+  static constexpr uint64_t BLOCKING_POLLING_MAX_WIRE_US = 50ULL;
 
   bool Acquire();
 
@@ -101,6 +106,8 @@ class ESP32SPI : public SPI
   void FinishAsync(bool in_isr, ErrorCode ec);
 
   bool CanUseDma(size_t size) const;
+
+  bool ShouldUseDma(size_t size, const OperationRW& op, bool in_isr) const;
 
   ErrorCode EnsureReadyAndAcquire();
 

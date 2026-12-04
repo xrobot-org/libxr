@@ -1,6 +1,12 @@
 #pragma once
 
 #include "esp_def.hpp"
+
+#if (defined(CONFIG_ESP_WIFI_ENABLED) && CONFIG_ESP_WIFI_ENABLED) ||               \
+    (defined(CONFIG_ESP_HOST_WIFI_ENABLED) && CONFIG_ESP_HOST_WIFI_ENABLED) ||     \
+    (defined(CONFIG_ESP_WIFI_REMOTE_ENABLED) && CONFIG_ESP_WIFI_REMOTE_ENABLED) || \
+    defined(__DOXYGEN__)
+
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
@@ -73,3 +79,5 @@ class ESP32WifiClient : public WifiClient
 };
 
 }  // namespace LibXR
+
+#endif
