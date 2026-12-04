@@ -435,12 +435,14 @@ add_test(
 )
 set_tests_properties(shared_resource_model PROPERTIES TIMEOUT 30)
 
-add_test(
-  NAME architecture_check
-  COMMAND
-    "${XR_TEST_PYTHON3_EXECUTABLE}" -c
-    "import subprocess, sys; [sys.exit(rc if rc > 0 else 1) for s in sys.argv[1:] for rc in (subprocess.call([sys.executable, '-B', s]),) if rc != 0]"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/check_architecture.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_architecture.py"
+add_test(NAME architecture_check
+         COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B
+                 "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/check_architecture.py"
 )
 set_tests_properties(architecture_check PROPERTIES TIMEOUT 30)
+
+add_test(NAME architecture_check_tests
+         COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_architecture.py"
+)
+set_tests_properties(architecture_check_tests PROPERTIES TIMEOUT 30)

@@ -250,40 +250,6 @@ class CheckArchitectureTests(unittest.TestCase):
         rc = ca.main(["--repo-root", str(REPO_ROOT), "--baseline", str(baseline_path)])
         self.assertEqual(rc, 0)
 
-    def test_ctest_wrapper_propagates_negative_signal_rc(self) -> None:
-        import subprocess
-
-        wrapper = (
-            "import subprocess, sys; "
-            "[sys.exit(rc if rc > 0 else 1) for s in sys.argv[1:] "
-            "for rc in (subprocess.call([sys.executable, '-B', s]),) if rc != 0]"
-        )
-        ok_script = self.root / "ok.py"
-        fail_script = self.root / "fail.py"
-        ok_script.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
-        fail_script.write_text("import sys; sys.exit(2)\n", encoding="utf-8")
-
-        res_sig = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                "-c",
-                "import sys; [sys.exit(rc if rc > 0 else 1) for rc in (-11, 0) if rc != 0]",
-            ],
-            check=False,
-        )
-        self.assertEqual(res_sig.returncode, 1)
-        res_fail = subprocess.run(
-            [sys.executable, "-B", "-c", wrapper, str(fail_script), str(ok_script)],
-            check=False,
-        )
-        self.assertEqual(res_fail.returncode, 2)
-        res_ok = subprocess.run(
-            [sys.executable, "-B", "-c", wrapper, str(ok_script), str(ok_script)],
-            check=False,
-        )
-        self.assertEqual(res_ok.returncode, 0)
-
 
 if __name__ == "__main__":
     unittest.main()
