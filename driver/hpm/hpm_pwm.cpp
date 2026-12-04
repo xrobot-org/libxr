@@ -28,7 +28,7 @@ HPMPWM::HPMPWM(LibXRHpmPwmType* pwm, clock_name_t clock, uint8_t pwm_index,
       clock_(clock),
       pwm_index_(pwm_index),
       cmp_index_(cmp_index),
-      invert_(polarity == Polarity::INVERTED),
+      invert_(polarity == Polarity::ACTIVE_LOW),
       reload_(0),
       configured_(false)
 {

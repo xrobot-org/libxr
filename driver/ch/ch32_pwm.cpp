@@ -6,11 +6,11 @@
 namespace LibXR
 {
 
-CH32PWM::CH32PWM(TIM_TypeDef* tim, uint16_t channel, bool active_high, GPIO_TypeDef* gpio,
-                 uint16_t pin, uint32_t pin_remap, bool complementary)
+CH32PWM::CH32PWM(TIM_TypeDef* tim, uint16_t channel, Polarity polarity,
+                 GPIO_TypeDef* gpio, uint16_t pin, uint32_t pin_remap, bool complementary)
     : tim_(tim),
       channel_(channel),
-      active_high_(active_high),
+      polarity_(polarity),
       complementary_(complementary),
       gpio_(gpio),
       pin_(pin),
@@ -310,7 +310,7 @@ ErrorCode CH32PWM::SetConfig(Configuration cfg)
   // 开启 ARR 预装载
   TIM_ARRPreloadConfig(tim_, ENABLE);
 
-  // 配置通道为 PWM1，高电平有效；初始脉宽 0
+  // 配置通道为 PWM1，按构造时指定的极性有效；初始脉宽 0
   OcInitForChannel(0);
 
   // 通过 UG 把预装载推入影子寄存器
@@ -391,13 +391,14 @@ void CH32PWM::OcInitForChannel(uint32_t pulse)
   oc.TIM_OCMode = TIM_OCMode_PWM1;
   oc.TIM_OutputState = TIM_OutputState_Enable;
   oc.TIM_Pulse = static_cast<uint16_t>(pulse);
-  oc.TIM_OCPolarity = active_high_ ? TIM_OCPolarity_High : TIM_OCPolarity_Low;
+  const bool active_high = (polarity_ == Polarity::ACTIVE_HIGH);
+  oc.TIM_OCPolarity = active_high ? TIM_OCPolarity_High : TIM_OCPolarity_Low;
 
 #if defined(TIM_OCNPolarity_High)
   if (complementary_ && IsAdvancedTimer(tim_))
   {
     oc.TIM_OutputNState = TIM_OutputNState_Enable;
-    oc.TIM_OCNPolarity = active_high_ ? TIM_OCNPolarity_High : TIM_OCNPolarity_Low;
+    oc.TIM_OCNPolarity = active_high ? TIM_OCNPolarity_High : TIM_OCNPolarity_Low;
   }
 #endif
 
