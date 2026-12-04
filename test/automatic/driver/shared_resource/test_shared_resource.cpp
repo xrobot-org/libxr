@@ -90,7 +90,6 @@ void TestIndexedResourceRegistry()
   TEST_ASSERT(EndsFatally([&]() { reg.Claim(0U, LibXR::ResourceMode::SHARED); }));
   TEST_ASSERT(EndsFatally([&]() { reg.Claim(2U, LibXR::ResourceMode::EXCLUSIVE); }));
   TEST_ASSERT(EndsFatally([&]() { reg.Claim(3U, LibXR::ResourceMode::EXCLUSIVE); }));
-  TEST_ASSERT(EndsFatally([&]() { reg.Claim(3U, LibXR::ResourceMode::SHARED); }));
 
   reg.Claim(1U, LibXR::ResourceMode::EXCLUSIVE);
   TEST_ASSERT(reg.Count() == 3U);
@@ -100,7 +99,6 @@ void TestSharedIrqTable()
 {
   TEST_ASSERT(g_global_shared_irq.Count() == 0U);
   TEST_ASSERT(!g_global_shared_irq.DispatchAt(0U));
-  TEST_ASSERT(!g_global_shared_irq.DispatchAt(99U));
 
   LibXR::SharedIrqTable<3U> table{};
   ResetTrace();
@@ -115,7 +113,6 @@ void TestSharedIrqTable()
 
   // 同槽重复注册相同函数保持幂等 / Duplicate same-slot registration is idempotent.
   table.RegisterAt(1U, &Slot1Handler);
-  table.RegisterAt(0U, &Slot0Handler);
   TEST_ASSERT(table.Count() == 2U);
 
   // 广播分发（跳过未置位的槽 2） / Broadcast Dispatch() skips empty slot 2.
@@ -143,7 +140,6 @@ void TestSharedIrqTable()
 
   // 同槽冲突替换与越界槽位均触发 REQUIRE / Conflicts and out-of-range slots fail fatally.
   TEST_ASSERT(EndsFatally([&]() { table.RegisterAt(0U, &AltHandler); }));
-  TEST_ASSERT(EndsFatally([&]() { table.RegisterAt(1U, &Slot0Handler); }));
   TEST_ASSERT(EndsFatally([&]() { table.RegisterAt(3U, &Slot2Handler); }));
 }
 

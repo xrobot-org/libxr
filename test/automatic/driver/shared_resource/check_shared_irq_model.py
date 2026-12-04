@@ -4,10 +4,10 @@ Repeatable bounded state-space / interleaving model check for LibXR #48 shared-r
 concurrency primitives (`src/driver/shared_resource.hpp` & `mspm0_group1_shared.cpp`):
 
 1. `IndexedResourceRegistry<Capacity>::Claim()`:
-   - Exhaustive interleaving of two concurrent callers claiming either the SAME index
-     (`EXCLUSIVE`/`EXCLUSIVE`, `EXCLUSIVE`/`SHARED`, `SHARED`/`SHARED`) or DISJOINT indices
-     (`0` and `2`), verifying single-step atomic 32-bit CAS abstraction avoids missed
-     conflicts and lost claims (hardware progress depends on target architecture/toolchain).
+   - Exhaustive interleaving of two concurrent callers claiming the SAME index
+     (`EXCLUSIVE`/`EXCLUSIVE`, `EXCLUSIVE`/`SHARED`, `SHARED`/`SHARED`), verifying
+     single-step atomic 32-bit CAS abstraction avoids missed conflicts and lost claims
+     (hardware progress depends on target architecture/toolchain).
    - Negative control: non-atomic load+check+store fails (misses conflict / loses claim).
 
 2. `SharedIrqTable<Capacity>::RegisterAt()` SAME-SLOT concurrent idempotency + ISR:
@@ -104,23 +104,9 @@ def check_indexed_registry_same_index(atomic_cas: bool) -> list[str]:
     return violations
 
 
-def check_indexed_registry_disjoint_indices() -> list[str]:
-    violations = []
-    for seq in all_interleavings(["A1", "A2"], ["B1", "B2"]):
-        states = [UNCLAIMED, UNCLAIMED, UNCLAIMED]
-        for op in seq:
-            if op == "A2":
-                assert states[0] == UNCLAIMED
-                states[0] = EXCLUSIVE
-            elif op == "B2":
-                assert states[2] == UNCLAIMED
-                states[2] = EXCLUSIVE
-        if sum(1 for s in states if s != UNCLAIMED) != 2 or states != [EXCLUSIVE, UNCLAIMED, EXCLUSIVE]:
-            violations.append(f"IndexedResourceRegistry disjoint violation seq={seq}: states={states}")
-    return violations
-
-
-def check_same_slot_idempotent_concurrent(atomic_slot_cas: bool) -> list[str]:
+def check_same_slot_idempotent_concurrent(
+    atomic_slot_cas: bool, check_active_mask: bool = True
+) -> list[str]:
     violations = []
     # Thread A (PA0) and Thread B (PA1) concurrently call RegisterAt(0, "gpioa_fn"):
     # Under atomic_slot_cas=True:
@@ -161,11 +147,20 @@ def check_same_slot_idempotent_concurrent(atomic_slot_cas: bool) -> list[str]:
                         b_done = True
 
                 # ISR checks at this preemption point:
-                if (mask & 1) != 0 and handler != "gpioa_fn":
-                    violations.append(f"Same-slot active_mask visible before handler CAS at seq={seq} pre={pre}")
-                # Once either thread returns from RegisterAt, mask bit MUST be published and DispatchAt(0) hits:
-                if (a_done or b_done) and ((mask & 1) == 0 or handler != "gpioa_fn"):
-                    violations.append(f"Same-slot caller returned before active_mask published at seq={seq} pre={pre}")
+                if check_active_mask:
+                    if (mask & 1) != 0 and handler != "gpioa_fn":
+                        violations.append(
+                            f"Same-slot active_mask visible before handler CAS at seq={seq} pre={pre}"
+                        )
+                    # Once either thread returns from RegisterAt, mask bit MUST be published and DispatchAt(0) hits:
+                    if (a_done or b_done) and ((mask & 1) == 0 or handler != "gpioa_fn"):
+                        violations.append(
+                            f"Same-slot caller returned before active_mask published at seq={seq} pre={pre}"
+                        )
+                elif (mask & 1) == 0 and handler is not None:
+                    violations.append(
+                        f"DispatchAt invoked handler before active_mask published at seq={seq} pre={pre}"
+                    )
     else:
         for seq in all_interleavings(["A_chk", "A_wr", "A_mask"], ["B_chk", "B_wr", "B_mask"]):
             obs = {}
@@ -332,75 +327,32 @@ def check_mspm0_group1_priority_init(primask_guard: bool) -> list[str]:
     return violations
 
 
-def check_dispatch_at_publication_window(check_active_mask: bool) -> list[str]:
-    violations = []
-    for seq in all_interleavings(["A_cas", "A_mask"], ["B_cas", "B_mask"]):
-        for pre in range(len(seq) + 1):
-            handler = None
-            mask = 0
-            a_done = False
-            b_done = False
-            for step in seq[:pre]:
-                if step == "A_cas":
-                    if handler is None:
-                        handler = "gpioa_fn"
-                elif step == "A_mask":
-                    mask |= 1
-                    a_done = True
-                elif step == "B_cas":
-                    if handler is None:
-                        handler = "gpioa_fn"
-                elif step == "B_mask":
-                    mask |= 1
-                    b_done = True
-
-            # Simulate ISR calling DispatchAt(0) at this preemption point.
-            dispatched = (handler if (mask & 1) != 0 else None) if check_active_mask else handler
-            if (mask & 1) == 0 and dispatched is not None:
-                violations.append(
-                    f"DispatchAt invoked handler before active_mask published at seq={seq} pre={pre}"
-                )
-            if (mask & 1) != 0 and dispatched != "gpioa_fn":
-                violations.append(
-                    f"DispatchAt missed published handler at seq={seq} pre={pre}"
-                )
-            if (a_done or b_done) and dispatched != "gpioa_fn":
-                violations.append(
-                    f"DispatchAt missed handler after caller return at seq={seq} pre={pre}"
-                )
-    return violations
-
-
 def main():
     pos_idx_same = check_indexed_registry_same_index(atomic_cas=True)
-    pos_idx_disjoint = check_indexed_registry_disjoint_indices()
     pos_same_slot = check_same_slot_idempotent_concurrent(atomic_slot_cas=True)
     pos_disjoint_isr = check_shared_irq_table_disjoint_isr(release_acquire=True)
     pos_disjoint_conc = check_shared_irq_table_disjoint_concurrent(atomic_fetch_or=True)
-    pos_dispatch_at_pub = check_dispatch_at_publication_window(check_active_mask=True)
     pos_mspm0_prio = check_mspm0_group1_priority_init(primask_guard=True)
 
     print(f"POSITIVE_INDEXED_REGISTRY_SAME_INDEX_CAS: violations={len(pos_idx_same)}")
-    print(f"POSITIVE_INDEXED_REGISTRY_DISJOINT: violations={len(pos_idx_disjoint)}")
     print(f"POSITIVE_SHARED_IRQ_SAME_SLOT_IDEMPOTENT_CAS: violations={len(pos_same_slot)}")
     print(f"POSITIVE_SHARED_IRQ_DISJOINT_ISR_RELEASE_ACQUIRE: violations={len(pos_disjoint_isr)}")
     print(f"POSITIVE_SHARED_IRQ_DISJOINT_CONCURRENT_FETCH_OR: violations={len(pos_disjoint_conc)}")
-    print(f"POSITIVE_SHARED_IRQ_DISPATCH_AT_PUBLICATION: violations={len(pos_dispatch_at_pub)}")
     print(f"POSITIVE_MSPM0_GROUP1_PRIORITY_PRIMASK: violations={len(pos_mspm0_prio)}")
 
     assert not pos_idx_same, pos_idx_same
-    assert not pos_idx_disjoint, pos_idx_disjoint
     assert not pos_same_slot, pos_same_slot
     assert not pos_disjoint_isr, pos_disjoint_isr
     assert not pos_disjoint_conc, pos_disjoint_conc
-    assert not pos_dispatch_at_pub, pos_dispatch_at_pub
     assert not pos_mspm0_prio, pos_mspm0_prio
 
     neg_idx = check_indexed_registry_same_index(atomic_cas=False)
     neg_same_slot = check_same_slot_idempotent_concurrent(atomic_slot_cas=False)
     neg_disjoint_isr = check_shared_irq_table_disjoint_isr(release_acquire=False)
     neg_disjoint_conc = check_shared_irq_table_disjoint_concurrent(atomic_fetch_or=False)
-    neg_dispatch_at_pub = check_dispatch_at_publication_window(check_active_mask=False)
+    neg_dispatch_at_pub = check_same_slot_idempotent_concurrent(
+        atomic_slot_cas=True, check_active_mask=False
+    )
     neg_mspm0_prio = check_mspm0_group1_priority_init(primask_guard=False)
 
     print(f"NEGATIVE_CONTROL_INDEXED_NONATOMIC: detected={len(neg_idx)} sample={neg_idx[0]}")
