@@ -28,7 +28,7 @@ jobs:
 
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/xrobot-org/libxr-docs:latest
+      image: ghcr.io/xrobot-org/libxr-docs:${{ ((github.base_ref == 'master' || github.ref == 'refs/heads/master') && 'latest') || 'dev' }}
 
     steps:
     - uses: actions/checkout@v4
@@ -42,7 +42,7 @@ jobs:
   clang-format:
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/xrobot-org/libxr-docs:latest
+      image: ghcr.io/xrobot-org/libxr-docs:${{ ((github.base_ref == 'master' || github.ref == 'refs/heads/master') && 'latest') || 'dev' }}
 
     steps:
     - uses: actions/checkout@v4
@@ -56,7 +56,7 @@ jobs:
 
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/xrobot-org/libxr-docs:latest
+      image: ghcr.io/xrobot-org/libxr-docs:${{ ((github.base_ref == 'master' || github.ref == 'refs/heads/master') && 'latest') || 'dev' }}
 
     steps:
     - uses: actions/checkout@v4
@@ -70,7 +70,7 @@ jobs:
 
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/xrobot-org/libxr-docs:latest
+      image: ghcr.io/xrobot-org/libxr-docs:${{ ((github.base_ref == 'master' || github.ref == 'refs/heads/master') && 'latest') || 'dev' }}
 
     steps:
     - uses: actions/checkout@v4
