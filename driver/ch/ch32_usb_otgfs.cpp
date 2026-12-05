@@ -86,10 +86,12 @@ CH32USBOtgFS::CH32USBOtgFS(const std::initializer_list<RawData>& rx_ep_cfgs,
                            const std::initializer_list<RawData>& tx_ep_cfgs,
                            USB::DeviceDescriptor::PacketSize0 packet_size, uint16_t vid,
                            uint16_t pid, uint16_t bcd, const Languages& languages,
-                           const Configs& configs, ConstRawData uid)
+                           const Configs& configs, ConstRawData uid,
+                           std::optional<uint8_t> irq_priority)
     : USB::DeviceCore(*this, AddEndpoints(*this, rx_ep_cfgs, tx_ep_cfgs),
                       USB::USBSpec::USB_2_1, USB::Speed::FULL, packet_size, vid, pid, bcd,
-                      languages, configs, uid)
+                      languages, configs, uid),
+      irq_priority_(irq_priority)
 {
 }
 
@@ -460,6 +462,10 @@ void CH32USBOtgFS::StartController(bool in_isr)
   if (detach_.WantAttach())
   {
     SetUpController();
+  }
+  if (irq_priority_.has_value())
+  {
+    NVIC_SetPriority(USBFS_IRQn, *irq_priority_);
   }
   NVIC_EnableIRQ(USBFS_IRQn);
 }

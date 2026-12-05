@@ -73,9 +73,22 @@ class HPMGPIO final : public GPIO
    * IOC PAD index. The default auto-resolves it from `(gpio, port, pin)`. If it
    * cannot be resolved, GPIO read/write can still work, while PAD mux and analog
    * high-impedance configuration are limited.
+   * @param irq_priority PLIC 中断优先级（默认 `1U`；必须 `>= 1U` 且在目标芯片 PLIC
+   *                     支持范围内，如 HPM5300 为 `1..31`）。同一 port 的多引脚共享同一
+   *                     PLIC 中断线：由每轮首个调用 `EnableInterrupt()` 的引脚设置该
+   *                     port 的优先级，后续同 port 引脚沿用；待该 port 所有引脚全部
+   *                     `DisableInterrupt()` 后，下一轮首个重新使能的引脚可重新决定。
+   *                     请为同一 port 上的引脚传入一致的优先级。 /
+   *                     PLIC interrupt priority (default `1U`; must be `>= 1U` and
+   *                     within the target PLIC range, e.g. `1..31` on HPM5300). Pins on
+   *                     the same port share one PLIC IRQ line: the first pin to call
+   *                     `EnableInterrupt()` sets the port priority and later pins on the
+   *                     same port reuse it until all pins on that port call
+   *                     `DisableInterrupt()`, after which the next enabled pin sets it
+   *                     again; pass matching priorities for pins on the same port.
    */
   HPMGPIO(GPIO_Type* gpio, uint32_t port, uint8_t pin, uint32_t irq = INVALID_IRQ,
-          uint16_t pad_index = INVALID_PAD_INDEX);
+          uint16_t pad_index = INVALID_PAD_INDEX, uint32_t irq_priority = 1U);
 
   /**
    * @brief 读取引脚电平 / Read current pin level.
@@ -246,6 +259,7 @@ class HPMGPIO final : public GPIO
   uint8_t pin_;         ///< GPIO 引脚号 / GPIO pin index.
   uint32_t irq_;        ///< 当前 port 对应 IRQ 号 / IRQ number for the current port.
   uint16_t pad_index_;  ///< IOC PAD 编号 / IOC PAD index.
+  uint32_t irq_priority_ = 1U;  ///< PLIC 中断优先级 / PLIC interrupt priority.
   bool interrupt_enabled_ =
       false;  ///< 当前 pin IRQ 使能状态 / Per-instance IRQ enabled flag.
 };

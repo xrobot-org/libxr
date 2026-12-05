@@ -105,7 +105,7 @@ MSPM0UART* MSPM0UART::instance_map_[MAX_UART_INSTANCES] = {nullptr};
 
 MSPM0UART::MSPM0UART(Resources res, RawData tx_dma_storage, RawData rx_dma_storage,
                      uint32_t tx_queue_size, uint32_t rx_queue_capacity,
-                     UART::Configuration config)
+                     UART::Configuration config, uint32_t irq_priority)
     : UART(&_read_port, &_write_port),
       _read_port(rx_queue_capacity),
       _write_port(tx_queue_size, tx_dma_storage.size_ / 2U),
@@ -114,6 +114,7 @@ MSPM0UART::MSPM0UART(Resources res, RawData tx_dma_storage, RawData rx_dma_stora
       rx_dma_storage_(rx_dma_storage),
       tx_half_size_(tx_dma_storage.size_ / 2U)
 {
+  REQUIRE(irq_priority >= 1U && irq_priority < (1U << __NVIC_PRIO_BITS));
   ASSERT(res_.instance != nullptr);
   ASSERT(res_.clock_freq > 0U);
   ASSERT(res_.index < MAX_UART_INSTANCES);
@@ -177,7 +178,7 @@ MSPM0UART::MSPM0UART(Resources res, RawData tx_dma_storage, RawData rx_dma_stora
   StartDataPath();
 
   // 优先级低于 SysTick 时基 / Below the SysTick timebase.
-  NVIC_SetPriority(res_.irqn, 1U);
+  NVIC_SetPriority(res_.irqn, irq_priority);
   NVIC_EnableIRQ(res_.irqn);
 }
 

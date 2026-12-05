@@ -54,12 +54,14 @@ extern "C" __attribute__((interrupt("WCH-Interrupt-fast"))) void USBHS_IRQHandle
 CH32USBOtgHS::CH32USBOtgHS(const std::initializer_list<RawData>& rx_ep_cfgs,
                            const std::initializer_list<RawData>& tx_ep_cfgs, uint16_t vid,
                            uint16_t pid, uint16_t bcd, const Languages& languages,
-                           const Configs& configs, ConstRawData uid)
+                           const Configs& configs, ConstRawData uid,
+                           std::optional<uint8_t> irq_priority)
     : USB::DeviceCore(*this, AddEndpoints(*this, rx_ep_cfgs, tx_ep_cfgs),
                       USB::USBSpec::USB_2_1, USB::Speed::HIGH,
                       USB::DeviceDescriptor::PacketSize0::SIZE_64, vid, pid, bcd,
                       languages, configs, uid),
-      tick_(TickCheck, TickDone, this)
+      tick_(TickCheck, TickDone, this),
+      irq_priority_(irq_priority)
 {
   Ep::tick_ = &tick_;
 }
@@ -451,6 +453,10 @@ void CH32USBOtgHS::StartController(bool in_isr)
   if (detach_.WantAttach())
   {
     SetUpController();
+  }
+  if (irq_priority_.has_value())
+  {
+    NVIC_SetPriority(USBHS_IRQn, *irq_priority_);
   }
   NVIC_EnableIRQ(USBHS_IRQn);
 }

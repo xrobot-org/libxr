@@ -21,9 +21,11 @@ constexpr uint8_t MAX_PORTS = 1;
 /**
  * @brief MSPM0 GPIO / MSPM0 GPIO.
  *
- * @note 引脚中断由驱动开关；首次登记端口中断时开启 INT_GROUP1，并设为优先级 1。
- *       The driver enables and disables the pin interrupts; registering the first port
- *       interrupt enables INT_GROUP1 at priority 1.
+ * @note 引脚中断由驱动开关；首次登记 INT_GROUP1 成员时开启 INT_GROUP1 并按其构造参数
+ *       设置优先级（默认 1，必须低于时基优先级 0）。
+ *       The driver enables and disables pin interrupts; the first registered `INT_GROUP1`
+ *       member enables `INT_GROUP1` at its configured priority (default 1, lower than
+ *       timebase priority 0).
  */
 class MSPM0GPIO : public GPIO
 {
@@ -33,8 +35,14 @@ class MSPM0GPIO : public GPIO
    * @param port GPIO 端口寄存器指针 / Pointer to GPIO port registers.
    * @param pin_mask 引脚位掩码 / Pin bitmask.
    * @param pincm IOMUX PINCM 索引 / IOMUX PINCM index.
+   * @param irq_priority 共享 `INT_GROUP1` 中断优先级（默认 `1U`；必须 `>= 1U` 且
+   *                     `< (1U << __NVIC_PRIO_BITS)`，仅在首次启用时写入） /
+   *                     Shared `INT_GROUP1` interrupt priority (default `1U`; must be
+   *                     `>= 1U` and `< (1U << __NVIC_PRIO_BITS)`, applied once on first
+   *                     enable).
    */
-  explicit MSPM0GPIO(GPIO_Regs* port, uint32_t pin_mask, uint32_t pincm);
+  explicit MSPM0GPIO(GPIO_Regs* port, uint32_t pin_mask, uint32_t pincm,
+                     uint32_t irq_priority = 1U);
 
   bool Read() override;
 

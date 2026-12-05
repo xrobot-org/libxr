@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 
 #include "ch32_usb.hpp"
 #include "ch32_usb_endpoint.hpp"
@@ -50,6 +51,12 @@ class CH32USBOtgFS : public USB::DeviceService,
    * @param configs 每个配置的类列表 / Class list of each configuration
    * @param uid 序列号字符串后缀，可为空（构造期间拷贝，无需调用方保活） / Serial-number
    *            suffix, may be empty (copied during construction)
+   * @param irq_priority 可选 PFIC 原始 `IPRIOR` 编码字节（非逻辑等级；有效位主要在
+   *                     `[7:5]`，抢占/子优先级划分取决于芯片与嵌套配置）；留空（`std::nullopt`）
+   *                     保持 BSP 当前配置。 /
+   *                     Optional raw PFIC `IPRIOR` byte (not an unshifted level;
+   *                     effective bits are mainly `[7:5]`, split per chip/nesting
+   *                     config); `std::nullopt` keeps the current BSP configuration.
    * @note 端点号两个方向都有 = 共享（IN 块必须紧跟在 OUT 块 +64 处，两块各 ≥64 B）；只有
    *       一个方向 = 单向（块 ≥128 B，两个槽各占一半）；EP0 两个方向传同一块（≥64 B）。
    *       调用者：应用，初始化时一次。
@@ -62,7 +69,8 @@ class CH32USBOtgFS : public USB::DeviceService,
                const std::initializer_list<RawData>& tx_ep_cfgs,
                USB::DeviceDescriptor::PacketSize0 packet_size, uint16_t vid, uint16_t pid,
                uint16_t bcd, const Languages& languages, const Configs& configs,
-               ConstRawData uid = {nullptr, 0});
+               ConstRawData uid = {nullptr, 0},
+               std::optional<uint8_t> irq_priority = std::nullopt);
 
   /**
    * @brief 开时钟、复位 SIE、使能中断和上拉，最后使能 USBFS 中断线 / Enable the clock,
@@ -146,6 +154,7 @@ class CH32USBOtgFS : public USB::DeviceService,
   /// 已向设备核心报告挂起（之后还没有报告恢复或复位）；仅 owner / A suspend was
   /// reported to the device core (no resume or reset since); owner only
   bool suspended_ = false;
+  std::optional<uint8_t> irq_priority_ = std::nullopt;
   /// 控制器寄存器初始化，Start 和 ResetController 共用 / Controller register set-up
   /// shared by Start and ResetController
   static void SetUpController();
@@ -190,6 +199,12 @@ class CH32USBOtgHS : public USB::DeviceService,
    * @param configs 每个配置的类列表 / Class list of each configuration
    * @param uid 序列号字符串后缀，可为空（构造期间拷贝，无需调用方保活） / Serial-number
    *            suffix, may be empty (copied during construction)
+   * @param irq_priority 可选 PFIC 原始 `IPRIOR` 编码字节（非逻辑等级；有效位主要在
+   *                     `[7:5]`，抢占/子优先级划分取决于芯片与嵌套配置）；留空（`std::nullopt`）
+   *                     保持 BSP 当前配置。 /
+   *                     Optional raw PFIC `IPRIOR` byte (not an unshifted level;
+   *                     effective bits are mainly `[7:5]`, split per chip/nesting
+   *                     config); `std::nullopt` keeps the current BSP configuration.
    * @note EP1-15 两个方向的块互不相关（各 ≥64 B）；EP0 两个方向传同一块（≥64 B）。
    *       调用者：应用，初始化时一次。
    *       The two blocks of EP1-15 are unrelated (each at least 64 B); both EP0
@@ -199,7 +214,8 @@ class CH32USBOtgHS : public USB::DeviceService,
   CH32USBOtgHS(const std::initializer_list<RawData>& rx_ep_cfgs,
                const std::initializer_list<RawData>& tx_ep_cfgs, uint16_t vid,
                uint16_t pid, uint16_t bcd, const Languages& languages,
-               const Configs& configs, ConstRawData uid = {nullptr, 0});
+               const Configs& configs, ConstRawData uid = {nullptr, 0},
+               std::optional<uint8_t> irq_priority = std::nullopt);
 
   /**
    * @brief 开时钟、复位 SIE、以高速使能 DMA、中断和上拉，最后使能 USBHS 中断线
@@ -352,6 +368,7 @@ class CH32USBOtgHS : public USB::DeviceService,
    *       second reset.
    */
   bool setup_since_reset_ = false;
+  std::optional<uint8_t> irq_priority_ = std::nullopt;
 };
 
 #endif  // LIBXR_CH32_HAS_USBHS || defined(__DOXYGEN__)

@@ -35,7 +35,8 @@ CH32UART* CH32UART::map_[ch32_uart_id_t::CH32_UART_NUMBER] = {nullptr};
 CH32UART::CH32UART(ch32_uart_id_t id, RawData dma_rx, RawData dma_tx,
                    GPIO_TypeDef* tx_gpio_port, uint16_t tx_gpio_pin,
                    GPIO_TypeDef* rx_gpio_port, uint16_t rx_gpio_pin, uint32_t pin_remap,
-                   uint32_t tx_queue_size, UART::Configuration config)
+                   uint32_t tx_queue_size, UART::Configuration config,
+                   std::optional<uint8_t> irq_priority)
     : UART(&_read_port, &_write_port),
       id_(id),
       _read_port(dma_rx.size_),
@@ -196,15 +197,30 @@ CH32UART::CH32UART(ch32_uart_id_t id, RawData dma_rx, RawData dma_tx,
   if (rx_enable)
   {
     USART_ITConfig(instance_, USART_IT_IDLE, ENABLE);
-    NVIC_EnableIRQ(CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_rx_channel_)]);
+    const IRQn_Type RX_DMA_IRQ = CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_rx_channel_)];
+    if (irq_priority.has_value())
+    {
+      NVIC_SetPriority(RX_DMA_IRQ, *irq_priority);
+    }
+    NVIC_EnableIRQ(RX_DMA_IRQ);
   }
 
   if (tx_enable)
   {
-    NVIC_EnableIRQ(CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_tx_channel_)]);
+    const IRQn_Type TX_DMA_IRQ = CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_tx_channel_)];
+    if (irq_priority.has_value())
+    {
+      NVIC_SetPriority(TX_DMA_IRQ, *irq_priority);
+    }
+    NVIC_EnableIRQ(TX_DMA_IRQ);
   }
 
-  NVIC_EnableIRQ(CH32_UART_IRQ_MAP[id]);
+  const IRQn_Type UART_IRQ = CH32_UART_IRQ_MAP[id];
+  if (irq_priority.has_value())
+  {
+    NVIC_SetPriority(UART_IRQ, *irq_priority);
+  }
+  NVIC_EnableIRQ(UART_IRQ);
 }
 
 ErrorCode CH32UART::SetConfig(UART::Configuration config, bool in_isr)

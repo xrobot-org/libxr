@@ -41,7 +41,18 @@ static inline uint8_t ch32_can_mode_macro(const CAN::Mode& m)
   return CAN_Mode_Normal;
 }
 
-static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo)
+static inline void ch32_can_enable_irq_line(IRQn_Type irqn,
+                                            std::optional<uint8_t> irq_priority)
+{
+  if (irq_priority.has_value())
+  {
+    NVIC_SetPriority(irqn, *irq_priority);
+  }
+  NVIC_EnableIRQ(irqn);
+}
+
+static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo,
+                                        std::optional<uint8_t> irq_priority)
 {
   // TX 中断线。
   // TX interrupt line.
@@ -49,13 +60,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo)
   {
 #if defined(CAN1)
     case CH32_CAN1:
-      NVIC_EnableIRQ(USB_HP_CAN1_TX_IRQn);
+      ch32_can_enable_irq_line(USB_HP_CAN1_TX_IRQn, irq_priority);
       break;
 #endif
 
 #if LIBXR_CH32_HAS_CAN2
     case CH32_CAN2:
-      NVIC_EnableIRQ(CAN2_TX_IRQn);
+      ch32_can_enable_irq_line(CAN2_TX_IRQn, irq_priority);
       break;
 #endif
     default:
@@ -70,13 +81,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo)
     {
 #if defined(CAN1)
       case CH32_CAN1:
-        NVIC_EnableIRQ(USB_LP_CAN1_RX0_IRQn);
+        ch32_can_enable_irq_line(USB_LP_CAN1_RX0_IRQn, irq_priority);
         break;
 #endif
 
 #if LIBXR_CH32_HAS_CAN2
       case CH32_CAN2:
-        NVIC_EnableIRQ(CAN2_RX0_IRQn);
+        ch32_can_enable_irq_line(CAN2_RX0_IRQn, irq_priority);
         break;
 #endif
       default:
@@ -89,13 +100,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo)
     {
 #if defined(CAN1)
       case CH32_CAN1:
-        NVIC_EnableIRQ(CAN1_RX1_IRQn);
+        ch32_can_enable_irq_line(CAN1_RX1_IRQn, irq_priority);
         break;
 #endif
 
 #if LIBXR_CH32_HAS_CAN2
       case CH32_CAN2:
-        NVIC_EnableIRQ(CAN2_RX1_IRQn);
+        ch32_can_enable_irq_line(CAN2_RX1_IRQn, irq_priority);
         break;
 #endif
 
@@ -110,13 +121,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo)
   {
 #if defined(CAN1)
     case CH32_CAN1:
-      NVIC_EnableIRQ(CAN1_SCE_IRQn);
+      ch32_can_enable_irq_line(CAN1_SCE_IRQn, irq_priority);
       break;
 #endif
 
 #if LIBXR_CH32_HAS_CAN2
     case CH32_CAN2:
-      NVIC_EnableIRQ(CAN2_SCE_IRQn);
+      ch32_can_enable_irq_line(CAN2_SCE_IRQn, irq_priority);
       break;
 #endif
 
@@ -125,8 +136,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo)
   }
 }
 
-CH32CAN::CH32CAN(ch32_can_id_t id, uint32_t queue_size)
-    : CAN(), instance_(CH32_CAN_GetInstanceID(id)), id_(id), tx_queue_(queue_size)
+CH32CAN::CH32CAN(ch32_can_id_t id, uint32_t queue_size,
+                 std::optional<uint8_t> irq_priority)
+    : CAN(),
+      instance_(CH32_CAN_GetInstanceID(id)),
+      id_(id),
+      irq_priority_(irq_priority),
+      tx_queue_(queue_size)
 {
   if constexpr (LibXR::CH32UsbCanShared::usb_can_share_enabled())
   {
@@ -225,7 +241,7 @@ ErrorCode CH32CAN::Init()
   }
 
   EnableIRQs();
-  ch32_can_enable_nvic(id_, fifo_);
+  ch32_can_enable_nvic(id_, fifo_, irq_priority_);
 
   return ErrorCode::OK;
 }

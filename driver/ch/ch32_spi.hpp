@@ -4,6 +4,7 @@
 #include DEF2STR(LIBXR_CH32_CONFIG_FILE)
 
 #include <cstring>
+#include <optional>
 
 #include "ch32_spi_def.hpp"
 #include "libxr_def.hpp"
@@ -21,13 +22,36 @@ class CH32SPI : public SPI
  public:
   /**
    * @brief 构造 SPI 对象 / Construct SPI object
+   * @param id SPI 外设编号 / SPI peripheral ID.
+   * @param dma_rx 接收 DMA 缓冲区 / RX DMA buffer.
+   * @param dma_tx 发送 DMA 缓冲区 / TX DMA buffer.
+   * @param sck_port SCK 端口 / SCK GPIO port.
+   * @param sck_pin SCK 引脚 / SCK GPIO pin.
+   * @param miso_port MISO 端口 / MISO GPIO port.
+   * @param miso_pin MISO 引脚 / MISO GPIO pin.
+   * @param mosi_port MOSI 端口 / MOSI GPIO port.
+   * @param mosi_pin MOSI 引脚 / MOSI GPIO pin.
+   * @param pin_remap 引脚重映射 / Pin remap configuration.
+   * @param master_mode 是否为主机模式 / Master mode flag.
+   * @param firstbit_msb 是否高位先行 / MSB first flag.
+   * @param prescaler 波特率分频 / Baud rate prescaler.
+   * @param dma_enable_min_size 启用 DMA 的最小传输长度 / Minimum size to enable DMA.
+   * @param config 初始 SPI 配置 / Initial SPI configuration.
+   * @param irq_priority 可选 PFIC 原始 `IPRIOR` 编码字节（非逻辑等级；有效位主要在
+   *                     `[7:5]`，抢占/子优先级划分取决于芯片与嵌套配置），用于所启用的
+   *                     DMA 通道中断线；留空（`std::nullopt`）保持 BSP 当前配置。 /
+   *                     Optional raw PFIC `IPRIOR` byte (not an unshifted level;
+   *                     effective bits are mainly `[7:5]`, split per chip/nesting
+   *                     config) for enabled DMA IRQs; `std::nullopt` keeps BSP
+   *                     settings.
    */
   CH32SPI(ch32_spi_id_t id, RawData dma_rx, RawData dma_tx, GPIO_TypeDef* sck_port,
           uint16_t sck_pin, GPIO_TypeDef* miso_port, uint16_t miso_pin,
           GPIO_TypeDef* mosi_port, uint16_t mosi_pin, uint32_t pin_remap = 0,
           bool master_mode = true, bool firstbit_msb = true,
           uint16_t prescaler = SPI_BaudRatePrescaler_64, uint32_t dma_enable_min_size = 3,
-          SPI::Configuration config = {SPI::ClockPolarity::LOW, SPI::ClockPhase::EDGE_1});
+          SPI::Configuration config = {SPI::ClockPolarity::LOW, SPI::ClockPhase::EDGE_1},
+          std::optional<uint8_t> irq_priority = std::nullopt);
 
   /// SPI 接口实现 / SPI interface overrides
   ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data, OperationRW& op,

@@ -47,7 +47,8 @@ static void gpiob_irq_thunk() { LibXR::MSPM0GPIO::OnInterrupt(GPIOB); }
 static void gpioc_irq_thunk() { LibXR::MSPM0GPIO::OnInterrupt(GPIOC); }
 #endif
 
-MSPM0GPIO::MSPM0GPIO(GPIO_Regs* port, uint32_t pin_mask, uint32_t pincm)
+MSPM0GPIO::MSPM0GPIO(GPIO_Regs* port, uint32_t pin_mask, uint32_t pincm,
+                     uint32_t irq_priority)
     : port_(port), pin_mask_(pin_mask), pincm_(pincm)
 {
   int pin_idx = __builtin_ctz(pin_mask_);
@@ -69,22 +70,23 @@ MSPM0GPIO::MSPM0GPIO(GPIO_Regs* port, uint32_t pin_mask, uint32_t pincm)
   {
     case 0:
 #ifdef GPIOA_BASE
-      LibXR::MSPM0Group1Shared::RegisterGPIOA(&gpioa_irq_thunk);
+      LibXR::MSPM0Group1Shared::RegisterGPIOA(&gpioa_irq_thunk, irq_priority);
 #endif
       break;
 
     case 1:
 #ifdef GPIOB_BASE
-      LibXR::MSPM0Group1Shared::RegisterGPIOB(&gpiob_irq_thunk);
+      LibXR::MSPM0Group1Shared::RegisterGPIOB(&gpiob_irq_thunk, irq_priority);
 #endif
       break;
 
     case 2:
 #ifdef GPIOC_BASE
-      LibXR::MSPM0Group1Shared::RegisterGPIOC(&gpioc_irq_thunk);
+      LibXR::MSPM0Group1Shared::RegisterGPIOC(&gpioc_irq_thunk, irq_priority);
 #endif
       break;
     default:
+      (void)irq_priority;
       return;
   }
 }

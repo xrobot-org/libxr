@@ -31,7 +31,8 @@ static inline void ch32_i2c_enable_clocks(ch32_i2c_id_t id)
 CH32I2C::CH32I2C(ch32_i2c_id_t id, RawData dma_buff, GPIO_TypeDef* scl_port,
                  uint16_t scl_pin, GPIO_TypeDef* sda_port, uint16_t sda_pin,
                  uint32_t pin_remap, uint32_t dma_enable_min_size,
-                 uint32_t default_clock_hz, bool ten_bit_addr)
+                 uint32_t default_clock_hz, bool ten_bit_addr,
+                 std::optional<uint8_t> irq_priority)
     : I2C(),
       instance_(ch32_i2c_get_instance_id(id)),
       dma_rx_channel_(CH32_I2C_RX_DMA_CHANNEL_MAP[id]),
@@ -101,7 +102,12 @@ CH32I2C::CH32I2C(ch32_i2c_id_t id, RawData dma_buff, GPIO_TypeDef* scl_port,
       di.DMA_M2M = DMA_M2M_Disable;
       DMA_Init(dma_rx_channel_, &di);
       DMA_ITConfig(dma_rx_channel_, DMA_IT_TC, ENABLE);
-      NVIC_EnableIRQ(CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_rx_channel_)]);
+      const IRQn_Type RX_DMA_IRQ = CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_rx_channel_)];
+      if (irq_priority.has_value())
+      {
+        NVIC_SetPriority(RX_DMA_IRQ, *irq_priority);
+      }
+      NVIC_EnableIRQ(RX_DMA_IRQ);
     }
 
     // TX
@@ -125,13 +131,23 @@ CH32I2C::CH32I2C(ch32_i2c_id_t id, RawData dma_buff, GPIO_TypeDef* scl_port,
       di.DMA_M2M = DMA_M2M_Disable;
       DMA_Init(dma_tx_channel_, &di);
       DMA_ITConfig(dma_tx_channel_, DMA_IT_TC, ENABLE);
-      NVIC_EnableIRQ(CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_tx_channel_)]);
+      const IRQn_Type TX_DMA_IRQ = CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_tx_channel_)];
+      if (irq_priority.has_value())
+      {
+        NVIC_SetPriority(TX_DMA_IRQ, *irq_priority);
+      }
+      NVIC_EnableIRQ(TX_DMA_IRQ);
     }
   }
 
   // I2C error interrupt for asynchronous transfer abort handling.
   I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
-  NVIC_EnableIRQ(CH32_I2C_ER_IRQ_MAP[id_]);
+  const IRQn_Type ERR_IRQ = CH32_I2C_ER_IRQ_MAP[id_];
+  if (irq_priority.has_value())
+  {
+    NVIC_SetPriority(ERR_IRQ, *irq_priority);
+  }
+  NVIC_EnableIRQ(ERR_IRQ);
 
   // Default runtime parameters.
   cfg_.clock_speed = default_clock_hz;
