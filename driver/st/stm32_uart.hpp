@@ -4,8 +4,17 @@
 
 #include "main.h"
 #include "stm32_uart_gpdma.hpp"
+#include "stm32_uart_wrap.hpp"
 
 #ifdef HAL_UART_MODULE_ENABLED
+
+#if defined(USART_ISR_TEACK) || defined(USART_ISR_REACK)
+#define LIBXR_STM32_UART_ASYNC_ACK 1
+#endif
+
+#if defined(LIBXR_STM32_UART_ASYNC_ACK)
+#include "driver_async_condition.hpp"
+#endif
 
 #ifdef UART
 #undef UART
@@ -14,7 +23,6 @@
 #include "double_buffer.hpp"
 #include "libxr_def.hpp"
 #include "libxr_rw.hpp"
-#include "serialized_service.hpp"
 #include "uart.hpp"
 
 typedef enum : uint8_t
@@ -110,7 +118,18 @@ typedef enum : uint8_t
   STM32_UART_ID_ERROR
 } stm32_uart_id_t;
 
+/// 获取 UART 外设基址对应的驱动实例编号 / Get the driver instance ID for a UART base
+/// address.
 stm32_uart_id_t stm32_uart_get_id(USART_TypeDef* addr);
+
+/// 获取 UART 外设基址对应的 NVIC 中断号 / Get the NVIC IRQ number for a UART base
+/// address.
+IRQn_Type stm32_uart_get_irq(USART_TypeDef* addr);
+
+/// 链接期包装后的 UART 中断分发入口 / Dispatch hook invoked by wrapped
+/// HAL_UART_IRQHandler.
+extern "C" void libxr_stm32_uart_irq_dispatch(UART_HandleTypeDef* huart,
+                                              void (*real_handler)(UART_HandleTypeDef*));
 
 namespace LibXR
 {
@@ -120,21 +139,42 @@ namespace LibXR
  *
  * 写请求完整复制到发送缓冲半区后完成，DMA 完成仅释放半区。接收持续运行，
  * 按 DMA 位置变化向 ReadPort 发布数据；软件队列放不下的部分作为接收溢出丢弃。
+ * 构造期间会在暂时屏蔽串口全局 NVIC 中断的状态下启动初始接收 DMA；构造完成后，
+ * 任意优先级中断或任务调用 Write/SetConfig 时仅登记事件并软触发串口全局中断，
+ * LibXR 侧对 HAL 句柄、DMA 启动/中止与 D-Cache 的操作统一在串口全局中断上下文
+ * 串行推进；ST HAL 自身的 DMA 完成/错误回调仍在同抢占优先级的 DMA 中断内执行。
  * Writes complete once copied into a TX half; DMA completion only releases that half.
  * RX runs continuously and publishes observed DMA bytes to ReadPort, discarding any
- * overflow beyond available software capacity.
+ * overflow beyond available software capacity. During construction, initial RX DMA is
+ * armed while masking the UART global NVIC IRQ; after construction completes, calls to
+ * Write/SetConfig from tasks or ISRs of any priority only record an event bit and pend
+ * the UART global IRQ, so all post-construction LibXR-side HAL calls, DMA control, and
+ * D-Cache maintenance run serialized inside the wrapped UART global IRQ, while ST HAL's
+ * own DMA callbacks run in the same-priority DMA IRQ.
  *
  * @pre 调用遵守 ReadPort/WritePort 约定；DMA 缓冲区满足平台访问和对齐要求，运行期间有效。
  *      Follow the port contracts. DMA buffers must meet platform access/alignment
  *      requirements and remain valid throughout operation.
+ * @pre 使用 HAL 默认回调模式（USE_HAL_UART_REGISTER_CALLBACKS == 0）；串口全局中断与
+ *      其 TX/RX DMA 中断具有相同抢占优先级，构造前须已在 NVIC 中使能串口全局中断，且
+ *      链接器 `--wrap=HAL_UART_IRQHandler` 生效（并关闭相关单元的 LTO）。在 USART v2/v3
+ *      系列（LIBXR_STM32_UART_ASYNC_ACK）上构造前须已登记 DriverAsyncCondition 节拍源。
+ *      Default HAL callbacks are active (USE_HAL_UART_REGISTER_CALLBACKS == 0); UART and
+ *      its TX/RX DMA IRQs share the same preemption priority; the UART global IRQ is
+ *      enabled in NVIC before construction; and linker `--wrap=HAL_UART_IRQHandler` is
+ *      active with LTO disabled on HAL UART and wrapper sources. On USART v2/v3 families
+ *      (LIBXR_STM32_UART_ASYNC_ACK), a DriverAsyncCondition tick source must be
+ *      registered prior to construction.
  * @pre H5 的 RX 句柄已挂接静止的循环链表，缓冲区长度是 4 的倍数，每段不超过
- *      65535 字节；TX 使用普通单次 DMA。相关 UART/DMA 中断具有相同抢占优先级。
+ *      65535 字节；TX 使用普通单次 DMA。
  *      On H5, RX starts with a stopped circular seed list. The buffer size is a multiple
  *      of four, with at most 65535 bytes per node; TX uses normal one-shot DMA.
- *      Related UART/DMA IRQs share a preemption priority.
  */
 class STM32UART : public UART
 {
+  friend void ::libxr_stm32_uart_irq_dispatch(UART_HandleTypeDef* huart,
+                                              void (*real_handler)(UART_HandleTypeDef*));
+
  public:
   /// 通知后端处理已提交的写请求 / Notify the backend of released writes.
   static void WriteFun(WritePort& port, bool in_isr);
@@ -158,9 +198,8 @@ class STM32UART : public UART
    * @return 接纳返回 OK，配置槽被占用返回 BUSY，参数不支持返回 ARG_ERR 或 NOT_SUPPORT。
    *         OK on admission, BUSY for an occupied slot, ARG_ERR or NOT_SUPPORT for
    *         unsupported settings.
-   * @note 接纳后在发送空闲时应用，期间保留已准备的 DMA 数据；不保证返回前已经生效。
-   *       Applies when TX is idle while preserving prepared DMA data. May apply after
-   * return.
+   * @note 接纳后在发送空闲且中止活动接收 DMA 后应用；不保证返回前已经生效。
+   *       Applies when TX is idle after stopping active RX DMA. May apply after return.
    */
   ErrorCode SetConfig(UART::Configuration config, bool in_isr = false) override;
 
@@ -209,20 +248,37 @@ class STM32UART : public UART
     PUBLISHED = 2U,
   };
 
+  static constexpr uint32_t IN_HAL_IRQ_BIT = 1U << 31U;
   static constexpr uint32_t TX_EVENT_WRITE = 1U << 0U;
   static constexpr uint32_t TX_EVENT_DONE = 1U << 1U;
   static constexpr uint32_t TX_EVENT_CONFIG = 1U << 2U;
   static constexpr uint32_t TX_EVENT_RX_WORK = 1U << 3U;
   static constexpr uint32_t TX_EVENT_ABORT = 1U << 4U;
   static constexpr uint32_t TX_EVENT_ERROR = 1U << 5U;
+#if defined(LIBXR_STM32_UART_ASYNC_ACK)
+  static constexpr uint32_t TX_EVENT_CONFIG_READY = 1U << 6U;
+  static constexpr uint32_t CONFIG_ACK_TIMEOUT_MS = 100U;
+  static bool ConfigAckCheck(void* arg);
+  static void ConfigAckDone(void* arg, ErrorCode result);
+  [[nodiscard]] bool IsConfigAckReady() const;
+#endif
 #if defined(LIBXR_STM32_UART_GPDMA)
-  static constexpr uint32_t TX_EVENT_START_RX = 1U << 6U;
   static void DmaAbortCallback(DMA_HandleTypeDef* dma_handle);
 #endif
+
+  /// 登记事件并在未处于 UART HAL 中断时软触发其 NVIC 中断 / Record event bits and pend
+  /// the UART NVIC IRQ if not inside the wrapped HAL IRQ handler.
+  void PostEvent(uint32_t events) noexcept;
+  /// 由包装后的 HAL_UART_IRQHandler 调用，先执行原始中断再排空挂起事件 / Called by
+  /// wrapped HAL_UART_IRQHandler; runs the real HAL handler then drains pending events.
+  void HandleWrappedIrq(UART_HandleTypeDef* huart,
+                        void (*real_handler)(UART_HandleTypeDef*));
 
   /// 启动或接续硬件中止，由串行处理器调用 / Start or join a hardware abort from the
   /// service.
   void BeginAbort(bool in_isr);
+  /// 完成配置重载：复位接收游标、重启接收 DMA 并释放配置槽 / Complete config reload.
+  void FinishConfigReload(bool in_isr);
 
   /// 串行处理收发和配置通知 / Serialize RX, TX, and configuration progress.
   void HandleTxService(uint32_t events, bool in_isr);
@@ -234,17 +290,26 @@ class STM32UART : public UART
   void StartTxDma(bool in_isr);
   /// 应用已验证配置并检查 HAL 结果 / Apply validated settings and check HAL results.
   void ApplyConfig(UART::Configuration config, bool in_isr);
-  /// 在发送空闲边界尝试应用配置 / Try applying configuration at the TX idle boundary.
+  /// 在发送空闲边界触发中止以准备重配 / Trigger abort at TX idle to reconfigure.
   void TryApplyConfig(bool in_isr);
   /// 复制可容纳的接收前缀，更新游标后发布 / Copy fitting RX bytes, advance, then publish.
   void HandleRxData(bool in_isr);
 
-  /// 共享的收发与配置处理器 / Shared RX, TX, and configuration service.
-  SerializedService tx_service_;
-  /// 中止完成前保留发送半区并暂停硬件操作，仅处理器访问。
-  /// Retain the TX half and defer hardware operations until abort completion;
-  /// service-only.
+  IRQn_Type irqn_ = NonMaskableInt_IRQn;  ///< UART 全局中断号 / UART global NVIC IRQn.
+  /// 高位 IN_HAL_IRQ_BIT 与低 31 位待处理事件掩码 / High bit IN_HAL_IRQ_BIT + low 31
+  /// pending event bits.
+  std::atomic<uint32_t> pending_events_{0U};
+  /// 中止完成前保留发送半区并暂停硬件操作，仅后端中断访问。
+  /// Retain TX half and defer hardware operations until abort completes; service-only.
   bool abort_pending_ = false;
+#if defined(LIBXR_STM32_UART_ASYNC_ACK)
+  /// 非阻塞等待 USART TEACK/REACK 就绪 / Non-blocking wait for USART TEACK/REACK.
+  DriverAsyncCondition config_ack_cond_;
+  /// 正在等待 TEACK/REACK，暂停收发直至就绪 / Waiting for TEACK/REACK before RX/TX.
+  bool config_ack_pending_ = false;
+  /// DriverAsyncCondition 完成结果 / Terminal result from DriverAsyncCondition.
+  ErrorCode config_ack_result_ = ErrorCode::OK;
+#endif
   /// 配置槽的并发发布状态 / Concurrent configuration slot state.
   std::atomic<ConfigState> config_state_{ConfigState::EMPTY};
   /// 由调用者发布、后端应用的配置 / Caller-published configuration for backend

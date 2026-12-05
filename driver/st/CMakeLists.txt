@@ -15,6 +15,7 @@ set(${PROJECT_NAME}_DRIVER_CPP_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/stm32_timebase.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_uart.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_uart_gpdma.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_uart_wrap.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_usb_fsdev.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_usb_fsdev_iso.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_usb_otg.cpp"
@@ -22,9 +23,8 @@ set(${PROJECT_NAME}_DRIVER_CPP_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/stm32_watchdog.cpp"
 )
 
-set(${PROJECT_NAME}_DRIVER_C_SOURCES
-    "${CMAKE_CURRENT_LIST_DIR}/stm32_atomic_shim.c"
-    "${CMAKE_CURRENT_LIST_DIR}/stm32_flash_nmi.c"
+set(${PROJECT_NAME}_DRIVER_C_SOURCES "${CMAKE_CURRENT_LIST_DIR}/stm32_atomic_shim.c"
+                                     "${CMAKE_CURRENT_LIST_DIR}/stm32_flash_nmi.c"
 )
 
 target_sources(
@@ -46,10 +46,10 @@ endif()
 
 target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 
-# USB: the device stack wraps HAL_PCD_Init and HAL_PCD_IRQHandler so the BSP's CubeMX
-# code stays as generated (stm32_usb_wrap.cpp covers both OTG and FSDEV/DRD).
+# USB & UART: wrap HAL entry points so CubeMX-generated *_it.c / init stay untouched.
 target_link_options(
   ${PROJECT_NAME} INTERFACE "-Wl,--wrap=HAL_PCD_Init" "-Wl,--wrap=HAL_PCD_IRQHandler"
+  "-Wl,--wrap=HAL_UART_IRQHandler"
 )
 
 # Bare metal only: the HAL tick drives DriverAsyncCondition::OnTick (__wrap_HAL_IncTick,
@@ -61,7 +61,9 @@ if(_xr_system STREQUAL "none")
   xr_keep_sources_out_of_lto("driver/st/stm32_hal_tick\\.cpp$")
 endif()
 
-# The HAL source that defines both wrapped PCD functions and the wrapper translation unit
-# stay out of link-time optimization (see cmake/keep_out_of_lto.cmake).
+# The HAL sources that define wrapped functions and the wrapper translation units stay
+# out of link-time optimization (see cmake/keep_out_of_lto.cmake).
 xr_keep_sources_out_of_lto("stm32[a-z0-9]+xx_hal_pcd\\.c$")
 xr_keep_sources_out_of_lto("driver/st/stm32_usb_wrap\\.cpp$")
+xr_keep_sources_out_of_lto("stm32[a-z0-9]+x_hal_uart\\.c$")
+xr_keep_sources_out_of_lto("driver/st/stm32_uart_wrap\\.cpp$")

@@ -216,13 +216,491 @@ stm32_uart_id_t stm32_uart_get_id(USART_TypeDef* addr)
   }
 }
 
+IRQn_Type stm32_uart_get_irq(USART_TypeDef* addr)
+{
+  if (addr == nullptr)
+  {
+    return NonMaskableInt_IRQn;
+  }
+
+#if defined(STM32C0)
+#ifdef USART1
+  if (addr == USART1)
+  {
+    return USART1_IRQn;
+  }
+#endif
+#ifdef USART2
+  if (addr == USART2)
+  {
+    return USART2_IRQn;
+  }
+#endif
+#if defined(USART3) || defined(USART4)
+#ifdef USART3
+  if (addr == USART3)
+  {
+    return USART3_4_IRQn;
+  }
+#endif
+#ifdef USART4
+  if (addr == USART4)
+  {
+    return USART3_4_IRQn;
+  }
+#endif
+#endif
+
+#elif defined(STM32F0)
+#ifdef USART1
+  if (addr == USART1)
+  {
+    return USART1_IRQn;
+  }
+#endif
+#ifdef USART2
+  if (addr == USART2)
+  {
+    return USART2_IRQn;
+  }
+#endif
+#if defined(STM32F030xC)
+  if (addr == USART3 || addr == USART4 || addr == USART5 || addr == USART6)
+  {
+    return USART3_6_IRQn;
+  }
+#elif defined(STM32F091xC) || defined(STM32F098xx)
+  if (addr == USART3 || addr == USART4 || addr == USART5 || addr == USART6 ||
+      addr == USART7 || addr == USART8)
+  {
+    return USART3_8_IRQn;
+  }
+#elif defined(STM32F070xB) || defined(STM32F071xB) || defined(STM32F072xB) || \
+    defined(STM32F078xx)
+  if (addr == USART3 || addr == USART4)
+  {
+    return USART3_4_IRQn;
+  }
+#endif
+
+#elif defined(STM32G0)
+#ifdef USART1
+  if (addr == USART1)
+  {
+    return USART1_IRQn;
+  }
+#endif
+#if defined(STM32G0B1xx) || defined(STM32G0C1xx)
+  if (addr == USART2 || addr == LPUART2)
+  {
+    return USART2_LPUART2_IRQn;
+  }
+  if (addr == USART3 || addr == USART4 || addr == USART5 || addr == USART6 ||
+      addr == LPUART1)
+  {
+    return USART3_4_5_6_LPUART1_IRQn;
+  }
+#elif defined(STM32G0B0xx)
+  if (addr == USART2)
+  {
+    return USART2_IRQn;
+  }
+  if (addr == USART3 || addr == USART4 || addr == USART5 || addr == USART6)
+  {
+    return USART3_4_5_6_IRQn;
+  }
+#elif defined(STM32G071xx) || defined(STM32G081xx)
+  if (addr == USART2)
+  {
+    return USART2_IRQn;
+  }
+  if (addr == USART3 || addr == USART4 || addr == LPUART1)
+  {
+    return USART3_4_LPUART1_IRQn;
+  }
+#elif defined(STM32G070xx)
+  if (addr == USART2)
+  {
+    return USART2_IRQn;
+  }
+  if (addr == USART3 || addr == USART4)
+  {
+    return USART3_4_IRQn;
+  }
+#else
+#ifdef USART2
+  if (addr == USART2)
+  {
+    return USART2_IRQn;
+  }
+#endif
+#ifdef LPUART1
+  if (addr == LPUART1)
+  {
+    return LPUART1_IRQn;
+  }
+#endif
+#endif
+
+#elif defined(STM32L0)
+#ifdef USART1
+  if (addr == USART1)
+  {
+    return USART1_IRQn;
+  }
+#endif
+#ifdef USART2
+  if (addr == USART2)
+  {
+    return USART2_IRQn;
+  }
+#endif
+#if defined(USART4) || defined(USART5)
+#ifdef USART4
+  if (addr == USART4)
+  {
+    return USART4_5_IRQn;
+  }
+#endif
+#ifdef USART5
+  if (addr == USART5)
+  {
+    return USART4_5_IRQn;
+  }
+#endif
+#endif
+#ifdef LPUART1
+  if (addr == LPUART1)
+  {
+#if defined(STM32L021xx) || defined(STM32L041xx) || defined(STM32L081xx)
+    return AES_LPUART1_IRQn;
+#elif defined(STM32L052xx) || defined(STM32L053xx) || defined(STM32L072xx) || \
+    defined(STM32L073xx)
+    return RNG_LPUART1_IRQn;
+#elif defined(STM32L062xx) || defined(STM32L063xx) || defined(STM32L082xx) || \
+    defined(STM32L083xx)
+    return AES_RNG_LPUART1_IRQn;
+#else
+    return LPUART1_IRQn;
+#endif
+  }
+#endif
+
+#elif defined(STM32U0)
+#ifdef USART1
+  if (addr == USART1)
+  {
+    return USART1_IRQn;
+  }
+#endif
+  if (addr == USART2 || addr == LPUART2)
+  {
+    return USART2_LPUART2_IRQn;
+  }
+  if (addr == USART3 || addr == LPUART1)
+  {
+    return USART3_LPUART1_IRQn;
+  }
+#if defined(STM32U031xx)
+  if (addr == USART4)
+  {
+    return USART4_IRQn;
+  }
+#else
+  if (addr == USART4 || addr == LPUART3)
+  {
+    return USART4_LPUART3_IRQn;
+  }
+#endif
+
+#else
+#ifdef USART1
+  if (addr == USART1)
+  {
+    return USART1_IRQn;
+  }
+#endif
+#ifdef USART2
+  if (addr == USART2)
+  {
+    return USART2_IRQn;
+  }
+#endif
+#ifdef USART3
+  if (addr == USART3)
+  {
+    return USART3_IRQn;
+  }
+#endif
+#ifdef USART4
+  if (addr == USART4)
+  {
+    return USART4_IRQn;
+  }
+#endif
+#ifdef USART5
+  if (addr == USART5)
+  {
+    return USART5_IRQn;
+  }
+#endif
+#ifdef USART6
+  if (addr == USART6)
+  {
+    return USART6_IRQn;
+  }
+#endif
+#ifdef USART7
+  if (addr == USART7)
+  {
+    return USART7_IRQn;
+  }
+#endif
+#ifdef USART8
+  if (addr == USART8)
+  {
+    return USART8_IRQn;
+  }
+#endif
+#ifdef USART9
+  if (addr == USART9)
+  {
+    return USART9_IRQn;
+  }
+#endif
+#ifdef USART10
+  if (addr == USART10)
+  {
+    return USART10_IRQn;
+  }
+#endif
+#ifdef USART11
+  if (addr == USART11)
+  {
+    return USART11_IRQn;
+  }
+#endif
+#ifdef USART12
+  if (addr == USART12)
+  {
+    return USART12_IRQn;
+  }
+#endif
+#ifdef USART13
+  if (addr == USART13)
+  {
+    return USART13_IRQn;
+  }
+#endif
+#ifdef UART1
+  if (addr == UART1)
+  {
+    return UART1_IRQn;
+  }
+#endif
+#ifdef UART2
+  if (addr == UART2)
+  {
+    return UART2_IRQn;
+  }
+#endif
+#ifdef UART3
+  if (addr == UART3)
+  {
+    return UART3_IRQn;
+  }
+#endif
+#ifdef UART4
+  if (addr == UART4)
+  {
+    return UART4_IRQn;
+  }
+#endif
+#ifdef UART5
+  if (addr == UART5)
+  {
+    return UART5_IRQn;
+  }
+#endif
+#ifdef UART6
+  if (addr == UART6)
+  {
+    return UART6_IRQn;
+  }
+#endif
+#ifdef UART7
+  if (addr == UART7)
+  {
+    return UART7_IRQn;
+  }
+#endif
+#ifdef UART8
+  if (addr == UART8)
+  {
+    return UART8_IRQn;
+  }
+#endif
+#ifdef UART9
+  if (addr == UART9)
+  {
+    return UART9_IRQn;
+  }
+#endif
+#ifdef UART10
+  if (addr == UART10)
+  {
+    return UART10_IRQn;
+  }
+#endif
+#ifdef UART11
+  if (addr == UART11)
+  {
+    return UART11_IRQn;
+  }
+#endif
+#ifdef UART12
+  if (addr == UART12)
+  {
+    return UART12_IRQn;
+  }
+#endif
+#ifdef UART13
+  if (addr == UART13)
+  {
+    return UART13_IRQn;
+  }
+#endif
+#ifdef LPUART1
+  if (addr == LPUART1)
+  {
+    return LPUART1_IRQn;
+  }
+#endif
+#ifdef LPUART2
+  if (addr == LPUART2)
+  {
+    return LPUART2_IRQn;
+  }
+#endif
+#ifdef LPUART3
+  if (addr == LPUART3)
+  {
+    return LPUART3_IRQn;
+  }
+#endif
+#endif
+
+  return NonMaskableInt_IRQn;
+}
+
+extern "C" void libxr_stm32_uart_irq_dispatch(UART_HandleTypeDef* huart,
+                                              void (*real_handler)(UART_HandleTypeDef*))
+{
+  if (huart == nullptr)
+  {
+    return;
+  }
+
+  const auto id = stm32_uart_get_id(huart->Instance);
+  STM32UART* const uart = (id != STM32_UART_ID_ERROR) ? STM32UART::map[id] : nullptr;
+  if (uart == nullptr)
+  {
+    real_handler(huart);
+    return;
+  }
+
+  uart->HandleWrappedIrq(huart, real_handler);
+}
+
+void STM32UART::PostEvent(uint32_t events) noexcept
+{
+  DEV_ASSERT((events != 0U) && ((events & IN_HAL_IRQ_BIT) == 0U));
+  const uint32_t prev = pending_events_.fetch_or(events, std::memory_order_release);
+  if ((prev & IN_HAL_IRQ_BIT) == 0U)
+  {
+    NVIC_SetPendingIRQ(irqn_);
+  }
+}
+
+void STM32UART::HandleWrappedIrq(UART_HandleTypeDef* huart,
+                                 void (*real_handler)(UART_HandleTypeDef*))
+{
+  // 单核 STM32 下本中断不会自我抢占；先置位 IN_HAL_IRQ_BIT 使 HAL 回调及更高
+  // 优先级中断只登记事件位而不重复 pend，退出前排空并清零 IN_HAL_IRQ_BIT。
+  // On single-core STM32 this IRQ cannot preempt itself; setting IN_HAL_IRQ_BIT lets
+  // HAL callbacks and higher-priority ISRs record events without re-pending until drain
+  // completes and releases IN_HAL_IRQ_BIT.
+  pending_events_.fetch_or(IN_HAL_IRQ_BIT, std::memory_order_relaxed);
+  real_handler(huart);
+
+  while (true)
+  {
+    const uint32_t events =
+        pending_events_.exchange(IN_HAL_IRQ_BIT, std::memory_order_acq_rel) &
+        ~IN_HAL_IRQ_BIT;
+    if (events != 0U)
+    {
+      HandleTxService(events, true);
+      continue;
+    }
+
+    uint32_t expected = IN_HAL_IRQ_BIT;
+    if (pending_events_.compare_exchange_strong(expected, 0U, std::memory_order_acq_rel,
+                                                std::memory_order_relaxed))
+    {
+      break;
+    }
+  }
+}
+
 void STM32UART::WriteFun(WritePort& port, bool in_isr)
 {
+  UNUSED(in_isr);
   auto* uart = LibXR::ContainerOf(&port, &STM32UART::_write_port);
+  uart->PostEvent(TX_EVENT_WRITE);
+}
 
-  uart->tx_service_.Invoke(TX_EVENT_WRITE, in_isr,
-                           [uart](uint32_t events, bool owner_in_isr)
-                           { uart->HandleTxService(events, owner_in_isr); });
+#if defined(LIBXR_STM32_UART_ASYNC_ACK)
+bool STM32UART::ConfigAckCheck(void* arg)
+{
+  return static_cast<const STM32UART*>(arg)->IsConfigAckReady();
+}
+
+void STM32UART::ConfigAckDone(void* arg, ErrorCode result)
+{
+  auto* uart = static_cast<STM32UART*>(arg);
+  uart->config_ack_result_ = result;
+  uart->PostEvent(TX_EVENT_CONFIG_READY);
+}
+
+bool STM32UART::IsConfigAckReady() const
+{
+  uint32_t required = 0U;
+  const uint32_t cr1 = uart_handle_->Instance->CR1;
+#if defined(USART_ISR_TEACK)
+  if ((cr1 & USART_CR1_TE) == USART_CR1_TE)
+  {
+    required |= USART_ISR_TEACK;
+  }
+#endif
+#if defined(USART_ISR_REACK)
+  if ((cr1 & USART_CR1_RE) == USART_CR1_RE)
+  {
+    required |= USART_ISR_REACK;
+  }
+#endif
+  return (uart_handle_->Instance->ISR & required) == required;
+}
+#endif
+
+void STM32UART::FinishConfigReload(bool in_isr)
+{
+  last_rx_pos_ = 0U;
+  SetRxDMA(in_isr);
+  if (config_state_.load(std::memory_order_acquire) == ConfigState::PUBLISHED)
+  {
+    config_state_.store(ConfigState::EMPTY, std::memory_order_release);
+  }
 }
 
 void STM32UART::HandleTxService(uint32_t events, bool in_isr)
@@ -240,7 +718,20 @@ void STM32UART::HandleTxService(uint32_t events, bool in_isr)
     }
   }
 
-  if (abort_pending_)
+#if defined(LIBXR_STM32_UART_ASYNC_ACK)
+  if (config_ack_pending_)
+  {
+    if ((events & TX_EVENT_CONFIG_READY) == 0U)
+    {
+      return;
+    }
+    REQUIRE_FROM_CALLBACK(config_ack_result_ == ErrorCode::OK, in_isr);
+    config_ack_pending_ = false;
+    FinishConfigReload(in_isr);
+  }
+  else
+#endif
+      if (abort_pending_)
   {
 #if defined(LIBXR_STM32_UART_GPDMA)
     // HAL 自有的 RX 中止通过错误回调通知，因此按硬件状态判断是否全部停止。
@@ -249,7 +740,7 @@ void STM32UART::HandleTxService(uint32_t events, bool in_isr)
     {
       return;
     }
-    events |= TX_EVENT_ABORT;
+    abort_pending_ = false;
     [[maybe_unused]] const auto uart_abort_result = HAL_UART_Abort(uart_handle_);
     REQUIRE_FROM_CALLBACK(uart_abort_result == HAL_OK, in_isr);
     if (uart_handle_->hdmatx != nullptr)
@@ -260,24 +751,30 @@ void STM32UART::HandleTxService(uint32_t events, bool in_isr)
     {
       STM32GpdmaUartAdapter::FinalizeStopped(uart_handle_->hdmarx, in_isr);
     }
-    HandleTxDone(in_isr);
-    if (config_state_.load(std::memory_order_acquire) == ConfigState::PUBLISHED)
-    {
-      ApplyConfig(pending_config_, in_isr);
-      config_state_.store(ConfigState::EMPTY, std::memory_order_release);
-    }
 #else
     if ((events & TX_EVENT_ABORT) == 0U)
     {
       return;
     }
-#endif
-    last_rx_pos_ = 0U;
-    SetRxDMA(in_isr);
-#if !defined(LIBXR_STM32_UART_GPDMA)
-    HandleTxDone(in_isr);
-#endif
     abort_pending_ = false;
+#endif
+    HandleTxDone(in_isr);
+    if (config_state_.load(std::memory_order_acquire) == ConfigState::PUBLISHED)
+    {
+      ApplyConfig(pending_config_, in_isr);
+#if defined(LIBXR_STM32_UART_ASYNC_ACK)
+      if (config_ack_pending_)
+      {
+        return;
+      }
+#endif
+      FinishConfigReload(in_isr);
+    }
+    else
+    {
+      last_rx_pos_ = 0U;
+      SetRxDMA(in_isr);
+    }
   }
   else if ((events & TX_EVENT_ERROR) != 0U)
   {
@@ -292,12 +789,6 @@ void STM32UART::HandleTxService(uint32_t events, bool in_isr)
     HandleTxDone(in_isr);
   }
 
-#if defined(LIBXR_STM32_UART_GPDMA)
-  if ((events & TX_EVENT_START_RX) != 0U)
-  {
-    SetRxDMA(in_isr);
-  }
-#endif
   if ((events & TX_EVENT_RX_WORK) != 0U)
   {
     HandleRxData(in_isr);
@@ -306,11 +797,22 @@ void STM32UART::HandleTxService(uint32_t events, bool in_isr)
   if ((events & (TX_EVENT_CONFIG | TX_EVENT_DONE | TX_EVENT_ABORT)) != 0U)
   {
     TryApplyConfig(in_isr);
+#if defined(LIBXR_STM32_UART_ASYNC_ACK)
+    if (abort_pending_ || config_ack_pending_)
+#else
+    if (abort_pending_)
+#endif
+    {
+      return;
+    }
   }
 
-  if ((uart_handle_->Init.Mode & UART_MODE_TX) != 0U &&
-      (events & (TX_EVENT_WRITE | TX_EVENT_DONE | TX_EVENT_CONFIG | TX_EVENT_ABORT)) !=
-          0U &&
+  uint32_t tx_wake_mask =
+      TX_EVENT_WRITE | TX_EVENT_DONE | TX_EVENT_CONFIG | TX_EVENT_ABORT;
+#if defined(LIBXR_STM32_UART_ASYNC_ACK)
+  tx_wake_mask |= TX_EVENT_CONFIG_READY;
+#endif
+  if ((uart_handle_->Init.Mode & UART_MODE_TX) != 0U && (events & tx_wake_mask) != 0U &&
       config_state_.load(std::memory_order_acquire) == ConfigState::EMPTY)
   {
     FillTx(in_isr);
@@ -403,16 +905,26 @@ STM32UART::STM32UART(UART_HandleTypeDef* uart_handle, RawData dma_buff_rx,
       dma_buff_rx_(dma_buff_rx),
       dma_buff_tx_(dma_buff_tx),
       uart_handle_(uart_handle),
-      id_(stm32_uart_get_id(uart_handle_->Instance))
+      id_(stm32_uart_get_id(uart_handle != nullptr ? uart_handle->Instance : nullptr)),
+      irqn_(stm32_uart_get_irq(uart_handle != nullptr ? uart_handle->Instance : nullptr))
+#if defined(LIBXR_STM32_UART_ASYNC_ACK)
+      ,
+      config_ack_cond_(&STM32UART::ConfigAckCheck, &STM32UART::ConfigAckDone, this)
+#endif
 #if defined(LIBXR_STM32_UART_GPDMA)
       ,
       gpdma_adapter_(uart_handle)
 #endif
 {
+  ASSERT(uart_handle != nullptr);
+  STM32UARTRequireWrap();
   ASSERT(id_ != STM32_UART_ID_ERROR);
   ASSERT(dma_buff_rx.size_ == 0U || dma_buff_rx.addr_ != nullptr);
-
-  map[id_] = this;
+  REQUIRE(static_cast<int32_t>(irqn_) >= 0);
+  REQUIRE(NVIC_GetEnableIRQ(irqn_) != 0U);
+#if defined(LIBXR_STM32_UART_ASYNC_ACK)
+  REQUIRE(DriverAsyncCondition::HasTickSource());
+#endif
 
   if ((uart_handle->Init.Mode & UART_MODE_TX) == UART_MODE_TX)
   {
@@ -424,16 +936,19 @@ STM32UART::STM32UART(UART_HandleTypeDef* uart_handle, RawData dma_buff_rx,
     _write_port = WriteFun;
   }
 
-#if defined(LIBXR_STM32_UART_GPDMA)
-  tx_service_.Invoke(TX_EVENT_START_RX, false, [this](uint32_t events, bool in_isr)
-                     { HandleTxService(events, in_isr); });
-#else
+  NVIC_DisableIRQ(irqn_);
+  __DSB();
+  __ISB();
+  map[id_] = this;
   SetRxDMA(false);
-#endif
+  __DSB();
+  __ISB();
+  NVIC_EnableIRQ(irqn_);
 }
 
 ErrorCode STM32UART::SetConfig(UART::Configuration config, bool in_isr)
 {
+  UNUSED(in_isr);
   if (config.baudrate == 0U)
   {
     return ErrorCode::ARG_ERR;
@@ -468,8 +983,7 @@ ErrorCode STM32UART::SetConfig(UART::Configuration config, bool in_isr)
   }
 
   pending_config_ = config;
-  tx_service_.Invoke(TX_EVENT_CONFIG, in_isr, [this](uint32_t events, bool owner_in_isr)
-                     { HandleTxService(events, owner_in_isr); });
+  PostEvent(TX_EVENT_CONFIG);
   return ErrorCode::OK;
 }
 
@@ -511,16 +1025,41 @@ void STM32UART::ApplyConfig(UART::Configuration config, bool in_isr)
       return;
   }
 
-#if defined(LIBXR_STM32_UART_GPDMA)
-  // 通道已停止，直接配置寄存器，避免在中断中等待 HAL tick。
-  // Channels are stopped; configure registers without waiting for HAL ticks in an ISR.
+#if defined(LIBXR_STM32_UART_ASYNC_ACK)
+  // 通道已停止，直接写配置寄存器，必要时由 DriverAsyncCondition 异步等 TEACK/REACK。
+  // Channels are stopped; write registers directly and wait for TEACK/REACK
+  // asynchronously via DriverAsyncCondition when needed.
   __HAL_UART_DISABLE(uart_handle_);
   [[maybe_unused]] const auto uart_set_config_result = UART_SetConfig(uart_handle_);
   REQUIRE_FROM_CALLBACK(uart_set_config_result == HAL_OK, in_isr);
+#if defined(USART_CR2_LINEN)
   CLEAR_BIT(uart_handle_->Instance->CR2, USART_CR2_LINEN | USART_CR2_CLKEN);
-  CLEAR_BIT(uart_handle_->Instance->CR3,
-            USART_CR3_SCEN | USART_CR3_HDSEL | USART_CR3_IREN);
+#else
+  CLEAR_BIT(uart_handle_->Instance->CR2, USART_CR2_CLKEN);
+#endif
+  uint32_t cr3_clear = USART_CR3_HDSEL;
+#if defined(USART_CR3_SCEN)
+  cr3_clear |= USART_CR3_SCEN;
+#endif
+#if defined(USART_CR3_IREN)
+  cr3_clear |= USART_CR3_IREN;
+#endif
+  CLEAR_BIT(uart_handle_->Instance->CR3, cr3_clear);
   __HAL_UART_ENABLE(uart_handle_);
+
+  uart_handle_->ErrorCode = HAL_UART_ERROR_NONE;
+  uart_handle_->gState = HAL_UART_STATE_READY;
+  uart_handle_->RxState = HAL_UART_STATE_READY;
+  uart_handle_->ReceptionType = HAL_UART_RECEPTION_STANDARD;
+  uart_handle_->RxEventType = HAL_UART_RXEVENT_TC;
+  __HAL_UNLOCK(uart_handle_);
+
+  if (!IsConfigAckReady())
+  {
+    config_ack_pending_ = true;
+    const ErrorCode start_res = config_ack_cond_.Start(0U, CONFIG_ACK_TIMEOUT_MS);
+    REQUIRE_FROM_CALLBACK(start_res == ErrorCode::OK, in_isr);
+  }
 #else
   [[maybe_unused]] const auto uart_init_result = HAL_UART_Init(uart_handle_);
   REQUIRE_FROM_CALLBACK(uart_init_result == HAL_OK, in_isr);
@@ -539,15 +1078,11 @@ void STM32UART::TryApplyConfig(bool in_isr)
     return;
   }
 
-#if defined(LIBXR_STM32_UART_GPDMA)
+  // 重配前统一中止活动 RX DMA，保证软硬件状态已停机且一致。
+  // Always abort active RX DMA before reconfiguration so hardware and HAL states are
+  // idle and consistent.
   abort_pending_ = true;
   BeginAbort(in_isr);
-#else
-  ApplyConfig(pending_config_, in_isr);
-  last_rx_pos_ = 0U;
-  SetRxDMA(in_isr);
-  config_state_.store(ConfigState::EMPTY, std::memory_order_release);
-#endif
 }
 
 void STM32UART::SetRxDMA(bool in_isr)
@@ -632,29 +1167,13 @@ void STM32UART::HandleRxData(bool in_isr)
   }
 }
 
-void STM32UART::TxCompleteIRQHandler()
-{
-  tx_service_.Invoke(TX_EVENT_DONE, true, [this](uint32_t events, bool in_isr)
-                     { HandleTxService(events, in_isr); });
-}
+void STM32UART::TxCompleteIRQHandler() { PostEvent(TX_EVENT_DONE); }
 
-void STM32UART::RxEventIRQHandler()
-{
-  tx_service_.Invoke(TX_EVENT_RX_WORK, true, [this](uint32_t events, bool in_isr)
-                     { HandleTxService(events, in_isr); });
-}
+void STM32UART::RxEventIRQHandler() { PostEvent(TX_EVENT_RX_WORK); }
 
-void STM32UART::ErrorIRQHandler()
-{
-  tx_service_.Invoke(TX_EVENT_ERROR, true, [this](uint32_t events, bool in_isr)
-                     { HandleTxService(events, in_isr); });
-}
+void STM32UART::ErrorIRQHandler() { PostEvent(TX_EVENT_ERROR); }
 
-void STM32UART::AbortCompleteIRQHandler()
-{
-  tx_service_.Invoke(TX_EVENT_ABORT, true, [this](uint32_t events, bool in_isr)
-                     { HandleTxService(events, in_isr); });
-}
+void STM32UART::AbortCompleteIRQHandler() { PostEvent(TX_EVENT_ABORT); }
 
 // HAL 在串口发送完成后调用此入口，此处只通知后端处理器。
 // HAL invokes this entry at UART transmission completion; only notify the service.
@@ -722,7 +1241,7 @@ void STM32UART::BeginAbort(bool in_isr)
   }
   if (gpdma_adapter_.AllStopsComplete())
   {
-    tx_service_.Publish(TX_EVENT_ABORT);
+    PostEvent(TX_EVENT_ABORT);
   }
 #else
   [[maybe_unused]] const auto uart_abort_it_result = HAL_UART_Abort_IT(uart_handle_);
