@@ -36,184 +36,104 @@ stm32_uart_id_t stm32_uart_get_id(USART_TypeDef* addr)
   {  // NOLINT
     return stm32_uart_id_t::STM32_UART_ID_ERROR;
   }
-#ifdef USART1
-  else if (addr == USART1)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART1;
+
+#define LIBXR_UART_ID_CASE(NAME)          \
+  if (addr == (NAME))                     \
+  {                                       \
+    return stm32_uart_id_t::STM32_##NAME; \
   }
+
+#ifdef USART1
+  LIBXR_UART_ID_CASE(USART1)
 #endif
 #ifdef USART2
-  else if (addr == USART2)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART2;
-  }
+  LIBXR_UART_ID_CASE(USART2)
 #endif
 #ifdef USART3
-  else if (addr == USART3)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART3;
-  }
+  LIBXR_UART_ID_CASE(USART3)
 #endif
 #ifdef USART4
-  else if (addr == USART4)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART4;
-  }
+  LIBXR_UART_ID_CASE(USART4)
 #endif
 #ifdef USART5
-  else if (addr == USART5)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART5;
-  }
+  LIBXR_UART_ID_CASE(USART5)
 #endif
 #ifdef USART6
-  else if (addr == USART6)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART6;
-  }
+  LIBXR_UART_ID_CASE(USART6)
 #endif
 #ifdef USART7
-  else if (addr == USART7)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART7;
-  }
+  LIBXR_UART_ID_CASE(USART7)
 #endif
 #ifdef USART8
-  else if (addr == USART8)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART8;
-  }
+  LIBXR_UART_ID_CASE(USART8)
 #endif
 #ifdef USART9
-  else if (addr == USART9)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART9;
-  }
+  LIBXR_UART_ID_CASE(USART9)
 #endif
 #ifdef USART10
-  else if (addr == USART10)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART10;
-  }
+  LIBXR_UART_ID_CASE(USART10)
 #endif
 #ifdef USART11
-  else if (addr == USART11)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART11;
-  }
+  LIBXR_UART_ID_CASE(USART11)
 #endif
 #ifdef USART12
-  else if (addr == USART12)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART12;
-  }
+  LIBXR_UART_ID_CASE(USART12)
 #endif
 #ifdef USART13
-  else if (addr == USART13)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_USART13;
-  }
+  LIBXR_UART_ID_CASE(USART13)
 #endif
 #ifdef UART1
-  else if (addr == UART1)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART1;
-  }
+  LIBXR_UART_ID_CASE(UART1)
 #endif
 #ifdef UART2
-  else if (addr == UART2)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART2;
-  }
+  LIBXR_UART_ID_CASE(UART2)
 #endif
 #ifdef UART3
-  else if (addr == UART3)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART3;
-  }
+  LIBXR_UART_ID_CASE(UART3)
 #endif
 #ifdef UART4
-  else if (addr == UART4)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART4;
-  }
+  LIBXR_UART_ID_CASE(UART4)
 #endif
 #ifdef UART5
-  else if (addr == UART5)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART5;
-  }
+  LIBXR_UART_ID_CASE(UART5)
 #endif
 #ifdef UART6
-  else if (addr == UART6)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART6;
-  }
+  LIBXR_UART_ID_CASE(UART6)
 #endif
 #ifdef UART7
-  else if (addr == UART7)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART7;
-  }
+  LIBXR_UART_ID_CASE(UART7)
 #endif
 #ifdef UART8
-  else if (addr == UART8)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART8;
-  }
+  LIBXR_UART_ID_CASE(UART8)
 #endif
 #ifdef UART9
-  else if (addr == UART9)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART9;
-  }
+  LIBXR_UART_ID_CASE(UART9)
 #endif
 #ifdef UART10
-  else if (addr == UART10)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART10;
-  }
+  LIBXR_UART_ID_CASE(UART10)
 #endif
 #ifdef UART11
-  else if (addr == UART11)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART11;
-  }
+  LIBXR_UART_ID_CASE(UART11)
 #endif
 #ifdef UART12
-  else if (addr == UART12)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART12;
-  }
+  LIBXR_UART_ID_CASE(UART12)
 #endif
 #ifdef UART13
-  else if (addr == UART13)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_UART13;
-  }
+  LIBXR_UART_ID_CASE(UART13)
 #endif
 #ifdef LPUART1
-  else if (addr == LPUART1)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_LPUART1;
-  }
+  LIBXR_UART_ID_CASE(LPUART1)
 #endif
 #ifdef LPUART2
-  else if (addr == LPUART2)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_LPUART2;
-  }
+  LIBXR_UART_ID_CASE(LPUART2)
 #endif
 #ifdef LPUART3
-  else if (addr == LPUART3)  // NOLINT
-  {
-    return stm32_uart_id_t::STM32_LPUART3;
-  }
+  LIBXR_UART_ID_CASE(LPUART3)
 #endif
-  else
-  {
-    return stm32_uart_id_t::STM32_UART_ID_ERROR;
-  }
+
+#undef LIBXR_UART_ID_CASE
+
+  return stm32_uart_id_t::STM32_UART_ID_ERROR;
 }
 
 IRQn_Type stm32_uart_get_irq(USART_TypeDef* addr)
@@ -223,46 +143,34 @@ IRQn_Type stm32_uart_get_irq(USART_TypeDef* addr)
     return NonMaskableInt_IRQn;
   }
 
+#define LIBXR_UART_IRQ_CASE(INST, IRQ) \
+  if (addr == (INST))                  \
+  {                                    \
+    return (IRQ);                      \
+  }
+
 #if defined(STM32C0)
 #ifdef USART1
-  if (addr == USART1)
-  {
-    return USART1_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART1, USART1_IRQn)
 #endif
 #ifdef USART2
-  if (addr == USART2)
-  {
-    return USART2_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART2, USART2_IRQn)
 #endif
 #if defined(USART3) || defined(USART4)
 #ifdef USART3
-  if (addr == USART3)
-  {
-    return USART3_4_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART3, USART3_4_IRQn)
 #endif
 #ifdef USART4
-  if (addr == USART4)
-  {
-    return USART3_4_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART4, USART3_4_IRQn)
 #endif
 #endif
 
 #elif defined(STM32F0)
 #ifdef USART1
-  if (addr == USART1)
-  {
-    return USART1_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART1, USART1_IRQn)
 #endif
 #ifdef USART2
-  if (addr == USART2)
-  {
-    return USART2_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART2, USART2_IRQn)
 #endif
 #if defined(STM32F030xC)
   if (addr == USART3 || addr == USART4 || addr == USART5 || addr == USART6)
@@ -285,10 +193,7 @@ IRQn_Type stm32_uart_get_irq(USART_TypeDef* addr)
 
 #elif defined(STM32G0)
 #ifdef USART1
-  if (addr == USART1)
-  {
-    return USART1_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART1, USART1_IRQn)
 #endif
 #if defined(STM32G0B1xx) || defined(STM32G0C1xx)
   if (addr == USART2 || addr == LPUART2)
@@ -301,72 +206,45 @@ IRQn_Type stm32_uart_get_irq(USART_TypeDef* addr)
     return USART3_4_5_6_LPUART1_IRQn;
   }
 #elif defined(STM32G0B0xx)
-  if (addr == USART2)
-  {
-    return USART2_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART2, USART2_IRQn)
   if (addr == USART3 || addr == USART4 || addr == USART5 || addr == USART6)
   {
     return USART3_4_5_6_IRQn;
   }
 #elif defined(STM32G071xx) || defined(STM32G081xx)
-  if (addr == USART2)
-  {
-    return USART2_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART2, USART2_IRQn)
   if (addr == USART3 || addr == USART4 || addr == LPUART1)
   {
     return USART3_4_LPUART1_IRQn;
   }
 #elif defined(STM32G070xx)
-  if (addr == USART2)
-  {
-    return USART2_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART2, USART2_IRQn)
   if (addr == USART3 || addr == USART4)
   {
     return USART3_4_IRQn;
   }
 #else
 #ifdef USART2
-  if (addr == USART2)
-  {
-    return USART2_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART2, USART2_IRQn)
 #endif
 #ifdef LPUART1
-  if (addr == LPUART1)
-  {
-    return LPUART1_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(LPUART1, LPUART1_IRQn)
 #endif
 #endif
 
 #elif defined(STM32L0)
 #ifdef USART1
-  if (addr == USART1)
-  {
-    return USART1_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART1, USART1_IRQn)
 #endif
 #ifdef USART2
-  if (addr == USART2)
-  {
-    return USART2_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART2, USART2_IRQn)
 #endif
 #if defined(USART4) || defined(USART5)
 #ifdef USART4
-  if (addr == USART4)
-  {
-    return USART4_5_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART4, USART4_5_IRQn)
 #endif
 #ifdef USART5
-  if (addr == USART5)
-  {
-    return USART4_5_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART5, USART4_5_IRQn)
 #endif
 #endif
 #ifdef LPUART1
@@ -388,10 +266,7 @@ IRQn_Type stm32_uart_get_irq(USART_TypeDef* addr)
 
 #elif defined(STM32U0)
 #ifdef USART1
-  if (addr == USART1)
-  {
-    return USART1_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART1, USART1_IRQn)
 #endif
   if (addr == USART2 || addr == LPUART2)
   {
@@ -402,10 +277,7 @@ IRQn_Type stm32_uart_get_irq(USART_TypeDef* addr)
     return USART3_LPUART1_IRQn;
   }
 #if defined(STM32U031xx)
-  if (addr == USART4)
-  {
-    return USART4_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART4, USART4_IRQn)
 #else
   if (addr == USART4 || addr == LPUART3)
   {
@@ -415,180 +287,95 @@ IRQn_Type stm32_uart_get_irq(USART_TypeDef* addr)
 
 #else
 #ifdef USART1
-  if (addr == USART1)
-  {
-    return USART1_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART1, USART1_IRQn)
 #endif
 #ifdef USART2
-  if (addr == USART2)
-  {
-    return USART2_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART2, USART2_IRQn)
 #endif
 #ifdef USART3
-  if (addr == USART3)
-  {
-    return USART3_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART3, USART3_IRQn)
 #endif
 #ifdef USART4
-  if (addr == USART4)
-  {
-    return USART4_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART4, USART4_IRQn)
 #endif
 #ifdef USART5
-  if (addr == USART5)
-  {
-    return USART5_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART5, USART5_IRQn)
 #endif
 #ifdef USART6
-  if (addr == USART6)
-  {
-    return USART6_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART6, USART6_IRQn)
 #endif
 #ifdef USART7
-  if (addr == USART7)
-  {
-    return USART7_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART7, USART7_IRQn)
 #endif
 #ifdef USART8
-  if (addr == USART8)
-  {
-    return USART8_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART8, USART8_IRQn)
 #endif
 #ifdef USART9
-  if (addr == USART9)
-  {
-    return USART9_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART9, USART9_IRQn)
 #endif
 #ifdef USART10
-  if (addr == USART10)
-  {
-    return USART10_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART10, USART10_IRQn)
 #endif
 #ifdef USART11
-  if (addr == USART11)
-  {
-    return USART11_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART11, USART11_IRQn)
 #endif
 #ifdef USART12
-  if (addr == USART12)
-  {
-    return USART12_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART12, USART12_IRQn)
 #endif
 #ifdef USART13
-  if (addr == USART13)
-  {
-    return USART13_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(USART13, USART13_IRQn)
 #endif
 #ifdef UART1
-  if (addr == UART1)
-  {
-    return UART1_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART1, UART1_IRQn)
 #endif
 #ifdef UART2
-  if (addr == UART2)
-  {
-    return UART2_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART2, UART2_IRQn)
 #endif
 #ifdef UART3
-  if (addr == UART3)
-  {
-    return UART3_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART3, UART3_IRQn)
 #endif
 #ifdef UART4
-  if (addr == UART4)
-  {
-    return UART4_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART4, UART4_IRQn)
 #endif
 #ifdef UART5
-  if (addr == UART5)
-  {
-    return UART5_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART5, UART5_IRQn)
 #endif
 #ifdef UART6
-  if (addr == UART6)
-  {
-    return UART6_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART6, UART6_IRQn)
 #endif
 #ifdef UART7
-  if (addr == UART7)
-  {
-    return UART7_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART7, UART7_IRQn)
 #endif
 #ifdef UART8
-  if (addr == UART8)
-  {
-    return UART8_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART8, UART8_IRQn)
 #endif
 #ifdef UART9
-  if (addr == UART9)
-  {
-    return UART9_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART9, UART9_IRQn)
 #endif
 #ifdef UART10
-  if (addr == UART10)
-  {
-    return UART10_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART10, UART10_IRQn)
 #endif
 #ifdef UART11
-  if (addr == UART11)
-  {
-    return UART11_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART11, UART11_IRQn)
 #endif
 #ifdef UART12
-  if (addr == UART12)
-  {
-    return UART12_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART12, UART12_IRQn)
 #endif
 #ifdef UART13
-  if (addr == UART13)
-  {
-    return UART13_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(UART13, UART13_IRQn)
 #endif
 #ifdef LPUART1
-  if (addr == LPUART1)
-  {
-    return LPUART1_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(LPUART1, LPUART1_IRQn)
 #endif
 #ifdef LPUART2
-  if (addr == LPUART2)
-  {
-    return LPUART2_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(LPUART2, LPUART2_IRQn)
 #endif
 #ifdef LPUART3
-  if (addr == LPUART3)
-  {
-    return LPUART3_IRQn;
-  }
+  LIBXR_UART_IRQ_CASE(LPUART3, LPUART3_IRQn)
 #endif
 #endif
+
+#undef LIBXR_UART_IRQ_CASE
 
   return NonMaskableInt_IRQn;
 }

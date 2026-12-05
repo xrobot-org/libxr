@@ -299,12 +299,14 @@ class STM32UART : public UART
   /// 高位 IN_HAL_IRQ_BIT 与低 31 位待处理事件掩码 / High bit IN_HAL_IRQ_BIT + low 31
   /// pending event bits.
   std::atomic<uint32_t> pending_events_{0U};
+#if defined(LIBXR_STM32_UART_ASYNC_ACK)
+  /// 非阻塞等待 USART TEACK/REACK 就绪 / Non-blocking wait for USART TEACK/REACK.
+  DriverAsyncCondition config_ack_cond_;
+#endif
   /// 中止完成前保留发送半区并暂停硬件操作，仅后端中断访问。
   /// Retain TX half and defer hardware operations until abort completes; service-only.
   bool abort_pending_ = false;
 #if defined(LIBXR_STM32_UART_ASYNC_ACK)
-  /// 非阻塞等待 USART TEACK/REACK 就绪 / Non-blocking wait for USART TEACK/REACK.
-  DriverAsyncCondition config_ack_cond_;
   /// 正在等待 TEACK/REACK，暂停收发直至就绪 / Waiting for TEACK/REACK before RX/TX.
   bool config_ack_pending_ = false;
   /// DriverAsyncCondition 完成结果 / Terminal result from DriverAsyncCondition.
