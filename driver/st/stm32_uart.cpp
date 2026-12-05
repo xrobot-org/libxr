@@ -5,6 +5,10 @@
 #include "stm32_dcache.hpp"
 #ifdef HAL_UART_MODULE_ENABLED
 
+#if defined(USE_HAL_UART_REGISTER_CALLBACKS) && (USE_HAL_UART_REGISTER_CALLBACKS == 1)
+#error "STM32UART requires USE_HAL_UART_REGISTER_CALLBACKS == 0"
+#endif
+
 using namespace LibXR;
 
 namespace
@@ -24,6 +28,29 @@ bool Stm32DataBitsSupported(const UART::Configuration& config)
 bool Stm32StopBitsSupported(const UART::Configuration& config)
 {
   return config.stop_bits == 1U || config.stop_bits == 2U;
+}
+
+void VerifySamePreemptionPriority(IRQn_Type uart_irqn, bool in_isr)
+{
+  const uint32_t ipsr = __get_IPSR();
+  if (ipsr < 16U)
+  {
+    return;
+  }
+  const auto active_irq = static_cast<IRQn_Type>(static_cast<int32_t>(ipsr) - 16);
+  if (active_irq == uart_irqn)
+  {
+    return;
+  }
+
+  const uint32_t group = NVIC_GetPriorityGrouping();
+  uint32_t active_preempt = 0U;
+  uint32_t active_sub = 0U;
+  uint32_t uart_preempt = 0U;
+  uint32_t uart_sub = 0U;
+  NVIC_DecodePriority(NVIC_GetPriority(active_irq), group, &active_preempt, &active_sub);
+  NVIC_DecodePriority(NVIC_GetPriority(uart_irqn), group, &uart_preempt, &uart_sub);
+  REQUIRE_FROM_CALLBACK(active_preempt == uart_preempt, in_isr);
 }
 
 }  // namespace
@@ -412,6 +439,7 @@ void STM32UART::PostEvent(uint32_t events) noexcept
 void STM32UART::HandleWrappedIrq(UART_HandleTypeDef* huart,
                                  void (*real_handler)(UART_HandleTypeDef*))
 {
+  wrap_verified_ = true;
   // 单核 STM32 下本中断不会自我抢占；先置位 IN_HAL_IRQ_BIT 使 HAL 回调及更高
   // 优先级中断只登记事件位而不重复 pend，退出前排空并清零 IN_HAL_IRQ_BIT。
   // On single-core STM32 this IRQ cannot preempt itself; setting IN_HAL_IRQ_BIT lets
@@ -732,6 +760,20 @@ STM32UART::STM32UART(UART_HandleTypeDef* uart_handle, RawData dma_buff_rx,
   __DSB();
   __ISB();
   NVIC_EnableIRQ(irqn_);
+
+  if (__get_IPSR() == 0U && __get_PRIMASK() == 0U
+#if defined(__CORTEX_M) && (__CORTEX_M >= 3U) && (__CORTEX_M != 23U)
+      && __get_FAULTMASK() == 0U &&
+      (__get_BASEPRI() == 0U || (static_cast<uint32_t>(NVIC_GetPriority(irqn_))
+                                 << (8U - __NVIC_PRIO_BITS)) < __get_BASEPRI())
+#endif
+  )
+  {
+    NVIC_SetPendingIRQ(irqn_);
+    __DSB();
+    __ISB();
+    REQUIRE(wrap_verified_);
+  }
 }
 
 ErrorCode STM32UART::SetConfig(UART::Configuration config, bool in_isr)
@@ -777,6 +819,7 @@ ErrorCode STM32UART::SetConfig(UART::Configuration config, bool in_isr)
 
 void STM32UART::ApplyConfig(UART::Configuration config, bool in_isr)
 {
+  const auto prev_init = uart_handle_->Init;
   uart_handle_->Init.BaudRate = config.baudrate;
 
   switch (config.parity)
@@ -814,32 +857,47 @@ void STM32UART::ApplyConfig(UART::Configuration config, bool in_isr)
   }
 
 #if defined(LIBXR_STM32_UART_ASYNC_ACK)
+#if defined(USART_CR1_FIFOEN)
+  const uint32_t saved_fifo_en = uart_handle_->Instance->CR1 & USART_CR1_FIFOEN;
+#endif
   // 通道已停止，直接写配置寄存器，必要时由 DriverAsyncCondition 异步等 TEACK/REACK。
   // Channels are stopped; write registers directly and wait for TEACK/REACK
   // asynchronously via DriverAsyncCondition when needed.
   __HAL_UART_DISABLE(uart_handle_);
-  [[maybe_unused]] const auto uart_set_config_result = UART_SetConfig(uart_handle_);
-  REQUIRE_FROM_CALLBACK(uart_set_config_result == HAL_OK, in_isr);
+  const HAL_StatusTypeDef uart_set_config_result = UART_SetConfig(uart_handle_);
+  if (uart_set_config_result != HAL_OK)
+  {
+    uart_handle_->Init = prev_init;
+    [[maybe_unused]] const auto rollback_result = UART_SetConfig(uart_handle_);
+    REQUIRE_FROM_CALLBACK(rollback_result == HAL_OK, in_isr);
+  }
+#if defined(USART_CR1_FIFOEN)
+  if (saved_fifo_en != 0U)
+  {
+    SET_BIT(uart_handle_->Instance->CR1, saved_fifo_en);
+  }
+#endif
 #if defined(USART_CR2_LINEN)
   CLEAR_BIT(uart_handle_->Instance->CR2, USART_CR2_LINEN | USART_CR2_CLKEN);
 #else
   CLEAR_BIT(uart_handle_->Instance->CR2, USART_CR2_CLKEN);
 #endif
-  uint32_t cr3_clear = USART_CR3_HDSEL;
-#if defined(USART_CR3_SCEN)
-  cr3_clear |= USART_CR3_SCEN;
+#if defined(USART_CR3_SCEN) && defined(USART_CR3_IREN)
+  CLEAR_BIT(uart_handle_->Instance->CR3, USART_CR3_SCEN | USART_CR3_IREN);
+#elif defined(USART_CR3_SCEN)
+  CLEAR_BIT(uart_handle_->Instance->CR3, USART_CR3_SCEN);
+#elif defined(USART_CR3_IREN)
+  CLEAR_BIT(uart_handle_->Instance->CR3, USART_CR3_IREN);
 #endif
-#if defined(USART_CR3_IREN)
-  cr3_clear |= USART_CR3_IREN;
-#endif
-  CLEAR_BIT(uart_handle_->Instance->CR3, cr3_clear);
   __HAL_UART_ENABLE(uart_handle_);
 
   uart_handle_->ErrorCode = HAL_UART_ERROR_NONE;
   uart_handle_->gState = HAL_UART_STATE_READY;
   uart_handle_->RxState = HAL_UART_STATE_READY;
   uart_handle_->ReceptionType = HAL_UART_RECEPTION_STANDARD;
+#if defined(HAL_UART_RXEVENT_TC)
   uart_handle_->RxEventType = HAL_UART_RXEVENT_TC;
+#endif
   __HAL_UNLOCK(uart_handle_);
 
   if (!IsConfigAckReady())
@@ -849,8 +907,13 @@ void STM32UART::ApplyConfig(UART::Configuration config, bool in_isr)
     REQUIRE_FROM_CALLBACK(start_res == ErrorCode::OK, in_isr);
   }
 #else
-  [[maybe_unused]] const auto uart_init_result = HAL_UART_Init(uart_handle_);
-  REQUIRE_FROM_CALLBACK(uart_init_result == HAL_OK, in_isr);
+  const HAL_StatusTypeDef uart_init_result = HAL_UART_Init(uart_handle_);
+  if (uart_init_result != HAL_OK)
+  {
+    uart_handle_->Init = prev_init;
+    [[maybe_unused]] const auto rollback_result = HAL_UART_Init(uart_handle_);
+    REQUIRE_FROM_CALLBACK(rollback_result == HAL_OK, in_isr);
+  }
 #endif
 }
 
@@ -955,18 +1018,38 @@ void STM32UART::HandleRxData(bool in_isr)
   }
 }
 
-void STM32UART::TxCompleteIRQHandler() { PostEvent(TX_EVENT_DONE); }
+void STM32UART::TxCompleteIRQHandler()
+{
+  VerifySamePreemptionPriority(irqn_, true);
+  PostEvent(TX_EVENT_DONE);
+}
 
-void STM32UART::RxEventIRQHandler() { PostEvent(TX_EVENT_RX_WORK); }
+void STM32UART::RxEventIRQHandler()
+{
+  VerifySamePreemptionPriority(irqn_, true);
+  PostEvent(TX_EVENT_RX_WORK);
+}
 
-void STM32UART::ErrorIRQHandler() { PostEvent(TX_EVENT_ERROR); }
+void STM32UART::ErrorIRQHandler()
+{
+  VerifySamePreemptionPriority(irqn_, true);
+  PostEvent(TX_EVENT_ERROR);
+}
 
-void STM32UART::AbortCompleteIRQHandler() { PostEvent(TX_EVENT_ABORT); }
+void STM32UART::AbortCompleteIRQHandler()
+{
+  VerifySamePreemptionPriority(irqn_, true);
+  PostEvent(TX_EVENT_ABORT);
+}
 
 // HAL 在串口发送完成后调用此入口，此处只通知后端处理器。
 // HAL invokes this entry at UART transmission completion; only notify the service.
 void STM32_UART_ISR_Handler_TX_CPLT(stm32_uart_id_t id)
 {
+  if (id == STM32_UART_ID_ERROR)
+  {
+    return;
+  }
   auto uart = STM32UART::map[id];
   if (uart != nullptr)
   {
@@ -976,7 +1059,16 @@ void STM32_UART_ISR_Handler_TX_CPLT(stm32_uart_id_t id)
 
 extern "C" void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef* huart, uint16_t)
 {
-  auto uart = STM32UART::map[stm32_uart_get_id(huart->Instance)];
+  if (huart == nullptr)
+  {
+    return;
+  }
+  const auto id = stm32_uart_get_id(huart->Instance);
+  if (id == STM32_UART_ID_ERROR)
+  {
+    return;
+  }
+  auto uart = STM32UART::map[id];
   if (uart != nullptr)
   {
     uart->RxEventIRQHandler();
@@ -985,11 +1077,19 @@ extern "C" void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef* huart, uint16_t)
 
 extern "C" void HAL_UART_TxCpltCallback(UART_HandleTypeDef* huart)
 {
+  if (huart == nullptr)
+  {
+    return;
+  }
   STM32_UART_ISR_Handler_TX_CPLT(stm32_uart_get_id(huart->Instance));
 }
 
 extern "C" __attribute__((used)) void HAL_UART_ErrorCallback(UART_HandleTypeDef* huart)
 {
+  if (huart == nullptr)
+  {
+    return;
+  }
   const auto id = stm32_uart_get_id(huart->Instance);
   if (id == STM32_UART_ID_ERROR)
   {
@@ -1004,7 +1104,16 @@ extern "C" __attribute__((used)) void HAL_UART_ErrorCallback(UART_HandleTypeDef*
 
 extern "C" void HAL_UART_AbortCpltCallback(UART_HandleTypeDef* huart)
 {
-  auto uart = STM32UART::map[stm32_uart_get_id(huart->Instance)];
+  if (huart == nullptr)
+  {
+    return;
+  }
+  const auto id = stm32_uart_get_id(huart->Instance);
+  if (id == STM32_UART_ID_ERROR)
+  {
+    return;
+  }
+  auto uart = STM32UART::map[id];
   if (uart != nullptr)
   {
     uart->AbortCompleteIRQHandler();
@@ -1040,6 +1149,10 @@ void STM32UART::BeginAbort(bool in_isr)
 #if defined(LIBXR_STM32_UART_GPDMA)
 void STM32UART::DmaAbortCallback(DMA_HandleTypeDef* dma_handle)
 {
+  if (dma_handle == nullptr || dma_handle->Parent == nullptr)
+  {
+    return;
+  }
   auto* handle = static_cast<UART_HandleTypeDef*>(dma_handle->Parent);
   const auto id = stm32_uart_get_id(handle->Instance);
   if (id != STM32_UART_ID_ERROR && map[id] != nullptr)

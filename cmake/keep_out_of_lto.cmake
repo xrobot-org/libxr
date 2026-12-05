@@ -12,7 +12,9 @@
 # targets created after LibXR are seen as well.
 
 function(_xr_apply_no_lto)
-  if(NOT CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  if(NOT (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" OR CMAKE_CXX_COMPILER_ID MATCHES
+                                                     "GNU|Clang")
+  )
     return()
   endif()
   get_property(_patterns GLOBAL PROPERTY XR_NO_LTO_PATTERNS)
@@ -57,6 +59,9 @@ function(_xr_apply_no_lto)
         list(APPEND _sources ${_interface})
       endif()
       foreach(_source IN LISTS _sources)
+        if(_source MATCHES "^\\$<BUILD_INTERFACE:(.*)>$")
+          set(_source "${CMAKE_MATCH_1}")
+        endif()
         if(_source MATCHES "^\\$<")
           continue()
         endif()

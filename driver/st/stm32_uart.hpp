@@ -159,12 +159,16 @@ namespace LibXR
  *      其 TX/RX DMA 中断具有相同抢占优先级，构造前须已在 NVIC 中使能串口全局中断，且
  *      链接器 `--wrap=HAL_UART_IRQHandler` 生效（并关闭相关单元的 LTO）。在 USART v2/v3
  *      系列（LIBXR_STM32_UART_ASYNC_ACK）上构造前须已登记 DriverAsyncCondition 节拍源。
+ *      若串口全局中断被 BASEPRI/PRIMASK 屏蔽（如 FreeRTOS 调度前），已投递事件将延迟
+ *      到中断取消屏蔽后执行。
  *      Default HAL callbacks are active (USE_HAL_UART_REGISTER_CALLBACKS == 0); UART and
  *      its TX/RX DMA IRQs share the same preemption priority; the UART global IRQ is
  *      enabled in NVIC before construction; and linker `--wrap=HAL_UART_IRQHandler` is
  *      active with LTO disabled on HAL UART and wrapper sources. On USART v2/v3 families
  *      (LIBXR_STM32_UART_ASYNC_ACK), a DriverAsyncCondition tick source must be
- *      registered prior to construction.
+ *      registered prior to construction. If the UART IRQ is masked by BASEPRI or PRIMASK
+ *      (such as in FreeRTOS before the scheduler starts), posted events wait until it is
+ *      unmasked.
  * @pre H5 的 RX 句柄已挂接静止的循环链表，缓冲区长度是 4 的倍数，每段不超过
  *      65535 字节；TX 使用普通单次 DMA。
  *      On H5, RX starts with a stopped circular seed list. The buffer size is a multiple
@@ -306,6 +310,8 @@ class STM32UART : public UART
   /// 中止完成前保留发送半区并暂停硬件操作，仅后端中断访问。
   /// Retain TX half and defer hardware operations until abort completes; service-only.
   bool abort_pending_ = false;
+  /// 构造期环回挂起自检是否已通过包装入口 / Whether wrapped-IRQ loopback self-check ran.
+  volatile bool wrap_verified_ = false;
 #if defined(LIBXR_STM32_UART_ASYNC_ACK)
   /// 正在等待 TEACK/REACK，暂停收发直至就绪 / Waiting for TEACK/REACK before RX/TX.
   bool config_ack_pending_ = false;
