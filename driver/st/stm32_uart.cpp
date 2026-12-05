@@ -860,6 +860,10 @@ void STM32UART::ApplyConfig(UART::Configuration config, bool in_isr)
 #if defined(USART_CR1_FIFOEN)
   const uint32_t saved_fifo_en = uart_handle_->Instance->CR1 & USART_CR1_FIFOEN;
 #endif
+#if defined(USART_CR3_TXFTCFG) && defined(USART_CR3_RXFTCFG)
+  const uint32_t saved_fifo_cfg =
+      uart_handle_->Instance->CR3 & (USART_CR3_TXFTCFG | USART_CR3_RXFTCFG);
+#endif
   // 通道已停止，直接写配置寄存器，必要时由 DriverAsyncCondition 异步等 TEACK/REACK。
   // Channels are stopped; write registers directly and wait for TEACK/REACK
   // asynchronously via DriverAsyncCondition when needed.
@@ -876,6 +880,10 @@ void STM32UART::ApplyConfig(UART::Configuration config, bool in_isr)
   {
     SET_BIT(uart_handle_->Instance->CR1, saved_fifo_en);
   }
+#endif
+#if defined(USART_CR3_TXFTCFG) && defined(USART_CR3_RXFTCFG)
+  MODIFY_REG(uart_handle_->Instance->CR3, USART_CR3_TXFTCFG | USART_CR3_RXFTCFG,
+             saved_fifo_cfg);
 #endif
 #if defined(USART_CR2_LINEN)
   CLEAR_BIT(uart_handle_->Instance->CR2, USART_CR2_LINEN | USART_CR2_CLKEN);

@@ -12,8 +12,9 @@
 # targets created after LibXR are seen as well.
 
 function(_xr_apply_no_lto)
-  if(NOT (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" OR CMAKE_CXX_COMPILER_ID MATCHES
-                                                     "GNU|Clang")
+  get_property(_supported GLOBAL PROPERTY XR_NO_LTO_SUPPORTED)
+  if(NOT _supported AND NOT (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang"
+                             OR CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   )
     return()
   endif()
@@ -103,6 +104,9 @@ function(xr_keep_sources_out_of_lto pattern)
     return()
   endif()
   set_property(GLOBAL APPEND PROPERTY XR_NO_LTO_PATTERNS "${pattern}")
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(GLOBAL PROPERTY XR_NO_LTO_SUPPORTED TRUE)
+  endif()
   if(CMAKE_VERSION VERSION_LESS 3.19)
     _xr_apply_no_lto()
     return()
