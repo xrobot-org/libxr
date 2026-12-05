@@ -15,6 +15,7 @@ set(${PROJECT_NAME}_DRIVER_CPP_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/stm32_timebase.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_uart.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_uart_gpdma.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/stm32_uart_map.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_uart_wrap.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_usb_fsdev.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/stm32_usb_fsdev_iso.cpp"

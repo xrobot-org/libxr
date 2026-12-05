@@ -12,18 +12,18 @@ serialization (driver/st/stm32_uart.{hpp,cpp}):
    - Negative control: non-CAS blind `store(0U)` at exit catches a lost wakeup when a
      higher-priority ISR posts between an empty `exchange()` and exit.
 
-2. `HandleTxService` mid-recovery and mid-timeout event-injection state machine:
-   - GPDMA (`LIBXR_STM32_UART_GPDMA`) recovery: verifies `events |= TX_EVENT_ABORT` after
+2. `HandleService` mid-recovery and mid-timeout event-injection state machine:
+   - GPDMA (`LIBXR_STM32_UART_GPDMA`) recovery: verifies `events |= EVENT_ABORT` after
      `AllStopsComplete()` resumes buffered `FillTx()` when the final DMA stop completes
-     via `HAL_UART_ErrorCallback` (`TX_EVENT_ERROR` only). Negative control without
-     `events |= TX_EVENT_ABORT` reproduces the stalled buffered write.
+     via `HAL_UART_ErrorCallback` (`EVENT_ERROR` only). Negative control without
+     `events |= EVENT_ABORT` reproduces the stalled buffered write.
    - `abort_pending_` mid-abort event injection (both sync and async abort): verifies
-     mid-abort `TX_EVENT_WRITE`, `TX_EVENT_CONFIG`, `TX_EVENT_RX_WORK`, and
-     `TX_EVENT_ERROR` never touch UART/DMA prematurely and drain cleanly after abort.
+     mid-abort `EVENT_TX_WRITE`, `EVENT_CONFIG`, `EVENT_RX_WORK`, and
+     `EVENT_ERROR` never touch UART/DMA prematurely and drain cleanly after abort.
    - `config_ack_pending_` (`LIBXR_STM32_UART_ASYNC_ACK`) mid-wait event injection and
-     timeout path: verifies `TX_EVENT_WRITE`, `TX_EVENT_ERROR`, `TX_EVENT_RX_WORK`, and
-     `TX_EVENT_CONFIG` remain isolated while `!tx_busy && !rx_running`, then resume
-     RX/TX upon `TX_EVENT_CONFIG_READY` (`OK`), and abort on `ErrorCode::TIMEOUT`.
+     timeout path: verifies `EVENT_TX_WRITE`, `EVENT_ERROR`, `EVENT_RX_WORK`, and
+     `EVENT_CONFIG` remain isolated while `!tx_busy && !rx_running`, then resume
+     RX/TX upon `EVENT_CONFIG_READY` (`OK`), and abort on `ErrorCode::TIMEOUT`.
 """
 
 from __future__ import annotations
@@ -264,7 +264,7 @@ def check_irq_wrap_protocol(use_cas_exit: bool) -> tuple[int, int, list[str]]:
 
 @dataclass
 class UartServiceSim:
-    """Exact mirror of STM32UART::HandleTxService state machine."""
+    """Exact mirror of STM32UART::HandleService state machine."""
 
     gpdma: bool
     sync_abort: bool
@@ -387,7 +387,7 @@ def check_state_machine_injections() -> None:
                 f"Buffered write stalled after GPDMA EV_ERROR recovery: {sim}"
             )
         else:
-            # Negative control: omitting `events |= TX_EVENT_ABORT` stalls buffered write
+            # Negative control: omitting `events |= EVENT_ABORT` stalls buffered write
             assert not sim.tx_busy and sim.buffered_writes == 1
 
     # 2. Mid-timeout event injection during config_ack_pending_ (LIBXR_STM32_UART_ASYNC_ACK)

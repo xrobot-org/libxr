@@ -253,14 +253,14 @@ class STM32UART : public UART
   };
 
   static constexpr uint32_t IN_HAL_IRQ_BIT = 1U << 31U;
-  static constexpr uint32_t TX_EVENT_WRITE = 1U << 0U;
-  static constexpr uint32_t TX_EVENT_DONE = 1U << 1U;
-  static constexpr uint32_t TX_EVENT_CONFIG = 1U << 2U;
-  static constexpr uint32_t TX_EVENT_RX_WORK = 1U << 3U;
-  static constexpr uint32_t TX_EVENT_ABORT = 1U << 4U;
-  static constexpr uint32_t TX_EVENT_ERROR = 1U << 5U;
+  static constexpr uint32_t EVENT_TX_WRITE = 1U << 0U;
+  static constexpr uint32_t EVENT_TX_DONE = 1U << 1U;
+  static constexpr uint32_t EVENT_CONFIG = 1U << 2U;
+  static constexpr uint32_t EVENT_RX_WORK = 1U << 3U;
+  static constexpr uint32_t EVENT_ABORT = 1U << 4U;
+  static constexpr uint32_t EVENT_ERROR = 1U << 5U;
 #if defined(LIBXR_STM32_UART_ASYNC_ACK)
-  static constexpr uint32_t TX_EVENT_CONFIG_READY = 1U << 6U;
+  static constexpr uint32_t EVENT_CONFIG_READY = 1U << 6U;
   static constexpr uint32_t CONFIG_ACK_TIMEOUT_MS = 100U;
   static bool ConfigAckCheck(void* arg);
   static void ConfigAckDone(void* arg, ErrorCode result);
@@ -285,7 +285,12 @@ class STM32UART : public UART
   void FinishConfigReload(bool in_isr);
 
   /// 串行处理收发和配置通知 / Serialize RX, TX, and configuration progress.
-  void HandleTxService(uint32_t events, bool in_isr);
+  void HandleService(uint32_t events, bool in_isr);
+  /// 是否有待应用的配置请求 / Whether a configuration update is queued or active.
+  [[nodiscard]] bool HasPendingConfig() const noexcept
+  {
+    return config_state_.load(std::memory_order_acquire) != ConfigState::EMPTY;
+  }
   /// 填充空闲发送半区并启动 DMA / Fill available TX halves and start DMA.
   void FillTx(bool in_isr);
   /// 释放已发送半区，不重复完成写请求 / Release the sent half without completing again.
