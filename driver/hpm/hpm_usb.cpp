@@ -246,13 +246,14 @@ HPMUSBDevice::HPMUSBDevice(USB_Type* regs, uint32_t irq, bool high_speed,
                            const std::initializer_list<HPMUSBEndpointMemory>& tx_ep_cfgs,
                            uint16_t vid, uint16_t pid, uint16_t bcd,
                            const Languages& languages, const Configs& configs,
-                           ConstRawData uid)
+                           ConstRawData uid, uint32_t irq_priority)
     : HPMUSBController(regs, irq, high_speed, rx_ep_cfgs, tx_ep_cfgs),
       USB::DeviceCore(*this, *this, USB::USBSpec::USB_2_1,
                       high_speed ? USB::Speed::HIGH : USB::Speed::FULL,
                       USB::DeviceDescriptor::PacketSize0::SIZE_64, vid, pid, bcd,
                       languages, configs, uid)
 {
+  ASSERT(irq_priority >= 1U);
   REQUIRE(device_ == nullptr);
   for (uint8_t i = 0; i < MAX_ENDPOINTS; ++i)
   {
@@ -268,7 +269,7 @@ HPMUSBDevice::HPMUSBDevice(USB_Type* regs, uint32_t irq, bool high_speed,
     }
   }
   intc_m_disable_irq(irq_);
-  intc_set_irq_priority(irq_, 1U);
+  intc_set_irq_priority(irq_, irq_priority);
   // 调试器在中断中途停住的旧程序会把本源留在“已 claim 未 complete”，之后不再报告；补一次
   // complete（实测）。
   // An old program halted by the debugger in the middle of the interrupt leaves this

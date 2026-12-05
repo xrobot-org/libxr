@@ -47,16 +47,17 @@ class MSPM0UARTReadPort : public ReadPort
  * copying into a free TX half; DMA completion only releases that half. Configuration
  * waits for the active transfer and UART idle boundary.
  *
- * @pre BSP 串行初始化实例并独占分配 DMA 通道；共享 DMA 中断由 BSP 开启，优先级与
- *      UART 中断相同（1）。对象及借用缓冲区在运行期间须保持有效。
- *      The BSP initializes instances serially, reserves distinct DMA channels, and
- *      enables the shared DMA interrupt at the UART interrupt priority (1).
- *      Keep the object and borrowed buffers valid throughout operation.
- * @note 构造时由驱动设置 UART 中断源，并把 UART 中断设为优先级 1；SysConfig 中该实例
- *       的中断和优先级设置会被覆盖。
- *       The constructor sets the UART interrupt sources and the UART interrupt priority
- *       (1), replacing the interrupt and priority settings SysConfig made for the
- *       instance.
+ * @pre BSP 串行初始化实例并独占分配 DMA 通道；共享 DMA 中断由 BSP 开启，优先级须与
+ *      UART 构造指定的 `irq_priority` 一致（默认
+ * 1）。对象及借用缓冲区在运行期间须保持有效。 The BSP initializes instances serially,
+ * reserves distinct DMA channels, and enables the shared DMA interrupt at the same
+ * priority as UART `irq_priority` (default 1). Keep the object and borrowed buffers valid
+ * throughout operation.
+ * @note 构造时由驱动设置 UART 中断源，并按 `irq_priority`（默认 1，低于 SysTick 时基 0）
+ *       设置 UART 中断优先级；SysConfig 中该实例的中断和优先级设置会被覆盖。
+ *       The constructor sets the UART interrupt sources and sets the UART interrupt
+ *       priority to `irq_priority` (default 1, below SysTick timebase priority 0),
+ *       replacing the interrupt and priority settings SysConfig made for the instance.
  * @note 软件接收队列满时，Main 保留 FIFO 字节，Extend 丢弃放不下的 DMA 尾部。
  *       硬件仍持续接收；没有流控时不保证无限输入不丢失。
  *       On a full software queue, Main retains FIFO bytes and Extend drops excess DMA
@@ -115,12 +116,17 @@ class MSPM0UART : public UART
    * @param rx_queue_capacity 软件接收队列字节容量，必须大于零 / Positive RX queue
    * capacity.
    * @param config 初始串口配置 / Initial UART configuration.
+   * @param irq_priority UART 中断优先级（默认 `1U`；必须 `>= 1U` 且
+   *                     `< (1U << __NVIC_PRIO_BITS)`，低于时基优先级 `0`） /
+   *                     UART interrupt priority (default `1U`; must be `>= 1U` and
+   *                     `< (1U << __NVIC_PRIO_BITS)`, below timebase priority `0`).
    * @note WritePort 字节容量为 N；配置错误和资源冲突在构造时检查。
    *       WritePort byte capacity is N; checks configuration and resource conflicts.
    */
   MSPM0UART(Resources res, RawData tx_dma_storage, RawData rx_dma_storage,
             uint32_t tx_queue_size = 5U, uint32_t rx_queue_capacity = 128U,
-            UART::Configuration config = {115200, UART::Parity::NO_PARITY, 8U, 1U});
+            UART::Configuration config = {115200, UART::Parity::NO_PARITY, 8U, 1U},
+            uint32_t irq_priority = 1U);
 
   /**
    * @brief 提交串口配置 / Submit a UART configuration.

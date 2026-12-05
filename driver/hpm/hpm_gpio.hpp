@@ -73,9 +73,11 @@ class HPMGPIO final : public GPIO
    * IOC PAD index. The default auto-resolves it from `(gpio, port, pin)`. If it
    * cannot be resolved, GPIO read/write can still work, while PAD mux and analog
    * high-impedance configuration are limited.
+   * @param irq_priority PLIC 中断优先级（默认 `1U`；必须 `>= 1U`） /
+   *                     PLIC interrupt priority (default `1U`; must be `>= 1U`).
    */
   HPMGPIO(GPIO_Type* gpio, uint32_t port, uint8_t pin, uint32_t irq = INVALID_IRQ,
-          uint16_t pad_index = INVALID_PAD_INDEX);
+          uint16_t pad_index = INVALID_PAD_INDEX, uint32_t irq_priority = 1U);
 
   /**
    * @brief 读取引脚电平 / Read current pin level.
@@ -246,6 +248,7 @@ class HPMGPIO final : public GPIO
   uint8_t pin_;         ///< GPIO 引脚号 / GPIO pin index.
   uint32_t irq_;        ///< 当前 port 对应 IRQ 号 / IRQ number for the current port.
   uint16_t pad_index_;  ///< IOC PAD 编号 / IOC PAD index.
+  uint32_t irq_priority_ = 1U;  ///< PLIC 中断优先级 / PLIC interrupt priority.
   bool interrupt_enabled_ =
       false;  ///< 当前 pin IRQ 使能状态 / Per-instance IRQ enabled flag.
 };

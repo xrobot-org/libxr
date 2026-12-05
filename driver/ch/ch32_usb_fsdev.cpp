@@ -73,9 +73,12 @@ CH32USBDeviceFS::CH32USBDeviceFS(
     uint16_t bcd,
     const std::initializer_list<const USB::DescriptorStrings::LanguagePack*>& languages,
     const std::initializer_list<const std::initializer_list<USB::DeviceClass*>>& configs,
-    ConstRawData uid, size_t pma_limit, uint8_t slot_count)
+    ConstRawData uid, size_t pma_limit, uint8_t slot_count,
+    std::optional<uint8_t> irq_priority)
     : USB::FSDevDevice(ControllerMemoryMap(), rx_ep_cfgs, tx_ep_cfgs, packet_size, vid,
-                       pid, bcd, languages, configs, uid, PmaLimit(pma_limit), slot_count)
+                       pid, bcd, languages, configs, uid, PmaLimit(pma_limit),
+                       slot_count),
+      irq_priority_(irq_priority)
 {
   InitPlatform();
 }
@@ -147,6 +150,10 @@ void CH32USBDeviceFS::InitPlatform()
   // off and comes on at Start. Both lines get the same priority.
   CH32UsbCanShared::register_usb_lp_irq(&OnLowPriorityInterrupt);
   CH32UsbCanShared::register_usb_hp_irq(&OnHighPriorityInterrupt);
+  if (irq_priority_.has_value())
+  {
+    NVIC_SetPriority(USB_LP_CAN1_RX0_IRQn, *irq_priority_);
+  }
   MatchHighPriority();
   // 构造时断开一次（含 D+ 拉低，见类说明），DETACH_MS 之后由 Start 或 owner 接上。
   // Dispatch 在 D+ 被拉住期间不进。

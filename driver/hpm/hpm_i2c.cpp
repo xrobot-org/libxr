@@ -539,10 +539,12 @@ void libxr_hpm_i2c7_isr(void) { libxr_hpm_i2c_process_interrupt(HPM_I2C7); }
 extern "C" void libxr_hpm_i2c_process_interrupt(I2C_Type* ptr) { UNUSED(ptr); }
 #endif
 
-HPMI2C::HPMI2C(I2C_Type* i2c, clock_name_t clock, I2C::Configuration config)
-    : i2c_(i2c), clock_(clock), current_config_(config)
+HPMI2C::HPMI2C(I2C_Type* i2c, clock_name_t clock, I2C::Configuration config,
+               uint32_t irq_priority)
+    : i2c_(i2c), clock_(clock), irq_priority_(irq_priority), current_config_(config)
 {
   ASSERT(i2c_ != nullptr);
+  ASSERT(irq_priority_ >= 1U);
 
   // Shared dma_mgr init must run in thread context, before any async request.
   HPMDmaManager::EnsureInitialized();
@@ -1586,7 +1588,7 @@ ErrorCode HPMI2C::EnableAsyncI2cIrq()
   i2c_clear_status(
       i2c_, I2C_STATUS_CMPL_MASK | I2C_STATUS_ADDRHIT_MASK | I2C_STATUS_ARBLOSE_MASK);
   i2c_enable_irq(i2c_, I2C_EVENT_TRANSACTION_COMPLETE | I2C_EVENT_LOSS_ARBITRATION);
-  intc_m_enable_irq_with_priority(static_cast<uint32_t>(irq), 1U);
+  intc_m_enable_irq_with_priority(static_cast<uint32_t>(irq), irq_priority_);
   return ErrorCode::OK;
 #endif
 }
@@ -2229,9 +2231,11 @@ ErrorCode HPMI2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
 
 extern "C" void libxr_hpm_i2c_process_interrupt(LibXRHpmI2cType* ptr) { UNUSED(ptr); }
 
-HPMI2C::HPMI2C(LibXRHpmI2cType* i2c, clock_name_t clock, I2C::Configuration config)
-    : i2c_(i2c), clock_(clock), current_config_(config)
+HPMI2C::HPMI2C(LibXRHpmI2cType* i2c, clock_name_t clock, I2C::Configuration config,
+               uint32_t irq_priority)
+    : i2c_(i2c), clock_(clock), irq_priority_(irq_priority), current_config_(config)
 {
+  ASSERT(irq_priority_ >= 1U);
   (void)i2c_;
   (void)clock_;
 }

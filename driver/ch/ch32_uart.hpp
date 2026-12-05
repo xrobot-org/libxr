@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include "libxr_def.hpp"
 #include DEF2STR(LIBXR_CH32_CONFIG_FILE)
@@ -47,11 +48,14 @@ class CH32UART : public UART
    * @param tx_queue_size 写请求队列容量，启用发送时须大于零 / Positive TX request
    * capacity.
    * @param config 初始串口配置 / Initial UART configuration.
+   * @param irq_priority 可选中断优先级；留空保持 BSP 默认配置
+   *                     / Optional IRQ priority; `std::nullopt` keeps the BSP default.
    */
   CH32UART(ch32_uart_id_t id, RawData dma_rx, RawData dma_tx, GPIO_TypeDef* tx_gpio_port,
            uint16_t tx_gpio_pin, GPIO_TypeDef* rx_gpio_port, uint16_t rx_gpio_pin,
            uint32_t pin_remap = 0, uint32_t tx_queue_size = 5,
-           UART::Configuration config = {115200, UART::Parity::NO_PARITY, 8, 1});
+           UART::Configuration config = {115200, UART::Parity::NO_PARITY, 8, 1},
+           std::optional<uint8_t> irq_priority = std::nullopt);
 
   /**
    * @brief 提交串口配置请求 / Submit a UART configuration request.

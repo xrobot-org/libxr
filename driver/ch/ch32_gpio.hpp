@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "gpio.hpp"
 #include "libxr_def.hpp"
@@ -61,10 +62,18 @@ class CH32GPIO final : public GPIO
  public:
   /**
    * @brief 构造 GPIO 对象 / Construct GPIO object
+   * @param port GPIO 端口 / GPIO port.
+   * @param pin 引脚掩码 / GPIO pin mask.
+   * @param direction 引脚方向 / Pin direction.
+   * @param pull 上下拉配置 / Pull configuration.
+   * @param irq 外部中断线 / EXTI interrupt line.
+   * @param irq_priority 可选中断优先级；留空保持 BSP 默认配置
+   *                     / Optional IRQ priority; `std::nullopt` keeps the BSP default.
    */
   CH32GPIO(GPIO_TypeDef* port, uint16_t pin,
            GPIO::Direction direction = GPIO::Direction::OUTPUT_PUSH_PULL,
-           GPIO::Pull pull = GPIO::Pull::NONE, IRQn_Type irq = NonMaskableInt_IRQn);
+           GPIO::Pull pull = GPIO::Pull::NONE, IRQn_Type irq = NonMaskableInt_IRQn,
+           std::optional<uint8_t> irq_priority = std::nullopt);
 
   inline bool Read() override { return (port_->INDR & pin_) != (uint32_t)Bit_RESET; }
 
@@ -150,6 +159,7 @@ class CH32GPIO final : public GPIO
   GPIO_TypeDef* port_;
   uint16_t pin_;
   IRQn_Type irq_;
+  std::optional<uint8_t> irq_priority_;
 
   void ConfigureEXTI(EXTITrigger_TypeDef trigger);
 

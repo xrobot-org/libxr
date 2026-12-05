@@ -252,12 +252,15 @@ class HPMI2C final : public I2C
    * rates: 100 kHz, 400 kHz, and 1 MHz. Other rates are rejected by SetConfig().
    * The default address mode is 7-bit; call SetAddressMode() after construction to
    * switch to 10-bit when needed.
+   * @param irq_priority PLIC 中断优先级（默认 `1U`；必须 `>= 1U`） /
+   *                     PLIC interrupt priority (default `1U`; must be `>= 1U`).
    *
    * @note 构造函数会在外设指针为空、源时钟无法解析或初始配置无效时断言失败 /
    * The constructor asserts when the peripheral pointer is null, the source clock
    * cannot be resolved, or the initial configuration is invalid.
    */
-  HPMI2C(LibXRHpmI2cType* i2c, clock_name_t clock, I2C::Configuration config);
+  HPMI2C(LibXRHpmI2cType* i2c, clock_name_t clock, I2C::Configuration config,
+         uint32_t irq_priority = 1U);
 
   /**
    * @brief 设置 HPM 主机寻址模式并重建控制器 / Set HPM master addressing mode and
@@ -916,6 +919,7 @@ class HPMI2C final : public I2C
 
   LibXRHpmI2cType* i2c_;          ///< I2C 外设实例 / I2C peripheral instance.
   clock_name_t clock_;            ///< I2C 源时钟名称 / I2C source clock name.
+  uint32_t irq_priority_ = 1U;    ///< PLIC 中断优先级 / PLIC interrupt priority.
   uint32_t source_clock_hz_ = 0;  ///< 缓存的源时钟频率 / Cached source clock frequency.
   Configuration current_config_{
       100000};  ///< 最近一次成功总线时序配置 / Most recent successful bus-timing config.
