@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-Repeatable bounded state-space and state-machine model check for STM32UART IRQ-wrapped
-serialization (driver/st/stm32_uart.{hpp,cpp}):
+Repeatable bounded state-space and abstract state-machine model check for the STM32UART
+IRQ-wrapped design in `driver/st/stm32_uart.{hpp,cpp}` (checks a finite-budget Python
+abstraction only; does not execute C++ code or model custom conditional `*_it.c` IRQ
+routing):
 
-1. `PostEvent` / `HandleWrappedIrq` single-owner IRQ serialization protocol:
+1. `PostEvent` / `HandleWrappedIrq` single-owner IRQ serialization protocol (finite budget):
    - Bounded exhaustive interleaving across Task, UART global IRQ (non-self-reentrant),
      same-priority DMA IRQ, and higher-priority ISR (`Write`/`SetConfig`) with
      `IN_HAL_IRQ_BIT`, `fetch_or(..., release)`, `exchange(IN_HAL_IRQ_BIT, acq_rel)`,
