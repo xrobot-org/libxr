@@ -541,10 +541,19 @@ hpm_stat_t DoManualTransferWithFlagsImpl(I2C_Type* i2c, uint16_t slave_addr, Raw
 extern "C" void libxr_hpm_i2c_process_interrupt(I2C_Type* ptr)
 {
   const int32_t index = ResolveI2cIndex(ptr);
-  if (index >= 0 && static_cast<size_t>(index) < kHpmI2cInstanceCount &&
-      g_hpm_i2c_instance_map[index] != nullptr)
+  if (index < 0 || static_cast<size_t>(index) >= kHpmI2cInstanceCount)
   {
-    g_hpm_i2c_instance_map[index]->HandleAsyncInterrupt(true);
+    return;
+  }
+
+  HPMI2C* instance = nullptr;
+  {
+    HPMI2CIrqGuard irq_guard;
+    instance = g_hpm_i2c_instance_map[index];
+  }
+  if (instance != nullptr)
+  {
+    instance->HandleAsyncInterrupt(true);
   }
 }
 

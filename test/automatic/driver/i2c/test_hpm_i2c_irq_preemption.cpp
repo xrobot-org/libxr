@@ -24,6 +24,7 @@ bool g_mie_enabled = true;
 bool g_pending_i2c0_irq = false;
 bool g_inject_arblose_on_disable_irq = false;
 void (*g_on_mie_disable_hook)() = nullptr;
+void (*g_on_mie_restore_hook)() = nullptr;
 
 dma_resource_t* g_active_dma_resource = nullptr;
 dma_mgr_chn_cb_t g_tc_cb = nullptr;
@@ -46,6 +47,7 @@ void ResetStubHardware()
   g_pending_i2c0_irq = false;
   g_inject_arblose_on_disable_irq = false;
   g_on_mie_disable_hook = nullptr;
+  g_on_mie_restore_hook = nullptr;
   g_active_dma_resource = nullptr;
   g_tc_cb = nullptr;
   g_tc_ctx = nullptr;
@@ -70,6 +72,7 @@ uint32_t disable_global_irq(uint32_t mask)
   {
     auto hook = g_on_mie_disable_hook;
     g_on_mie_disable_hook = nullptr;
+    g_on_mie_restore_hook = nullptr;
     hook();
   }
   return prev;
@@ -78,6 +81,12 @@ uint32_t disable_global_irq(uint32_t mask)
 void restore_global_irq(uint32_t state)
 {
   g_mie_enabled = (state & CSR_MSTATUS_MIE_MASK) != 0U;
+  if (g_mie_enabled && g_on_mie_restore_hook != nullptr)
+  {
+    auto hook = g_on_mie_restore_hook;
+    g_on_mie_restore_hook = nullptr;
+    hook();
+  }
   if (g_mie_enabled && g_pending_i2c0_irq)
   {
     g_pending_i2c0_irq = false;
@@ -283,7 +292,7 @@ struct HPMI2CIrqTestAccess
   {
     HPMI2C::OnDmaAbortCallback(HPM_HDMA, 0U, &dev);
   }
-  static void TriggerI2cIrq(HPMI2C& dev) { dev.HandleAsyncInterrupt(true); }
+  static void TriggerI2cIrq(HPMI2C& dev) { libxr_hpm_i2c_process_interrupt(dev.i2c_); }
 };
 
 }  // namespace LibXR
@@ -380,6 +389,11 @@ void TestPlicDmaPriorityMonotonicity()
   poll0.store(WriteOperation::OperationPollingStatus::READY);
   TEST_ASSERT(i2c0_hi.Write(0x50U, {buf, sizeof(buf)}, op0) == ErrorCode::OK);
   TEST_ASSERT(HPM_PLIC->PRIORITY[IRQn_HDMA - 1U] == 5U);
+  HPMI2CIrqTestAccess::TriggerDmaTc(i2c0_hi);
+  HPM_I2C0->STATUS = I2C_STATUS_CMPL_MASK | I2C_STATUS_ACK_MASK;
+  HPM_I2C0->DATA_COUNT = 0U;
+  HPMI2CIrqTestAccess::TriggerI2cIrq(i2c0_hi);
+  TEST_ASSERT(poll0.load() == WriteOperation::OperationPollingStatus::DONE);
 }
 
 void InjectArbloseInsideCriticalSection()
@@ -505,6 +519,92 @@ void TestPostDmaDoneErrorAbortIgnored()
   TEST_ASSERT(poll.load() == WriteOperation::OperationPollingStatus::DONE);
 }
 
+void TestCIsrEntryPreemptedByDmaError()
+{
+  // Subcase A: DMA Error preempts libxr_hpm_i2c_process_interrupt right after snapshot,
+  // clears g_hpm_i2c_instance_map[0] = nullptr, and completes A without chaining B.
+  {
+    ResetStubHardware();
+    HPM_PLIC->PRIORITY[IRQn_HDMA - 1U] = 5U;
+
+    uint8_t buf[4] = {1U, 2U, 3U, 4U};
+    HPMI2C i2c0(HPM_I2C0, clock_i2c0, {400000U}, 1U);
+
+    struct SingleCtx
+    {
+      int calls = 0;
+      ErrorCode result = ErrorCode::OK;
+    } single_ctx{};
+
+    auto on_complete = [](bool in_isr, SingleCtx* ctx, ErrorCode status)
+    {
+      (void)in_isr;
+      ++ctx->calls;
+      ctx->result = status;
+    };
+    auto cb = WriteOperation::Callback::Create(on_complete, &single_ctx);
+    WriteOperation op(cb);
+
+    TEST_ASSERT(i2c0.Write(0x50U, {buf, sizeof(buf)}, op) == ErrorCode::OK);
+
+    static HPMI2C* s_preempt_dev = nullptr;
+    s_preempt_dev = &i2c0;
+    g_on_mie_restore_hook = []() { HPMI2CIrqTestAccess::TriggerDmaErr(*s_preempt_dev); };
+
+    HPM_I2C0->STATUS = I2C_STATUS_CMPL_MASK | I2C_STATUS_ACK_MASK;
+    HPM_I2C0->DATA_COUNT = 0U;
+    libxr_hpm_i2c_process_interrupt(HPM_I2C0);
+
+    TEST_ASSERT(g_mie_enabled);
+    TEST_ASSERT(single_ctx.calls == 1);
+    TEST_ASSERT(single_ctx.result == ErrorCode::FAILED);
+    TEST_ASSERT(!HPMI2CIrqTestAccess::AsyncBusy(i2c0));
+  }
+
+  // Subcase B: DMA Error preempts libxr_hpm_i2c_process_interrupt right after snapshot
+  // and A's callback immediately submits B; resuming C ISR must not corrupt B.
+  {
+    ResetStubHardware();
+    HPM_PLIC->PRIORITY[IRQn_HDMA - 1U] = 5U;
+
+    uint8_t buf_a[4] = {1U, 2U, 3U, 4U};
+    uint8_t buf_b[4] = {5U, 6U, 7U, 8U};
+    HPMI2C i2c0(HPM_I2C0, clock_i2c0, {400000U}, 1U);
+
+    ChainContext ctx{};
+    ctx.i2c = &i2c0;
+    ctx.tx_b_buf = buf_b;
+    auto cb_a = WriteOperation::Callback::Create(OnTxAComplete, &ctx);
+    auto cb_b = WriteOperation::Callback::Create(OnTxBComplete, &ctx);
+    WriteOperation op_a(cb_a);
+    ctx.op_b = WriteOperation(cb_b);
+
+    TEST_ASSERT(i2c0.Write(0x50U, {buf_a, sizeof(buf_a)}, op_a) == ErrorCode::OK);
+
+    static HPMI2C* s_preempt_dev = nullptr;
+    s_preempt_dev = &i2c0;
+    g_on_mie_restore_hook = []() { HPMI2CIrqTestAccess::TriggerDmaErr(*s_preempt_dev); };
+
+    libxr_hpm_i2c_process_interrupt(HPM_I2C0);
+
+    TEST_ASSERT(ctx.a_calls == 1);
+    TEST_ASSERT(ctx.a_result == ErrorCode::FAILED);
+    TEST_ASSERT(ctx.b_submit_result == ErrorCode::OK);
+    TEST_ASSERT(HPMI2CIrqTestAccess::AsyncBusy(i2c0));
+    TEST_ASSERT(!HPMI2CIrqTestAccess::DmaDone(i2c0));
+    TEST_ASSERT(!HPMI2CIrqTestAccess::CmplDone(i2c0));
+    TEST_ASSERT(ctx.b_calls == 0);
+
+    HPMI2CIrqTestAccess::TriggerDmaTc(i2c0);
+    HPM_I2C0->STATUS = I2C_STATUS_CMPL_MASK | I2C_STATUS_ACK_MASK;
+    HPM_I2C0->DATA_COUNT = 0U;
+    HPMI2CIrqTestAccess::TriggerI2cIrq(i2c0);
+    TEST_ASSERT(ctx.b_calls == 1);
+    TEST_ASSERT(ctx.b_result == ErrorCode::OK);
+    TEST_ASSERT(!HPMI2CIrqTestAccess::AsyncBusy(i2c0));
+  }
+}
+
 }  // namespace
 
 int main()
@@ -514,5 +614,6 @@ int main()
   TestArblosePreemptionDuringDmaTc();
   TestSymmetricDmaErrorPreemptionBeforeI2cIsr();
   TestPostDmaDoneErrorAbortIgnored();
+  TestCIsrEntryPreemptedByDmaError();
   return 0;
 }
