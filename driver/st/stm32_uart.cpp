@@ -741,6 +741,7 @@ void STM32UART::HandleTxService(uint32_t events, bool in_isr)
       return;
     }
     abort_pending_ = false;
+    events |= TX_EVENT_ABORT;
     [[maybe_unused]] const auto uart_abort_result = HAL_UART_Abort(uart_handle_);
     REQUIRE_FROM_CALLBACK(uart_abort_result == HAL_OK, in_isr);
     if (uart_handle_->hdmatx != nullptr)
