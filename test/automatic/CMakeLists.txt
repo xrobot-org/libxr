@@ -194,8 +194,12 @@ add_executable(
 )
 target_include_directories(
   test_dfu_runtime_aba
-  PRIVATE . .. ../../src/driver/usb/core ../../src/driver/usb/device
-          ../../src/driver/usb/device/bos ../../src/driver/usb/device/dfu
+  PRIVATE .
+          ..
+          ../../src/driver/usb/core
+          ../../src/driver/usb/device
+          ../../src/driver/usb/device/bos
+          ../../src/driver/usb/device/dfu
           $<TARGET_PROPERTY:xr,INTERFACE_INCLUDE_DIRECTORIES>
 )
 target_compile_definitions(
@@ -430,3 +434,15 @@ add_test(
           "${CMAKE_CURRENT_SOURCE_DIR}/driver/shared_resource/check_shared_irq_model.py"
 )
 set_tests_properties(shared_resource_model PROPERTIES TIMEOUT 30)
+
+add_test(NAME architecture_check
+         COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B
+                 "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/check_architecture.py"
+)
+set_tests_properties(architecture_check PROPERTIES TIMEOUT 30)
+
+add_test(NAME architecture_check_tests
+         COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_architecture.py"
+)
+set_tests_properties(architecture_check_tests PROPERTIES TIMEOUT 30)

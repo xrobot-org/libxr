@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "rule": "no-narrow-atomic",
+      "path": "driver/esp/esp_uart.hpp",
+      "target": "std::atomic<uint8_t>",
+      "count": 1
+    },
+    {
+      "rule": "no-narrow-atomic",
+      "path": "driver/hpm/hpm_gpio.cpp",
+      "target": "std::atomic_flag",
+      "count": 1
+    },
+    {
+      "rule": "no-narrow-atomic",
+      "path": "driver/hpm/hpm_i2c.hpp",
+      "target": "std::atomic<bool>",
+      "count": 3
+    },
+    {
+      "rule": "no-narrow-atomic",
+      "path": "driver/linux/linux_can.hpp",
+      "target": "std::atomic<bool>",
+      "count": 5
+    },
+    {
+      "rule": "no-narrow-atomic",
+      "path": "driver/linux/linux_gpio.hpp",
+      "target": "std::atomic<bool>",
+      "count": 4
+    },
+    {
+      "rule": "no-narrow-atomic",
+      "path": "driver/linux/linux_uart.hpp",
+      "target": "std::atomic<uint8_t>",
+      "count": 1
+    },
+    {
+      "rule": "no-narrow-atomic",
+      "path": "system/linux/thread.hpp",
+      "target": "std::atomic_flag",
+      "count": 1
+    },
+    {
+      "rule": "no-narrow-atomic",
+      "path": "system/webots/thread.hpp",
+      "target": "std::atomic_flag",
+      "count": 1
+    },
+    {
+      "rule": "no-src-include-cycle",
+      "path": "src/middleware/message/packet/packet.hpp",
+      "target": "src/middleware/message/topic.hpp",
+      "count": 1
+    },
+    {
+      "rule": "no-src-include-cycle",
+      "path": "src/middleware/message/server/server.hpp",
+      "target": "src/middleware/message/topic.hpp",
+      "count": 1
+    },
+    {
+      "rule": "no-src-include-cycle",
+      "path": "src/middleware/message/subscriber/async.hpp",
+      "target": "src/middleware/message/topic.hpp",
+      "count": 1
+    },
+    {
+      "rule": "no-src-include-cycle",
+      "path": "src/middleware/message/subscriber/callback.hpp",
+      "target": "src/middleware/message/topic.hpp",
+      "count": 1
+    },
+    {
+      "rule": "no-src-include-cycle",
+      "path": "src/middleware/message/subscriber/sync.hpp",
+      "target": "src/middleware/message/topic.hpp",
+      "count": 1
+    },
+    {
+      "rule": "no-src-include-cycle",
+      "path": "src/middleware/message/topic.hpp",
+      "target": "src/middleware/message/packet/packet.hpp",
+      "count": 1
+    },
+    {
+      "rule": "no-src-include-cycle",
+      "path": "src/middleware/message/topic.hpp",
+      "target": "src/middleware/message/server/server.hpp",
+      "count": 1
+    },
+    {
+      "rule": "no-src-include-cycle",
+      "path": "src/middleware/message/topic.hpp",
+      "target": "src/middleware/message/subscriber/async.hpp",
+      "count": 1
+    },
+    {
+      "rule": "no-src-include-cycle",
+      "path": "src/middleware/message/topic.hpp",
+      "target": "src/middleware/message/subscriber/callback.hpp",
+      "count": 1
+    },
+    {
+      "rule": "no-src-include-cycle",
+      "path": "src/middleware/message/topic.hpp",
+      "target": "src/middleware/message/subscriber/sync.hpp",
+      "count": 1
+    },
+    {
+      "rule": "no-umbrella-include",
+      "path": "driver/ch/ch32_spi.hpp",
+      "target": "libxr.hpp",
+      "count": 1
+    },
+    {
+      "rule": "no-umbrella-include",
+      "path": "driver/ch/ch32_spi_def.hpp",
+      "target": "libxr.hpp",
+      "count": 1
+    },
+    {
+      "rule": "no-umbrella-include",
+      "path": "src/driver/spi.hpp",
+      "target": "libxr.hpp",
+      "count": 1
+    },
+    {
+      "rule": "structure-no-mutex",
+      "path": "src/structure/rbt.hpp",
+      "target": "src/system/mutex.hpp",
+      "count": 1
+    }
+  ]
+}
