@@ -21,7 +21,7 @@ import os
 import re
 import sys
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 
 PRODUCTION_ROOTS = ("src", "driver", "system")
@@ -67,9 +67,8 @@ NARROW_SCALAR_SINGLE = frozenset(
 )
 INT_SPECIFIER_TOKENS = frozenset({"signed", "unsigned", "char", "short", "int"})
 NARROW_ATOMIC_ALIAS_RE = re.compile(
-    r"\bstd::atomic_(bool|s?char|uchar|u?short|u?int(?:8|16)_t)\b"
+    r"\bstd::atomic_(flag|bool|s?char|uchar|u?short|u?int(?:8|16)_t)\b"
 )
-ATOMIC_FLAG_RE = re.compile(r"\bstd::atomic_flag\b")
 
 HEAVY_STL_HEADERS = frozenset({"stdexcept", "iostream", "sstream", "regex"})
 HOST_ONLY_MACROS = frozenset(
@@ -90,6 +89,7 @@ DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s|$)")
 
 RAW_STRING_PREFIX_RE = re.compile(r'(?:u8|u|U|L)?R"([^()\\\s]{0,16})\(')
 CHAR_LITERAL_PREFIX_RE = re.compile(r"(?:u8|u|U|L)?'")
+LEX_TRIGGER_RE = re.compile(r'/[/*]|["\']|(?:u8|u|U|L)?R"|(?:u8|u|U|L)\'')
 
 PUBLIC_INCLUDE_ROOTS = (
     "",
@@ -137,18 +137,32 @@ def _mask_preserving_newlines(segment: str) -> str:
     """用空格屏蔽文本段中的非换行字符，保持精确行号不变。
     Replace non-newline characters in segment with spaces to preserve exact line numbers.
     """
-    return "".join("\n" if ch == "\n" else " " for ch in segment)
+    if "\n" not in segment:
+        return " " * len(segment)
+    return "\n".join(" " * len(line) for line in segment.split("\n"))
 
 
-def strip_c_comments(text: str, *, mask_literals: bool = False) -> str:
-    """移除 C/C++ 注释并保留换行数量与原始行号；可选同时屏蔽字符串与字符字面量内容。
-    Strip C/C++ comments while preserving newline counts and exact line numbers, optionally
-    masking string, character, and C++ raw string literals as spaces.
+def strip_c_comments(text: str) -> tuple[str, str]:
+    """单遍扫描移除 C/C++ 注释并保留精确行号，同时返回（保留字面量文本, 屏蔽字面量文本）。
+    Single-pass strip of C/C++ comments preserving line numbers, returning (stripped, code_only).
     """
-    out: list[str] = []
+    stripped_out: list[str] = []
+    code_out: list[str] = []
     i = 0
     n = len(text)
     while i < n:
+        m_trig = LEX_TRIGGER_RE.search(text, i)
+        if m_trig is None:
+            tail = text[i:]
+            stripped_out.append(tail)
+            code_out.append(tail)
+            break
+        hit = m_trig.start()
+        if hit > i:
+            plain = text[i:hit]
+            stripped_out.append(plain)
+            code_out.append(plain)
+            i = hit
         ch = text[i]
         # Raw string literal: R"delim(...)delim" (always masked so multiline raw literals cannot spoof directives)
         if ch in ("R", "u", "U", "L"):
@@ -158,11 +172,13 @@ def strip_c_comments(text: str, *, mask_literals: bool = False) -> str:
                 start = i
                 end_idx = text.find(end_marker, m.end())
                 if end_idx == -1:
-                    seg = text[start:]
-                    out.append(_mask_preserving_newlines(seg))
+                    masked = _mask_preserving_newlines(text[start:])
+                    stripped_out.append(masked)
+                    code_out.append(masked)
                     break
-                seg = text[start : end_idx + len(end_marker)]
-                out.append(_mask_preserving_newlines(seg))
+                masked = _mask_preserving_newlines(text[start : end_idx + len(end_marker)])
+                stripped_out.append(masked)
+                code_out.append(masked)
                 i = end_idx + len(end_marker)
                 continue
         if ch in ("u", "U", "L", "'") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
@@ -180,7 +196,8 @@ def strip_c_comments(text: str, *, mask_literals: bool = False) -> str:
                         break
                     i += 1
                 seg = text[start:i]
-                out.append(_mask_preserving_newlines(seg) if mask_literals else seg)
+                stripped_out.append(seg)
+                code_out.append(_mask_preserving_newlines(seg))
                 continue
         if ch == '"':
             start = i
@@ -196,7 +213,8 @@ def strip_c_comments(text: str, *, mask_literals: bool = False) -> str:
                     break
                 i += 1
             seg = text[start:i]
-            out.append(_mask_preserving_newlines(seg) if mask_literals else seg)
+            stripped_out.append(seg)
+            code_out.append(_mask_preserving_newlines(seg))
             continue
         if ch == "/" and i + 1 < n:
             nxt = text[i + 1]
@@ -204,7 +222,8 @@ def strip_c_comments(text: str, *, mask_literals: bool = False) -> str:
                 i += 2
                 while i < n:
                     if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
-                        out.append("\n")
+                        stripped_out.append("\n")
+                        code_out.append("\n")
                         i += 2
                         continue
                     if (
@@ -213,7 +232,8 @@ def strip_c_comments(text: str, *, mask_literals: bool = False) -> str:
                         and text[i + 1] == "\r"
                         and text[i + 2] == "\n"
                     ):
-                        out.append("\n")
+                        stripped_out.append("\n")
+                        code_out.append("\n")
                         i += 3
                         continue
                     if text[i] == "\n":
@@ -221,20 +241,21 @@ def strip_c_comments(text: str, *, mask_literals: bool = False) -> str:
                     i += 1
                 continue
             if nxt == "*":
-                i += 2
-                while i < n:
-                    if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                        i += 2
-                        break
-                    if text[i] == "\n":
-                        out.append("\n")
-                    else:
-                        out.append(" ")
-                    i += 1
+                end_idx = text.find("*/", i + 2)
+                if end_idx == -1:
+                    masked = _mask_preserving_newlines(text[i + 2 :])
+                    stripped_out.append(masked)
+                    code_out.append(masked)
+                    break
+                masked = _mask_preserving_newlines(text[i + 2 : end_idx])
+                stripped_out.append(masked)
+                code_out.append(masked)
+                i = end_idx + 2
                 continue
-        out.append(ch)
+        stripped_out.append(ch)
+        code_out.append(ch)
         i += 1
-    return "".join(out)
+    return "".join(stripped_out), "".join(code_out)
 
 
 def join_logical_lines(stripped_text: str) -> list[tuple[int, str]]:
@@ -666,8 +687,8 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
     for rel_path in prod_files:
         full_path = repo_root / rel_path
         text = full_path.read_text(encoding="utf-8", errors="replace")
-        stripped = strip_c_comments(text)
-        code_only = re.sub(r"\\\r?\n", " \n", strip_c_comments(text, mask_literals=True))
+        stripped, raw_code_only = strip_c_comments(text)
+        code_only = re.sub(r"\\\r?\n", " \n", raw_code_only)
         logical_lines = join_logical_lines(stripped)
         guard_span = detect_include_guard(logical_lines, rel_path)
 
@@ -714,22 +735,14 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
                     detail=_line_snippet(code_only, m_alias.start()),
                 )
             )
-        for m_flag in ATOMIC_FLAG_RE.finditer(code_only):
-            lineno = 1 + code_only.count("\n", 0, m_flag.start())
-            findings.append(
-                Finding(
-                    rule="no-narrow-atomic",
-                    path=rel_path,
-                    target="std::atomic_flag",
-                    line=lineno,
-                    detail=_line_snippet(code_only, m_flag.start()),
-                )
-            )
 
         # Preprocessor state stack: list of (is_guard, may_true_on_mcu, remaining_may_true_on_mcu)
         cond_stack: list[tuple[bool, bool, bool]] = []
 
         for idx, (lineno, line) in enumerate(logical_lines):
+            if not line.lstrip().startswith("#"):
+                continue
+
             # Rule 7: LIBXR_SINGLE_CORE existence checks (#ifdef/#elifdef/#elifndef/defined without value)
             if _is_invalid_single_core_directive(rel_path, line):
                 findings.append(
@@ -768,12 +781,11 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
                     cond_stack.pop()
                 continue
 
-            in_conditional = any(not is_guard for is_guard, _, _ in cond_stack)
-            in_host_only_branch = any(not may_t for _, may_t, _ in cond_stack)
-
             m_inc = INCLUDE_RE.match(line)
             if not m_inc:
                 continue
+            in_conditional = any(not is_guard for is_guard, _, _ in cond_stack)
+            in_host_only_branch = any(not may_t for _, may_t, _ in cond_stack)
             quoted_inc, system_inc = m_inc.group(1), m_inc.group(2)
             inc_name = (quoted_inc if quoted_inc is not None else system_inc).replace("\\", "/")
             resolved = resolve_include(
@@ -969,11 +981,6 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Write the current finding counts to the baseline file",
     )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        help="Print machine-readable JSON summary",
-    )
     args = parser.parse_args(argv)
 
     repo_root = args.repo_root.resolve()
@@ -988,27 +995,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.update_baseline:
         write_baseline(baseline_path, counts)
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "updated": baseline_path.as_posix(),
-                        "entry_count": len(counts),
-                        "total_findings": sum(counts.values()),
-                    },
-                    indent=2,
-                )
-            )
-        else:
-            display_path = (
-                baseline_path.relative_to(repo_root).as_posix()
-                if baseline_path.is_relative_to(repo_root)
-                else baseline_path.as_posix()
-            )
-            print(
-                f"Updated {display_path}: "
-                f"{len(counts)} entries, {sum(counts.values())} total findings."
-            )
+        display_path = (
+            baseline_path.relative_to(repo_root).as_posix()
+            if baseline_path.is_relative_to(repo_root)
+            else baseline_path.as_posix()
+        )
+        print(
+            f"Updated {display_path}: "
+            f"{len(counts)} entries, {sum(counts.values())} total findings."
+        )
         return 0
 
     if args.baseline is not None and not baseline_path.is_file():
@@ -1021,34 +1016,6 @@ def main(argv: list[str] | None = None) -> int:
     by_key_lines: dict[tuple[str, str, str], list[Finding]] = defaultdict(list)
     for f in findings:
         by_key_lines[(f.rule, f.path, f.target)].append(f)
-
-    if args.json:
-        print(
-            json.dumps(
-                {
-                    "ok": len(regressions) == 0,
-                    "total_findings": len(findings),
-                    "baseline_total": sum(baseline.values()),
-                    "regressions": [
-                        {
-                            "rule": k[0],
-                            "path": k[1],
-                            "target": k[2],
-                            "actual": act,
-                            "baseline": base,
-                            "lines": [f.line for f in by_key_lines.get(k, [])],
-                        }
-                        for k, act, base in regressions
-                    ],
-                    "shrinks": [
-                        {"rule": k[0], "path": k[1], "target": k[2], "actual": act, "baseline": base}
-                        for k, act, base in shrinks
-                    ],
-                },
-                indent=2,
-            )
-        )
-        return 1 if regressions else 0
 
     if regressions:
         print("Architecture boundary check FAILED (regressions above baseline):", file=sys.stderr)

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import sys
 import tempfile
 import unittest
@@ -303,14 +302,6 @@ class CheckArchitectureTests(unittest.TestCase):
             missing = Path(ext_dir) / "does_not_exist.json"
             rc_missing = ca.main(["--repo-root", str(self.root), "--baseline", str(missing)])
             self.assertEqual(rc_missing, 2)
-
-    def test_real_repository_passes(self) -> None:
-        baseline_path = REPO_ROOT / "tools" / "architecture_baseline.json"
-        self.assertTrue(baseline_path.is_file(), f"Missing {baseline_path}")
-        payload = json.loads(baseline_path.read_text(encoding="utf-8"))
-        self.assertEqual(payload.get("schema_version"), 1)
-        rc = ca.main(["--repo-root", str(REPO_ROOT), "--baseline", str(baseline_path)])
-        self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

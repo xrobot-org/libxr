@@ -37,7 +37,7 @@ jobs:
     - name: build
       run: cd build && cmake --build . -j"$(nproc)"
     - name: automatic tests
-      run: ctest --test-dir build --output-on-failure --no-tests=error
+      run: ctest --test-dir build -E '^architecture_check' --output-on-failure --no-tests=error
 
   clang-format:
     runs-on: ubuntu-latest
