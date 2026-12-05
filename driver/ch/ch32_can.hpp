@@ -30,9 +30,15 @@ class CH32CAN : public CAN
    *
    * @param id CAN 实例编号 / CAN instance ID
    * @param queue_size 发送队列大小 / TX queue size (ClassicPack entries)
-   * @param irq_priority 可选 NVIC 中断优先级；默认 `std::nullopt` 不修改 BSP 设置 /
-   *                     Optional NVIC interrupt priority; `std::nullopt` keeps BSP
-   * settings
+   * @param irq_priority 可选 PFIC 原始 `IPRIOR` 编码字节（非逻辑等级 0/1 等；有效位主要在
+   *                     `[7:5]`，抢占/子优先级划分取决于芯片与嵌套配置）。同时作用于
+   *                     CAN 各启用中断线，并与复用该向量的共享 USB/CAN 外设共用整条
+   *                     IRQ。留空（`std::nullopt`）保持当前设置。 /
+   *                     Optional raw PFIC `IPRIOR` byte (not an unshifted level;
+   *                     effective bits are mainly `[7:5]`, split per chip/nesting
+   *                     config). Applies to each enabled CAN IRQ line and affects any
+   *                     shared USB/CAN peripheral on the same vector; `std::nullopt`
+   *                     keeps current settings.
    * @pre queue_size 必须大于 1 / queue_size must be greater than 1.
    */
   explicit CH32CAN(ch32_can_id_t id, uint32_t queue_size,

@@ -254,6 +254,9 @@ HPMUSBDevice::HPMUSBDevice(USB_Type* regs, uint32_t irq, bool high_speed,
                       languages, configs, uid)
 {
   ASSERT(irq_priority >= 1U);
+#if defined(HPM_PLIC) && defined(PLIC_INFO_MAX_PRIORITY_GET)
+  ASSERT(irq_priority <= PLIC_INFO_MAX_PRIORITY_GET(HPM_PLIC->INFO));
+#endif
   REQUIRE(device_ == nullptr);
   for (uint8_t i = 0; i < MAX_ENDPOINTS; ++i)
   {

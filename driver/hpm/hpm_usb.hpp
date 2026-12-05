@@ -264,8 +264,10 @@ class HPMUSBDevice : public HPMUSBController,
    * @param configs 每个配置的类列表 / Class list of each configuration
    * @param uid 序列号字符串后缀，可为空（构造期间拷贝，无需调用方保活） / Serial-number
    *            suffix, may be empty (copied during construction)
-   * @param irq_priority PLIC 中断优先级（默认 `1U`；必须 `>= 1U`） /
-   *                     PLIC interrupt priority (default `1U`; must be `>= 1U`)
+   * @param irq_priority PLIC 中断优先级（默认 `1U`；必须 `>= 1U` 且在目标芯片 PLIC
+   *                     支持范围内，如 HPM5300 为 `1..31`） /
+   *                     PLIC interrupt priority (default `1U`; must be `>= 1U` and
+   *                     within the target PLIC range, e.g. `1..31` on HPM5300)
    * @note EP0 包长固定为 64。调用者：应用，初始化时一次；对象放在 DLM。
    *       The EP0 packet size is 64. Caller: the application, once at init; the object
    *       lives in the DLM.

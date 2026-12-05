@@ -67,8 +67,14 @@ class CH32GPIO final : public GPIO
    * @param direction 引脚方向 / Pin direction.
    * @param pull 上下拉配置 / Pull configuration.
    * @param irq 外部中断线 / EXTI interrupt line.
-   * @param irq_priority 可选中断优先级；留空保持 BSP 默认配置
-   *                     / Optional IRQ priority; `std::nullopt` keeps the BSP default.
+   * @param irq_priority 可选 PFIC 原始 `IPRIOR` 编码字节（非逻辑等级；有效位主要在
+   *                     `[7:5]`，抢占/子优先级划分取决于芯片与嵌套配置）。写入作用于整条
+   *                     EXTI IRQ 线（共享该 EXTI 线的多个 GPIO 无每引脚独立优先级）；
+   *                     留空（`std::nullopt`）保持 BSP 当前配置。 /
+   *                     Optional raw PFIC `IPRIOR` byte (not an unshifted level;
+   *                     effective bits are mainly `[7:5]`, split per chip/nesting
+   *                     config). Applies to the entire EXTI IRQ line (shared EXTI pins
+   *                     have no per-pin priority); `std::nullopt` keeps BSP settings.
    */
   CH32GPIO(GPIO_TypeDef* port, uint16_t pin,
            GPIO::Direction direction = GPIO::Direction::OUTPUT_PUSH_PULL,

@@ -236,8 +236,17 @@ class CH32USBDeviceFS : public USB::FSDevDevice
    * @param pma_limit PMA 可用字节，0 为 CAN 留下的全部；不得超过它 / Usable PMA bytes,
    *        0 for all that CAN leaves; must not exceed it
    * @param slot_count 每个端点的槽数，0 为核心默认 / Slots per endpoint, 0 for default
-   * @param irq_priority 可选中断优先级；留空保持 BSP 默认配置
-   *                     / Optional IRQ priority; `std::nullopt` keeps the BSP default.
+   * @param irq_priority 可选 PFIC 原始 `IPRIOR` 编码字节（仅写入整条共享的
+   *                     `USB_LP_CAN1_RX0_IRQn`，并由 `MatchHighPriority()` 同步到
+   *                     `USB_HP_CAN1_TX_IRQn`；有效位主要在
+   * `[7:5]`，抢占/子优先级划分取决于 芯片与嵌套配置）。留空（`std::nullopt`）则保留
+   * `USB_LP` 当前优先级， `USB_HP` 在构造和 `UnmaskInterrupt()` 时仍会跟随 `USB_LP`。 /
+   *                     Optional raw PFIC `IPRIOR` byte (written to the shared
+   *                     `USB_LP_CAN1_RX0_IRQn` line and mirrored to
+   *                     `USB_HP_CAN1_TX_IRQn` by `MatchHighPriority()`; effective bits
+   *                     are mainly `[7:5]`, split per chip/nesting config).
+   * `std::nullopt` keeps the current `USB_LP` priority while `USB_HP` still mirrors
+   *                     `USB_LP` at construction and on `UnmaskInterrupt()`.
    * @note 打开 48 MHz 和 USBD 的时钟，PA11、PA12 先输出低再改为浮空输入，选全速，然后
    *       复位控制器。中断源和上拉在 Start 时才打开。
    *       Enables the 48 MHz clock and the clock of USBD, drives PA11 and PA12 low and

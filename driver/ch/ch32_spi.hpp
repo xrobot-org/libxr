@@ -37,8 +37,13 @@ class CH32SPI : public SPI
    * @param prescaler 波特率分频 / Baud rate prescaler.
    * @param dma_enable_min_size 启用 DMA 的最小传输长度 / Minimum size to enable DMA.
    * @param config 初始 SPI 配置 / Initial SPI configuration.
-   * @param irq_priority 可选中断优先级；留空保持 BSP 默认配置
-   *                     / Optional IRQ priority; `std::nullopt` keeps the BSP default.
+   * @param irq_priority 可选 PFIC 原始 `IPRIOR` 编码字节（非逻辑等级；有效位主要在
+   *                     `[7:5]`，抢占/子优先级划分取决于芯片与嵌套配置），用于所启用的
+   *                     DMA 通道中断线；留空（`std::nullopt`）保持 BSP 当前配置。 /
+   *                     Optional raw PFIC `IPRIOR` byte (not an unshifted level;
+   *                     effective bits are mainly `[7:5]`, split per chip/nesting
+   *                     config) for enabled DMA IRQs; `std::nullopt` keeps BSP
+   *                     settings.
    */
   CH32SPI(ch32_spi_id_t id, RawData dma_rx, RawData dma_tx, GPIO_TypeDef* sck_port,
           uint16_t sck_pin, GPIO_TypeDef* miso_port, uint16_t miso_pin,

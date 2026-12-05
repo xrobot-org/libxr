@@ -252,8 +252,15 @@ class HPMI2C final : public I2C
    * rates: 100 kHz, 400 kHz, and 1 MHz. Other rates are rejected by SetConfig().
    * The default address mode is 7-bit; call SetAddressMode() after construction to
    * switch to 10-bit when needed.
-   * @param irq_priority PLIC 中断优先级（默认 `1U`；必须 `>= 1U`） /
-   *                     PLIC interrupt priority (default `1U`; must be `>= 1U`).
+   * @param irq_priority PLIC 中断优先级（默认 `1U`；必须 `>= 1U` 且在目标芯片 PLIC
+   *                     支持范围内，如 HPM5300 为 `1..31`）。用于异步 I2C 外设
+   *                     IRQ；同一 `dma_mgr` 共享的 DMA IRQ 优先级会单调抬升至至少
+   *                     `irq_priority`（不会降级高于它的既有设置）。 /
+   *                     PLIC interrupt priority (default `1U`; must be `>= 1U` and
+   *                     within the target PLIC range, e.g. `1..31` on HPM5300). Applies
+   *                     to the async I2C IRQ; the shared `dma_mgr` DMA IRQ priority is
+   *                     monotonically raised to at least `irq_priority` and never
+   *                     lowered.
    *
    * @note 构造函数会在外设指针为空、源时钟无法解析或初始配置无效时断言失败 /
    * The constructor asserts when the peripheral pointer is null, the source clock
@@ -514,6 +521,7 @@ class HPMI2C final : public I2C
   void CompleteAsyncTransfer(bool in_isr, ErrorCode ans);
 
  private:
+  friend struct HPMI2CIrqTestAccess;
   friend void ::libxr_hpm_i2c_process_interrupt(LibXRHpmI2cType* ptr);
 
   /**
@@ -830,6 +838,34 @@ class HPMI2C final : public I2C
    * official timeout condition.
    */
   void HandleAsyncInterrupt(bool in_isr);
+
+  struct PendingAsyncCompletion
+  {
+    bool claimed = false;
+    bool should_recover = false;
+    AsyncTransferKind kind = AsyncTransferKind::NONE;
+    ErrorCode ans = ErrorCode::OK;
+    ReadOperation read_op = {};
+    WriteOperation write_op = {};
+  };
+
+  /**
+   * @brief 在已持有 MIE 临界区锁状态下收尾异步事务 /
+   * Complete an asynchronous transfer while holding the MIE critical-section lock.
+   */
+  PendingAsyncCompletion CompleteAsyncTransferLocked(ErrorCode ans);
+
+  /**
+   * @brief 在已持有 MIE 临界区锁状态下检查并尝试完成异步事务 /
+   * Check readiness and claim completion while holding the MIE lock.
+   */
+  PendingAsyncCompletion MaybeCompleteAsyncTransferLocked();
+
+  /**
+   * @brief 在释放 MIE 临界区后执行可选硬件恢复、复位上下文并派发用户回调 /
+   * Run optional controller recovery, reset state under lock, and finish user callback.
+   */
+  void FinishPendingCompletion(PendingAsyncCompletion& pending, bool in_isr);
 
   /**
    * @brief 当 DMA 与 I2C 两阶段都满足时统一完成事务 /

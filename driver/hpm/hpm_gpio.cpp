@@ -105,6 +105,9 @@ HPMGPIO::HPMGPIO(GPIO_Type* gpio, uint32_t port, uint8_t pin, uint32_t irq,
       irq_priority_(irq_priority)
 {
   ASSERT(irq_priority_ >= 1U);
+#if defined(HPM_PLIC) && defined(PLIC_INFO_MAX_PRIORITY_GET)
+  ASSERT(irq_priority_ <= PLIC_INFO_MAX_PRIORITY_GET(HPM_PLIC->INFO));
+#endif
   if (port_ < PORT_COUNT && pin_ < PIN_COUNT && !HPM_GPIO_IsFastController(gpio_))
   {
     map[port_][pin_] = this;
