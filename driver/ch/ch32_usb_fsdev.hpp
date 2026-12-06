@@ -299,12 +299,11 @@ class CH32USBDeviceFS : public USB::FSDevDevice
  private:
   static USB::FSDevDevice::MemoryMap ControllerMemoryMap();
   static size_t PmaLimit(size_t requested);
-  void InitPlatform();
+  void InitPlatform(std::optional<uint8_t> irq_priority);
 
   /// HoldDetached 保存的 PA12 配置（CFGHR[19:16]、OUTDR12）/ PA12's configuration saved
   /// by HoldDetached (CFGHR[19:16], OUTDR12)
   uint32_t dp_saved_[2] = {};
-  std::optional<uint8_t> irq_priority_ = std::nullopt;
 };
 
 }  // namespace LibXR

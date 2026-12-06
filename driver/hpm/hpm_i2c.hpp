@@ -735,9 +735,11 @@ class HPMI2C final : public I2C
   void ClearAsyncContext();
 
   /**
-   * @brief Shared cleanup for async submit failures before the operation is running.
+   * @brief 在未发生 ISR 抢占时中止失败的异步启动 / Abort a failed async start if not
+   * already claimed by an ISR.
    */
-  void AbortAsyncStart(bool stop_dma, bool disable_irq, bool recover_controller);
+  bool TryAbortAsyncStart(uint32_t transfer_gen, bool stop_dma, bool disable_irq,
+                          bool recover_controller);
 
   /**
    * @brief Start BLOCK wait state only for blocking operation descriptors.
@@ -970,6 +972,8 @@ class HPMI2C final : public I2C
   AsyncBlockWait block_wait_{};  ///< BLOCK 模式后台等待器 / BLOCK waiter for async path.
   std::atomic<uint32_t> async_completion_claim_{
       0U};  ///< 异步完成抢占标志 / Async completion claim flag.
+  uint32_t async_generation_ =
+      0U;  ///< 异步传输代际计数 / Async transfer generation counter.
   dma_resource_t async_dma_resource_{nullptr, 0U,
                                      -1};  ///< DMA 资源句柄 / DMA resource handle.
   uint8_t async_dma_source_ =

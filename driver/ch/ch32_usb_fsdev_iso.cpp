@@ -17,10 +17,9 @@ CH32USBDeviceFS::CH32USBDeviceFS(
     std::optional<uint8_t> irq_priority)
     : USB::FSDevDevice(USB::FSDevIso{}, ControllerMemoryMap(), rx_ep_cfgs, tx_ep_cfgs,
                        packet_size, vid, pid, bcd, languages, configs, uid,
-                       PmaLimit(pma_limit), slot_count),
-      irq_priority_(irq_priority)
+                       PmaLimit(pma_limit), slot_count)
 {
-  InitPlatform();
+  InitPlatform(irq_priority);
 }
 
 }  // namespace LibXR

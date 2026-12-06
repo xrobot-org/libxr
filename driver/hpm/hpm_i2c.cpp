@@ -597,10 +597,10 @@ HPMI2C::HPMI2C(I2C_Type* i2c, clock_name_t clock, I2C::Configuration config,
                uint32_t irq_priority)
     : i2c_(i2c), clock_(clock), irq_priority_(irq_priority), current_config_(config)
 {
-  ASSERT(i2c_ != nullptr);
-  ASSERT(irq_priority_ >= 1U);
+  REQUIRE(i2c_ != nullptr);
+  REQUIRE(irq_priority_ >= 1U);
 #if defined(HPM_PLIC) && defined(PLIC_INFO_MAX_PRIORITY_GET)
-  ASSERT(irq_priority_ <= PLIC_INFO_MAX_PRIORITY_GET(HPM_PLIC->INFO));
+  REQUIRE(irq_priority_ <= PLIC_INFO_MAX_PRIORITY_GET(HPM_PLIC->INFO));
 #endif
 
   // Shared dma_mgr init must run in thread context, before any async request.
@@ -1207,27 +1207,41 @@ void HPMI2C::ResetAsyncState()
   async_completion_claim_.store(0U, std::memory_order_release);
 }
 
-void HPMI2C::AbortAsyncStart(bool stop_dma, bool disable_irq, bool recover_controller)
+bool HPMI2C::TryAbortAsyncStart(uint32_t transfer_gen, bool stop_dma, bool disable_irq,
+                                bool recover_controller)
 {
-  if (stop_dma)
+  bool claimed = false;
   {
-    StopAsyncDma();
-  }
-  if (disable_irq)
-  {
-    DisableAsyncI2cIrq();
+    HPMI2CIrqGuard irq_guard;
+    if (!AsyncTransferActive() || async_generation_ != transfer_gen ||
+        !TryClaimAsyncCompletion())
+    {
+      return false;
+    }
+    claimed = true;
+    if (stop_dma)
+    {
+      StopAsyncDma();
+    }
+    if (disable_irq)
+    {
+      DisableAsyncI2cIrq();
+    }
+    async_ctx_.kind = AsyncTransferKind::NONE;
+    if (!recover_controller)
+    {
+      ReleaseAsyncBus();
+      ResetAsyncState();
+    }
   }
 
-  if (recover_controller)
+  if (claimed && recover_controller)
   {
     RecoverController();
+    HPMI2CIrqGuard irq_guard;
+    ResetAsyncState();
   }
-  else
-  {
-    ReleaseAsyncBus();
-  }
-
-  ResetAsyncState();
+  return claimed;
 }
 
 HPMI2C::PendingAsyncCompletion HPMI2C::CompleteAsyncTransferLocked(ErrorCode ans)
@@ -1310,6 +1324,7 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
   async_ctx_.write_op = op;
   async_ctx_.flags = BuildTransferFlags(kI2CFlagWriteCheckAck);
   async_completion_claim_.store(0U, std::memory_order_release);
+  const uint32_t transfer_gen = ++async_generation_;
 
   op.MarkAsRunning();
   StartAsyncBlockWaitIfNeeded(op);
@@ -1318,7 +1333,7 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
   if (ans != ErrorCode::OK)
   {
     AsyncCompletionStateMachine::MarkFailure(async_ctx_, status_fail, true);
-    AbortAsyncStart(false, false, false);
+    (void)TryAbortAsyncStart(transfer_gen, false, false, false);
     CancelAsyncBlockWaitIfNeeded(op);
     return ErrorCode::NOT_SUPPORT;
   }
@@ -1327,10 +1342,16 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
   ans = StartAsyncWriteDma(write_data.addr_, static_cast<uint32_t>(write_data.size_));
   if (ans != ErrorCode::OK)
   {
-    AsyncCompletionStateMachine::MarkFailure(async_ctx_, status_fail, true);
-    AbortAsyncStart(false, true, false);
-    CancelAsyncBlockWaitIfNeeded(op);
-    return ans;
+    if (TryAbortAsyncStart(transfer_gen, false, true, false))
+    {
+      CancelAsyncBlockWaitIfNeeded(op);
+      return ans;
+    }
+    if (op.type == WriteOperation::OperationType::BLOCK)
+    {
+      return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+    }
+    return ErrorCode::OK;
   }
 
   hpm_stat_t start_status = i2c_master_start_dma_write(
@@ -1338,11 +1359,16 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
   ans = ConvertStatus(start_status);
   if (ans != ErrorCode::OK)
   {
-    AsyncCompletionStateMachine::MarkFailure(async_ctx_, start_status,
-                                             ShouldRecover(start_status));
-    AbortAsyncStart(true, true, ShouldRecover(start_status));
-    CancelAsyncBlockWaitIfNeeded(op);
-    return ans;
+    if (TryAbortAsyncStart(transfer_gen, true, true, ShouldRecover(start_status)))
+    {
+      CancelAsyncBlockWaitIfNeeded(op);
+      return ans;
+    }
+    if (op.type == WriteOperation::OperationType::BLOCK)
+    {
+      return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+    }
+    return ErrorCode::OK;
   }
 
   if (op.type == WriteOperation::OperationType::BLOCK)
@@ -1374,6 +1400,7 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
   async_ctx_.read_op = op;
   async_ctx_.flags = kI2CFlagRead;
   async_completion_claim_.store(0U, std::memory_order_release);
+  const uint32_t transfer_gen = ++async_generation_;
 
   op.MarkAsRunning();
   StartAsyncBlockWaitIfNeeded(op);
@@ -1382,7 +1409,7 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
   if (ans != ErrorCode::OK)
   {
     AsyncCompletionStateMachine::MarkFailure(async_ctx_, status_fail, true);
-    AbortAsyncStart(false, false, false);
+    (void)TryAbortAsyncStart(transfer_gen, false, false, false);
     CancelAsyncBlockWaitIfNeeded(op);
     return ErrorCode::NOT_SUPPORT;
   }
@@ -1391,10 +1418,16 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
   ans = StartAsyncReadDma(read_data.addr_, static_cast<uint32_t>(read_data.size_));
   if (ans != ErrorCode::OK)
   {
-    AsyncCompletionStateMachine::MarkFailure(async_ctx_, status_fail, true);
-    AbortAsyncStart(false, true, false);
-    CancelAsyncBlockWaitIfNeeded(op);
-    return ans;
+    if (TryAbortAsyncStart(transfer_gen, false, true, false))
+    {
+      CancelAsyncBlockWaitIfNeeded(op);
+      return ans;
+    }
+    if (op.type == ReadOperation::OperationType::BLOCK)
+    {
+      return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+    }
+    return ErrorCode::OK;
   }
 
   hpm_stat_t start_status =
@@ -1402,11 +1435,16 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
   ans = ConvertStatus(start_status);
   if (ans != ErrorCode::OK)
   {
-    AsyncCompletionStateMachine::MarkFailure(async_ctx_, start_status,
-                                             ShouldRecover(start_status));
-    AbortAsyncStart(true, true, ShouldRecover(start_status));
-    CancelAsyncBlockWaitIfNeeded(op);
-    return ans;
+    if (TryAbortAsyncStart(transfer_gen, true, true, ShouldRecover(start_status)))
+    {
+      CancelAsyncBlockWaitIfNeeded(op);
+      return ans;
+    }
+    if (op.type == ReadOperation::OperationType::BLOCK)
+    {
+      return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+    }
+    return ErrorCode::OK;
   }
 
   if (op.type == ReadOperation::OperationType::BLOCK)
@@ -1454,6 +1492,7 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
   async_ctx_.read_op = op;
   async_ctx_.flags = kI2CFlagRead;
   async_completion_claim_.store(0U, std::memory_order_release);
+  const uint32_t transfer_gen = ++async_generation_;
 
   op.MarkAsRunning();
   StartAsyncBlockWaitIfNeeded(op);
@@ -1513,12 +1552,16 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
   ans = StartAsyncReadDma(read_data.addr_, static_cast<uint32_t>(read_data.size_));
   if (ans != ErrorCode::OK)
   {
-    AsyncCompletionStateMachine::MarkFailure(async_ctx_, status_fail, true);
-    DisableAsyncI2cIrq();
-    StopAndReleaseAsyncBus();
-    ResetAsyncState();
-    CancelAsyncBlockWaitIfNeeded(op);
-    return ans;
+    if (TryAbortAsyncStart(transfer_gen, false, true, true))
+    {
+      CancelAsyncBlockWaitIfNeeded(op);
+      return ans;
+    }
+    if (op.type == ReadOperation::OperationType::BLOCK)
+    {
+      return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+    }
+    return ErrorCode::OK;
   }
 
   i2c_master_issue_data_transmission(i2c_);
@@ -1527,10 +1570,16 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
       wait_policy_.addr_hit_timeout_us);
   if (!addr_hit)
   {
-    AsyncCompletionStateMachine::MarkFailure(async_ctx_, status_i2c_no_addr_hit, true);
-    AbortAsyncStart(true, true, true);
-    CancelAsyncBlockWaitIfNeeded(op);
-    return ErrorCode::NO_RESPONSE;
+    if (TryAbortAsyncStart(transfer_gen, true, true, true))
+    {
+      CancelAsyncBlockWaitIfNeeded(op);
+      return ErrorCode::NO_RESPONSE;
+    }
+    if (op.type == ReadOperation::OperationType::BLOCK)
+    {
+      return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+    }
+    return ErrorCode::OK;
   }
   i2c_clear_status(i2c_, I2C_STATUS_ADDRHIT_MASK);
 
@@ -2396,9 +2445,9 @@ HPMI2C::HPMI2C(LibXRHpmI2cType* i2c, clock_name_t clock, I2C::Configuration conf
                uint32_t irq_priority)
     : i2c_(i2c), clock_(clock), irq_priority_(irq_priority), current_config_(config)
 {
-  ASSERT(irq_priority_ >= 1U);
+  REQUIRE(irq_priority_ >= 1U);
 #if defined(HPM_PLIC) && defined(PLIC_INFO_MAX_PRIORITY_GET)
-  ASSERT(irq_priority_ <= PLIC_INFO_MAX_PRIORITY_GET(HPM_PLIC->INFO));
+  REQUIRE(irq_priority_ <= PLIC_INFO_MAX_PRIORITY_GET(HPM_PLIC->INFO));
 #endif
   (void)i2c_;
   (void)clock_;

@@ -47,12 +47,11 @@ class MSPM0UARTReadPort : public ReadPort
  * copying into a free TX half; DMA completion only releases that half. Configuration
  * waits for the active transfer and UART idle boundary.
  *
- * @pre BSP 串行初始化实例并独占分配 DMA 通道；共享 DMA 中断由 BSP 开启，优先级须与
- *      UART 构造指定的 `irq_priority` 一致（默认
- * 1）。对象及借用缓冲区在运行期间须保持有效。 The BSP initializes instances serially,
- * reserves distinct DMA channels, and enables the shared DMA interrupt at the same
- * priority as UART `irq_priority` (default 1). Keep the object and borrowed buffers valid
- * throughout operation.
+ * @pre BSP 串行初始化实例并独占分配 DMA 通道；共享 DMA 中断由 BSP 以非零优先级（低于
+ *      SysTick 时基 0）开启。对象及借用缓冲区在运行期间须保持有效。
+ *      The BSP initializes instances serially, reserves distinct DMA channels, and
+ *      enables the shared DMA interrupt at a non-zero priority (below SysTick timebase
+ *      priority 0). Keep the object and borrowed buffers valid throughout operation.
  * @note 构造时由驱动设置 UART 中断源，并按 `irq_priority`（默认 1，低于 SysTick 时基 0）
  *       设置 UART 中断优先级；SysConfig 中该实例的中断和优先级设置会被覆盖。
  *       The constructor sets the UART interrupt sources and sets the UART interrupt

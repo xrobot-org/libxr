@@ -75,12 +75,18 @@ static inline uint32_t i2c_get_status(I2C_Type* ptr) { return ptr->STATUS; }
 
 static inline void i2c_clear_status(I2C_Type* ptr, uint32_t mask)
 {
-  ptr->STATUS &= ~mask;
+  ptr->STATUS = ptr->STATUS & ~mask;
 }
 
-static inline void i2c_enable_irq(I2C_Type* ptr, uint32_t mask) { ptr->INTEN |= mask; }
+static inline void i2c_enable_irq(I2C_Type* ptr, uint32_t mask)
+{
+  ptr->INTEN = ptr->INTEN | mask;
+}
 
-static inline void i2c_disable_irq(I2C_Type* ptr, uint32_t mask) { ptr->INTEN &= ~mask; }
+static inline void i2c_disable_irq(I2C_Type* ptr, uint32_t mask)
+{
+  ptr->INTEN = ptr->INTEN & ~mask;
+}
 
 static inline void i2c_clear_fifo(I2C_Type* ptr) { (void)ptr; }
 static inline void i2c_dma_enable(I2C_Type* ptr) { ptr->dma_enabled = true; }
@@ -214,13 +220,7 @@ static inline hpm_stat_t i2c_master_seq_receive(I2C_Type* ptr, uint16_t addr,
   return status_success;
 }
 
-static inline hpm_stat_t i2c_master_start_dma_write(I2C_Type* ptr, uint16_t addr,
-                                                    uint32_t size)
-{
-  (void)addr;
-  ptr->DATA_COUNT = size;
-  return status_success;
-}
+hpm_stat_t i2c_master_start_dma_write(I2C_Type* ptr, uint16_t addr, uint32_t size);
 
 static inline hpm_stat_t i2c_master_start_dma_read(I2C_Type* ptr, uint16_t addr,
                                                    uint32_t size)
