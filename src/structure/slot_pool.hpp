@@ -19,15 +19,12 @@ namespace LibXR
 {
 /**
  * @class SlotPoolBase
- * @brief 槽池的无类型内核：槽状态机、发布序号与扫描逻辑。
- *        Typeless core of the slot pool: slot state machine, publish sequence
- *        and scan logic.
+ * @brief 槽池无类型内核 / Typeless core of the slot pool.
  *
  * 内核只管理每个槽的 32 位原子状态字（低 2 位 `[1:0]` 为槽状态，就绪态时
  * 高 30 位 `[31:2]` 为发布序号），以及按槽位下标访问的原始存储；
  * payload 类型语义由上层的 `SlotPool<T>` 负责。所有状态转换都用 CAS 完成，
  * 同一时刻一个槽只属于一个执行者。
- *
  * The core only manages the per-slot 32-bit atomic word (bits `[1:0]` hold
  * `SlotState` and, while `SLOT_READY`, bits `[31:2]` hold the 30-bit publish
  * sequence) and the raw per-index storage; payload type semantics live in
@@ -206,8 +203,7 @@ class SlotPoolBase
 
 /**
  * @class SlotPool
- * @brief 面向任务与中断的小容量消息槽池。
- *        Small message slot pool shared between tasks and interrupts.
+ * @brief 面向任务与中断的小容量消息槽池 / Small task/ISR message slot pool.
  *
  * 每个槽一个 32 位原子状态字（低 2 位 `[1:0]` 为空闲、写入中、就绪、读取中，
  * 就绪态时高 30 位 `[31:2]` 为发布序号），所有状态转换用 CAS 完成；`Publish`
@@ -215,14 +211,17 @@ class SlotPoolBase
  * 要求从 `Publish()` 取号含 `SLOT_WRITING` 停顿到 `Take()` 认领、消费者上次
  * 同步或构造到 `Take()` 读入计数、以及单次 `Take()` 挂起期间，累计发布严格
  * 小于 2^29 次；多核下未同步旧条目的可见窗口至同槽复用之间严格小于 2^30 次）。
- * 适用于几到几十个槽的小容量场合，`Acquire`/`Take` 每轮是 O(N) 扫描，高争用
- * 下可能重试。一个被打断的操作只占住它自己的槽：任务停在 `Acquire`、写入、
- * `Publish`、`Take`、读取、`Release` 的任何中间点时，更高优先级中断里的
- * `Put`/`Get` 都不会被挡住（并发交错下 `FULL`/`EMPTY` 为逐槽扫描结果，整池
- * 未必在调用期间曾同时全满或全空）。多生产者多消费者均可用；请勿在 NMI 中
- * 使用。出队按发布序号成功认领，同一发布者内部保序；不保证跨发布者的全局
- * 先进先出。
- *
+ * 适用于几到几十个槽的小容量场合（经验建议槽数上限不超过 `16–32`；单生产者
+ * 单消费者场景可改用 `SPSCQueue`，大容量或多端场景改用其它常量时间队列），
+ * `Acquire`/`Take` 每轮是 O(N) 扫描，高争用下可能重试。扫描循环内存序放宽前，
+ * STM32F407 基线实测开销约为：`Put = 183 + 14.9·N`、`Get = 196 + 26.0·N` cycles
+ * （作为对比，MPMC 队列恒定约 `157` cycles；放宽后扫描阶段使用 `relaxed` 读，
+ * 仅在扫描结束栅栏、`Publish`、`Release` 或 CAS 认领成功时同步）。一个被打断的
+ * 操作只占住它自己的槽：任务停在 `Acquire`、写入、`Publish`、`Take`、读取、
+ * `Release` 的任何中间点时，更高优先级中断里的 `Put`/`Get` 都不会被挡住（并发
+ * 交错下 `FULL`/`EMPTY` 为逐槽扫描结果，整池未必在调用期间曾同时全满或全空）。
+ * 多生产者多消费者均可用；请勿在 NMI 中使用。出队按发布序号成功认领，同一
+ * 发布者内部保序；不保证跨发布者的全局先进先出。
  * Each slot carries one 32-bit atomic word (bits `[1:0]` hold free, writing,
  * ready, or reading, and while `SLOT_READY`, bits `[31:2]` hold the 30-bit
  * publish sequence) and every state transition is a CAS; `Publish` takes a
@@ -233,17 +232,23 @@ class SlotPoolBase
  * prior synchronization or pool construction, and while a `Take()` call is
  * suspended, plus strictly fewer than 2^30 publishes between any ready ticket
  * visible to an unsynchronized consumer and same-slot reuse under multi-core
- * C++20). It targets small pools of a few to a few dozen slots; each
- * `Acquire`/`Take` pass is an O(N) scan and may retry under contention. An
- * interrupted operation only occupies its own slot: while a task stops at any
- * intermediate point of `Acquire`, writing, `Publish`, `Take`, reading or
- * `Release`, a higher-priority interrupt's `Put`/`Get` is never blocked by it
- * (under concurrency `FULL`/`EMPTY` are per-slot scan results; the pool may
- * never have been simultaneously full or empty during the call). Any number
- * of producers and consumers may run concurrently; do not use it inside NMI.
- * Dequeue order follows successful claims by publish sequence, order inside
- * one publisher is preserved, and no global cross-publisher FIFO is
- * guaranteed.
+ * C++20). It targets small pools of a few to a few dozen slots (empirical
+ * recommended upper bound `<= 16–32` slots; consider `SPSCQueue` for
+ * single-producer single-consumer usage or another O(1) queue for larger
+ * capacities); each `Acquire`/`Take` pass is an O(N) scan and may retry under
+ * contention. Before relaxing the scan-loop memory orders, measured STM32F407
+ * baseline cost was `Put = 183 + 14.9*N` and `Get = 196 + 26.0*N` cycles
+ * (compared with ~`157` cycles constant for MPMC; scans now use `relaxed` loads
+ * and synchronize via a post-scan acquire fence in `Take()`, `Publish()`/`Release()`,
+ * and claim CAS success). An interrupted operation only occupies its own slot:
+ * while a task stops at any intermediate point of `Acquire`, writing, `Publish`,
+ * `Take`, reading or `Release`, a higher-priority interrupt's `Put`/`Get` is
+ * never blocked by it (under concurrency `FULL`/`EMPTY` are per-slot scan
+ * results; the pool may never have been simultaneously full or empty during the
+ * call). Any number of producers and consumers may run concurrently; do not use
+ * it inside NMI. Dequeue order follows successful claims by publish sequence,
+ * order inside one publisher is preserved, and no global cross-publisher FIFO
+ * is guaranteed.
  *
  * @tparam T 槽存储的数据类型 / Slot element type.
  */
