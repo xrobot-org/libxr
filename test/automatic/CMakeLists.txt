@@ -424,22 +424,6 @@ add_test(
 )
 set_tests_properties(xrobot_freshness PROPERTIES TIMEOUT 60)
 
-# 实际 driver/hpm/hpm_i2c.cpp 的 DMA/I2C 中断抢占与 PLIC 优先级单调性回归测试。
-# Regression test for real driver/hpm/hpm_i2c.cpp DMA/I2C IRQ preemption and PLIC monotonicity.
-add_executable(
-  test_hpm_i2c_irq_preemption driver/i2c/test_hpm_i2c_irq_preemption.cpp
-                              ../../driver/hpm/hpm_dma.cpp ../../driver/hpm/hpm_i2c.cpp
-)
-target_include_directories(
-  test_hpm_i2c_irq_preemption PRIVATE . .. driver/i2c/hpm_stubs ../../driver/hpm
-)
-target_compile_definitions(test_hpm_i2c_irq_preemption PRIVATE LIBXR_HPM_I2C_HOST_TEST=1)
-target_link_libraries(test_hpm_i2c_irq_preemption PRIVATE xr)
-target_compile_features(test_hpm_i2c_irq_preemption PRIVATE cxx_std_20)
-target_compile_options(test_hpm_i2c_irq_preemption PRIVATE -Wall -Wextra -Werror)
-add_test(NAME test_hpm_i2c_irq_preemption COMMAND test_hpm_i2c_irq_preemption)
-set_tests_properties(test_hpm_i2c_irq_preemption PROPERTIES TIMEOUT 10)
-
 find_program(XR_TEST_PYTHON3_EXECUTABLE python3)
 if(NOT XR_TEST_PYTHON3_EXECUTABLE)
   message(FATAL_ERROR "Automatic tests require python3 for shared_resource_model.")

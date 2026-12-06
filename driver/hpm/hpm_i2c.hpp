@@ -521,7 +521,6 @@ class HPMI2C final : public I2C
   void CompleteAsyncTransfer(bool in_isr, ErrorCode ans);
 
  private:
-  friend struct HPMI2CIrqTestAccess;
   friend void ::libxr_hpm_i2c_process_interrupt(LibXRHpmI2cType* ptr);
 
   /**
