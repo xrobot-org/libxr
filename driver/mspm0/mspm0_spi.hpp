@@ -12,11 +12,11 @@ namespace LibXR
 /**
  * @brief MSPM0 SPI 控制器 / MSPM0 SPI controller.
  *
- * @note 构造时开启 DMA 收发完成中断，并把 SPI 中断设为优先级 1；SysConfig 中该实例的
- *       中断和优先级设置会被覆盖。
+ * @note 构造时开启 DMA 收发完成中断，并按 `irq_priority`（默认 1，低于 SysTick 时基 0）
+ *       设置 SPI 中断优先级；SysConfig 中该实例的中断和优先级设置会被覆盖。
  *       The constructor enables the DMA RX/TX done interrupts and sets the SPI interrupt
- *       to priority 1, replacing the interrupt and priority settings SysConfig made for
- *       the instance.
+ *       to `irq_priority` (default 1, below SysTick timebase priority 0), replacing the
+ *       interrupt and priority settings SysConfig made for the instance.
  */
 class MSPM0SPI : public SPI
 {
@@ -41,11 +41,16 @@ class MSPM0SPI : public SPI
    * @param dma_tx_buffer TX DMA 缓冲区 / TX DMA buffer.
    * @param dma_enable_min_size 启用 DMA 的最小传输字节数 / Minimum transfer size for DMA.
    * @param config 初始 SPI 总线配置 / Initial SPI bus configuration.
+   * @param irq_priority SPI 中断优先级（默认 `1U`；必须 `>= 1U` 且
+   *                     `< (1U << __NVIC_PRIO_BITS)`，低于时基优先级 `0`） /
+   *                     SPI interrupt priority (default `1U`; must be `>= 1U` and
+   *                     `< (1U << __NVIC_PRIO_BITS)`, below timebase priority `0`).
    */
   MSPM0SPI(Resources res, RawData dma_rx_buffer, RawData dma_tx_buffer,
            uint32_t dma_enable_min_size = 3,
            SPI::Configuration config = {SPI::ClockPolarity::LOW, SPI::ClockPhase::EDGE_1,
-                                        SPI::Prescaler::DIV_4, false});
+                                        SPI::Prescaler::DIV_4, false},
+           uint32_t irq_priority = 1U);
 
   ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data, OperationRW& op,
                          bool in_isr = false) override;

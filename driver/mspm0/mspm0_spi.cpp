@@ -19,11 +19,13 @@ constexpr uint32_t MSPM0_SPI_DMA_INTERRUPT_MASK =
 MSPM0SPI* MSPM0SPI::instance_map_[MAX_SPI_INSTANCES] = {nullptr};
 
 MSPM0SPI::MSPM0SPI(Resources res, RawData dma_rx_buffer, RawData dma_tx_buffer,
-                   uint32_t dma_enable_min_size, SPI::Configuration config)
+                   uint32_t dma_enable_min_size, SPI::Configuration config,
+                   uint32_t irq_priority)
     : SPI(dma_rx_buffer, dma_tx_buffer),
       res_(res),
       dma_enable_min_size_(dma_enable_min_size)
 {
+  REQUIRE(irq_priority >= 1U && irq_priority < (1U << __NVIC_PRIO_BITS));
   ASSERT(res_.instance != nullptr);
   ASSERT(res_.clock_freq > 0);
   ASSERT(res_.index < MAX_SPI_INSTANCES);
@@ -45,7 +47,7 @@ MSPM0SPI::MSPM0SPI(Resources res, RawData dma_rx_buffer, RawData dma_tx_buffer,
   DL_SPI_clearInterruptStatus(res_.instance, 0xFFFFFFFFU);
   DL_SPI_enableInterrupt(res_.instance,
                          DL_SPI_INTERRUPT_DMA_DONE_RX | DL_SPI_INTERRUPT_DMA_DONE_TX);
-  NVIC_SetPriority(res_.irqn, 1U);
+  NVIC_SetPriority(res_.irqn, irq_priority);
   NVIC_ClearPendingIRQ(res_.irqn);
   NVIC_EnableIRQ(res_.irqn);
 

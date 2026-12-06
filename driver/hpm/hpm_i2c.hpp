@@ -252,12 +252,22 @@ class HPMI2C final : public I2C
    * rates: 100 kHz, 400 kHz, and 1 MHz. Other rates are rejected by SetConfig().
    * The default address mode is 7-bit; call SetAddressMode() after construction to
    * switch to 10-bit when needed.
+   * @param irq_priority PLIC 中断优先级（默认 `1U`；必须 `>= 1U` 且在目标芯片 PLIC
+   *                     支持范围内，如 HPM5300 为 `1..31`）。用于异步 I2C 外设
+   *                     IRQ；同一 `dma_mgr` 共享的 DMA IRQ 优先级会单调抬升至至少
+   *                     `irq_priority`（不会降级高于它的既有设置）。 /
+   *                     PLIC interrupt priority (default `1U`; must be `>= 1U` and
+   *                     within the target PLIC range, e.g. `1..31` on HPM5300). Applies
+   *                     to the async I2C IRQ; the shared `dma_mgr` DMA IRQ priority is
+   *                     monotonically raised to at least `irq_priority` and never
+   *                     lowered.
    *
    * @note 构造函数会在外设指针为空、源时钟无法解析或初始配置无效时断言失败 /
    * The constructor asserts when the peripheral pointer is null, the source clock
    * cannot be resolved, or the initial configuration is invalid.
    */
-  HPMI2C(LibXRHpmI2cType* i2c, clock_name_t clock, I2C::Configuration config);
+  HPMI2C(LibXRHpmI2cType* i2c, clock_name_t clock, I2C::Configuration config,
+         uint32_t irq_priority = 1U);
 
   /**
    * @brief 设置 HPM 主机寻址模式并重建控制器 / Set HPM master addressing mode and
@@ -724,9 +734,11 @@ class HPMI2C final : public I2C
   void ClearAsyncContext();
 
   /**
-   * @brief Shared cleanup for async submit failures before the operation is running.
+   * @brief 在未发生 ISR 抢占时中止失败的异步启动 / Abort a failed async start if not
+   * already claimed by an ISR.
    */
-  void AbortAsyncStart(bool stop_dma, bool disable_irq, bool recover_controller);
+  bool TryAbortAsyncStart(uint32_t transfer_gen, bool stop_dma, bool disable_irq,
+                          bool recover_controller);
 
   /**
    * @brief Start BLOCK wait state only for blocking operation descriptors.
@@ -797,7 +809,7 @@ class HPMI2C final : public I2C
    * @brief 等待异步 BLOCK 事务最终结果，并在超时时主动清理 /
    * Wait for an asynchronous BLOCK result and actively clean up on timeout.
    */
-  ErrorCode WaitForAsyncBlockResult(uint32_t timeout);
+  ErrorCode WaitForAsyncBlockResult(uint32_t transfer_gen, uint32_t timeout);
 
   /**
    * @brief 释放当前异步事务占用的总线相位 / Release the current asynchronous bus phase.
@@ -827,6 +839,34 @@ class HPMI2C final : public I2C
    * official timeout condition.
    */
   void HandleAsyncInterrupt(bool in_isr);
+
+  struct PendingAsyncCompletion
+  {
+    bool claimed = false;
+    bool should_recover = false;
+    AsyncTransferKind kind = AsyncTransferKind::NONE;
+    ErrorCode ans = ErrorCode::OK;
+    ReadOperation read_op = {};
+    WriteOperation write_op = {};
+  };
+
+  /**
+   * @brief 在已持有 MIE 临界区锁状态下收尾异步事务 /
+   * Complete an asynchronous transfer while holding the MIE critical-section lock.
+   */
+  PendingAsyncCompletion CompleteAsyncTransferLocked(ErrorCode ans);
+
+  /**
+   * @brief 在已持有 MIE 临界区锁状态下检查并尝试完成异步事务 /
+   * Check readiness and claim completion while holding the MIE lock.
+   */
+  PendingAsyncCompletion MaybeCompleteAsyncTransferLocked();
+
+  /**
+   * @brief 在释放 MIE 临界区后执行可选硬件恢复、复位上下文并派发用户回调 /
+   * Run optional controller recovery, reset state under lock, and finish user callback.
+   */
+  void FinishPendingCompletion(PendingAsyncCompletion& pending, bool in_isr);
 
   /**
    * @brief 当 DMA 与 I2C 两阶段都满足时统一完成事务 /
@@ -916,6 +956,7 @@ class HPMI2C final : public I2C
 
   LibXRHpmI2cType* i2c_;          ///< I2C 外设实例 / I2C peripheral instance.
   clock_name_t clock_;            ///< I2C 源时钟名称 / I2C source clock name.
+  uint32_t irq_priority_ = 1U;    ///< PLIC 中断优先级 / PLIC interrupt priority.
   uint32_t source_clock_hz_ = 0;  ///< 缓存的源时钟频率 / Cached source clock frequency.
   Configuration current_config_{
       100000};  ///< 最近一次成功总线时序配置 / Most recent successful bus-timing config.
@@ -930,6 +971,8 @@ class HPMI2C final : public I2C
   AsyncBlockWait block_wait_{};  ///< BLOCK 模式后台等待器 / BLOCK waiter for async path.
   std::atomic<uint32_t> async_completion_claim_{
       0U};  ///< 异步完成抢占标志 / Async completion claim flag.
+  uint32_t async_generation_ =
+      0U;  ///< 异步传输代际计数 / Async transfer generation counter.
   dma_resource_t async_dma_resource_{nullptr, 0U,
                                      -1};  ///< DMA 资源句柄 / DMA resource handle.
   uint8_t async_dma_source_ =

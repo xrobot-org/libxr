@@ -95,14 +95,19 @@ static inline void HPM_GPIO_ConfigMuxToGPIO(GPIO_Type* gpio, uint32_t port,
  * Construct HPM GPIO object and register into interrupt map.
  */
 HPMGPIO::HPMGPIO(GPIO_Type* gpio, uint32_t port, uint8_t pin, uint32_t irq,
-                 uint16_t pad_index)
+                 uint16_t pad_index, uint32_t irq_priority)
     : gpio_(gpio),
       port_(port),
       pin_(pin),
       irq_(irq),
       pad_index_(pad_index == INVALID_PAD_INDEX ? ResolvePadIndex(gpio, port, pin)
-                                                : pad_index)
+                                                : pad_index),
+      irq_priority_(irq_priority)
 {
+  REQUIRE(irq_priority_ >= 1U);
+#if defined(HPM_PLIC) && defined(PLIC_INFO_MAX_PRIORITY_GET)
+  REQUIRE(irq_priority_ <= PLIC_INFO_MAX_PRIORITY_GET(HPM_PLIC->INFO));
+#endif
   if (port_ < PORT_COUNT && pin_ < PIN_COUNT && !HPM_GPIO_IsFastController(gpio_))
   {
     map[port_][pin_] = this;
@@ -156,7 +161,7 @@ ErrorCode HPMGPIO::EnableInterrupt()
   {
     route.controller = gpio_;
     route.irq = irq_;
-    intc_m_enable_irq_with_priority(irq_, 1);
+    intc_m_enable_irq_with_priority(irq_, irq_priority_);
   }
 
   ++route.enabled_pin_count;

@@ -90,8 +90,8 @@ extern "C" void EXTI15_10_IRQHandler(void)
 }
 
 CH32GPIO::CH32GPIO(GPIO_TypeDef* port, uint16_t pin, GPIO::Direction direction,
-                   GPIO::Pull pull, IRQn_Type irq)
-    : port_(port), pin_(pin), irq_(irq)
+                   GPIO::Pull pull, IRQn_Type irq, std::optional<uint8_t> irq_priority)
+    : port_(port), pin_(pin), irq_(irq), irq_priority_(irq_priority)
 {
   if (irq_ != NonMaskableInt_IRQn)
   {
@@ -246,6 +246,10 @@ void CH32GPIO::ConfigureEXTI(EXTITrigger_TypeDef trigger)
   exti.EXTI_LineCmd = ENABLE;
   EXTI_Init(&exti);
 
+  if (irq_priority_.has_value())
+  {
+    NVIC_SetPriority(irq_, *irq_priority_);
+  }
   NVIC_EnableIRQ(irq_);
 }
 

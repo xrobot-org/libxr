@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "libxr_def.hpp"
 #include DEF2STR(LIBXR_CH32_CONFIG_FILE)
@@ -30,11 +31,27 @@ class CH32I2C : public I2C
    * @brief 构造 I2C 驱动对象 / Construct I2C driver object
    * @details `slave_addr` 使用不带 R/W 位的原始 7 位或 10 位地址。
    *          `slave_addr` uses raw 7-bit or 10-bit addresses without the R/W bit.
+   * @param id I2C 外设编号 / I2C peripheral ID.
+   * @param dma_buff DMA 缓冲区 / DMA buffer.
+   * @param scl_port SCL 端口 / SCL GPIO port.
+   * @param scl_pin SCL 引脚 / SCL GPIO pin.
+   * @param sda_port SDA 端口 / SDA GPIO port.
+   * @param sda_pin SDA 引脚 / SDA GPIO pin.
+   * @param pin_remap 引脚重映射 / Pin remap configuration.
+   * @param dma_enable_min_size 启用 DMA 的最小传输长度 / Minimum size to enable DMA.
+   * @param default_clock_hz 默认时钟频率 (Hz) / Default clock frequency in Hz.
+   * @param ten_bit_addr 是否启用 10 位地址 / Enable 10-bit addressing.
+   * @param irq_priority 可选 PFIC 原始 `IPRIOR` 编码字节（非逻辑等级；有效位主要在
+   *                     `[7:5]`，抢占/子优先级划分取决于芯片与嵌套配置），用于所启用的
+   *                     DMA 与 I2C 错误中断线；留空（`std::nullopt`）保持 BSP 当前配置。
+   * / Optional raw PFIC `IPRIOR` byte (not an unshifted level; effective bits are mainly
+   * `[7:5]`, split per chip/nesting config) for enabled DMA and I2C error IRQs;
+   * `std::nullopt` keeps BSP settings.
    */
   CH32I2C(ch32_i2c_id_t id, RawData dma_buff, GPIO_TypeDef* scl_port, uint16_t scl_pin,
           GPIO_TypeDef* sda_port, uint16_t sda_pin, uint32_t pin_remap = 0,
           uint32_t dma_enable_min_size = 3, uint32_t default_clock_hz = 400000,
-          bool ten_bit_addr = false);
+          bool ten_bit_addr = false, std::optional<uint8_t> irq_priority = std::nullopt);
 
   ErrorCode Read(uint16_t slave_addr, RawData read_data, ReadOperation& op,
                  bool in_isr) override;

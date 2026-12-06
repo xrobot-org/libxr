@@ -13,12 +13,13 @@ CH32USBDeviceFS::CH32USBDeviceFS(
     uint16_t bcd,
     const std::initializer_list<const USB::DescriptorStrings::LanguagePack*>& languages,
     const std::initializer_list<const std::initializer_list<USB::DeviceClass*>>& configs,
-    ConstRawData uid, size_t pma_limit, uint8_t slot_count)
+    ConstRawData uid, size_t pma_limit, uint8_t slot_count,
+    std::optional<uint8_t> irq_priority)
     : USB::FSDevDevice(USB::FSDevIso{}, ControllerMemoryMap(), rx_ep_cfgs, tx_ep_cfgs,
                        packet_size, vid, pid, bcd, languages, configs, uid,
                        PmaLimit(pma_limit), slot_count)
 {
-  InitPlatform();
+  InitPlatform(irq_priority);
 }
 
 }  // namespace LibXR

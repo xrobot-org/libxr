@@ -13,15 +13,16 @@ namespace
 // SysTick timebase. First-time priority setup and flag publication run inside a
 // single-core Cortex-M0+ PRIMASK critical section so preempted initializers cannot
 // overwrite an application-customized priority later.
-void EnableIRQ(IRQn_Type irqn)
+void EnableIRQ(IRQn_Type irqn, uint32_t irq_priority)
 {
+  REQUIRE(irq_priority >= 1U && irq_priority < (1U << __NVIC_PRIO_BITS));
   if (group1_irq_priority_initialized.load(std::memory_order_acquire) == 0U)
   {
     const uint32_t PRIMASK = __get_PRIMASK();
     __disable_irq();
     if (group1_irq_priority_initialized.load(std::memory_order_relaxed) == 0U)
     {
-      NVIC_SetPriority(irqn, 1U);
+      NVIC_SetPriority(irqn, irq_priority);
       group1_irq_priority_initialized.store(1U, std::memory_order_release);
     }
     __set_PRIMASK(PRIMASK);
@@ -30,28 +31,30 @@ void EnableIRQ(IRQn_Type irqn)
 }
 }  // namespace
 
-void RegisterSource(uint32_t slot, IrqFn fn)
+void RegisterSource(uint32_t slot, IrqFn fn, uint32_t irq_priority)
 {
   group1_irq_table.RegisterAt(slot, fn);
-  EnableGroup1IRQ();
+  EnableGroup1IRQ(irq_priority);
 }
 
-void EnableGroup1IRQ()
+void EnableGroup1IRQ(uint32_t irq_priority)
 {
 #if defined(GPIOA_BASE)
-  EnableIRQ(GPIOA_INT_IRQn);
+  EnableIRQ(GPIOA_INT_IRQn, irq_priority);
 #elif defined(GPIOB_BASE)
-  EnableIRQ(GPIOB_INT_IRQn);
+  EnableIRQ(GPIOB_INT_IRQn, irq_priority);
 #elif defined(GPIOC_BASE)
-  EnableIRQ(GPIOC_INT_IRQn);
+  EnableIRQ(GPIOC_INT_IRQn, irq_priority);
 #elif defined(COMP0_BASE)
-  EnableIRQ(COMP0_INT_IRQn);
+  EnableIRQ(COMP0_INT_IRQn, irq_priority);
 #elif defined(COMP1_BASE)
-  EnableIRQ(COMP1_INT_IRQn);
+  EnableIRQ(COMP1_INT_IRQn, irq_priority);
 #elif defined(COMP2_BASE)
-  EnableIRQ(COMP2_INT_IRQn);
+  EnableIRQ(COMP2_INT_IRQn, irq_priority);
 #elif defined(TRNG_BASE)
-  EnableIRQ(TRNG_INT_IRQn);
+  EnableIRQ(TRNG_INT_IRQn, irq_priority);
+#else
+  (void)irq_priority;
 #endif
 }
 }  // namespace LibXR::MSPM0Group1Shared

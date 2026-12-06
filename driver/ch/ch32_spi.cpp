@@ -64,7 +64,8 @@ CH32SPI::CH32SPI(ch32_spi_id_t id, RawData dma_rx, RawData dma_tx, GPIO_TypeDef*
                  uint16_t sck_pin, GPIO_TypeDef* miso_port, uint16_t miso_pin,
                  GPIO_TypeDef* mosi_port, uint16_t mosi_pin, uint32_t pin_remap,
                  bool master_mode, bool firstbit_msb, uint16_t prescaler,
-                 uint32_t dma_enable_min_size, SPI::Configuration config)
+                 uint32_t dma_enable_min_size, SPI::Configuration config,
+                 std::optional<uint8_t> irq_priority)
     : SPI(dma_rx, dma_tx),
       instance_(ch32_spi_get_instance_id(id)),
       dma_rx_channel_(CH32_SPI_RX_DMA_CHANNEL_MAP[id]),
@@ -205,7 +206,12 @@ CH32SPI::CH32SPI(ch32_spi_id_t id, RawData dma_rx, RawData dma_tx, GPIO_TypeDef*
       di.DMA_M2M = DMA_M2M_Disable;
       DMA_Init(dma_rx_channel_, &di);
       DMA_ITConfig(dma_rx_channel_, DMA_IT_TC, ENABLE);
-      NVIC_EnableIRQ(CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_rx_channel_)]);
+      const IRQn_Type RX_DMA_IRQ = CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_rx_channel_)];
+      if (irq_priority.has_value())
+      {
+        NVIC_SetPriority(RX_DMA_IRQ, *irq_priority);
+      }
+      NVIC_EnableIRQ(RX_DMA_IRQ);
     }
     // TX 通道。
     // TX.
@@ -229,7 +235,12 @@ CH32SPI::CH32SPI(ch32_spi_id_t id, RawData dma_rx, RawData dma_tx, GPIO_TypeDef*
       di.DMA_M2M = DMA_M2M_Disable;
       DMA_Init(dma_tx_channel_, &di);
       DMA_ITConfig(dma_tx_channel_, DMA_IT_TC, ENABLE);
-      NVIC_EnableIRQ(CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_tx_channel_)]);
+      const IRQn_Type TX_DMA_IRQ = CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_tx_channel_)];
+      if (irq_priority.has_value())
+      {
+        NVIC_SetPriority(TX_DMA_IRQ, *irq_priority);
+      }
+      NVIC_EnableIRQ(TX_DMA_IRQ);
     }
   }
 
