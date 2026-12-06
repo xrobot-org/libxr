@@ -215,9 +215,13 @@ class SlotPoolBase
  * 要求从 `Publish()` 取号含 `SLOT_WRITING` 停顿到 `Take()` 认领、消费者上次
  * 同步或构造到 `Take()` 读入计数、以及单次 `Take()` 挂起期间，累计发布严格
  * 小于 2^29 次；多核下未同步旧条目的可见窗口至同槽复用之间严格小于 2^30 次）。
- * 适用于几到几十个槽的小容量场合，`Acquire`/`Take` 每轮是 O(N) 扫描，高争用
- * 下可能重试。一个被打断的操作只占住它自己的槽：任务停在 `Acquire`、写入、
- * `Publish`、`Take`、读取、`Release` 的任何中间点时，更高优先级中断里的
+ * 适用于几到几十个槽的小容量场合（建议槽数上限不超过 `16–32`，大容量或纯线程间
+ * 场景可改用 `SPSCQueue` 或其它常量时间队列），`Acquire`/`Take` 每轮是 O(N) 扫描，
+ * 高争用下可能重试。扫描循环内存序放宽前，STM32F407 基线实测开销约为：
+ * `Put = 183 + 14.9·N`、`Get = 196 + 26.0·N` cycles（作为对比，MPMC 队列恒定约
+ * `157` cycles；放宽后扫描阶段使用 `relaxed` 读，仅在扫描结束栅栏、`Publish`、
+ * `Release` 或 CAS 认领成功时同步）。一个被打断的操作只占住它自己的槽：任务停在
+ * `Acquire`、写入、 `Publish`、`Take`、读取、`Release` 的任何中间点时，更高优先级中断里的
  * `Put`/`Get` 都不会被挡住（并发交错下 `FULL`/`EMPTY` 为逐槽扫描结果，整池
  * 未必在调用期间曾同时全满或全空）。多生产者多消费者均可用；请勿在 NMI 中
  * 使用。出队按发布序号成功认领，同一发布者内部保序；不保证跨发布者的全局
@@ -233,8 +237,14 @@ class SlotPoolBase
  * prior synchronization or pool construction, and while a `Take()` call is
  * suspended, plus strictly fewer than 2^30 publishes between any ready ticket
  * visible to an unsynchronized consumer and same-slot reuse under multi-core
- * C++20). It targets small pools of a few to a few dozen slots; each
- * `Acquire`/`Take` pass is an O(N) scan and may retry under contention. An
+ * C++20). It targets small pools of a few to a few dozen slots (recommended
+ * upper bound `<= 16–32` slots; for larger capacities or pure thread-to-thread
+ * usage consider `SPSCQueue` or another O(1) queue); each `Acquire`/`Take`
+ * pass is an O(N) scan and may retry under contention. Before relaxing the
+ * scan-loop memory orders, measured STM32F407 baseline cost was `Put = 183 +
+ * 14.9*N` and `Get = 196 + 26.0*N` cycles (compared with ~`157` cycles constant
+ * for MPMC; scans now use `relaxed` loads and synchronize via a post-scan
+ * acquire fence in `Take()`, `Publish()`/`Release()`, and claim CAS success). An
  * interrupted operation only occupies its own slot: while a task stops at any
  * intermediate point of `Acquire`, writing, `Publish`, `Take`, reading or
  * `Release`, a higher-priority interrupt's `Put`/`Get` is never blocked by it

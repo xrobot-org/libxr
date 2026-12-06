@@ -76,15 +76,15 @@ ErrorCode SlotPoolBase::Acquire(size_t& index)
   {
     for (size_t i = 0; i < slot_count_; ++i)
     {
-      if (states_[i].load(std::memory_order_acquire) != SLOT_FREE)
+      if (states_[i].load(std::memory_order_relaxed) != SLOT_FREE)
       {
         continue;
       }
 
       uint32_t expected = SLOT_FREE;
       if (states_[i].compare_exchange_strong(expected, SLOT_WRITING,
-                                             std::memory_order_acq_rel,
-                                             std::memory_order_acquire))
+                                             std::memory_order_acquire,
+                                             std::memory_order_relaxed))
       {
         index = i;
         return ErrorCode::OK;
@@ -114,7 +114,7 @@ void SlotPoolBase::Publish(size_t index)
 
   uint32_t expected = SLOT_WRITING;
   const bool ok = states_[index].compare_exchange_strong(
-      expected, PackReady(seq), std::memory_order_release, std::memory_order_acquire);
+      expected, PackReady(seq), std::memory_order_release, std::memory_order_relaxed);
   ASSERT(ok);
 }
 
@@ -137,7 +137,7 @@ ErrorCode SlotPoolBase::Take(size_t& index)
 
     for (size_t i = 0; i < slot_count_; ++i)
     {
-      const uint32_t word = states_[i].load(std::memory_order_acquire);
+      const uint32_t word = states_[i].load(std::memory_order_relaxed);
       if ((word & STATE_MASK) != SLOT_READY)
       {
         continue;
@@ -164,6 +164,15 @@ ErrorCode SlotPoolBase::Take(size_t& index)
       }
     }
 
+    // 扫描过程使用 relaxed 读；若本轮观察到就绪槽，在读取 publish_end 前发一次 acquire
+    // 栅栏，保证任何已看到的就绪票对应的 publish_seq_++ 对后续 publish_end 可见。
+    // Scan loads are relaxed; if any ready slot was seen, one acquire fence
+    // before loading `publish_end` ensures its prior `publish_seq_++` is visible.
+    if (best != INVALID_INDEX || fallback != INVALID_INDEX)
+    {
+      std::atomic_thread_fence(std::memory_order_acquire);
+    }
+
     const uint32_t publish_end = publish_seq_.load(std::memory_order_acquire);
     const uint32_t advance = publish_end - pass_begin;
 
@@ -180,8 +189,8 @@ ErrorCode SlotPoolBase::Take(size_t& index)
 
       uint32_t expected = best_word;
       if (states_[best].compare_exchange_strong(expected, SLOT_READING,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire))
+                                                std::memory_order_acquire,
+                                                std::memory_order_relaxed))
       {
         index = best;
         return ErrorCode::OK;
@@ -207,8 +216,8 @@ ErrorCode SlotPoolBase::Take(size_t& index)
 
       uint32_t expected = fallback_word;
       if (states_[fallback].compare_exchange_strong(expected, SLOT_READING,
-                                                    std::memory_order_acq_rel,
-                                                    std::memory_order_acquire))
+                                                    std::memory_order_acquire,
+                                                    std::memory_order_relaxed))
       {
         index = fallback;
         return ErrorCode::OK;
@@ -238,7 +247,7 @@ void SlotPoolBase::Release(size_t index)
   // may release.
   ASSERT(expected == SLOT_WRITING || expected == SLOT_READING);
   const bool ok = states_[index].compare_exchange_strong(
-      expected, SLOT_FREE, std::memory_order_release, std::memory_order_acquire);
+      expected, SLOT_FREE, std::memory_order_release, std::memory_order_relaxed);
   ASSERT(ok);
 }
 
