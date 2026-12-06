@@ -50,11 +50,12 @@ class HPMDmaManager
 
   /**
    * @brief 确保 `dma_mgr_init()` 已执行且只执行一次 / Ensure `dma_mgr_init()` has
-   * run, exactly once.
+   *        run, exactly once.
    *
-   * @note 仅在线程或启动上下文（如驱动构造函数）调用，不可在中断中调用 /
-   * Call only from thread or startup context such as driver constructors, never
-   * from an ISR.
+   * @note 线程安全：可在多线程或启动上下文并发调用，内部仅执行一次 `dma_mgr_init()`；
+   *       不可在中断中调用。
+   *       Thread-safe across concurrent thread or startup calls (executes
+   *       `dma_mgr_init()` once); never call from an ISR.
    */
   static void EnsureInitialized();
 };

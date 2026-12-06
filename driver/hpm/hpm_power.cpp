@@ -29,12 +29,14 @@ void HPMPowerManager::Reset()
 /**
  * @brief 进入 power down 模式 / Enters the power down mode
  *
- * 有 PDGO 的 SoC（HPM5300 系列等）按 SDK 电源模式例程的做法设置关断计数后等待断电，
- * 由 RESETN 或 WAKEUP 引脚唤醒；没有 PDGO 的 SoC 退化为关中断后执行 WFI 等待。
- * SoCs with a PDGO (the HPM5300 series among others) set the turn-off counter as the
- * power mode sample of the SDK does and wait for the power down, woken up by the RESETN
- * or WAKEUP pin; SoCs without a PDGO fall back to disabling interrupts and executing
- * WFI.
+ * 有 PDGO 的 SoC（HPM5300 系列等）仅设置关断计数并等待断电，不修改 `PDGO
+ * DGO_CTR1.WAKEUP_EN`；默认通过 `RESETN` 或重新上电唤醒，若需 `WAKEUP` 引脚或定时
+ * 唤醒须由调用方预先配置。没有 PDGO 的 SoC 退化为关中断后执行 WFI 等待。
+ * SoCs with a PDGO (the HPM5300 series among others) only set the turn-off counter
+ * and wait for power down without modifying `PDGO DGO_CTR1.WAKEUP_EN`; default wakeup
+ * is via `RESETN` or power cycle, and callers needing `WAKEUP` pin or timer wakeup must
+ * configure it beforehand. SoCs without a PDGO fall back to disabling interrupts and
+ * executing WFI.
  */
 void HPMPowerManager::Shutdown()
 {

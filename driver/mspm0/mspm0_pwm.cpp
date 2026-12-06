@@ -1,16 +1,89 @@
 #include "mspm0_pwm.hpp"
 
+#include <atomic>
+
 using namespace LibXR;
 
-static constexpr uint32_t MAX_TIMER_LOAD = 65535;
-static constexpr uint32_t MAX_PRESCALER = 256;
-static constexpr uint32_t MAX_DIVIDE_RATIO = 8;
+namespace
+{
+
+constexpr uint32_t MAX_TIMER_LOAD = 65535;
+constexpr uint32_t MAX_PRESCALER = 256;
+constexpr uint32_t MAX_DIVIDE_RATIO = 8;
+constexpr size_t MAX_CACHED_TIMERS = 16U;
+
+struct TimerClockCacheEntry
+{
+  GPTIMER_Regs* timer = nullptr;
+  uint32_t source_clock = 0U;
+};
+
+TimerClockCacheEntry g_timer_clock_cache[MAX_CACHED_TIMERS];
+
+class PrimaskGuard
+{
+ public:
+  PrimaskGuard() : primask_(__get_PRIMASK())
+  {
+    __disable_irq();
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+  }
+
+  ~PrimaskGuard()
+  {
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    __set_PRIMASK(primask_);
+  }
+
+  PrimaskGuard(const PrimaskGuard&) = delete;
+  PrimaskGuard& operator=(const PrimaskGuard&) = delete;
+
+ private:
+  uint32_t primask_;
+};
+
+uint32_t LookupTimerSourceClockLocked(GPTIMER_Regs* timer)
+{
+  for (size_t i = 0U; i < MAX_CACHED_TIMERS; ++i)
+  {
+    if (g_timer_clock_cache[i].timer == timer)
+    {
+      return g_timer_clock_cache[i].source_clock;
+    }
+    if (g_timer_clock_cache[i].timer == nullptr)
+    {
+      break;
+    }
+  }
+  return 0U;
+}
+
+void RecordTimerSourceClockLocked(GPTIMER_Regs* timer, uint32_t source_clock)
+{
+  for (size_t i = 0U; i < MAX_CACHED_TIMERS; ++i)
+  {
+    if (g_timer_clock_cache[i].timer == timer)
+    {
+      return;
+    }
+    if (g_timer_clock_cache[i].timer == nullptr)
+    {
+      g_timer_clock_cache[i].timer = timer;
+      g_timer_clock_cache[i].source_clock = source_clock;
+      return;
+    }
+  }
+}
+
+}  // namespace
 
 MSPM0PWM::MSPM0PWM(MSPM0PWM::Resources res)
     : timer_(res.timer), channel_(res.channel), clock_freq_(res.clock_freq)
 {
   ASSERT(timer_ != nullptr);
   ASSERT(clock_freq_ > 0);
+  PrimaskGuard guard;
+  RecordTimerSourceClockLocked(timer_, clock_freq_);
 }
 
 ErrorCode MSPM0PWM::SetDutyCycle(float value)
@@ -55,10 +128,23 @@ ErrorCode MSPM0PWM::SetDutyCycle(float value)
 
 uint32_t MSPM0PWM::SourceClockFromSysCfg(GPTIMER_Regs* timer, uint32_t timer_clock_hz)
 {
+  ASSERT(timer != nullptr);
+  ASSERT(timer_clock_hz > 0U);
+
+  PrimaskGuard guard;
+  const uint32_t cached = LookupTimerSourceClockLocked(timer);
+  if (cached != 0U)
+  {
+    return cached;
+  }
+
   DL_Timer_ClockConfig config;
   DL_Timer_getClockConfig(timer, &config);
-  return timer_clock_hz * (static_cast<uint32_t>(config.divideRatio) + 1U) *
-         (static_cast<uint32_t>(config.prescale) + 1U);
+  const uint32_t source_clock = timer_clock_hz *
+                                (static_cast<uint32_t>(config.divideRatio) + 1U) *
+                                (static_cast<uint32_t>(config.prescale) + 1U);
+  RecordTimerSourceClockLocked(timer, source_clock);
+  return source_clock;
 }
 
 ErrorCode MSPM0PWM::SetConfig(Configuration config)
