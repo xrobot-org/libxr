@@ -810,7 +810,7 @@ class HPMI2C final : public I2C
    * @brief 等待异步 BLOCK 事务最终结果，并在超时时主动清理 /
    * Wait for an asynchronous BLOCK result and actively clean up on timeout.
    */
-  ErrorCode WaitForAsyncBlockResult(uint32_t timeout);
+  ErrorCode WaitForAsyncBlockResult(uint32_t transfer_gen, uint32_t timeout);
 
   /**
    * @brief 释放当前异步事务占用的总线相位 / Release the current asynchronous bus phase.

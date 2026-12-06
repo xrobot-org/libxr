@@ -166,16 +166,20 @@ class HPMI2CIrqGuard
  public:
   HPMI2CIrqGuard()
 #if LIBXR_HPM_I2C_HAS_INTERRUPT
-      : irq_state_(disable_global_irq(CSR_MSTATUS_MIE_MASK) & CSR_MSTATUS_MIE_MASK){}
+      : irq_state_(disable_global_irq(CSR_MSTATUS_MIE_MASK) & CSR_MSTATUS_MIE_MASK)
+  {
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+  }
 #else
       : irq_state_(0U)
   {
   }
 #endif
 
-        ~HPMI2CIrqGuard()
+  ~HPMI2CIrqGuard()
   {
 #if LIBXR_HPM_I2C_HAS_INTERRUPT
+    std::atomic_signal_fence(std::memory_order_acq_rel);
     restore_global_irq(irq_state_);
 #else
     (void)irq_state_;
@@ -1316,7 +1320,12 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
     return ans;
   }
 
-  async_busy_.store(1U, std::memory_order_release);
+  uint32_t transfer_gen = 0U;
+  {
+    HPMI2CIrqGuard irq_guard;
+    transfer_gen = ++async_generation_;
+    async_busy_.store(1U, std::memory_order_release);
+  }
   ClearAsyncContext();
   async_ctx_.kind = AsyncTransferKind::WRITE;
   async_ctx_.slave_addr = slave_addr;
@@ -1324,7 +1333,6 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
   async_ctx_.write_op = op;
   async_ctx_.flags = BuildTransferFlags(kI2CFlagWriteCheckAck);
   async_completion_claim_.store(0U, std::memory_order_release);
-  const uint32_t transfer_gen = ++async_generation_;
 
   op.MarkAsRunning();
   StartAsyncBlockWaitIfNeeded(op);
@@ -1349,7 +1357,7 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
     }
     if (op.type == WriteOperation::OperationType::BLOCK)
     {
-      return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+      return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
   }
@@ -1366,14 +1374,14 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
     }
     if (op.type == WriteOperation::OperationType::BLOCK)
     {
-      return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+      return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
   }
 
   if (op.type == WriteOperation::OperationType::BLOCK)
   {
-    return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+    return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
   }
   return ErrorCode::OK;
 }
@@ -1392,7 +1400,12 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
     return ans;
   }
 
-  async_busy_.store(1U, std::memory_order_release);
+  uint32_t transfer_gen = 0U;
+  {
+    HPMI2CIrqGuard irq_guard;
+    transfer_gen = ++async_generation_;
+    async_busy_.store(1U, std::memory_order_release);
+  }
   ClearAsyncContext();
   async_ctx_.kind = AsyncTransferKind::READ;
   async_ctx_.slave_addr = slave_addr;
@@ -1400,7 +1413,6 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
   async_ctx_.read_op = op;
   async_ctx_.flags = kI2CFlagRead;
   async_completion_claim_.store(0U, std::memory_order_release);
-  const uint32_t transfer_gen = ++async_generation_;
 
   op.MarkAsRunning();
   StartAsyncBlockWaitIfNeeded(op);
@@ -1425,7 +1437,7 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
     }
     if (op.type == ReadOperation::OperationType::BLOCK)
     {
-      return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+      return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
   }
@@ -1442,14 +1454,14 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
     }
     if (op.type == ReadOperation::OperationType::BLOCK)
     {
-      return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+      return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
   }
 
   if (op.type == ReadOperation::OperationType::BLOCK)
   {
-    return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+    return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
   }
   return ErrorCode::OK;
 }
@@ -1480,7 +1492,12 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
     return ans;
   }
 
-  async_busy_.store(1U, std::memory_order_release);
+  uint32_t transfer_gen = 0U;
+  {
+    HPMI2CIrqGuard irq_guard;
+    transfer_gen = ++async_generation_;
+    async_busy_.store(1U, std::memory_order_release);
+  }
   ClearAsyncContext();
   async_ctx_.kind = AsyncTransferKind::MEM_READ;
   async_ctx_.slave_addr = slave_addr;
@@ -1492,7 +1509,6 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
   async_ctx_.read_op = op;
   async_ctx_.flags = kI2CFlagRead;
   async_completion_claim_.store(0U, std::memory_order_release);
-  const uint32_t transfer_gen = ++async_generation_;
 
   op.MarkAsRunning();
   StartAsyncBlockWaitIfNeeded(op);
@@ -1559,7 +1575,7 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
     }
     if (op.type == ReadOperation::OperationType::BLOCK)
     {
-      return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+      return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
   }
@@ -1577,7 +1593,7 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
     }
     if (op.type == ReadOperation::OperationType::BLOCK)
     {
-      return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+      return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
   }
@@ -1585,7 +1601,7 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
 
   if (op.type == ReadOperation::OperationType::BLOCK)
   {
-    return WaitForAsyncBlockResult(op.data.sem_info.timeout);
+    return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
   }
   return ErrorCode::OK;
 }
@@ -1704,7 +1720,7 @@ ErrorCode HPMI2C::EnsureAsyncDmaReady()
   return ErrorCode::OK;
 }
 
-ErrorCode HPMI2C::WaitForAsyncBlockResult(uint32_t timeout)
+ErrorCode HPMI2C::WaitForAsyncBlockResult(uint32_t transfer_gen, uint32_t timeout)
 {
   const ErrorCode ans = block_wait_.Wait(timeout);
   if (ans == ErrorCode::TIMEOUT)
@@ -1712,7 +1728,7 @@ ErrorCode HPMI2C::WaitForAsyncBlockResult(uint32_t timeout)
     PendingAsyncCompletion pending{};
     {
       HPMI2CIrqGuard irq_guard;
-      if (AsyncTransferActive())
+      if (AsyncTransferActive() && async_generation_ == transfer_gen)
       {
         AsyncCompletionStateMachine::MarkFailure(async_ctx_, status_timeout, true);
         pending = CompleteAsyncTransferLocked(ErrorCode::TIMEOUT);
@@ -1749,12 +1765,14 @@ ErrorCode HPMI2C::EnableAsyncI2cIrq()
   {
     return ErrorCode::NOT_SUPPORT;
   }
-  if (g_hpm_i2c_instance_map[index] != nullptr && g_hpm_i2c_instance_map[index] != this)
   {
-    return ErrorCode::NOT_SUPPORT;
+    HPMI2CIrqGuard irq_guard;
+    if (g_hpm_i2c_instance_map[index] != nullptr && g_hpm_i2c_instance_map[index] != this)
+    {
+      return ErrorCode::NOT_SUPPORT;
+    }
+    g_hpm_i2c_instance_map[index] = this;
   }
-
-  g_hpm_i2c_instance_map[index] = this;
   i2c_clear_status(
       i2c_, I2C_STATUS_CMPL_MASK | I2C_STATUS_ADDRHIT_MASK | I2C_STATUS_ARBLOSE_MASK);
   i2c_enable_irq(i2c_, I2C_EVENT_TRANSACTION_COMPLETE | I2C_EVENT_LOSS_ARBITRATION);
