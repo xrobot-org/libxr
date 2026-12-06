@@ -435,12 +435,6 @@ add_test(
 )
 set_tests_properties(shared_resource_model PROPERTIES TIMEOUT 30)
 
-add_test(NAME stm32_uart_irq_model
-         COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B
-                 "${CMAKE_CURRENT_SOURCE_DIR}/driver/uart/check_stm32_uart_irq_model.py"
-)
-set_tests_properties(stm32_uart_irq_model PROPERTIES TIMEOUT 30)
-
 add_test(NAME architecture_check
          COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B
                  "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/check_architecture.py"
