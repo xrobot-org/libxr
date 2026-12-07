@@ -53,9 +53,12 @@ class HPMDmaManager
    *        run, exactly once.
    *
    * @note 线程安全：可在多线程或启动上下文并发调用，内部仅执行一次 `dma_mgr_init()`；
-   *       不可在中断中调用。
+   *       单核安全假定 `dma_mgr_init()` 不重开 `MSTATUS.MIE`，双核 HPM 上两个独立
+   *       链接的核镜像各自持有独立状态；不可在中断中调用。
    *       Thread-safe across concurrent thread or startup calls (executes
-   *       `dma_mgr_init()` once); never call from an ISR.
+   *       `dma_mgr_init()` once); single-core safety assumes `dma_mgr_init()` keeps
+   *       `MSTATUS.MIE` masked, and on dual-core HPM SoCs each independently linked
+   *       core image owns its own state; never call from an ISR.
    */
   static void EnsureInitialized();
 };
