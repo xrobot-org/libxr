@@ -12,13 +12,20 @@ constexpr uint32_t MAX_PRESCALER = 256;
 constexpr uint32_t MAX_DIVIDE_RATIO = 8;
 constexpr size_t MAX_CACHED_TIMERS = 16U;
 
+enum class CacheRecordResult : uint8_t
+{
+  OK,
+  CLOCK_MISMATCH,
+  FULL,
+};
+
 struct TimerClockCacheEntry
 {
   GPTIMER_Regs* timer = nullptr;
   uint32_t source_clock = 0U;
 };
 
-TimerClockCacheEntry g_timer_clock_cache[MAX_CACHED_TIMERS];
+constinit TimerClockCacheEntry g_timer_clock_cache[MAX_CACHED_TIMERS];
 
 class PrimaskGuard
 {
@@ -58,21 +65,24 @@ uint32_t LookupTimerSourceClockLocked(GPTIMER_Regs* timer)
   return 0U;
 }
 
-void RecordTimerSourceClockLocked(GPTIMER_Regs* timer, uint32_t source_clock)
+CacheRecordResult RecordTimerSourceClockLocked(GPTIMER_Regs* timer, uint32_t source_clock)
 {
   for (size_t i = 0U; i < MAX_CACHED_TIMERS; ++i)
   {
     if (g_timer_clock_cache[i].timer == timer)
     {
-      return;
+      return (g_timer_clock_cache[i].source_clock == source_clock)
+                 ? CacheRecordResult::OK
+                 : CacheRecordResult::CLOCK_MISMATCH;
     }
     if (g_timer_clock_cache[i].timer == nullptr)
     {
       g_timer_clock_cache[i].timer = timer;
       g_timer_clock_cache[i].source_clock = source_clock;
-      return;
+      return CacheRecordResult::OK;
     }
   }
+  return CacheRecordResult::FULL;
 }
 
 }  // namespace
@@ -82,8 +92,12 @@ MSPM0PWM::MSPM0PWM(MSPM0PWM::Resources res)
 {
   ASSERT(timer_ != nullptr);
   ASSERT(clock_freq_ > 0);
-  PrimaskGuard guard;
-  RecordTimerSourceClockLocked(timer_, clock_freq_);
+  CacheRecordResult record_result = CacheRecordResult::OK;
+  {
+    PrimaskGuard guard;
+    record_result = RecordTimerSourceClockLocked(timer_, clock_freq_);
+  }
+  ASSERT(record_result == CacheRecordResult::OK);
 }
 
 ErrorCode MSPM0PWM::SetDutyCycle(float value)
@@ -131,19 +145,23 @@ uint32_t MSPM0PWM::SourceClockFromSysCfg(GPTIMER_Regs* timer, uint32_t timer_clo
   ASSERT(timer != nullptr);
   ASSERT(timer_clock_hz > 0U);
 
-  PrimaskGuard guard;
-  const uint32_t cached = LookupTimerSourceClockLocked(timer);
-  if (cached != 0U)
+  uint32_t source_clock = 0U;
+  CacheRecordResult record_result = CacheRecordResult::OK;
   {
-    return cached;
-  }
+    PrimaskGuard guard;
+    source_clock = LookupTimerSourceClockLocked(timer);
+    if (source_clock != 0U)
+    {
+      return source_clock;
+    }
 
-  DL_Timer_ClockConfig config;
-  DL_Timer_getClockConfig(timer, &config);
-  const uint32_t source_clock = timer_clock_hz *
-                                (static_cast<uint32_t>(config.divideRatio) + 1U) *
-                                (static_cast<uint32_t>(config.prescale) + 1U);
-  RecordTimerSourceClockLocked(timer, source_clock);
+    DL_Timer_ClockConfig config;
+    DL_Timer_getClockConfig(timer, &config);
+    source_clock = timer_clock_hz * (static_cast<uint32_t>(config.divideRatio) + 1U) *
+                   (static_cast<uint32_t>(config.prescale) + 1U);
+    record_result = RecordTimerSourceClockLocked(timer, source_clock);
+  }
+  ASSERT(record_result == CacheRecordResult::OK);
   return source_clock;
 }
 
