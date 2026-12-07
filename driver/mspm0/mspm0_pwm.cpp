@@ -85,7 +85,7 @@ CacheRecordResult RecordTimerSourceClockLocked(GPTIMER_Regs* timer, uint32_t sou
       {
         return CacheRecordResult::CLOCK_MISMATCH;
       }
-      if (tolerance < g_timer_clock_cache[i].tolerance)
+      if (diff > 0U && tolerance < g_timer_clock_cache[i].tolerance)
       {
         g_timer_clock_cache[i].source_clock = source_clock;
         g_timer_clock_cache[i].tolerance = tolerance;
