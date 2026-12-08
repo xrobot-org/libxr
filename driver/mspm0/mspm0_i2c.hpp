@@ -39,19 +39,19 @@ class MSPM0I2C : public I2C
   MSPM0I2C(Resources res, RawData stage_buffer, uint32_t dma_enable_min_size = 8,
            I2C::Configuration config = {100000});
 
-  ErrorCode Read(uint16_t slave_addr, RawData read_data, ReadOperation& op,
+  ErrorCode Read(uint16_t slave_addr, RawData read_data, Callback callback,
                  bool in_isr = false) override;
 
-  ErrorCode Write(uint16_t slave_addr, ConstRawData write_data, WriteOperation& op,
+  ErrorCode Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
                   bool in_isr = false) override;
 
   ErrorCode MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                    ReadOperation& op,
+                    Callback callback,
                     MemAddrLength mem_addr_size = MemAddrLength::BYTE_8,
                     bool in_isr = false) override;
 
   ErrorCode MemWrite(uint16_t slave_addr, uint16_t mem_addr, ConstRawData write_data,
-                     WriteOperation& op,
+                     Callback callback,
                      MemAddrLength mem_addr_size = MemAddrLength::BYTE_8,
                      bool in_isr = false) override;
 

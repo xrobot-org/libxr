@@ -22,6 +22,7 @@
 #endif
 
 void test_assert();
+void test_bus();
 void test_linux_database_raw();
 void test_linux_database_sequential();
 void test_def();
@@ -303,6 +304,7 @@ constexpr GroupedTestCase kMainTestCases[] = {
     {"system_tests", {"ramfs", &RunVoidEntry<test_ramfs>, false}},
     {"system_tests", {"hardware_id", &RunVoidEntry<test_hardware_id>, false}},
     {"system_tests", {"power", &RunVoidEntry<test_power>, false}},
+    {"system_tests", {"bus", &RunVoidEntry<test_bus>, false}},
     {"system_tests",
      {"shared_resource", &RunVoidEntry<test_shared_resource>, true, false}},
     {"system_tests",

@@ -44,21 +44,21 @@ class ESP32I2C : public I2C
            bool enable_internal_pullup = true, uint32_t timeout_ms = 100U,
            uint32_t isr_enable_min_size = 32U);
 
-  ErrorCode Read(uint16_t slave_addr, RawData read_data, ReadOperation& op,
+  ErrorCode Read(uint16_t slave_addr, RawData read_data, Callback callback,
                  bool in_isr = false) override;
 
-  ErrorCode Write(uint16_t slave_addr, ConstRawData write_data, WriteOperation& op,
+  ErrorCode Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
                   bool in_isr = false) override;
 
   ErrorCode SetConfig(Configuration config) override;
 
   ErrorCode MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                    ReadOperation& op,
+                    Callback callback,
                     MemAddrLength mem_addr_size = MemAddrLength::BYTE_8,
                     bool in_isr = false) override;
 
   ErrorCode MemWrite(uint16_t slave_addr, uint16_t mem_addr, ConstRawData write_data,
-                     WriteOperation& op,
+                     Callback callback,
                      MemAddrLength mem_addr_size = MemAddrLength::BYTE_8,
                      bool in_isr = false) override;
 
@@ -88,12 +88,13 @@ class ESP32I2C : public I2C
   static void EncodeMemAddr(uint16_t mem_addr, size_t mem_len, uint8_t* out);
   ErrorCode ExecuteTransaction(uint16_t slave_addr, const uint8_t* write_payload,
                                size_t write_size, uint8_t* read_payload, size_t read_size,
-                               bool in_isr);
+                               bool in_isr, const uint8_t* write_prefix = nullptr,
+                               size_t write_prefix_size = 0U);
   ErrorCode StartAsyncTransaction(uint16_t slave_addr,
                                   const uint8_t* write_prefix_payload,
                                   size_t write_prefix_size, const uint8_t* write_payload,
                                   size_t write_size, uint8_t* read_payload,
-                                  size_t read_size, ReadOperation& op, bool in_isr);
+                                  size_t read_size, Callback callback, bool in_isr);
   ErrorCode KickAsyncTransaction();
   void FinishAsync(bool in_isr, ErrorCode ec);
   static bool IsValid7BitAddr(uint16_t addr);
@@ -116,7 +117,7 @@ class ESP32I2C : public I2C
   bool intr_installed_ = false;
 
   bool async_running_ = false;
-  ReadOperation async_op_{};
+  Callback async_callback_{};
   uint16_t async_slave_addr_ = 0U;
   std::array<uint8_t, 2> async_write_prefix_ = {};
   size_t async_write_prefix_size_ = 0U;
@@ -132,7 +133,6 @@ class ESP32I2C : public I2C
   bool async_write_addr_sent_ = false;
   bool async_write_stop_sent_ = false;
   bool async_read_addr_sent_ = false;
-  AsyncBlockWait block_wait_{};
 };
 
 }  // namespace LibXR

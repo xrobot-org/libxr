@@ -1,156 +1,102 @@
 #pragma once
 
+#include "bus.hpp"
 #include "libxr_rw.hpp"
 
 namespace LibXR
 {
+class I2CDevice;
 
 /**
- * @brief I2C（Inter-Integrated Circuit）接口类。
- *        I2C (Inter-Integrated Circuit) interface class.
- *
- * 该类提供 I2C 通信的基础接口，包括读、写以及配置 I2C 设备的功能。
- * This class provides a fundamental interface for I2C communication,
- * including read, write, and configuration functionalities.
+ * @brief I2C 原始物理接口及设备注册 / Raw I2C physical interface and device registration.
+ * @note 原始传输要求调用方独占空闲 Bus，不进行 ownership 检查。buffer 借用至回调。
+ *       Raw calls require caller ownership and idle hardware; no ownership checks.
+ *       Buffers are borrowed through completion. Non-OK rejects with no callback;
+ *       OK completes exactly once, possibly before return.
  */
-class I2C
+class I2C : public Bus
 {
  public:
-  /**
-   * @brief I2C 设备的配置信息结构体。
-   *        Configuration structure for an I2C device.
-   */
+  /** @brief I2C 总线配置参数 / I2C bus configuration parameters. */
   struct Configuration
   {
-    uint32_t
-        clock_speed;  ///< I2C 通信时钟速率（单位：Hz） / The I2C clock speed (in Hz).
+    uint32_t clock_speed;  ///< 总线时钟 Hz / Bus clock in Hz.
   };
-
-  /**
-   * @enum MemAddrLength
-   * @brief 定义 I2C 寄存器/存储器地址长度 / Defines the I2C memory address length.
-   */
+  /** @brief 器件寄存器地址宽度 / Device register address width. */
   enum class MemAddrLength : uint8_t
   {
-    BYTE_8,  ///< 8 位内存地址 / 8-bit memory address.
-    BYTE_16  ///< 16 位内存地址 / 16-bit memory address.
+    BYTE_8,  ///< 8 位寄存器地址 / 8-bit register address.
+    BYTE_16  ///< 16 位寄存器地址 / 16-bit register address.
   };
+  /** @brief 物理 I2C 传输完成回调类型 / Completion callback type for raw I2C transfers.
+   */
+  using Callback = LibXR::Callback<ErrorCode>;
 
   /**
-   * @brief 默认构造函数。
-   *        Default constructor.
+   * @brief 在 I2C 总线上注册设备句柄 / Register a device handle on the I2C bus.
+   * @param slave_addr 不含 R/W 位的从机地址；寻址宽度由后端配置决定 / Slave address
+   *                   without R/W bit; addressing width follows backend config.
    */
-  I2C() {}
-
-  /**
-   * @brief 读取 I2C 设备的数据。
-   *        Reads data from an I2C device.
-   *
-   * 该函数从指定的 I2C 从设备地址读取数据，并存储到 `read_data` 中。
-   * This function reads data from the specified I2C slave address
-   * and stores it in `read_data`.
-   *
-   * @param slave_addr 目标 I2C 从设备地址，不带 R/W 位。
-   *                   Target I2C slave address, no R/W bit included.
-   * @param read_data 存储读取数据的 `RawData` 对象。
-   *                  A `RawData` object to store the read data.
-   * @param op 读取操作对象，包含同步或异步操作模式。
-   *           Read operation object containing synchronous or asynchronous operation
-   * mode.
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 返回 `ErrorCode`，指示操作是否成功。
-   *         Returns an `ErrorCode` indicating whether the operation was successful.
-   */
-  virtual ErrorCode Read(uint16_t slave_addr, RawData read_data, ReadOperation& op,
+  I2CDevice RegisterDevice(uint16_t slave_addr);
+  /** @brief 原始 I2C 读 / Raw I2C read. */
+  virtual ErrorCode Read(uint16_t slave_addr, RawData data, Callback callback,
                          bool in_isr = false) = 0;
-
+  /** @brief 原始 I2C 写 / Raw I2C write. */
+  virtual ErrorCode Write(uint16_t slave_addr, ConstRawData data, Callback callback,
+                          bool in_isr = false) = 0;
   /**
-   * @brief 向 I2C 设备写入数据。
-   *        Writes data to an I2C device.
-   *
-   * 该函数将 `write_data` 写入指定的 I2C 从设备地址。
-   * This function writes `write_data` to the specified I2C slave address.
-   *
-   * @param slave_addr 目标 I2C 从设备地址，不带 R/W 位。
-   *                   Target I2C slave address, no R/W bit included.
-   * @param write_data 需要写入的数据，`ConstRawData` 类型。
-   *                   The data to be written, of type `ConstRawData`.
-   * @param op 写入操作对象，包含同步或异步操作模式。
-   *           Write operation object containing synchronous or asynchronous operation
-   * mode.
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 返回 `ErrorCode`，指示操作是否成功。
-   *         Returns an `ErrorCode` indicating whether the operation was successful.
-   */
-  virtual ErrorCode Write(uint16_t slave_addr, ConstRawData write_data,
-                          WriteOperation& op, bool in_isr = false) = 0;
-
-  /**
-   * @brief 配置 I2C 设备参数。
-   *        Configures the I2C device settings.
-   *
-   * 该函数用于设置 I2C 设备的参数，例如通信速率等。
-   * This function sets the parameters of the I2C device, such as the communication speed.
-   *
-   * @param config 包含 I2C 设置信息的 `Configuration` 结构体。
-   *               A `Configuration` structure containing I2C settings.
-   * @return 返回 `ErrorCode`，指示配置是否成功。
-   *         Returns an `ErrorCode` indicating whether the configuration was successful.
+   * @brief 持锁修改全局配置，不隐式等待 / Change global config under ownership, no
+   * implicit wait.
    */
   virtual ErrorCode SetConfig(Configuration config) = 0;
-
   /**
-   * @brief 从 I2C 设备指定寄存器读取数据。
-   *        Reads data from a specific register of an I2C device.
-   *
-   * 该函数从指定 I2C 从设备的寄存器地址读取数据，并存储到 `read_data` 中。
-   * This function reads data from the specified register of the I2C slave
-   * and stores it in `read_data`.
-   *
-   * @param slave_addr 目标 I2C 从设备地址，不带 R/W 位。
-   *                   Target I2C slave address, no R/W bit included.
-   * @param mem_addr 寄存器地址（通常为 8 位或 16 位）。
-   *                 Register address (typically 8-bit or 16-bit).
-   * @param read_data 用于存储读取数据的 `RawData` 对象。
-   *                  `RawData` object to store read data.
-   * @param op 异步或同步的读取操作对象。
-   *          Read operation object (sync or async).
-   * @param mem_addr_size 寄存器地址长度。
-   *                      Size of register address in bytes.
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 返回 `ErrorCode`，表示是否读取成功。
-   *         Returns `ErrorCode` indicating success or failure.
+   * @brief 地址前缀写 + repeated START 读 / Address-prefix write + repeated START read.
+   * @note 8/16 位寄存器地址便捷接口，不是任意器件协议。16 位地址高字节在前。
+   *       Convenience for 8/16-bit register addresses, MSB first for 16-bit addresses;
+   *       not a universal device protocol. One indivisible physical transaction.
    */
-  virtual ErrorCode MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                            ReadOperation& op,
-                            MemAddrLength mem_addr_size = MemAddrLength::BYTE_8,
+  virtual ErrorCode MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData data,
+                            Callback callback,
+                            MemAddrLength length = MemAddrLength::BYTE_8,
                             bool in_isr = false) = 0;
-
-  /**
-   * @brief 向 I2C 设备指定寄存器写入数据。
-   *        Writes data to a specific register of an I2C device.
-   *
-   * 该函数将 `write_data` 写入指定 I2C 从设备的寄存器地址。
-   * This function writes `write_data` to the specified register of the I2C slave.
-   *
-   * @param slave_addr 目标 I2C 从设备地址，不带 R/W 位。
-   *                   Target I2C slave address, no R/W bit included.
-   * @param mem_addr 寄存器地址（通常为 8 位或 16 位）。
-   *                 Register address (typically 8-bit or 16-bit).
-   * @param write_data 要写入的数据，`ConstRawData` 类型。
-   *                   Data to be written, of type `ConstRawData`.
-   * @param op 异步或同步的写入操作对象。
-   *          Write operation object (sync or async).
-   * @param mem_addr_size 寄存器地址长度。
-   *                      Size of register address in bytes.
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 返回 `ErrorCode`，表示是否写入成功。
-   *         Returns `ErrorCode` indicating success or failure.
-   */
-  virtual ErrorCode MemWrite(uint16_t slave_addr, uint16_t mem_addr,
-                             ConstRawData write_data, WriteOperation& op,
-                             MemAddrLength mem_addr_size = MemAddrLength::BYTE_8,
+  /** @brief 寄存器地址前缀写 / Memory-address-prefixed I2C write. */
+  virtual ErrorCode MemWrite(uint16_t slave_addr, uint16_t mem_addr, ConstRawData data,
+                             Callback callback,
+                             MemAddrLength length = MemAddrLength::BYTE_8,
                              bool in_isr = false) = 0;
 };
 
+/**
+ * @brief 共享 I2C 上的单槽设备句柄 / Single-request device handle on a shared I2C bus.
+ * @note 异步 buffer 借用至完成；BLOCK timeout 仅限 PENDING，开始后等真实终结。
+ *       Borrow async buffers through completion. BLOCK timeout is pending-only;
+ *       once active, wait through physical completion. Same-device overlap is BUSY.
+ */
+class I2CDevice : public BusDevice
+{
+ public:
+  /** @brief 调度一次 I2C 读传输 / Schedule an I2C read transfer. */
+  ErrorCode Read(RawData data, ReadOperation& op, BusLock* lock = nullptr,
+                 bool in_isr = false);
+  /** @brief 调度一次 I2C 写传输 / Schedule an I2C write transfer. */
+  ErrorCode Write(ConstRawData data, WriteOperation& op, BusLock* lock = nullptr,
+                  bool in_isr = false);
+  /** @brief 调度一次寄存器读 / Schedule a memory-address-prefixed read. */
+  ErrorCode MemRead(uint16_t reg, RawData data, ReadOperation& op,
+                    I2C::MemAddrLength length = I2C::MemAddrLength::BYTE_8,
+                    BusLock* lock = nullptr, bool in_isr = false);
+  /** @brief 调度一次寄存器写 / Schedule a memory-address-prefixed write. */
+  ErrorCode MemWrite(uint16_t reg, ConstRawData data, WriteOperation& op,
+                     I2C::MemAddrLength length = I2C::MemAddrLength::BYTE_8,
+                     BusLock* lock = nullptr, bool in_isr = false);
+  /** @brief 获取底层 I2C 总线引用 / Get the underlying I2C bus reference. */
+  I2C& GetBus() const { return static_cast<I2C&>(node_->bus_); }
+
+ private:
+  friend class I2C;
+  explicit I2CDevice(Detail::BusNode& node) : BusDevice(node) {}
+  ErrorCode Request(bool read, bool memory, uint16_t reg, RawData rx, ConstRawData tx,
+                    I2C::MemAddrLength length, Operation<ErrorCode>& op, BusLock* lock,
+                    bool in_isr);
+};
 }  // namespace LibXR

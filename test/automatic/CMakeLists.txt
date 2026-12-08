@@ -287,6 +287,7 @@ add_executable(
   core/rw/stdio/test_linux_stdio_print.cpp
   core/rw/write_port/test_write_port.cpp
   core/rw/write_stream/test_write_stream.cpp
+  driver/bus/test_bus.cpp
   driver/debug/jtag_general_gpio/test_jtag_general_gpio.cpp
   driver/debug/jtag_protocol/test_jtag_protocol.cpp
   driver/debug/swd_general_gpio/test_swd_general_gpio.cpp

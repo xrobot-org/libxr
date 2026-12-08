@@ -60,22 +60,16 @@ class STM32SPI : public SPI
   STM32SPI(SPI_HandleTypeDef* spi_handle, RawData dma_buff_rx, RawData dma_buff_tx,
            uint32_t dma_enable_min_size = 3);
 
-  ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data, OperationRW& op,
+  ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data, Callback callback,
                          bool in_isr) override;
 
   ErrorCode SetConfig(SPI::Configuration config) override;
-
-  ErrorCode MemRead(uint16_t reg, RawData read_data, OperationRW& op,
-                    bool in_isr) override;
-
-  ErrorCode MemWrite(uint16_t reg, ConstRawData write_data, OperationRW& op,
-                     bool in_isr) override;
 
   uint32_t GetMaxBusSpeed() const override;
 
   Prescaler GetMaxPrescaler() const override;
 
-  ErrorCode Transfer(size_t size, OperationRW& op, bool in_isr) override;
+  ErrorCode Transfer(bool second, size_t size, Callback callback, bool in_isr) override;
 
   SPI_HandleTypeDef* spi_handle_;  ///< HAL SPI 句柄 / HAL SPI handle.
 
@@ -85,18 +79,28 @@ class STM32SPI : public SPI
   uint32_t dma_enable_min_size_ =
       3;  ///< 启用 DMA 的最小传输字节数 / Minimum transfer size for DMA.
 
-  OperationRW rw_op_;  ///< 当前异步读写操作句柄 / Active read/write operation handle.
+  Callback completion_;       ///< 当前传输完成回调 / Active transfer completion callback.
+  RawData transfer_rx_;       ///< 当前传输接收缓冲 / Active transfer receive buffer.
+  size_t transfer_size_ = 0;  ///< 当前传输字节数 / Active transfer byte count.
+  bool transfer_active_ = false;  ///< 传输进行中标志 / Active transfer flag.
+  bool dma_read_ = false;         ///< 是否使用 DMA 接收 / Whether RX used DMA.
 
-  RawData read_buff_;  ///< 当前接收缓冲区 / Active receive buffer.
+  RawData read_buff_;  ///< 用户接收目标缓冲区 / User receive destination buffer.
 
-  bool mem_read_ =
-      false;  ///< 是否为寄存器读前置模式 / Whether reading with leading register prefix.
-  AsyncBlockWait block_wait_{};  ///< 阻塞等待辅助对象 / Blocking wait helper.
+  /**
+   * @brief 完成并结算当前 SPI 传输 / Finish and settle the active SPI transfer.
+   * @param in_isr 是否处于中断上下文 / Whether running in ISR context.
+   * @param result 传输结果状态 / Transfer completion result.
+   */
+  void FinishTransfer(bool in_isr, ErrorCode result);
 
   static STM32SPI* map[STM32_SPI_NUMBER];  ///< 按实例 ID 索引的驱动映射表 / Driver map
                                            ///< indexed by SPI ID. NOLINT
 
  private:
+  ErrorCode StartTransfer(RawData rx, ConstRawData tx, bool shared, bool second,
+                          size_t size, Callback callback, bool in_isr);
+
   /**
    * @brief DMA 启动失败后恢复 HAL 句柄
    *        Recover the HAL handle after a failed DMA start

@@ -70,27 +70,21 @@ namespace LibXR
  * busy, or no response, the driver attempts to rebuild the controller with the most
  * recent successful configuration.
  *
- * BLOCK 模式保持同步阻塞式传输；POLLING / CALLBACK / NONE 的 Write / Read / MemRead
- * 走 DMA 后台路径。DMA 通道和共享 HDMA 中断由 HPM SDK `dma_mgr` 组件管理，该组件是
- * 必需依赖（`CONFIG_DMA_MGR=1`，见 `hpm_dma.hpp`），构造函数通过
- * HPMDmaManager::EnsureInitialized() 完成一次性初始化。MemWrite 始终保持阻塞路径。
- * 对 10-bit / 扩展 flags 的 blocking 手工 phase 路径，地址阶段会显式等待
- * `ADDRHIT`，失败时按适配层策略强制 cleanup 并按原始 HPM 状态触发恢复链路。
- * BLOCK mode stays on synchronous blocking transfers. POLLING / CALLBACK / NONE use
- * the DMA backed path for Write / Read / MemRead. DMA channels and the shared HDMA
- * interrupt are managed by the HPM SDK `dma_mgr` component, which is a required
- * dependency (`CONFIG_DMA_MGR=1`, see `hpm_dma.hpp`); the constructor performs the
- * one-time initialization through HPMDmaManager::EnsureInitialized(). MemWrite always
- * stays on the blocking path.
- * For the blocking manual phase path used by 10-bit / extended-flag transfers, the
- * address phase explicitly waits for `ADDRHIT`; failures force adapter-level cleanup
- * and preserve the original HPM status for recovery handling.
+ * 通用 I2C 接口与 HPM 扩展接口均采用异步/同步回调模型；仅当返回 `ErrorCode::OK` 时
+ * 触发完成回调。7-bit 主机 `Write` / `Read` / `MemRead` 走 DMA 后台路径（由 HPM
+ * SDK `dma_mgr` 管理，`CONFIG_DMA_MGR=1`，见 `hpm_dma.hpp`）；`MemWrite` 与 10-bit /
+ * 扩展 flags 路径执行硬件同步阶段传输并在返回前触发回调。
+ * Common and HPM extension transfer APIs use a callback-only contract; completion
+ * callbacks run only when the call returns `ErrorCode::OK`. 7-bit master `Write` /
+ * `Read` / `MemRead` run asynchronously via `dma_mgr` (`CONFIG_DMA_MGR=1`, see
+ * `hpm_dma.hpp`), while `MemWrite` and 10-bit / extended-flag paths execute
+ * synchronous phase transfers and invoke the callback before returning.
  *
  * 后台 DMA 完成并不直接代表事务成功，驱动会在 DMA 结束后继续确认 I2C `CMPL`
- * 和后置状态，再通过 UpdateStatus() 或 AsyncBlockWait 报告最终结果。
+ * 和后置状态，再在硬件/DMA 清理完成后触发回调。
  * DMA completion alone is not treated as transfer success. After DMA finishes, the
- * driver still verifies I2C `CMPL` and post-transfer status before reporting the
- * final result through UpdateStatus() or AsyncBlockWait.
+ * driver still verifies I2C `CMPL` and post-transfer status before invoking the
+ * completion callback once hardware/DMA cleanup completes.
  * 异步完成路径的 `dma_done`、`cmpl_done`、`final_status` 和 `should_recover`
  * 原子状态由内部 AsyncCompletionStateMachine helper 统一更新，IRQ 和 DMA 回调只声明
  * 发生的事件。
@@ -316,12 +310,14 @@ class HPMI2C final : public I2C
    * Size must be greater than 0.
    * @param frame 分段类型：FIRST/NEXT/LAST / Frame type: FIRST, NEXT, or LAST.
    * @param check_ack 是否逐字节检查从机 ACK / Whether to check slave ACK byte by byte.
-   * @param op LibXR 写操作描述符 / LibXR write operation descriptor.
-   * @param in_isr 仅用于状态分发的中断上下文标志 / ISR-context flag for status dispatch.
-   * @return 返回本段事务的最终错误码 / Final error code for this frame.
+   * @param callback 完成回调 / Completion callback.
+   * @param in_isr 仅用于完成回调分发的中断上下文标志 / ISR-context flag for completion
+   * dispatch.
+   * @return 返回本段事务是否接纳（`OK` 表示已接纳并已触发回调） / Whether accepted (`OK`
+   * means callback ran).
    */
   ErrorCode SequenceWrite(uint16_t slave_addr, ConstRawData write_data,
-                          SequenceFrame frame, bool check_ack, WriteOperation& op,
+                          SequenceFrame frame, bool check_ack, Callback callback,
                           bool in_isr = false);
 
   /**
@@ -331,12 +327,14 @@ class HPMI2C final : public I2C
    * @param read_data 当前分段要读入的数据缓冲区，长度必须大于 0 / Destination buffer for
    * this frame. Size must be greater than 0.
    * @param frame 分段类型：FIRST/NEXT/LAST / Frame type: FIRST, NEXT, or LAST.
-   * @param op LibXR 读操作描述符 / LibXR read operation descriptor.
-   * @param in_isr 仅用于状态分发的中断上下文标志 / ISR-context flag for status dispatch.
-   * @return 返回本段事务的最终错误码 / Final error code for this frame.
+   * @param callback 完成回调 / Completion callback.
+   * @param in_isr 仅用于完成回调分发的中断上下文标志 / ISR-context flag for completion
+   * dispatch.
+   * @return 返回本段事务是否接纳（`OK` 表示已接纳并已触发回调） / Whether accepted (`OK`
+   * means callback ran).
    */
   ErrorCode SequenceRead(uint16_t slave_addr, RawData read_data, SequenceFrame frame,
-                         ReadOperation& op, bool in_isr = false);
+                         Callback callback, bool in_isr = false);
 
   /**
    * @brief 执行一段 HPM 扩展标志主机事务 / Execute one HPM master transfer with
@@ -346,12 +344,14 @@ class HPMI2C final : public I2C
    * @param data 数据缓冲区；按 flags 指示读或写 / Data buffer used for read or write
    * according to flags.
    * @param flags HPM 扩展事务标志组合 / Combined HPM extended transfer flags.
-   * @param op LibXR 读写操作描述符 / LibXR read/write operation descriptor.
-   * @param in_isr 仅用于状态分发的中断上下文标志 / ISR-context flag for status dispatch.
-   * @return 返回事务最终错误码 / Final transfer error code.
+   * @param callback 完成回调 / Completion callback.
+   * @param in_isr 仅用于完成回调分发的中断上下文标志 / ISR-context flag for completion
+   * dispatch.
+   * @return 返回事务是否接纳（`OK` 表示已接纳并已触发回调） / Whether accepted (`OK`
+   * means callback ran).
    */
   ErrorCode TransferWithFlags(uint16_t slave_addr, RawData data, uint16_t flags,
-                              ReadOperation& op, bool in_isr = false);
+                              Callback callback, bool in_isr = false);
 
   /**
    * @brief 执行一段 HPM 扩展标志主机写事务 / Execute one HPM master write transfer
@@ -361,12 +361,14 @@ class HPMI2C final : public I2C
    * @param data 要写出的数据缓冲区 / Data buffer to be transmitted.
    * @param flags HPM 扩展事务标志组合；READ 位若被传入会被忽略 / Combined HPM
    * extended transfer flags. The READ bit is ignored when provided.
-   * @param op LibXR 写操作描述符 / LibXR write operation descriptor.
-   * @param in_isr 仅用于状态分发的中断上下文标志 / ISR-context flag for status dispatch.
-   * @return 返回事务最终错误码 / Final transfer error code.
+   * @param callback 完成回调 / Completion callback.
+   * @param in_isr 仅用于完成回调分发的中断上下文标志 / ISR-context flag for completion
+   * dispatch.
+   * @return 返回事务是否接纳（`OK` 表示已接纳并已触发回调） / Whether accepted (`OK`
+   * means callback ran).
    */
   ErrorCode TransferWithFlags(uint16_t slave_addr, ConstRawData data, uint16_t flags,
-                              WriteOperation& op, bool in_isr = false);
+                              Callback callback, bool in_isr = false);
 
   /**
    * @brief 从 I2C 从设备读取字节 / Read bytes from an I2C slave.
@@ -377,20 +379,16 @@ class HPMI2C final : public I2C
    * Destination buffer. A zero-size buffer completes with OK without bus access.
    * For non-zero size, addr_ must be non-null and size_ must not exceed
    * I2C_SOC_TRANSFER_COUNT_MAX.
-   * @param op LibXR 读操作描述符，见类注释中的操作模式说明 /
-   * LibXR read operation descriptor. See class-level operation mode notes.
-   * @param in_isr 仅用于 CALLBACK/POLLING 完成分发的中断上下文标志 /
-   * ISR-context flag forwarded only to CALLBACK/POLLING completion handling.
-   * @return 成功返回 OK；空缓冲指针返回 PTR_NULL；从地址超出当前寻址模式范围返回
-   * ARG_ERR；
-   * 长度超限返回 SIZE_ERR；其余返回 HPM SDK 状态转换后的 TIMEOUT、BUSY、
-   * NO_RESPONSE、CHECK_ERR 或 FAILED /
-   * Returns OK on success, PTR_NULL for null non-empty buffer, SIZE_ERR for oversized
-   * transfer, ARG_ERR for slave addresses beyond the active addressing range, or
-   * converted HPM
-   * SDK status such as TIMEOUT, BUSY, NO_RESPONSE, CHECK_ERR, or FAILED.
+   * @param callback 完成回调 / Completion callback.
+   * @param in_isr 完成回调分发时的中断上下文标志 /
+   * ISR-context flag forwarded to synchronous completion callback handling.
+   * @return 成功接纳返回 OK（保证触发一次 callback）；空缓冲指针返回 PTR_NULL；从地址超出
+   * 范围返回 ARG_ERR；长度超限返回 SIZE_ERR；其余返回 HPM SDK 状态转换后的错误码 /
+   * Returns OK when accepted (guarantees callback runs once), PTR_NULL for null non-empty
+   * buffer, SIZE_ERR for oversized transfer, ARG_ERR for invalid slave addresses, or
+   * converted HPM SDK status on synchronous start/setup failure.
    */
-  ErrorCode Read(uint16_t slave_addr, RawData read_data, ReadOperation& op,
+  ErrorCode Read(uint16_t slave_addr, RawData read_data, Callback callback,
                  bool in_isr = false) override;
 
   /**
@@ -402,20 +400,16 @@ class HPMI2C final : public I2C
    * Source buffer. A zero-size buffer completes with OK without bus access.
    * For non-zero size, addr_ must be non-null and size_ must not exceed
    * I2C_SOC_TRANSFER_COUNT_MAX.
-   * @param op LibXR 写操作描述符，见类注释中的操作模式说明 /
-   * LibXR write operation descriptor. See class-level operation mode notes.
-   * @param in_isr 仅用于 CALLBACK/POLLING 完成分发的中断上下文标志 /
-   * ISR-context flag forwarded only to CALLBACK/POLLING completion handling.
-   * @return 成功返回 OK；空缓冲指针返回 PTR_NULL；从地址超出当前寻址模式范围返回
-   * ARG_ERR；
-   * 长度超限返回 SIZE_ERR；其余返回 HPM SDK 状态转换后的 TIMEOUT、BUSY、
-   * NO_RESPONSE、CHECK_ERR 或 FAILED /
-   * Returns OK on success, PTR_NULL for null non-empty buffer, SIZE_ERR for oversized
-   * transfer, ARG_ERR for slave addresses beyond the active addressing range, or
-   * converted HPM
-   * SDK status such as TIMEOUT, BUSY, NO_RESPONSE, CHECK_ERR, or FAILED.
+   * @param callback 完成回调 / Completion callback.
+   * @param in_isr 完成回调分发时的中断上下文标志 /
+   * ISR-context flag forwarded to synchronous completion callback handling.
+   * @return 成功接纳返回 OK（保证触发一次 callback）；空缓冲指针返回 PTR_NULL；从地址超出
+   * 范围返回 ARG_ERR；长度超限返回 SIZE_ERR；其余返回 HPM SDK 状态转换后的错误码 /
+   * Returns OK when accepted (guarantees callback runs once), PTR_NULL for null non-empty
+   * buffer, SIZE_ERR for oversized transfer, ARG_ERR for invalid slave addresses, or
+   * converted HPM SDK status on synchronous start/setup failure.
    */
-  ErrorCode Write(uint16_t slave_addr, ConstRawData write_data, WriteOperation& op,
+  ErrorCode Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
                   bool in_isr = false) override;
 
   /**
@@ -437,21 +431,19 @@ class HPMI2C final : public I2C
    * Destination buffer. A zero-size buffer completes with OK without bus access.
    * For non-zero size, addr_ must be non-null and size_ must not exceed
    * I2C_SOC_TRANSFER_COUNT_MAX.
-   * @param op LibXR 读操作描述符，见类注释中的操作模式说明 /
-   * LibXR read operation descriptor. See class-level operation mode notes.
+   * @param callback 完成回调 / Completion callback.
    * @param mem_addr_size 寄存器地址宽度：BYTE_8 或 BYTE_16 /
    * Register address width: BYTE_8 or BYTE_16.
-   * @param in_isr 仅用于 CALLBACK/POLLING 完成分发的中断上下文标志 /
-   * ISR-context flag forwarded only to CALLBACK/POLLING completion handling.
-   * @return 成功返回 OK；空缓冲指针返回 PTR_NULL；从地址超出当前寻址模式范围返回
-   * ARG_ERR；寄存器地址长度枚举无效时返回 ARG_ERR；
-   * 读载荷长度超限返回 SIZE_ERR；其余返回 HPM SDK 状态转换后的错误码 /
-   * Returns OK on success, PTR_NULL for null non-empty buffer, SIZE_ERR for oversized
-   * read payload, ARG_ERR for slave addresses beyond the active addressing range or
-   * invalid register-address enum, or converted HPM SDK status otherwise.
+   * @param in_isr 完成回调分发时的中断上下文标志 /
+   * ISR-context flag forwarded to synchronous completion callback handling.
+   * @return 成功接纳返回 OK（保证触发一次 callback）；空缓冲指针返回 PTR_NULL；参数异常
+   * 返回 ARG_ERR；长度超限返回 SIZE_ERR；其余返回 HPM SDK 状态转换后的错误码 /
+   * Returns OK when accepted (guarantees callback runs once), PTR_NULL for null non-empty
+   * buffer, SIZE_ERR for oversized read payload, ARG_ERR for invalid address/width,
+   * or converted HPM SDK status on synchronous start/setup failure.
    */
   ErrorCode MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                    ReadOperation& op,
+                    Callback callback,
                     MemAddrLength mem_addr_size = MemAddrLength::BYTE_8,
                     bool in_isr = false) override;
 
@@ -473,22 +465,19 @@ class HPMI2C final : public I2C
    * 不能超过 I2C_SOC_TRANSFER_COUNT_MAX /
    * Source payload buffer. For non-zero size, addr_ must be non-null. Address bytes
    * plus payload size must not exceed I2C_SOC_TRANSFER_COUNT_MAX.
-   * @param op LibXR 写操作描述符，见类注释中的操作模式说明 /
-   * LibXR write operation descriptor. See class-level operation mode notes.
+   * @param callback 完成回调 / Completion callback.
    * @param mem_addr_size 寄存器地址宽度：BYTE_8 或 BYTE_16 /
    * Register address width: BYTE_8 or BYTE_16.
-   * @param in_isr 仅用于 CALLBACK/POLLING 完成分发的中断上下文标志 /
-   * ISR-context flag forwarded only to CALLBACK/POLLING completion handling.
-   * @return 成功返回 OK；空载荷指针返回 PTR_NULL；从地址超出当前寻址模式范围返回
-   * ARG_ERR；寄存器地址长度枚举无效时返回 ARG_ERR；地址加载荷长度超限返回
-   * SIZE_ERR；其余返回 HPM SDK 状态转换后的错误码 /
-   * Returns OK on success, PTR_NULL for null non-empty payload, SIZE_ERR when address
-   * bytes plus payload exceed the hardware limit, ARG_ERR for slave addresses beyond
-   * the active addressing range or invalid register-address enum, or converted HPM
-   * SDK status otherwise.
+   * @param in_isr 完成回调分发时的中断上下文标志 /
+   * ISR-context flag forwarded to synchronous completion callback handling.
+   * @return 成功接纳返回 OK（保证触发一次 callback）；空载荷指针返回 PTR_NULL；参数异常
+   * 返回 ARG_ERR；地址加载荷超限返回 SIZE_ERR；其余返回 HPM SDK 状态转换后的错误码 /
+   * Returns OK when accepted (guarantees callback runs once), PTR_NULL for null non-empty
+   * payload, SIZE_ERR when address bytes plus payload exceed hardware limit, ARG_ERR
+   * for invalid address/width, or converted HPM SDK status on start/setup failure.
    */
   ErrorCode MemWrite(uint16_t slave_addr, uint16_t mem_addr, ConstRawData write_data,
-                     WriteOperation& op,
+                     Callback callback,
                      MemAddrLength mem_addr_size = MemAddrLength::BYTE_8,
                      bool in_isr = false) override;
 
@@ -538,8 +527,7 @@ class HPMI2C final : public I2C
     uint16_t flags = 0U;
     RawData read_data = {nullptr, 0};
     ConstRawData write_data = {nullptr, 0};
-    ReadOperation read_op = {};
-    WriteOperation write_op = {};
+    Callback completion{};
     std::atomic<hpm_stat_t> final_status{
         status_success};  ///< DMA/IRQ 共享最终状态 / Final status shared by DMA/IRQ.
     std::atomic<bool> should_recover{
@@ -553,9 +541,9 @@ class HPMI2C final : public I2C
    * @brief 异步 DMA/I2C 完成状态 helper / Async DMA/I2C completion state helper.
    *
    * 该 helper 集中更新 `dma_done`、`cmpl_done`、`final_status` 和 `should_recover`，
-   * 使 DMA 回调、I2C IRQ 和 BLOCK timeout 只表达发生的事件。
+   * 使 DMA 回调与 I2C IRQ 只表达发生的事件。
    * This helper centralizes updates to `dma_done`, `cmpl_done`, `final_status`, and
-   * `should_recover`, so DMA callbacks, I2C IRQ handling, and BLOCK timeout paths
+   * `should_recover`, so DMA callbacks and I2C IRQ handling
    * only report events.
    */
   struct AsyncCompletionStateMachine
@@ -741,75 +729,29 @@ class HPMI2C final : public I2C
                           bool recover_controller);
 
   /**
-   * @brief Start BLOCK wait state only for blocking operation descriptors.
-   */
-  template <typename Op>
-  void StartAsyncBlockWaitIfNeeded(Op& op)
-  {
-    if (op.type == Op::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
-  }
-
-  /**
-   * @brief Cancel BLOCK wait state only for blocking operation descriptors.
-   */
-  template <typename Op>
-  void CancelAsyncBlockWaitIfNeeded(Op& op)
-  {
-    if (op.type == Op::OperationType::BLOCK)
-    {
-      block_wait_.Cancel();
-    }
-  }
-
-  /**
-   * @brief Dispatch a completed async operation to its LibXR completion target.
-   */
-  template <typename Op>
-  void CompleteAsyncOperation(Op& op, bool in_isr, ErrorCode ans)
-  {
-    if (op.type == Op::OperationType::BLOCK)
-    {
-      (void)block_wait_.TryPost(in_isr, ans);
-    }
-    else
-    {
-      op.UpdateStatus(in_isr, ans);
-    }
-  }
-
-  /**
    * @brief 后台主机写事务提交 /
    * Submit one asynchronous master write transaction.
    */
   ErrorCode StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
-                            WriteOperation& op);
+                            Callback callback);
 
   /**
    * @brief 后台主机读事务提交 /
    * Submit one asynchronous master read transaction.
    */
-  ErrorCode StartReadAsync(uint16_t slave_addr, RawData read_data, ReadOperation& op);
+  ErrorCode StartReadAsync(uint16_t slave_addr, RawData read_data, Callback callback);
 
   /**
    * @brief 后台寄存器读事务提交 /
    * Submit one asynchronous memory/register read transaction.
    */
   ErrorCode StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                              ReadOperation& op, MemAddrLength mem_addr_size);
+                              Callback callback, MemAddrLength mem_addr_size);
 
   /**
    * @brief DMA manager 资源就绪检查 / Ensure DMA manager resource is ready.
    */
   ErrorCode EnsureAsyncDmaReady();
-
-  /**
-   * @brief 等待异步 BLOCK 事务最终结果，并在超时时主动清理 /
-   * Wait for an asynchronous BLOCK result and actively clean up on timeout.
-   */
-  ErrorCode WaitForAsyncBlockResult(uint32_t transfer_gen, uint32_t timeout);
 
   /**
    * @brief 释放当前异步事务占用的总线相位 / Release the current asynchronous bus phase.
@@ -844,10 +786,8 @@ class HPMI2C final : public I2C
   {
     bool claimed = false;
     bool should_recover = false;
-    AsyncTransferKind kind = AsyncTransferKind::NONE;
     ErrorCode ans = ErrorCode::OK;
-    ReadOperation read_op = {};
-    WriteOperation write_op = {};
+    Callback completion{};
   };
 
   /**
@@ -941,17 +881,13 @@ class HPMI2C final : public I2C
   void TryRecoverBusLines();
 
   /**
-   * @brief 完成 LibXR 操作状态更新或回调 /
-   * Complete LibXR operation status update or callback dispatch.
+   * @brief 触发完成回调并统一返回 `ErrorCode::OK` /
+   * Invoke completion callback and return `ErrorCode::OK`.
    */
-  template <typename Op>
-  static ErrorCode FinishOperation(Op& op, bool in_isr, ErrorCode ans)
+  static ErrorCode FinishOperation(Callback callback, bool in_isr, ErrorCode result)
   {
-    if (op.type != Op::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ans);
-    }
-    return ans;
+    callback.Run(in_isr, result);
+    return ErrorCode::OK;
   }
 
   LibXRHpmI2cType* i2c_;          ///< I2C 外设实例 / I2C peripheral instance.
@@ -968,7 +904,6 @@ class HPMI2C final : public I2C
   std::atomic<uint32_t> async_busy_{
       0U};  ///< 后台事务活动标志 / Asynchronous transfer active flag.
   AsyncTransferContext async_ctx_{};  ///< 后台事务上下文 / Async transfer context.
-  AsyncBlockWait block_wait_{};  ///< BLOCK 模式后台等待器 / BLOCK waiter for async path.
   std::atomic<uint32_t> async_completion_claim_{
       0U};  ///< 异步完成抢占标志 / Async completion claim flag.
   uint32_t async_generation_ =

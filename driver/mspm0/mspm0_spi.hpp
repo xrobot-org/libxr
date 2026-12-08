@@ -52,22 +52,17 @@ class MSPM0SPI : public SPI
                                         SPI::Prescaler::DIV_4, false},
            uint32_t irq_priority = 1U);
 
-  ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data, OperationRW& op,
+  ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data, Callback callback,
                          bool in_isr = false) override;
 
   ErrorCode SetConfig(SPI::Configuration config) override;
-
-  ErrorCode MemRead(uint16_t reg, RawData read_data, OperationRW& op,
-                    bool in_isr = false) override;
-
-  ErrorCode MemWrite(uint16_t reg, ConstRawData write_data, OperationRW& op,
-                     bool in_isr = false) override;
 
   uint32_t GetMaxBusSpeed() const override;
 
   Prescaler GetMaxPrescaler() const override;
 
-  ErrorCode Transfer(size_t size, OperationRW& op, bool in_isr = false) override;
+  ErrorCode Transfer(bool second, size_t size, Callback callback,
+                     bool in_isr = false) override;
 
   /**
    * @brief 分发指定 SPI 实例的 DMA/外设中断 / Dispatch interrupt events for an SPI
@@ -107,8 +102,7 @@ class MSPM0SPI : public SPI
   enum class DmaMode : uint8_t
   {
     DUPLEX,
-    RX_ONLY,
-    TX_ONLY
+    RX_ONLY
   };
 
 #if defined(SPI2_BASE)
@@ -123,13 +117,11 @@ class MSPM0SPI : public SPI
 
   ErrorCode PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len);
 
-  ErrorCode CompleteDmaOperation(OperationRW& op, bool in_isr);
+  void FinishTransfer(bool in_isr, ErrorCode result);
 
   void StartDmaDuplex(uint32_t count);
 
   void StartDmaRxOnly(uint32_t offset, uint32_t count);
-
-  void StartDmaTxOnly(uint32_t count);
 
   void StopDma();
 
@@ -139,10 +131,9 @@ class MSPM0SPI : public SPI
 
   Resources res_;
   uint32_t dma_enable_min_size_;
-  OperationRW rw_op_;
-  volatile ErrorCode dma_result_ = ErrorCode::OK;
+  Callback completion_;
+  bool transfer_second_ = false;
   RawData read_buff_;
-  bool mem_read_ = false;
   DmaMode dma_mode_ = DmaMode::DUPLEX;
   uint32_t masked_interrupts_for_tx_only_ = 0;
   uint32_t rx_only_offset_ = 0;

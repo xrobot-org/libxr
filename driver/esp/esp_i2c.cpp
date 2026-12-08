@@ -119,16 +119,10 @@ ErrorCode StartAndWaitSegment(i2c_hal_context_t& hal, int done_cmd_idx,
   return WaitSegmentDone(hal, done_cmd_idx, timeout_us);
 }
 
-template <typename OperationType>
-ErrorCode Complete(OperationType& op, bool in_isr, ErrorCode result)
+ErrorCode CompletePhysical(I2C::Callback callback, bool in_isr, ErrorCode result)
 {
-  // Synchronous fast path: BLOCK ops return directly without post+wait
-  // round-trip.
-  if (op.type != OperationType::OperationType::BLOCK)
-  {
-    op.UpdateStatus(in_isr, result);
-  }
-  return result;
+  callback.Run(in_isr, result);
+  return ErrorCode::OK;
 }
 
 }  // namespace
@@ -439,7 +433,7 @@ ErrorCode ESP32I2C::StartAsyncTransaction(uint16_t slave_addr,
                                           size_t write_prefix_size,
                                           const uint8_t* write_payload, size_t write_size,
                                           uint8_t* read_payload, size_t read_size,
-                                          ReadOperation& op, bool in_isr)
+                                          Callback callback, bool in_isr)
 {
   if (!initialized_ || (hal_.dev == nullptr))
   {
@@ -488,8 +482,7 @@ ErrorCode ESP32I2C::StartAsyncTransaction(uint16_t slave_addr,
   i2c_ll_disable_intr_mask(hal_.dev, I2C_LL_MASTER_EVENT_INTR);
   i2c_ll_clear_intr_mask(hal_.dev, I2C_LL_INTR_MASK);
 
-  async_op_ = op;
-  op.MarkAsRunning();
+  async_callback_ = callback;
   async_running_ = true;
   async_slave_addr_ = slave_addr;
   async_write_prefix_size_ = write_prefix_size;
@@ -516,7 +509,7 @@ ErrorCode ESP32I2C::StartAsyncTransaction(uint16_t slave_addr,
   {
     if (kick == ErrorCode::OK)
     {
-      FinishAsync(false, ErrorCode::OK);
+      FinishAsync(in_isr, ErrorCode::OK);
     }
     return ErrorCode::OK;
   }
@@ -710,8 +703,8 @@ void ESP32I2C::FinishAsync(bool in_isr, ErrorCode ec)
     i2c_ll_clear_intr_mask(hal_.dev, I2C_LL_INTR_MASK);
   }
 
-  ReadOperation op = async_op_;
-  async_op_ = {};
+  auto callback = async_callback_;
+  async_callback_ = {};
   async_running_ = false;
   async_write_prefix_size_ = 0U;
   async_write_prefix_offset_ = 0U;
@@ -728,14 +721,8 @@ void ESP32I2C::FinishAsync(bool in_isr, ErrorCode ec)
   async_read_addr_sent_ = false;
 
   Release();
-  if (op.type == ReadOperation::OperationType::BLOCK)
-  {
-    (void)block_wait_.TryPost(in_isr, ec);
-  }
-  else
-  {
-    op.UpdateStatus(in_isr, ec);
-  }
+
+  callback.Run(in_isr, ec);
 }
 
 ErrorCode ESP32I2C::InstallInterrupt()
@@ -831,7 +818,9 @@ void ESP32I2C::HandleInterrupt()
 
 ErrorCode ESP32I2C::ExecuteTransaction(uint16_t slave_addr, const uint8_t* write_payload,
                                        size_t write_size, uint8_t* read_payload,
-                                       size_t read_size, bool in_isr)
+                                       size_t read_size, bool in_isr,
+                                       const uint8_t* write_prefix,
+                                       size_t write_prefix_size)
 {
   if (!initialized_ || (hal_.dev == nullptr))
   {
@@ -879,7 +868,7 @@ ErrorCode ESP32I2C::ExecuteTransaction(uint16_t slave_addr, const uint8_t* write
   auto start_and_wait = [&](int done_cmd) -> ErrorCode
   { return StartAndWaitSegment(hal_, done_cmd, timeout_us); };
 
-  if ((write_size > 0U) || (read_size == 0U))
+  if ((write_size > 0U) || (write_prefix_size > 0U) || (read_size == 0U))
   {
     WriteCommand(hal_.dev, cmd_idx++, I2C_LL_CMD_RESTART, ACK_VALUE, ACK_VALUE,
                  NO_CHECK_ACK, 0U);
@@ -888,33 +877,42 @@ ErrorCode ESP32I2C::ExecuteTransaction(uint16_t slave_addr, const uint8_t* write
     WriteCommand(hal_.dev, cmd_idx++, I2C_LL_CMD_WRITE, ACK_VALUE, ACK_VALUE, CHECK_ACK,
                  1U);
 
-    size_t write_offset = 0U;
-    while (write_offset < write_size)
+    auto write_span = [&](const uint8_t* source, size_t size) -> ErrorCode
     {
-      const size_t chunk = std::min(write_size - write_offset, write_chunk_cap);
-      i2c_ll_write_txfifo(hal_.dev,
-                          static_cast<const uint8_t*>(write_payload) + write_offset,
-                          static_cast<uint8_t>(chunk));
-      write_offset += chunk;
-
-      WriteCommand(hal_.dev, cmd_idx++, I2C_LL_CMD_WRITE, ACK_VALUE, ACK_VALUE, CHECK_ACK,
-                   static_cast<uint8_t>(chunk));
-      WriteCommand(hal_.dev, cmd_idx++, I2C_LL_CMD_END, ACK_VALUE, ACK_VALUE,
-                   NO_CHECK_ACK, 0U);
-
-      const ErrorCode ec = start_and_wait(cmd_idx - 1);
-      if (ec != ErrorCode::OK)
+      size_t offset = 0U;
+      while (offset < size)
       {
-        if (!in_isr)
+        const size_t chunk = std::min(size - offset, write_chunk_cap);
+        i2c_ll_write_txfifo(hal_.dev, source + offset, static_cast<uint8_t>(chunk));
+        offset += chunk;
+        WriteCommand(hal_.dev, cmd_idx++, I2C_LL_CMD_WRITE, ACK_VALUE, ACK_VALUE,
+                     CHECK_ACK, static_cast<uint8_t>(chunk));
+        WriteCommand(hal_.dev, cmd_idx++, I2C_LL_CMD_END, ACK_VALUE, ACK_VALUE,
+                     NO_CHECK_ACK, 0U);
+        const ErrorCode result = start_and_wait(cmd_idx - 1);
+        if (result != ErrorCode::OK)
         {
-          (void)RecoverController();
+          return result;
         }
-        return ec;
+        cmd_idx = 0;
       }
-      cmd_idx = 0;
+      return ErrorCode::OK;
+    };
+    ErrorCode write_result = write_span(write_prefix, write_prefix_size);
+    if (write_result == ErrorCode::OK)
+    {
+      write_result = write_span(write_payload, write_size);
+    }
+    if (write_result != ErrorCode::OK)
+    {
+      if (!in_isr)
+      {
+        (void)RecoverController();
+      }
+      return write_result;
     }
 
-    if (write_size == 0U)
+    if (write_size == 0U && write_prefix_size == 0U)
     {
       if (read_size == 0U)
       {
@@ -1060,54 +1058,42 @@ ErrorCode ESP32I2C::SetConfig(Configuration config)
   return ans;
 }
 
-ErrorCode ESP32I2C::Write(uint16_t slave_addr, ConstRawData write_data,
-                          WriteOperation& op, bool in_isr)
+ErrorCode ESP32I2C::Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
+                          bool in_isr)
 {
   const ErrorCode init_ec = EnsureInitialized(in_isr);
   if (init_ec != ErrorCode::OK)
   {
-    return Complete(op, in_isr, init_ec);
+    return init_ec;
   }
 
   if (!IsValid7BitAddr(slave_addr))
   {
-    return Complete(op, in_isr, ErrorCode::ARG_ERR);
+    return ErrorCode::ARG_ERR;
   }
 
   if ((write_data.size_ > 0U) && (write_data.addr_ == nullptr))
   {
-    return Complete(op, in_isr, ErrorCode::PTR_NULL);
+    return ErrorCode::PTR_NULL;
   }
 
   if (!Acquire())
   {
-    return Complete(op, in_isr, ErrorCode::BUSY);
+    return ErrorCode::BUSY;
   }
 
   const size_t total_size = write_data.size_;
   if (ShouldUseInterruptAsync(total_size))
   {
-    if (op.type == WriteOperation::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
     const ErrorCode ans = StartAsyncTransaction(
         slave_addr, nullptr, 0U, static_cast<const uint8_t*>(write_data.addr_),
-        write_data.size_, nullptr, 0U, op, in_isr);
+        write_data.size_, nullptr, 0U, callback, in_isr);
     if (ans != ErrorCode::OK)
     {
-      if (op.type == WriteOperation::OperationType::BLOCK)
-      {
-        block_wait_.Cancel();
-      }
       Release();
-      return Complete(op, in_isr, ans);
+      return ans;
     }
-    if (op.type == WriteOperation::OperationType::BLOCK)
-    {
-      ASSERT_FROM_CALLBACK(!in_isr, in_isr);
-      return block_wait_.Wait(op.data.sem_info.timeout);
-    }
+
     return ErrorCode::OK;
   }
 
@@ -1115,57 +1101,45 @@ ErrorCode ESP32I2C::Write(uint16_t slave_addr, ConstRawData write_data,
       ExecuteTransaction(slave_addr, static_cast<const uint8_t*>(write_data.addr_),
                          write_data.size_, nullptr, 0U, in_isr);
   Release();
-  return Complete(op, in_isr, ans);
+  return CompletePhysical(callback, in_isr, ans);
 }
 
-ErrorCode ESP32I2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& op,
+ErrorCode ESP32I2C::Read(uint16_t slave_addr, RawData read_data, Callback callback,
                          bool in_isr)
 {
   const ErrorCode init_ec = EnsureInitialized(in_isr);
   if (init_ec != ErrorCode::OK)
   {
-    return Complete(op, in_isr, init_ec);
+    return init_ec;
   }
 
   if (!IsValid7BitAddr(slave_addr))
   {
-    return Complete(op, in_isr, ErrorCode::ARG_ERR);
+    return ErrorCode::ARG_ERR;
   }
 
   if ((read_data.size_ > 0U) && (read_data.addr_ == nullptr))
   {
-    return Complete(op, in_isr, ErrorCode::PTR_NULL);
+    return ErrorCode::PTR_NULL;
   }
 
   if (!Acquire())
   {
-    return Complete(op, in_isr, ErrorCode::BUSY);
+    return ErrorCode::BUSY;
   }
 
   const size_t total_size = read_data.size_;
   if (ShouldUseInterruptAsync(total_size))
   {
-    if (op.type == ReadOperation::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
     const ErrorCode ans = StartAsyncTransaction(slave_addr, nullptr, 0U, nullptr, 0U,
                                                 static_cast<uint8_t*>(read_data.addr_),
-                                                read_data.size_, op, in_isr);
+                                                read_data.size_, callback, in_isr);
     if (ans != ErrorCode::OK)
     {
-      if (op.type == ReadOperation::OperationType::BLOCK)
-      {
-        block_wait_.Cancel();
-      }
       Release();
-      return Complete(op, in_isr, ans);
+      return ans;
     }
-    if (op.type == ReadOperation::OperationType::BLOCK)
-    {
-      ASSERT_FROM_CALLBACK(!in_isr, in_isr);
-      return block_wait_.Wait(op.data.sem_info.timeout);
-    }
+
     return ErrorCode::OK;
   }
 
@@ -1173,38 +1147,43 @@ ErrorCode ESP32I2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& 
       ExecuteTransaction(slave_addr, nullptr, 0U, static_cast<uint8_t*>(read_data.addr_),
                          read_data.size_, in_isr);
   Release();
-  return Complete(op, in_isr, ans);
+  return CompletePhysical(callback, in_isr, ans);
 }
 
 ErrorCode ESP32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
-                             ConstRawData write_data, WriteOperation& op,
+                             ConstRawData write_data, Callback callback,
                              MemAddrLength mem_addr_size, bool in_isr)
 {
+  if (mem_addr_size != MemAddrLength::BYTE_8 && mem_addr_size != MemAddrLength::BYTE_16)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+
   const ErrorCode init_ec = EnsureInitialized(in_isr);
   if (init_ec != ErrorCode::OK)
   {
-    return Complete(op, in_isr, init_ec);
+    return init_ec;
   }
 
   if (!IsValid7BitAddr(slave_addr))
   {
-    return Complete(op, in_isr, ErrorCode::ARG_ERR);
+    return ErrorCode::ARG_ERR;
   }
 
   if ((write_data.size_ > 0U) && (write_data.addr_ == nullptr))
   {
-    return Complete(op, in_isr, ErrorCode::PTR_NULL);
+    return ErrorCode::PTR_NULL;
   }
 
   const size_t mem_len = MemAddrBytes(mem_addr_size);
   if (mem_len > MAX_WRITE_PAYLOAD)
   {
-    return Complete(op, in_isr, ErrorCode::SIZE_ERR);
+    return ErrorCode::SIZE_ERR;
   }
 
   if (!Acquire())
   {
-    return Complete(op, in_isr, ErrorCode::BUSY);
+    return ErrorCode::BUSY;
   }
 
   std::array<uint8_t, 2> mem_raw = {};
@@ -1213,92 +1192,59 @@ ErrorCode ESP32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
   const size_t total_size = mem_len + write_data.size_;
   if (ShouldUseInterruptAsync(total_size))
   {
-    if (op.type == WriteOperation::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
     const ErrorCode ans =
         StartAsyncTransaction(slave_addr, mem_raw.data(), mem_len,
                               static_cast<const uint8_t*>(write_data.addr_),
-                              write_data.size_, nullptr, 0U, op, in_isr);
+                              write_data.size_, nullptr, 0U, callback, in_isr);
     if (ans != ErrorCode::OK)
     {
-      if (op.type == WriteOperation::OperationType::BLOCK)
-      {
-        block_wait_.Cancel();
-      }
       Release();
-      return Complete(op, in_isr, ans);
+      return ans;
     }
-    if (op.type == WriteOperation::OperationType::BLOCK)
-    {
-      ASSERT_FROM_CALLBACK(!in_isr, in_isr);
-      return block_wait_.Wait(op.data.sem_info.timeout);
-    }
+
     return ErrorCode::OK;
   }
 
-  std::array<uint8_t, FIFO_LEN> staging = {};
-  const size_t max_chunk = MAX_WRITE_PAYLOAD - mem_len;
-  auto* src = static_cast<const uint8_t*>(write_data.addr_);
-  size_t offset = 0U;
-  ErrorCode ans = ErrorCode::OK;
-
-  if (write_data.size_ == 0U)
-  {
-    EncodeMemAddr(mem_addr, mem_len, staging.data());
-    ans = ExecuteTransaction(slave_addr, staging.data(), mem_len, nullptr, 0U, in_isr);
-  }
-  else
-  {
-    while (offset < write_data.size_)
-    {
-      const size_t chunk = std::min(write_data.size_ - offset, max_chunk);
-      const uint16_t cur_mem = static_cast<uint16_t>(mem_addr + offset);
-      EncodeMemAddr(cur_mem, mem_len, staging.data());
-      Memory::FastCopy(staging.data() + mem_len, src + offset, chunk);
-      ans = ExecuteTransaction(slave_addr, staging.data(), mem_len + chunk, nullptr, 0U,
-                               in_isr);
-      if (ans != ErrorCode::OK)
-      {
-        break;
-      }
-      offset += chunk;
-    }
-  }
-
+  const ErrorCode ans =
+      ExecuteTransaction(slave_addr, static_cast<const uint8_t*>(write_data.addr_),
+                         write_data.size_, nullptr, 0U, in_isr, mem_raw.data(), mem_len);
   Release();
-  return Complete(op, in_isr, ans);
+  return CompletePhysical(callback, in_isr, ans);
 }
 
 ErrorCode ESP32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                            ReadOperation& op, MemAddrLength mem_addr_size, bool in_isr)
+                            Callback callback, MemAddrLength mem_addr_size, bool in_isr)
 {
+  if (mem_addr_size != MemAddrLength::BYTE_8 && mem_addr_size != MemAddrLength::BYTE_16)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+
   const ErrorCode init_ec = EnsureInitialized(in_isr);
   if (init_ec != ErrorCode::OK)
   {
-    return Complete(op, in_isr, init_ec);
+    return init_ec;
   }
 
   if (!IsValid7BitAddr(slave_addr))
   {
-    return Complete(op, in_isr, ErrorCode::ARG_ERR);
+    return ErrorCode::ARG_ERR;
   }
 
   if ((read_data.size_ > 0U) && (read_data.addr_ == nullptr))
   {
-    return Complete(op, in_isr, ErrorCode::PTR_NULL);
+    return ErrorCode::PTR_NULL;
   }
 
   const size_t mem_len = MemAddrBytes(mem_addr_size);
   if (mem_len > MAX_WRITE_READ_PREFIX)
   {
-    return Complete(op, in_isr, ErrorCode::SIZE_ERR);
+    return ErrorCode::SIZE_ERR;
   }
 
   if (!Acquire())
   {
-    return Complete(op, in_isr, ErrorCode::BUSY);
+    return ErrorCode::BUSY;
   }
 
   std::array<uint8_t, 2> mem_raw = {};
@@ -1308,50 +1254,24 @@ ErrorCode ESP32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read
   const size_t total_size = mem_len + read_data.size_;
   if ((read_data.size_ > 0U) && ShouldUseInterruptAsync(total_size))
   {
-    if (op.type == ReadOperation::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
     const ErrorCode ans =
         StartAsyncTransaction(slave_addr, mem_raw.data(), mem_len, nullptr, 0U, dst,
-                              read_data.size_, op, in_isr);
+                              read_data.size_, callback, in_isr);
     if (ans != ErrorCode::OK)
     {
-      if (op.type == ReadOperation::OperationType::BLOCK)
-      {
-        block_wait_.Cancel();
-      }
       Release();
-      return Complete(op, in_isr, ans);
+      return ans;
     }
-    if (op.type == ReadOperation::OperationType::BLOCK)
-    {
-      ASSERT_FROM_CALLBACK(!in_isr, in_isr);
-      return block_wait_.Wait(op.data.sem_info.timeout);
-    }
+
     return ErrorCode::OK;
   }
 
-  size_t offset = 0U;
-  ErrorCode ans = ErrorCode::OK;
-
-  while (offset < read_data.size_)
-  {
-    const size_t chunk = std::min(read_data.size_ - offset, MAX_READ_PAYLOAD);
-    const uint16_t cur_mem = static_cast<uint16_t>(mem_addr + offset);
-    EncodeMemAddr(cur_mem, mem_len, mem_raw.data());
-
-    ans = ExecuteTransaction(slave_addr, mem_raw.data(), mem_len, dst + offset, chunk,
-                             in_isr);
-    if (ans != ErrorCode::OK)
-    {
-      break;
-    }
-    offset += chunk;
-  }
-
+  const ErrorCode ans = read_data.size_ == 0U
+                            ? ErrorCode::OK
+                            : ExecuteTransaction(slave_addr, mem_raw.data(), mem_len, dst,
+                                                 read_data.size_, in_isr);
   Release();
-  return Complete(op, in_isr, ans);
+  return CompletePhysical(callback, in_isr, ans);
 }
 
 }  // namespace LibXR

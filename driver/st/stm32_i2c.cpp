@@ -121,6 +121,16 @@ static inline ErrorCode MapHalStartFailure(const I2C_HandleTypeDef* hi2c,
   return (st == HAL_BUSY) ? ErrorCode::BUSY : ErrorCode::FAILED;
 }
 
+static inline ErrorCode MapHalCallbackStatus(const I2C_HandleTypeDef* hi2c)
+{
+#ifdef HAL_I2C_ERROR_NONE
+  return (hi2c->ErrorCode == HAL_I2C_ERROR_NONE) ? ErrorCode::OK : ErrorCode::FAILED;
+#else
+  UNUSED(hi2c);
+  return ErrorCode::OK;
+#endif
+}
+
 struct I2CFilterState
 {
   bool analog_filter{false};
@@ -131,7 +141,7 @@ static I2CFilterState CaptureI2CFilterState(const I2C_HandleTypeDef* handle);
 static void RestoreI2CFilterState(I2C_HandleTypeDef* handle, I2CFilterState state);
 static bool ResetI2CPeripheral(I2C_TypeDef* instance);
 
-static void RecoverAfterBlockTimeout(STM32I2C* i2c)
+static void RecoverPhysicalTransfer(STM32I2C* i2c)
 {
   DEV_ASSERT(i2c != nullptr);
 
@@ -166,21 +176,8 @@ static void RecoverAfterBlockTimeout(STM32I2C* i2c)
   }
 
   i2c->read_ = false;
-  i2c->read_op_ = {};
-  i2c->write_op_ = {};
   i2c->read_buff_ = {nullptr, 0};
   i2c->recovering_ = false;
-}
-
-static inline ErrorCode WaitBlockResultAndRecoverTimeout(STM32I2C* i2c, uint32_t timeout)
-{
-  DEV_ASSERT(i2c != nullptr);
-  const ErrorCode ans = i2c->block_wait_.Wait(timeout);
-  if (ans == ErrorCode::TIMEOUT)
-  {
-    RecoverAfterBlockTimeout(i2c);
-  }
-  return ans;
 }
 
 static bool ResetI2CPeripheral(I2C_TypeDef* instance)
@@ -650,263 +647,165 @@ STM32I2C::STM32I2C(I2C_HandleTypeDef* hi2c, RawData dma_buff,
   map[id_] = this;
 }
 
-ErrorCode STM32I2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& op,
+ErrorCode STM32I2C::Read(uint16_t slave_addr, RawData read_data, Callback callback,
                          bool in_isr)
 {
-  if (i2c_handle_->State != HAL_I2C_STATE_READY)
-  {
-    return ErrorCode::BUSY;
-  }
-
-  read_ = true;
-
-  const uint16_t dev_addr = EncodeHalDevAddress(i2c_handle_, slave_addr);
-
-  if (read_data.size_ > dma_enable_min_size_)
-  {
-    read_op_ = op;
-    read_buff_ = read_data;
-    if (op.type == ReadOperation::OperationType::BLOCK)
-    {
-      // Arm the BLOCK waiter before HAL exposes completion to IRQ context.
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
-    op.MarkAsRunning();
-    const HAL_StatusTypeDef st = HAL_I2C_Master_Receive_DMA(
-        i2c_handle_, dev_addr, reinterpret_cast<uint8_t*>(dma_buff_.addr_),
-        read_data.size_);
-    if (st != HAL_OK)
-    {
-      if (op.type == ReadOperation::OperationType::BLOCK)
-      {
-        block_wait_.Cancel();
-        return MapHalStartFailure(i2c_handle_, st);
-      }
-      if (op.type == ReadOperation::OperationType::POLLING)
-      {
-        op.UpdateStatus(in_isr, ErrorCode::BUSY);
-      }
-      return ErrorCode::BUSY;
-    }
-    if (op.type == ReadOperation::OperationType::BLOCK)
-    {
-      return WaitBlockResultAndRecoverTimeout(this, op.data.sem_info.timeout);
-    }
-    return ErrorCode::OK;
-  }
-  else
-  {
-    auto ans = HAL_I2C_Master_Receive(i2c_handle_, dev_addr,
-                                      reinterpret_cast<uint8_t*>(read_data.addr_),
-                                      read_data.size_, 20) == HAL_OK
-                   ? ErrorCode::OK
-                   : ErrorCode::BUSY;
-    // BLOCK 模式下沿用统一状态更新路径。
-    // Reuse the same status update path for BLOCK mode.
-    if (op.type != ReadOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ans);
-    }
-    return ans;
-  }
+  return StartTransfer(slave_addr, 0, read_data, {}, true, false, MemAddrLength::BYTE_8,
+                       callback, in_isr);
 }
 
-ErrorCode STM32I2C::Write(uint16_t slave_addr, ConstRawData write_data,
-                          WriteOperation& op, bool in_isr)
+ErrorCode STM32I2C::Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
+                          bool in_isr)
 {
-  if (i2c_handle_->State != HAL_I2C_STATE_READY)
-  {
-    return ErrorCode::BUSY;
-  }
-
-  read_ = false;
-
-  const uint16_t dev_addr = EncodeHalDevAddress(i2c_handle_, slave_addr);
-
-  Memory::FastCopy(dma_buff_.addr_, write_data.addr_, write_data.size_);
-
-  if (write_data.size_ > dma_enable_min_size_)
-  {
-    write_op_ = op;
-    if (op.type == WriteOperation::OperationType::BLOCK)
-    {
-      // Arm the BLOCK waiter before HAL exposes completion to IRQ context.
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
-    STM32_CleanDCacheByAddr(dma_buff_.addr_, write_data.size_);
-    op.MarkAsRunning();
-    const HAL_StatusTypeDef st = HAL_I2C_Master_Transmit_DMA(
-        i2c_handle_, dev_addr, reinterpret_cast<uint8_t*>(dma_buff_.addr_),
-        write_data.size_);
-    if (st != HAL_OK)
-    {
-      if (op.type == WriteOperation::OperationType::BLOCK)
-      {
-        block_wait_.Cancel();
-        return MapHalStartFailure(i2c_handle_, st);
-      }
-      if (op.type == WriteOperation::OperationType::POLLING)
-      {
-        op.UpdateStatus(in_isr, ErrorCode::BUSY);
-      }
-      return ErrorCode::BUSY;
-    }
-    if (op.type == WriteOperation::OperationType::BLOCK)
-    {
-      return WaitBlockResultAndRecoverTimeout(this, op.data.sem_info.timeout);
-    }
-    return ErrorCode::OK;
-  }
-  else
-  {
-    auto ans = HAL_I2C_Master_Transmit(i2c_handle_, dev_addr,
-                                       reinterpret_cast<uint8_t*>(dma_buff_.addr_),
-                                       write_data.size_, 20) == HAL_OK
-                   ? ErrorCode::OK
-                   : ErrorCode::BUSY;
-    if (op.type != WriteOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ans);
-    }
-    return ans;
-  }
+  return StartTransfer(slave_addr, 0, {}, write_data, false, false, MemAddrLength::BYTE_8,
+                       callback, in_isr);
 }
 
 ErrorCode STM32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                            ReadOperation& op, MemAddrLength mem_addr_size, bool in_isr)
+                            Callback callback, MemAddrLength length, bool in_isr)
 {
-  ASSERT_FROM_CALLBACK(read_data.size_ <= dma_buff_.size_, in_isr);
-
-  if (i2c_handle_->State != HAL_I2C_STATE_READY)
-  {
-    return ErrorCode::BUSY;
-  }
-
-  read_ = true;
-
-  const uint16_t dev_addr = EncodeHalDevAddress(i2c_handle_, slave_addr);
-
-  if (read_data.size_ > dma_enable_min_size_)
-  {
-    read_op_ = op;
-    read_buff_ = read_data;
-    if (op.type == ReadOperation::OperationType::BLOCK)
-    {
-      // Arm the BLOCK waiter before HAL exposes completion to IRQ context.
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
-    op.MarkAsRunning();
-    const HAL_StatusTypeDef st = HAL_I2C_Mem_Read_DMA(
-        i2c_handle_, dev_addr, mem_addr,
-        mem_addr_size == MemAddrLength::BYTE_8 ? I2C_MEMADD_SIZE_8BIT
-                                               : I2C_MEMADD_SIZE_16BIT,
-        reinterpret_cast<uint8_t*>(dma_buff_.addr_), read_data.size_);
-    if (st != HAL_OK)
-    {
-      if (op.type == ReadOperation::OperationType::BLOCK)
-      {
-        block_wait_.Cancel();
-        return MapHalStartFailure(i2c_handle_, st);
-      }
-      if (op.type == ReadOperation::OperationType::POLLING)
-      {
-        op.UpdateStatus(in_isr, ErrorCode::BUSY);
-      }
-      return ErrorCode::BUSY;
-    }
-    if (op.type == ReadOperation::OperationType::BLOCK)
-    {
-      return WaitBlockResultAndRecoverTimeout(this, op.data.sem_info.timeout);
-    }
-    return ErrorCode::OK;
-  }
-  else
-  {
-    auto ans =
-        HAL_I2C_Mem_Read(i2c_handle_, dev_addr, mem_addr,
-                         mem_addr_size == MemAddrLength::BYTE_8 ? I2C_MEMADD_SIZE_8BIT
-                                                                : I2C_MEMADD_SIZE_16BIT,
-                         reinterpret_cast<uint8_t*>(read_data.addr_), read_data.size_,
-                         20) == HAL_OK
-            ? ErrorCode::OK
-            : ErrorCode::BUSY;
-
-    if (op.type != ReadOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ans);
-    }
-    return ans;
-  }
+  return StartTransfer(slave_addr, mem_addr, read_data, {}, true, true, length, callback,
+                       in_isr);
 }
 
 ErrorCode STM32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
-                             ConstRawData write_data, WriteOperation& op,
-                             MemAddrLength mem_addr_size, bool in_isr)
+                             ConstRawData write_data, Callback callback,
+                             MemAddrLength length, bool in_isr)
 {
-  ASSERT_FROM_CALLBACK(write_data.size_ <= dma_buff_.size_, in_isr);
+  return StartTransfer(slave_addr, mem_addr, {}, write_data, false, true, length,
+                       callback, in_isr);
+}
 
-  if (i2c_handle_->State != HAL_I2C_STATE_READY)
+ErrorCode STM32I2C::StartTransfer(uint16_t slave_addr, uint16_t mem_addr, RawData rx,
+                                  ConstRawData tx, bool read, bool memory,
+                                  MemAddrLength length, Callback callback, bool in_isr)
+{
+  if (recovering_ || transfer_active_ || i2c_handle_->State != HAL_I2C_STATE_READY)
   {
     return ErrorCode::BUSY;
   }
-
-  read_ = false;
-
-  const uint16_t dev_addr = EncodeHalDevAddress(i2c_handle_, slave_addr);
-
-  Memory::FastCopy(dma_buff_.addr_, write_data.addr_, write_data.size_);
-
-  if (write_data.size_ > dma_enable_min_size_)
+  if (memory && length != MemAddrLength::BYTE_8 && length != MemAddrLength::BYTE_16)
   {
-    write_op_ = op;
-    if (op.type == WriteOperation::OperationType::BLOCK)
+    return ErrorCode::ARG_ERR;
+  }
+  const size_t size = read ? rx.size_ : tx.size_;
+  if (size > UINT16_MAX)
+  {
+    return ErrorCode::SIZE_ERR;
+  }
+  if (size && (read ? rx.addr_ == nullptr : tx.addr_ == nullptr))
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  if (!size)
+  {
+    callback.Run(in_isr, ErrorCode::OK);
+    return ErrorCode::OK;
+  }
+  const bool dma = size > dma_enable_min_size_;
+  if (dma && (!dma_buff_.addr_ || size > dma_buff_.size_))
+  {
+    return ErrorCode::SIZE_ERR;
+  }
+  const uint16_t address = EncodeHalDevAddress(i2c_handle_, slave_addr);
+  const uint16_t address_size =
+      length == MemAddrLength::BYTE_8 ? I2C_MEMADD_SIZE_8BIT : I2C_MEMADD_SIZE_16BIT;
+  auto* data = read ? static_cast<uint8_t*>(rx.addr_)
+                    : const_cast<uint8_t*>(static_cast<const uint8_t*>(tx.addr_));
+  if (dma)
+  {
+    data = static_cast<uint8_t*>(dma_buff_.addr_);
+    if (read)
     {
-      // Arm the BLOCK waiter before HAL exposes completion to IRQ context.
-      block_wait_.Start(*op.data.sem_info.sem);
+      STM32_InvalidateDCacheByAddr(data, size);
     }
-    STM32_CleanDCacheByAddr(dma_buff_.addr_, write_data.size_);
-    op.MarkAsRunning();
-    const HAL_StatusTypeDef st = HAL_I2C_Mem_Write_DMA(
-        i2c_handle_, dev_addr, mem_addr,
-        mem_addr_size == MemAddrLength::BYTE_8 ? I2C_MEMADD_SIZE_8BIT
-                                               : I2C_MEMADD_SIZE_16BIT,
-        reinterpret_cast<uint8_t*>(dma_buff_.addr_), write_data.size_);
-    if (st != HAL_OK)
+    else
     {
-      if (op.type == WriteOperation::OperationType::BLOCK)
+      if (data != tx.addr_)
       {
-        block_wait_.Cancel();
-        return MapHalStartFailure(i2c_handle_, st);
+        Memory::FastCopy(data, tx.addr_, size);
       }
-      if (op.type == WriteOperation::OperationType::POLLING)
-      {
-        op.UpdateStatus(in_isr, ErrorCode::BUSY);
-      }
-      return ErrorCode::BUSY;
+      STM32_CleanDCacheByAddr(data, size);
     }
-    if (op.type == WriteOperation::OperationType::BLOCK)
+  }
+  read_ = read;
+  dma_read_ = dma && read;
+  read_buff_ = rx;
+  completion_ = callback;
+  transfer_active_ = true;
+  HAL_StatusTypeDef status;
+  if (dma)
+  {
+    if (memory)
     {
-      return WaitBlockResultAndRecoverTimeout(this, op.data.sem_info.timeout);
+      status = read ? HAL_I2C_Mem_Read_DMA(i2c_handle_, address, mem_addr, address_size,
+                                           data, size)
+                    : HAL_I2C_Mem_Write_DMA(i2c_handle_, address, mem_addr, address_size,
+                                            data, size);
+    }
+    else
+    {
+      status = read ? HAL_I2C_Master_Receive_DMA(i2c_handle_, address, data, size)
+                    : HAL_I2C_Master_Transmit_DMA(i2c_handle_, address, data, size);
+    }
+    if (status != HAL_OK)
+    {
+      const auto error = MapHalStartFailure(i2c_handle_, status);
+      transfer_active_ = false;
+      completion_ = {};
+      read_ = false;
+      dma_read_ = false;
+      read_buff_ = {};
+      if (status != HAL_BUSY || i2c_handle_->State != HAL_I2C_STATE_READY)
+      {
+        RecoverPhysicalTransfer(this);
+      }
+      return error;
     }
     return ErrorCode::OK;
   }
+  if (memory)
+  {
+    status = read ? HAL_I2C_Mem_Read(i2c_handle_, address, mem_addr, address_size, data,
+                                     size, 20)
+                  : HAL_I2C_Mem_Write(i2c_handle_, address, mem_addr, address_size, data,
+                                      size, 20);
+  }
   else
   {
-    auto ans =
-        HAL_I2C_Mem_Write(i2c_handle_, dev_addr, mem_addr,
-                          mem_addr_size == MemAddrLength::BYTE_8 ? I2C_MEMADD_SIZE_8BIT
-                                                                 : I2C_MEMADD_SIZE_16BIT,
-                          reinterpret_cast<uint8_t*>(dma_buff_.addr_), write_data.size_,
-                          20) == HAL_OK
-            ? ErrorCode::OK
-            : ErrorCode::BUSY;
-
-    if (op.type != WriteOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ans);
-    }
-    return ans;
+    status = read ? HAL_I2C_Master_Receive(i2c_handle_, address, data, size, 20)
+                  : HAL_I2C_Master_Transmit(i2c_handle_, address, data, size, 20);
   }
+  FinishTransfer(
+      in_isr, status == HAL_OK ? ErrorCode::OK : MapHalStartFailure(i2c_handle_, status));
+  return ErrorCode::OK;
+}
+
+void STM32I2C::FinishTransfer(bool in_isr, ErrorCode result)
+{
+  if (recovering_ || !transfer_active_)
+  {
+    return;
+  }
+  transfer_active_ = false;
+  auto callback = completion_;
+  completion_ = {};
+  if (result != ErrorCode::OK)
+  {
+    RecoverPhysicalTransfer(this);
+  }
+  else if (dma_read_ && read_buff_.size_)
+  {
+    STM32_InvalidateDCacheByAddr(dma_buff_.addr_, read_buff_.size_);
+    if (read_buff_.addr_ != dma_buff_.addr_)
+    {
+      Memory::FastCopy(read_buff_.addr_, dma_buff_.addr_, read_buff_.size_);
+    }
+  }
+  read_ = false;
+  read_buff_ = {};
+  dma_read_ = false;
+  callback.Run(in_isr, result);
 }
 
 ErrorCode STM32I2C::SetConfig(Configuration config)
@@ -919,7 +818,7 @@ ErrorCode STM32I2C::SetConfig(Configuration config)
   }
   const auto is_busy = [this]()
   {
-    return recovering_ || i2c_handle_->State != HAL_I2C_STATE_READY ||
+    return recovering_ || transfer_active_ || i2c_handle_->State != HAL_I2C_STATE_READY ||
            i2c_handle_->Lock == HAL_LOCKED ||
            __HAL_I2C_GET_FLAG(i2c_handle_, I2C_FLAG_BUSY) != RESET;
   };
@@ -993,128 +892,46 @@ ErrorCode STM32I2C::SetConfig(Configuration config)
 
 extern "C" void HAL_I2C_MasterRxCpltCallback(I2C_HandleTypeDef* hi2c)
 {
-  STM32I2C* i2c = FindI2C(hi2c);
-  if (i2c && !i2c->recovering_ &&
-      (i2c->read_op_.type != ReadOperation::OperationType::NONE))
+  auto* i2c = FindI2C(hi2c);
+  if (i2c)
   {
-    ErrorCode ec = ErrorCode::OK;
-#ifdef HAL_I2C_ERROR_NONE
-    ec = (hi2c->ErrorCode == HAL_I2C_ERROR_NONE) ? ErrorCode::OK : ErrorCode::FAILED;
-#endif
-    STM32_InvalidateDCacheByAddr(i2c->dma_buff_.addr_, i2c->read_buff_.size_);
-    if (ec == ErrorCode::OK)
-    {
-      Memory::FastCopy(i2c->read_buff_.addr_, i2c->dma_buff_.addr_,
-                       i2c->read_buff_.size_);
-    }
-    if (i2c->read_op_.type == ReadOperation::OperationType::BLOCK)
-    {
-      (void)i2c->block_wait_.TryPost(true, ec);
-    }
-    else
-    {
-      i2c->read_op_.UpdateStatus(true, ec);
-    }
+    i2c->FinishTransfer(true, MapHalCallbackStatus(hi2c));
   }
 }
 
 extern "C" void HAL_I2C_MasterTxCpltCallback(I2C_HandleTypeDef* hi2c)
 {
-  STM32I2C* i2c = FindI2C(hi2c);
-  if (i2c && !i2c->recovering_ &&
-      (i2c->write_op_.type != WriteOperation::OperationType::NONE))
+  auto* i2c = FindI2C(hi2c);
+  if (i2c)
   {
-    ErrorCode ec = ErrorCode::OK;
-#ifdef HAL_I2C_ERROR_NONE
-    ec = (hi2c->ErrorCode == HAL_I2C_ERROR_NONE) ? ErrorCode::OK : ErrorCode::FAILED;
-#endif
-    if (i2c->write_op_.type == WriteOperation::OperationType::BLOCK)
-    {
-      (void)i2c->block_wait_.TryPost(true, ec);
-    }
-    else
-    {
-      i2c->write_op_.UpdateStatus(true, ec);
-    }
+    i2c->FinishTransfer(true, MapHalCallbackStatus(hi2c));
   }
 }
 
 extern "C" void HAL_I2C_MemTxCpltCallback(I2C_HandleTypeDef* hi2c)
 {
-  STM32I2C* i2c = FindI2C(hi2c);
-  if (i2c && !i2c->recovering_ &&
-      (i2c->write_op_.type != WriteOperation::OperationType::NONE))
+  auto* i2c = FindI2C(hi2c);
+  if (i2c)
   {
-    ErrorCode ec = ErrorCode::OK;
-#ifdef HAL_I2C_ERROR_NONE
-    ec = (hi2c->ErrorCode == HAL_I2C_ERROR_NONE) ? ErrorCode::OK : ErrorCode::FAILED;
-#endif
-    if (i2c->write_op_.type == WriteOperation::OperationType::BLOCK)
-    {
-      (void)i2c->block_wait_.TryPost(true, ec);
-    }
-    else
-    {
-      i2c->write_op_.UpdateStatus(true, ec);
-    }
+    i2c->FinishTransfer(true, MapHalCallbackStatus(hi2c));
   }
 }
 
 extern "C" void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef* hi2c)
 {
-  STM32I2C* i2c = FindI2C(hi2c);
-  if (i2c && !i2c->recovering_ &&
-      (i2c->read_op_.type != ReadOperation::OperationType::NONE))
+  auto* i2c = FindI2C(hi2c);
+  if (i2c)
   {
-    ErrorCode ec = ErrorCode::OK;
-#ifdef HAL_I2C_ERROR_NONE
-    ec = (hi2c->ErrorCode == HAL_I2C_ERROR_NONE) ? ErrorCode::OK : ErrorCode::FAILED;
-#endif
-    STM32_InvalidateDCacheByAddr(i2c->dma_buff_.addr_, i2c->read_buff_.size_);
-    if (ec == ErrorCode::OK)
-    {
-      Memory::FastCopy(i2c->read_buff_.addr_, i2c->dma_buff_.addr_,
-                       i2c->read_buff_.size_);
-    }
-    if (i2c->read_op_.type == ReadOperation::OperationType::BLOCK)
-    {
-      (void)i2c->block_wait_.TryPost(true, ec);
-    }
-    else
-    {
-      i2c->read_op_.UpdateStatus(true, ec);
-    }
+    i2c->FinishTransfer(true, MapHalCallbackStatus(hi2c));
   }
 }
 
 extern "C" void HAL_I2C_ErrorCallback(I2C_HandleTypeDef* hi2c)
 {
-  STM32I2C* i2c = FindI2C(hi2c);
-
-  if (i2c && !i2c->recovering_)
+  auto* i2c = FindI2C(hi2c);
+  if (i2c)
   {
-    if (i2c->read_)
-    {
-      if (i2c->read_op_.type == ReadOperation::OperationType::BLOCK)
-      {
-        (void)i2c->block_wait_.TryPost(true, ErrorCode::FAILED);
-      }
-      else
-      {
-        i2c->read_op_.UpdateStatus(true, ErrorCode::FAILED);
-      }
-    }
-    else
-    {
-      if (i2c->write_op_.type == WriteOperation::OperationType::BLOCK)
-      {
-        (void)i2c->block_wait_.TryPost(true, ErrorCode::FAILED);
-      }
-      else
-      {
-        i2c->write_op_.UpdateStatus(true, ErrorCode::FAILED);
-      }
-    }
+    i2c->FinishTransfer(true, ErrorCode::FAILED);
   }
 }
 

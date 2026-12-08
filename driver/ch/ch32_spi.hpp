@@ -1,13 +1,17 @@
 #pragma once
 
-#include "libxr.hpp"
-#include DEF2STR(LIBXR_CH32_CONFIG_FILE)
-
+#include <cstdint>
 #include <cstring>
 #include <optional>
 
-#include "ch32_spi_def.hpp"
 #include "libxr_def.hpp"
+#include DEF2STR(LIBXR_CH32_CONFIG_FILE)
+
+#ifdef SPI
+#undef SPI
+#endif
+
+#include "ch32_spi_def.hpp"
 #include "libxr_rw.hpp"
 #include "spi.hpp"
 
@@ -54,15 +58,11 @@ class CH32SPI : public SPI
           std::optional<uint8_t> irq_priority = std::nullopt);
 
   /// SPI 接口实现 / SPI interface overrides
-  ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data, OperationRW& op,
+  ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data, Callback callback,
                          bool in_isr) override;
   ErrorCode SetConfig(SPI::Configuration config) override;
-  ErrorCode MemRead(uint16_t reg, RawData read_data, OperationRW& op,
-                    bool in_isr) override;
-  ErrorCode MemWrite(uint16_t reg, ConstRawData write_data, OperationRW& op,
-                     bool in_isr) override;
 
-  ErrorCode Transfer(size_t size, OperationRW& op, bool in_isr) override;
+  ErrorCode Transfer(bool second, size_t size, Callback callback, bool in_isr) override;
   uint32_t GetMaxBusSpeed() const override;
   SPI::Prescaler GetMaxPrescaler() const override;
 
@@ -85,8 +85,7 @@ class CH32SPI : public SPI
 
   void StartDmaDuplex(uint32_t count);
   void StopDma();
-  void AbortDma(uint32_t transfer);
-  ErrorCode WaitBlock(uint32_t timeout);
+  ErrorCode WaitTransferIdle();
 
   void PrepareTxBuffer(ConstRawData write_data, uint32_t need_len, uint32_t prefix = 0,
                        uint8_t dummy = 0x00);
@@ -102,12 +101,10 @@ class CH32SPI : public SPI
   uint32_t dma_enable_min_size_;  ///< 启用 DMA 的最小传输字节数 / Minimum transfer size
                                   ///< for DMA.
 
-  OperationRW rw_op_;      ///< 当前异步读写操作句柄 / Active read/write operation handle.
-  RawData read_buff_;      ///< 当前接收缓冲区 / Active receive buffer.
-  bool mem_read_ = false;  ///< 是否跳过前导命令字节写回接收区 / Skip leading bytes when
-                           ///< capturing RX data.
-  bool busy_ = false;      ///< 传输忙碌标志 / Active transfer busy flag.
-  uint32_t dma_transfer_ = 0;  ///< 已开始的 DMA 传输数 / DMA transfers started
+  Callback completion_;  ///< 当前异步传输完成回调 / Active transfer completion callback.
+  bool transfer_second_ = false;  ///< 是否使用第二槽位缓冲 / Use second buffer slot flag.
+  RawData read_buff_;             ///< 当前接收缓冲区 / Active receive buffer.
+  bool busy_ = false;             ///< 传输忙碌标志 / Active transfer busy flag.
 
   uint16_t mode_;       ///< 主从模式配置（SPI_Mode_Master / Slave） / SPI_Mode_Master /
                         ///< SPI_Mode_Slave
@@ -122,8 +119,6 @@ class CH32SPI : public SPI
   uint16_t miso_pin_;        ///< MISO 引脚掩码 / MISO GPIO pin mask.
   GPIO_TypeDef* mosi_port_;  ///< MOSI 引脚端口 / MOSI GPIO port.
   uint16_t mosi_pin_;        ///< MOSI 引脚掩码 / MOSI GPIO pin mask.
-
-  AsyncBlockWait block_wait_{};  ///< 阻塞等待辅助对象 / Blocking wait helper.
 };
 
 }  // namespace LibXR

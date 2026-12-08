@@ -27,7 +27,7 @@ namespace LibXR::Test
  * @pre 独占总线；tx/rx 是独立工作 RAM，不能与彼此或后端正在使用的缓冲区重叠。
  *      Reserve the bus; tx/rx must be separate work RAM, disjoint from each other and
  * active backend buffers.
- * @param spi 已初始化的 SPI / Initialized SPI controller.
+ * @param spi 已注册的 SPI 设备 / Registered SPI device.
  * @param semaphore 调用方保留的 BLOCK 完成信号量 / Caller-retained semaphore for BLOCK
  * completion.
  * @param tx 发送工作缓冲区，内容会被覆盖 / Transmit work buffer; contents are
@@ -40,7 +40,7 @@ namespace LibXR::Test
  * @param iterations 重复轮数，每个长度均测试三种完成方式 /
  *        Rounds; every length uses all three completion modes.
  */
-inline void TestSPILoopback(SPI& spi, Semaphore& semaphore, RawData tx, RawData rx,
+inline void TestSPILoopback(SPIDevice& spi, Semaphore& semaphore, RawData tx, RawData rx,
                             std::initializer_list<size_t> lengths,
                             uint32_t timeout_ms = 1000, uint32_t iterations = 1000)
 {
@@ -57,6 +57,8 @@ inline void TestSPILoopback(SPI& spi, Semaphore& semaphore, RawData tx, RawData 
   }
   auto* sent = static_cast<uint8_t*>(tx.addr_);
   auto* received = static_cast<uint8_t*>(rx.addr_);
+  auto guard = spi.Lock(timeout_ms);
+  TEST_ASSERT(guard.Error() == ErrorCode::OK);
   Detail::TransferTestCompletion completion(semaphore, timeout_ms);
   for (uint32_t round = 0; round < iterations; ++round)
   {
@@ -75,7 +77,7 @@ inline void TestSPILoopback(SPI& spi, Semaphore& semaphore, RawData tx, RawData 
                        [&](SPI::OperationRW& operation)
                        {
                          return spi.ReadAndWrite({received, length}, {sent, length},
-                                                 operation, false);
+                                                 operation, guard.GetLock(), false);
                        });
         // 分别对照生成规则，避免收发缓冲区被同时改坏后仍相等。
         // Check both against the pattern, not just each other, to catch shared
@@ -98,7 +100,7 @@ inline void TestSPILoopback(SPI& spi, Semaphore& semaphore, RawData tx, RawData 
  *      Use the same 8-bit full-duplex master wiring and separate buffers, with double
  *      buffering disabled. Call from a normal task with an idle bus and a ready
  *      microsecond timebase.
- * @param spi 已初始化的 SPI / Initialized SPI controller.
+ * @param spi 已注册的 SPI 设备 / Registered SPI device.
  * @param semaphore 调用方保留的 BLOCK 完成信号量 / Caller-retained semaphore for BLOCK
  * completion.
  * @param config 后端支持的配置 / Configuration supported by the backend.
@@ -110,7 +112,8 @@ inline void TestSPILoopback(SPI& spi, Semaphore& semaphore, RawData tx, RawData 
  * @param max_elapsed_us 总耗时上限，包含调用、调度及传输间隙 / Upper bound including
  * calls, scheduling and transfer gaps.
  * @param iterations 传输次数 / Number of transfers.
- * @param timeout_ms 每次阻塞调用的超时 / Timeout for each blocking call.
+ * @param timeout_ms 排队超时，物理传输开始后等待终结 / Pending timeout; active transfers
+ * wait through completion.
  * @return 实测的传输耗时之和，单位微秒 / Measured sum of transfer times in microseconds.
  * @note 正常返回后保留新配置及工作区内容；重复调用可检查同配置重设和 A-B-A 切换。
  *       回环和耗时不能独立确认线路上的时钟极性和相位。
@@ -118,10 +121,10 @@ inline void TestSPILoopback(SPI& spi, Semaphore& semaphore, RawData tx, RawData 
  *       setup and A-B-A switching. Loopback and timing do not independently verify
  *       the electrical clock polarity or phase.
  */
-inline uint64_t TestSPIConfig(SPI& spi, Semaphore& semaphore, SPI::Configuration config,
-                              RawData tx, RawData rx, uint64_t min_elapsed_us,
-                              uint64_t max_elapsed_us, uint32_t iterations = 100,
-                              uint32_t timeout_ms = 1000)
+inline uint64_t TestSPIConfig(SPIDevice& spi, Semaphore& semaphore,
+                              SPI::Configuration config, RawData tx, RawData rx,
+                              uint64_t min_elapsed_us, uint64_t max_elapsed_us,
+                              uint32_t iterations = 100, uint32_t timeout_ms = 1000)
 {
   TEST_ASSERT(Timebase::IsReady() && iterations > 0);
   TEST_ASSERT(min_elapsed_us > 0 && max_elapsed_us >= min_elapsed_us);
@@ -134,7 +137,9 @@ inline uint64_t TestSPIConfig(SPI& spi, Semaphore& semaphore, SPI::Configuration
   TEST_ASSERT(tx_begin >= rx_begin ? tx_begin - rx_begin >= rx.size_
                                    : rx_begin - tx_begin >= tx.size_);
   SPI::OperationRW operation(semaphore, timeout_ms);
-  TEST_ASSERT(spi.SetConfig(config) == ErrorCode::OK);
+  auto guard = spi.Lock(timeout_ms);
+  TEST_ASSERT(guard.Error() == ErrorCode::OK);
+  TEST_ASSERT(spi.GetBus().SetConfig(config) == ErrorCode::OK);
   auto* sent = static_cast<uint8_t*>(tx.addr_);
   auto* received = static_cast<uint8_t*>(rx.addr_);
   uint64_t elapsed_us = 0;
@@ -150,7 +155,8 @@ inline uint64_t TestSPIConfig(SPI& spi, Semaphore& semaphore, SPI::Configuration
     // BLOCK 返回时传输已完成；准备和检查放在计时区间外。
     // BLOCK returns after completion; prepare and check outside the measured interval.
     const auto start = Timebase::GetMicroseconds();
-    TEST_ASSERT(spi.ReadAndWrite(rx, {sent, tx.size_}, operation) == ErrorCode::OK);
+    TEST_ASSERT(spi.ReadAndWrite(rx, {sent, tx.size_}, operation, guard.GetLock()) ==
+                ErrorCode::OK);
     elapsed_us += (Timebase::GetMicroseconds() - start).ToMicrosecond();
     TEST_ASSERT(elapsed_us <= max_elapsed_us);
     for (size_t i = 0; i < tx.size_; ++i)

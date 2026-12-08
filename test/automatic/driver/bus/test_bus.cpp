@@ -1,0 +1,687 @@
+/**
+ * @file test_bus.cpp
+ * @brief 共享总线请求、排队取消、权限与重入 / Shared-bus admission, cancellation,
+ * ownership and reentry.
+ */
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <semaphore>
+#include <thread>
+#include <vector>
+
+#include "i2c.hpp"
+#include "spi.hpp"
+#include "test_assert.hpp"
+
+using namespace LibXR;
+namespace
+{
+using namespace std::chrono_literals;
+using Status = Operation<ErrorCode>::OperationPollingStatus;
+
+struct FakeGPIO : GPIO
+{
+  bool value = true;
+  std::vector<bool> edges;
+  bool Read() override { return value; }
+  void Write(bool v) override
+  {
+    value = v;
+    edges.push_back(v);
+  }
+  ErrorCode EnableInterrupt() override { return ErrorCode::OK; }
+  ErrorCode DisableInterrupt() override { return ErrorCode::OK; }
+  ErrorCode SetConfig(Configuration) override { return ErrorCode::OK; }
+};
+
+struct FakeSPI : SPI
+{
+  std::array<uint8_t, 64> rx_storage{}, tx_storage{};
+  explicit FakeSPI()
+      : SPI({rx_storage.data(), rx_storage.size()},
+            {tx_storage.data(), tx_storage.size()})
+  {
+  }
+  Callback pending;
+  RawData rx;
+  ConstRawData tx;
+  bool deferred = true;
+  ErrorCode start_result = ErrorCode::OK;
+  ErrorCode completion_result = ErrorCode::OK;
+  std::atomic<unsigned> starts{0};
+  unsigned depth = 0, max_depth = 0;
+  std::vector<uint8_t> order;
+  ErrorCode SetConfig(Configuration cfg) override
+  {
+    GetConfig() = cfg;
+    return ErrorCode::OK;
+  }
+  uint32_t GetMaxBusSpeed() const override { return 64000000; }
+  Prescaler GetMaxPrescaler() const override { return Prescaler::DIV_256; }
+  ErrorCode ReadAndWrite(RawData r, ConstRawData t, Callback cb, bool isr) override
+  {
+    ++depth;
+    if (depth > max_depth)
+    {
+      max_depth = depth;
+    }
+    if (start_result != ErrorCode::OK)
+    {
+      --depth;
+      return start_result;
+    }
+    TEST_ASSERT(pending.Empty());
+    rx = r;
+    tx = t;
+    pending = cb;
+    order.push_back(t.size_ ? *static_cast<const uint8_t*>(t.addr_) : 0);
+    starts.fetch_add(1, std::memory_order_release);
+    if (!deferred)
+    {
+      Finish(completion_result, isr);
+    }
+    --depth;
+    return ErrorCode::OK;
+  }
+  ErrorCode Transfer(bool second, size_t size, Callback cb, bool isr) override
+  {
+    auto r = GetRxBuffer(second);
+    auto t = GetTxBuffer(second);
+    TEST_ASSERT(size <= r.size_ && size <= t.size_);
+    return ReadAndWrite({r.addr_, size}, {t.addr_, size}, cb, isr);
+  }
+  void Finish(ErrorCode ec = ErrorCode::OK, bool isr = true)
+  {
+    TEST_ASSERT(!pending.Empty());
+    if (ec == ErrorCode::OK && rx.size_)
+    {
+      auto* out = static_cast<uint8_t*>(rx.addr_);
+      for (size_t i = 0; i < rx.size_; ++i)
+      {
+        out[i] = i < tx.size_ ? static_cast<const uint8_t*>(tx.addr_)[i] : 0x5a;
+      }
+    }
+    auto cb = pending;
+    pending = {};
+    rx = {};
+    tx = {};
+    cb.Run(isr, ec);
+  }
+};
+
+struct FakeI2C : I2C
+{
+  uint16_t address = 0, reg = 0;
+  MemAddrLength width = MemAddrLength::BYTE_8;
+  unsigned kind = 0;
+  ErrorCode SetConfig(Configuration) override { return ErrorCode::OK; }
+  ErrorCode Read(uint16_t a, RawData data, Callback cb, bool isr) override
+  {
+    address = a;
+    kind = 0;
+    std::memset(data.addr_, 0x61, data.size_);
+    cb.Run(isr, ErrorCode::OK);
+    return ErrorCode::OK;
+  }
+  ErrorCode Write(uint16_t a, ConstRawData, Callback cb, bool isr) override
+  {
+    address = a;
+    kind = 1;
+    cb.Run(isr, ErrorCode::OK);
+    return ErrorCode::OK;
+  }
+  ErrorCode MemRead(uint16_t a, uint16_t r, RawData data, Callback cb, MemAddrLength len,
+                    bool isr) override
+  {
+    reg = r;
+    width = len;
+    auto ec = Read(a, data, cb, isr);
+    kind = 2;
+    return ec;
+  }
+  ErrorCode MemWrite(uint16_t a, uint16_t r, ConstRawData data, Callback cb,
+                     MemAddrLength len, bool isr) override
+  {
+    reg = r;
+    width = len;
+    auto ec = Write(a, data, cb, isr);
+    kind = 3;
+    return ec;
+  }
+};
+
+void TestRoundRobinAndReentry()
+{
+  FakeSPI bus;
+  auto a = bus.RegisterDevice(), b = bus.RegisterDevice(), c = bus.RegisterDevice();
+  uint8_t av = 1, bv = 2, cv = 3, rx = 0;
+  std::atomic<Status> bs{Status::READY}, cs{Status::READY};
+  WriteOperation bop(bs), cop(cs);
+  struct Context
+  {
+    SPIDevice* a;
+    uint8_t* tx;
+    uint8_t* rx;
+    WriteOperation* op;
+    unsigned calls = 0;
+  } ctx{&a, &av, &rx, nullptr};
+  auto cb = Callback<ErrorCode>::Create(
+      [](bool, Context* c, ErrorCode ec)
+      {
+        TEST_ASSERT(ec == ErrorCode::OK);
+        if (++c->calls == 1)
+        {
+          TEST_ASSERT(c->a->ReadAndWrite(*c->rx, *c->tx, *c->op) == ErrorCode::OK);
+        }
+      },
+      &ctx);
+  WriteOperation aop(cb);
+  ctx.op = &aop;
+  TEST_ASSERT(a.ReadAndWrite(rx, av, aop) == ErrorCode::OK);
+  TEST_ASSERT(a.ReadAndWrite(rx, av, aop) == ErrorCode::BUSY);
+  TEST_ASSERT(c.Write(cv, cop) == ErrorCode::OK);
+  TEST_ASSERT(b.Write(bv, bop) == ErrorCode::OK);
+  TEST_ASSERT(bs.load() == Status::RUNNING && cs.load() == Status::RUNNING);
+  bus.Finish();
+  bus.Finish();
+  bus.Finish();
+  bus.Finish();
+  TEST_ASSERT((bus.order == std::vector<uint8_t>{1, 2, 3, 1}));
+  TEST_ASSERT(ctx.calls == 2 && rx == 1 && bs.load() == Status::DONE &&
+              cs.load() == Status::DONE);
+}
+
+void TestInlineAndErrors()
+{
+  FakeSPI bus;
+  FakeGPIO gpio;
+  auto dev = bus.RegisterDevice(&gpio);
+  uint8_t data = 7;
+  struct Context
+  {
+    SPIDevice* d;
+    uint8_t* data;
+    WriteOperation* op;
+    unsigned count = 0;
+  } ctx{&dev, &data, nullptr};
+  auto cb = Callback<ErrorCode>::Create(
+      [](bool, Context* c, ErrorCode ec)
+      {
+        TEST_ASSERT(ec == ErrorCode::OK);
+        if (++c->count < 2000)
+        {
+          TEST_ASSERT(c->d->Write(*c->data, *c->op) == ErrorCode::OK);
+        }
+      },
+      &ctx);
+  WriteOperation op(cb);
+  ctx.op = &op;
+  bus.deferred = false;
+  TEST_ASSERT(dev.Write(data, op) == ErrorCode::OK);
+  TEST_ASSERT(ctx.count == 2000 && bus.max_depth == 1 && gpio.value);
+  bus.start_result = ErrorCode::FAILED;
+  std::atomic<Status> ps{Status::READY};
+  WriteOperation poll(ps);
+  TEST_ASSERT(dev.Write(data, poll) == ErrorCode::OK);
+  TEST_ASSERT(ps.load() == Status::ERROR && gpio.value);
+  bus.start_result = ErrorCode::OK;
+  bus.completion_result = ErrorCode::FAILED;
+  TEST_ASSERT(dev.Write(data, poll) == ErrorCode::OK);
+  TEST_ASSERT(ps.load() == Status::ERROR && gpio.value);
+  bus.completion_result = ErrorCode::OK;
+  TEST_ASSERT(dev.Write(data, poll) == ErrorCode::OK && ps.load() == Status::DONE);
+}
+
+void TestPendingTimeoutAndActiveWait()
+{
+  FakeSPI bus;
+  auto a = bus.RegisterDevice(), b = bus.RegisterDevice();
+  uint8_t x = 1, y = 2, rx = 0;
+  WriteOperation none;
+  TEST_ASSERT(a.Write(x, none) == ErrorCode::OK);
+  Semaphore sem;
+  WriteOperation block(sem, 2);
+  TEST_ASSERT(b.Write(y, block) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(sem.Value() == 0);
+  bus.Finish();
+  TEST_ASSERT(bus.starts.load() == 1 && bus.pending.Empty());
+
+  std::atomic<bool> returned{false};
+  ErrorCode result = ErrorCode::FAILED;
+  std::thread caller(
+      [&]
+      {
+        result = b.ReadAndWrite(rx, y, block);
+        returned.store(true, std::memory_order_release);
+      });
+  while (bus.starts.load(std::memory_order_acquire) != 2)
+  {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(10ms);
+  TEST_ASSERT(!returned.load(std::memory_order_acquire));
+  bus.Finish();
+  caller.join();
+  TEST_ASSERT(result == ErrorCode::OK && rx == 2 && sem.Value() == 0);
+  TEST_ASSERT(b.Read(rx, block, nullptr, true) == ErrorCode::ARG_ERR);
+}
+
+void TestLockMigrationAndSlots()
+{
+  FakeSPI bus;
+  FakeGPIO gpio;
+  auto a = bus.RegisterDevice(&gpio), b = bus.RegisterDevice(), c = bus.RegisterDevice();
+  auto cfg = bus.GetConfig();
+  cfg.double_buffer = true;
+  bus.SetConfig(cfg);
+  BusLock* permission = nullptr;
+  auto acquired = Callback<BusLock&>::Create(
+      [](bool, BusLock** out, BusLock& lock) { *out = &lock; }, &permission);
+  TEST_ASSERT(a.Lock(acquired) == ErrorCode::OK && permission);
+  TEST_ASSERT(a.Lock(acquired) == ErrorCode::BUSY);
+  TEST_ASSERT(a.Select() == ErrorCode::OK && !gpio.value);
+  TEST_ASSERT(a.Deselect() == ErrorCode::OK && gpio.value);
+  TEST_ASSERT(b.Select() == ErrorCode::NOT_SUPPORT);
+  uint8_t value = 3;
+  WriteOperation none;
+  TEST_ASSERT(c.Write(value, none) == ErrorCode::OK);
+  TEST_ASSERT(permission->Migrate(c) == ErrorCode::BUSY);
+  auto tx0 = bus.GetTxBuffer(false);
+  auto tx1 = bus.GetTxBuffer(true);
+  TEST_ASSERT(tx0.addr_ != tx1.addr_ && tx0.size_ == 32 && tx1.size_ == 32);
+  *static_cast<uint8_t*>(tx0.addr_) = 11;
+  TEST_ASSERT(a.Transfer(false, 1, none, permission) == ErrorCode::OK && !gpio.value);
+  *static_cast<uint8_t*>(tx1.addr_) = 22;
+  TEST_ASSERT(permission->Migrate(b) == ErrorCode::BUSY);
+  bus.Finish();
+  TEST_ASSERT(gpio.value);
+  TEST_ASSERT(*static_cast<uint8_t*>(bus.GetRxBuffer(false).addr_) == 11);
+  TEST_ASSERT(a.Transfer(true, 1, none, permission) == ErrorCode::OK);
+  bus.Finish();
+  TEST_ASSERT(*static_cast<uint8_t*>(bus.GetRxBuffer(true).addr_) == 22);
+  TEST_ASSERT(permission->Migrate(b) == ErrorCode::OK);
+  TEST_ASSERT(a.Write(value, none, permission) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(b.Write(value, none, permission) == ErrorCode::OK);
+  permission->Unlock(true);  // defer handoff until physical completion
+  TEST_ASSERT(bus.order.size() == 3);
+  bus.Finish();
+  TEST_ASSERT(bus.order.size() == 4);
+  bus.Finish();
+  TEST_ASSERT(bus.pending.Empty());
+  auto guard = a.Lock(10);
+  TEST_ASSERT(guard.Error() == ErrorCode::OK);
+  guard.Unlock();
+}
+
+void TestLockCallbackChain()
+{
+  FakeSPI bus;
+  auto a = bus.RegisterDevice(), b = bus.RegisterDevice();
+  uint8_t data = 1;
+  struct Context
+  {
+    SPIDevice* a;
+    SPIDevice* b;
+    BusLock* lock = nullptr;
+    WriteOperation* first;
+    WriteOperation* last;
+    uint8_t* data;
+    unsigned calls = 0;
+  } ctx{&a, &b, nullptr, nullptr, nullptr, &data};
+  auto last = Callback<ErrorCode>::Create(
+      [](bool isr, Context* c, ErrorCode ec)
+      {
+        TEST_ASSERT(ec == ErrorCode::OK);
+        ++c->calls;
+        c->lock->Unlock(isr);
+      },
+      &ctx);
+  auto first = Callback<ErrorCode>::Create(
+      [](bool isr, Context* c, ErrorCode ec)
+      {
+        TEST_ASSERT(ec == ErrorCode::OK);
+        ++c->calls;
+        TEST_ASSERT(c->lock->Migrate(*c->b, isr) == ErrorCode::OK);
+        TEST_ASSERT(c->b->Write(*c->data, *c->last, c->lock, isr) == ErrorCode::OK);
+      },
+      &ctx);
+  WriteOperation op1(first), op2(last);
+  ctx.first = &op1;
+  ctx.last = &op2;
+  auto acquired = Callback<BusLock&>::Create(
+      [](bool isr, Context* c, BusLock& lock)
+      {
+        c->lock = &lock;
+        TEST_ASSERT(c->a->Write(*c->data, *c->first, &lock, isr) == ErrorCode::OK);
+      },
+      &ctx);
+  TEST_ASSERT(a.Lock(acquired, true) == ErrorCode::OK);
+  bus.Finish();
+  bus.Finish();
+  TEST_ASSERT(ctx.calls == 2);
+  auto guard = b.Lock(10);
+  TEST_ASSERT(guard.Error() == ErrorCode::OK);
+}
+
+void TestLockedOrdinaryRequestTimeout()
+{
+  FakeSPI bus;
+  auto a = bus.RegisterDevice();
+  auto guard = a.Lock(10);
+  TEST_ASSERT(guard.Error() == ErrorCode::OK);
+  uint8_t data = 0;
+  Semaphore sem;
+  WriteOperation op(sem, 1);
+  // Same anchor without permission remains ordinary work; it must still be cancelable.
+  TEST_ASSERT(a.Write(data, op) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(bus.starts.load() == 0 && sem.Value() == 0);
+}
+
+void TestI2CAddressAndMemory()
+{
+  FakeI2C bus;
+  auto a = bus.RegisterDevice(0x68), b = bus.RegisterDevice(0x1e);
+  Semaphore sem;
+  ReadOperation op(sem, 10);
+  uint8_t data[4]{};
+  TEST_ASSERT(a.Read(data, op) == ErrorCode::OK && bus.address == 0x68 &&
+              data[0] == 0x61);
+  TEST_ASSERT(b.MemRead(0x1234, data, op, I2C::MemAddrLength::BYTE_16) == ErrorCode::OK);
+  TEST_ASSERT(bus.address == 0x1e && bus.reg == 0x1234 &&
+              bus.width == I2C::MemAddrLength::BYTE_16 && bus.kind == 2);
+  TEST_ASSERT(a.MemWrite(0x23, data, op) == ErrorCode::OK && bus.kind == 3);
+}
+
+void TestConcurrentPublication()
+{
+  FakeSPI bus;
+  bus.deferred = false;
+  auto a = bus.RegisterDevice(), b = bus.RegisterDevice(), c = bus.RegisterDevice(),
+       d = bus.RegisterDevice();
+  std::array<SPIDevice*, 4> devices{&a, &b, &c, &d};
+  std::array<std::thread, 4> threads;
+  for (size_t i = 0; i < threads.size(); ++i)
+  {
+    threads[i] = std::thread(
+        [&, i]
+        {
+          Semaphore sem;
+          ReadOperation block(sem, UINT32_MAX);
+          uint8_t tx = static_cast<uint8_t>(i + 1), rx = 0;
+          for (unsigned j = 0; j < 1000; ++j)
+          {
+            TEST_ASSERT(devices[i]->ReadAndWrite(rx, tx, block) == ErrorCode::OK);
+            TEST_ASSERT(rx == tx);
+          }
+        });
+  }
+  for (auto& t : threads)
+  {
+    t.join();
+  }
+  TEST_ASSERT(bus.starts.load() == 4000 && bus.max_depth == 1);
+}
+void TestLockAdmissionAndErrorHandoff()
+{
+  FakeSPI bus;
+  FakeGPIO high_select;
+  auto a = bus.RegisterDevice(&high_select, true);
+  auto b = bus.RegisterDevice();
+  auto c = bus.RegisterDevice();
+  uint8_t data = 1;
+  WriteOperation none;
+  TEST_ASSERT(a.Write(data, none) == ErrorCode::OK);
+  TEST_ASSERT(high_select.value);
+  auto busy = a.Lock(0);
+  TEST_ASSERT(busy.Error() == ErrorCode::BUSY);
+  auto timed_out = b.Lock(0);
+  TEST_ASSERT(timed_out.Error() == ErrorCode::TIMEOUT);
+
+  struct Context
+  {
+    BusLock* permission = nullptr;
+    unsigned calls = 0;
+    bool isr = false;
+  } ctx;
+  auto acquired = Callback<BusLock&>::Create(
+      [](bool in_isr, Context* c, BusLock& lock)
+      {
+        c->permission = &lock;
+        ++c->calls;
+        c->isr = in_isr;
+      },
+      &ctx);
+  TEST_ASSERT(c.Lock(acquired) == ErrorCode::OK);
+  TEST_ASSERT(c.Lock(acquired) == ErrorCode::BUSY);
+  bus.Finish(ErrorCode::FAILED, true);
+  TEST_ASSERT(!high_select.value && ctx.calls == 1 && ctx.isr);
+  // Granting a lock frees its acquisition slot, but the bus remains reserved.
+  TEST_ASSERT(a.Write(data, none) == ErrorCode::OK);
+  TEST_ASSERT(bus.pending.Empty());
+  FakeSPI other_bus;
+  auto other = other_bus.RegisterDevice();
+  TEST_ASSERT(ctx.permission->Migrate(other) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(ctx.permission->Migrate(a) == ErrorCode::BUSY);
+  TEST_ASSERT(ctx.permission->Migrate(b) == ErrorCode::OK);
+  TEST_ASSERT(b.Write(data, none, ctx.permission) == ErrorCode::OK);
+  bus.Finish(ErrorCode::FAILED);
+  ctx.permission->Unlock(true);
+  TEST_ASSERT(!bus.pending.Empty());
+  bus.Finish();
+  TEST_ASSERT(!high_select.value);
+}
+
+void TestAdmissionDoesNotTouchRejectedOperation()
+{
+  FakeSPI bus;
+  auto a = bus.RegisterDevice();
+  uint8_t data = 5;
+  std::atomic<Status> first_status{Status::READY}, rejected_status{Status::READY};
+  WriteOperation first(first_status), rejected(rejected_status);
+  TEST_ASSERT(a.Write(data, first) == ErrorCode::OK);
+  TEST_ASSERT(a.Write(data, rejected) == ErrorCode::BUSY);
+  TEST_ASSERT(rejected_status.load() == Status::READY);
+  bus.Finish();
+  TEST_ASSERT(first_status.load() == Status::DONE);
+  TEST_ASSERT(a.Read({nullptr, 1}, rejected) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(rejected_status.load() == Status::READY);
+  TEST_ASSERT(a.Transfer(false, 1, rejected, nullptr) == ErrorCode::ARG_ERR);
+  auto guard = a.Lock(0);
+  TEST_ASSERT(guard.Error() == ErrorCode::OK);
+  TEST_ASSERT(a.Transfer(false, 65, rejected, guard.GetLock()) == ErrorCode::SIZE_ERR);
+  TEST_ASSERT(rejected_status.load() == Status::READY);
+  guard.Unlock();
+  bus.deferred = false;
+  Semaphore sem;
+  WriteOperation zero_timeout(sem, 0);
+  TEST_ASSERT(a.Write(data, zero_timeout) == ErrorCode::OK);
+  TEST_ASSERT(sem.Value() == 0);
+}
+
+void TestRawBufferAndManualSelect()
+{
+  FakeSPI bus;
+  FakeGPIO cs;
+  auto dev = bus.RegisterDevice(&cs);
+  auto guard = dev.Lock(10);
+  TEST_ASSERT(guard.Error() == ErrorCode::OK);
+  auto cfg = bus.GetConfig();
+  cfg.double_buffer = true;
+  TEST_ASSERT(bus.SetConfig(cfg) == ErrorCode::OK);
+  auto tx = bus.GetTxBuffer(true);
+  auto rx = bus.GetRxBuffer(true);
+  static_cast<uint8_t*>(tx.addr_)[0] = 0xa7;
+  unsigned calls = 0;
+  auto cb = Callback<ErrorCode>::Create(
+      [](bool, unsigned* calls, ErrorCode ec)
+      {
+        TEST_ASSERT(ec == ErrorCode::OK);
+        ++*calls;
+      },
+      &calls);
+  TEST_ASSERT(dev.Select() == ErrorCode::OK);
+  TEST_ASSERT(bus.Transfer(true, 1, cb, false) == ErrorCode::OK);
+  bus.Finish();
+  TEST_ASSERT(calls == 1 && !cs.value);  // Raw transfer never changes device CS.
+  TEST_ASSERT(*static_cast<uint8_t*>(rx.addr_) == 0xa7);
+  TEST_ASSERT(dev.Deselect() == ErrorCode::OK && cs.value);
+}
+
+void TestRepeatedCancelAndSlotReuse()
+{
+  FakeSPI bus;
+  auto active = bus.RegisterDevice();
+  auto pending = bus.RegisterDevice();
+  uint8_t data = 1;
+  WriteOperation none;
+  Semaphore sem;
+  WriteOperation block(sem, 0);
+  TEST_ASSERT(active.Write(data, none) == ErrorCode::OK);
+  for (unsigned i = 0; i < 2000; ++i)
+  {
+    // Every call reuses the same stack and semaphore; canceled requests must leave
+    // neither a callback nor a permit capable of satisfying a future request.
+    TEST_ASSERT(pending.Write(data, block) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(sem.Value() == 0);
+  }
+  bus.Finish();
+  TEST_ASSERT(bus.starts.load() == 1);
+  bus.deferred = false;
+  for (unsigned i = 0; i < 100; ++i)
+  {
+    TEST_ASSERT(pending.Write(data, block) == ErrorCode::OK);
+    TEST_ASSERT(sem.Value() == 0);
+  }
+}
+
+void TestConcurrentLockScopes()
+{
+  FakeSPI bus;
+  bus.deferred = false;
+  auto a = bus.RegisterDevice(), b = bus.RegisterDevice();
+  auto c = bus.RegisterDevice(), d = bus.RegisterDevice();
+  std::array<SPIDevice*, 4> devices{&a, &b, &c, &d};
+  std::array<std::thread, 4> threads;
+  for (size_t i = 0; i < threads.size(); ++i)
+  {
+    threads[i] = std::thread(
+        [&, i]
+        {
+          Semaphore semaphore;
+          ReadOperation operation(semaphore, UINT32_MAX);
+          uint8_t tx = static_cast<uint8_t>(i + 9), rx = 0;
+          for (unsigned j = 0; j < 500; ++j)
+          {
+            auto guard = devices[i]->Lock(UINT32_MAX);
+            TEST_ASSERT(guard.Error() == ErrorCode::OK);
+            TEST_ASSERT(devices[i]->ReadAndWrite(rx, tx, operation, guard.GetLock()) ==
+                        ErrorCode::OK);
+            TEST_ASSERT(rx == tx);
+          }
+        });
+  }
+  for (auto& thread : threads)
+  {
+    thread.join();
+  }
+  TEST_ASSERT(bus.starts.load() == 2000 && bus.max_depth == 1);
+}
+
+void TestMigrateLeavesOrdinarySourceRequestPending()
+{
+  FakeSPI bus;
+  auto a = bus.RegisterDevice(), b = bus.RegisterDevice();
+  auto guard = a.Lock(10);
+  TEST_ASSERT(guard.Error() == ErrorCode::OK);
+  uint8_t old_data = 1, owned_data = 2;
+  std::atomic<Status> status{Status::READY};
+  WriteOperation ordinary(status), none;
+  TEST_ASSERT(a.Write(old_data, ordinary) == ErrorCode::OK);
+  // Another caller's normal request may wait on the old anchor. It does not
+  // prevent the holder moving to an idle target and must not be overwritten.
+  TEST_ASSERT(guard.GetLock()->Migrate(b) == ErrorCode::OK);
+  TEST_ASSERT(b.Write(owned_data, none, guard.GetLock()) == ErrorCode::OK);
+  bus.Finish();
+  TEST_ASSERT(status.load() == Status::RUNNING);
+  guard.Unlock();
+  bus.Finish();
+  TEST_ASSERT(status.load() == Status::DONE);
+  TEST_ASSERT((bus.order == std::vector<uint8_t>{2, 1}));
+}
+
+void TestOperationModeValidationAndNone()
+{
+  FakeSPI bus;
+  FakeGPIO cs_a, cs_b;
+  auto a = bus.RegisterDevice(&cs_a);
+  auto b = bus.RegisterDevice(&cs_b);
+  uint8_t tx = 0x33;
+
+  // Invalid operation mode enum value must reject without claiming slot or starting bus.
+  WriteOperation invalid_op;
+  invalid_op.type = static_cast<WriteOperation::OperationType>(99);
+  TEST_ASSERT(a.Write(tx, invalid_op) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(bus.starts.load() == 0 && cs_a.value);
+
+  // BLOCK/POLLING/CALLBACK with null notification targets must return ARG_ERR.
+  WriteOperation null_sem_block;
+  null_sem_block.type = WriteOperation::OperationType::BLOCK;
+  null_sem_block.data.sem_info.sem = nullptr;
+  TEST_ASSERT(a.Write(tx, null_sem_block) == ErrorCode::ARG_ERR);
+
+  Semaphore sem;
+  WriteOperation isr_block(sem, 0);
+  TEST_ASSERT(a.Write(tx, isr_block, nullptr, true) == ErrorCode::ARG_ERR);
+
+  WriteOperation null_poll;
+  null_poll.type = WriteOperation::OperationType::POLLING;
+  null_poll.data.status = nullptr;
+  TEST_ASSERT(a.Write(tx, null_poll) == ErrorCode::ARG_ERR);
+
+  WriteOperation null_cb;
+  null_cb.type = WriteOperation::OperationType::CALLBACK;
+  null_cb.data.callback = nullptr;
+  TEST_ASSERT(a.Write(tx, null_cb) == ErrorCode::ARG_ERR);
+
+  // NONE runs full transfer, restores CS inactive, releases slot, and advances RR.
+  WriteOperation none;
+  std::atomic<Status> b_status{Status::READY};
+  WriteOperation b_op(b_status);
+  TEST_ASSERT(a.Write(tx, none) == ErrorCode::OK);
+  TEST_ASSERT(!cs_a.value && bus.starts.load() == 1);
+  TEST_ASSERT(b.Write(tx, b_op) == ErrorCode::OK);
+  bus.Finish();
+  TEST_ASSERT(cs_a.value && !cs_b.value && bus.starts.load() == 2);
+  bus.Finish();
+  TEST_ASSERT(cs_b.value && b_status.load() == Status::DONE);
+
+  // Reusing device after NONE succeeds cleanly.
+  TEST_ASSERT(a.Write(tx, none) == ErrorCode::OK);
+  bus.Finish();
+  TEST_ASSERT(cs_a.value && bus.starts.load() == 3);
+}
+
+}  // namespace
+
+void test_bus()
+{
+  TestRoundRobinAndReentry();
+  TestInlineAndErrors();
+  TestPendingTimeoutAndActiveWait();
+  TestLockMigrationAndSlots();
+  TestLockCallbackChain();
+  TestLockedOrdinaryRequestTimeout();
+  TestI2CAddressAndMemory();
+  TestConcurrentPublication();
+  TestLockAdmissionAndErrorHandoff();
+  TestAdmissionDoesNotTouchRejectedOperation();
+  TestRawBufferAndManualSelect();
+  TestRepeatedCancelAndSlotReuse();
+  TestConcurrentLockScopes();
+  TestMigrateLeavesOrdinarySourceRequestPending();
+  TestOperationModeValidationAndNone();
+}

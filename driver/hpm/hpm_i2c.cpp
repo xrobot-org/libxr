@@ -1146,16 +1146,24 @@ void HPMI2C::AsyncCompletionStateMachine::MarkDmaDone(AsyncTransferContext& ctx)
 void HPMI2C::AsyncCompletionStateMachine::MarkI2cDone(AsyncTransferContext& ctx,
                                                       hpm_stat_t status, bool recover)
 {
+  // A later normal I2C completion must not erase an earlier DMA/startup error.
+  if (status != status_success)
+  {
+    MarkFailure(ctx, status, recover);
+  }
   ctx.cmpl_done.store(true, std::memory_order_release);
-  ctx.final_status.store(status, std::memory_order_release);
-  ctx.should_recover.store(recover, std::memory_order_release);
 }
 
 void HPMI2C::AsyncCompletionStateMachine::MarkFailure(AsyncTransferContext& ctx,
                                                       hpm_stat_t status, bool recover)
 {
-  ctx.final_status.store(status, std::memory_order_release);
-  ctx.should_recover.store(recover, std::memory_order_release);
+  if (recover)
+  {
+    ctx.should_recover.store(true, std::memory_order_release);
+  }
+  hpm_stat_t expected = status_success;
+  ctx.final_status.compare_exchange_strong(expected, status, std::memory_order_acq_rel,
+                                           std::memory_order_acquire);
 }
 
 void HPMI2C::AsyncCompletionStateMachine::SetFinalStatus(AsyncTransferContext& ctx,
@@ -1197,8 +1205,7 @@ void HPMI2C::ClearAsyncContext()
   async_ctx_.flags = 0U;
   async_ctx_.read_data = {nullptr, 0};
   async_ctx_.write_data = {nullptr, 0};
-  async_ctx_.read_op = {};
-  async_ctx_.write_op = {};
+  async_ctx_.completion = {};
   AsyncCompletionStateMachine::Reset(async_ctx_);
 }
 
@@ -1260,10 +1267,8 @@ HPMI2C::PendingAsyncCompletion HPMI2C::CompleteAsyncTransferLocked(ErrorCode ans
   pending.claimed = true;
   pending.should_recover =
       (ans != ErrorCode::OK) && AsyncCompletionStateMachine::ShouldRecover(async_ctx_);
-  pending.kind = async_ctx_.kind;
   pending.ans = ans;
-  pending.read_op = async_ctx_.read_op;
-  pending.write_op = async_ctx_.write_op;
+  pending.completion = async_ctx_.completion;
   async_ctx_.kind = AsyncTransferKind::NONE;
   if (!pending.should_recover)
   {
@@ -1284,14 +1289,7 @@ void HPMI2C::FinishPendingCompletion(PendingAsyncCompletion& pending, bool in_is
     HPMI2CIrqGuard irq_guard;
     ResetAsyncState();
   }
-  if (pending.kind == AsyncTransferKind::WRITE)
-  {
-    CompleteAsyncOperation(pending.write_op, in_isr, pending.ans);
-  }
-  else
-  {
-    CompleteAsyncOperation(pending.read_op, in_isr, pending.ans);
-  }
+  pending.completion.Run(in_isr, pending.ans);
 }
 
 void HPMI2C::CompleteAsyncTransfer(bool in_isr, ErrorCode ans)
@@ -1305,7 +1303,7 @@ void HPMI2C::CompleteAsyncTransfer(bool in_isr, ErrorCode ans)
 }
 
 ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
-                                  WriteOperation& op)
+                                  Callback callback)
 {
   if (AsyncTransferActive())
   {
@@ -1328,19 +1326,15 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
   async_ctx_.kind = AsyncTransferKind::WRITE;
   async_ctx_.slave_addr = slave_addr;
   async_ctx_.write_data = write_data;
-  async_ctx_.write_op = op;
+  async_ctx_.completion = callback;
   async_ctx_.flags = BuildTransferFlags(kI2CFlagWriteCheckAck);
   async_completion_claim_.store(0U, std::memory_order_release);
-
-  op.MarkAsRunning();
-  StartAsyncBlockWaitIfNeeded(op);
 
   ans = EnableAsyncI2cIrq();
   if (ans != ErrorCode::OK)
   {
     AsyncCompletionStateMachine::MarkFailure(async_ctx_, status_fail, true);
     (void)TryAbortAsyncStart(transfer_gen, false, false, false);
-    CancelAsyncBlockWaitIfNeeded(op);
     return ErrorCode::NOT_SUPPORT;
   }
 
@@ -1350,12 +1344,7 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
   {
     if (TryAbortAsyncStart(transfer_gen, false, true, false))
     {
-      CancelAsyncBlockWaitIfNeeded(op);
       return ans;
-    }
-    if (op.type == WriteOperation::OperationType::BLOCK)
-    {
-      return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
   }
@@ -1367,25 +1356,16 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
   {
     if (TryAbortAsyncStart(transfer_gen, true, true, ShouldRecover(start_status)))
     {
-      CancelAsyncBlockWaitIfNeeded(op);
       return ans;
-    }
-    if (op.type == WriteOperation::OperationType::BLOCK)
-    {
-      return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
   }
 
-  if (op.type == WriteOperation::OperationType::BLOCK)
-  {
-    return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
-  }
   return ErrorCode::OK;
 }
 
 ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
-                                 ReadOperation& op)
+                                 Callback callback)
 {
   if (AsyncTransferActive())
   {
@@ -1408,19 +1388,15 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
   async_ctx_.kind = AsyncTransferKind::READ;
   async_ctx_.slave_addr = slave_addr;
   async_ctx_.read_data = read_data;
-  async_ctx_.read_op = op;
+  async_ctx_.completion = callback;
   async_ctx_.flags = kI2CFlagRead;
   async_completion_claim_.store(0U, std::memory_order_release);
-
-  op.MarkAsRunning();
-  StartAsyncBlockWaitIfNeeded(op);
 
   ans = EnableAsyncI2cIrq();
   if (ans != ErrorCode::OK)
   {
     AsyncCompletionStateMachine::MarkFailure(async_ctx_, status_fail, true);
     (void)TryAbortAsyncStart(transfer_gen, false, false, false);
-    CancelAsyncBlockWaitIfNeeded(op);
     return ErrorCode::NOT_SUPPORT;
   }
 
@@ -1430,12 +1406,7 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
   {
     if (TryAbortAsyncStart(transfer_gen, false, true, false))
     {
-      CancelAsyncBlockWaitIfNeeded(op);
       return ans;
-    }
-    if (op.type == ReadOperation::OperationType::BLOCK)
-    {
-      return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
   }
@@ -1447,25 +1418,16 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
   {
     if (TryAbortAsyncStart(transfer_gen, true, true, ShouldRecover(start_status)))
     {
-      CancelAsyncBlockWaitIfNeeded(op);
       return ans;
-    }
-    if (op.type == ReadOperation::OperationType::BLOCK)
-    {
-      return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
   }
 
-  if (op.type == ReadOperation::OperationType::BLOCK)
-  {
-    return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
-  }
   return ErrorCode::OK;
 }
 
 ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
-                                    RawData read_data, ReadOperation& op,
+                                    RawData read_data, Callback callback,
                                     MemAddrLength mem_addr_size)
 {
   if (AsyncTransferActive())
@@ -1504,19 +1466,15 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
   async_ctx_.mem_addr_size_in_byte = addr_size;
   FillMemAddress(mem_addr, mem_addr_size, async_ctx_.mem_addr_bytes);
   async_ctx_.read_data = read_data;
-  async_ctx_.read_op = op;
+  async_ctx_.completion = callback;
   async_ctx_.flags = kI2CFlagRead;
   async_completion_claim_.store(0U, std::memory_order_release);
-
-  op.MarkAsRunning();
-  StartAsyncBlockWaitIfNeeded(op);
 
   ans = PrepareAsyncTransfer(slave_addr, kI2CFlagNoStop, async_ctx_.mem_addr_size_in_byte,
                              true, true);
   if (ans != ErrorCode::OK)
   {
     ResetAsyncState();
-    CancelAsyncBlockWaitIfNeeded(op);
     return ans;
   }
 
@@ -1533,7 +1491,6 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
     AsyncCompletionStateMachine::MarkFailure(async_ctx_, status_timeout, true);
     StopAndReleaseAsyncBus();
     ResetAsyncState();
-    CancelAsyncBlockWaitIfNeeded(op);
     return ErrorCode::TIMEOUT;
   }
   i2c_clear_status(i2c_, I2C_STATUS_CMPL_MASK);
@@ -1559,7 +1516,6 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
     AsyncCompletionStateMachine::MarkFailure(async_ctx_, status_fail, true);
     StopAndReleaseAsyncBus();
     ResetAsyncState();
-    CancelAsyncBlockWaitIfNeeded(op);
     return ErrorCode::NOT_SUPPORT;
   }
 
@@ -1568,12 +1524,7 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
   {
     if (TryAbortAsyncStart(transfer_gen, false, true, true))
     {
-      CancelAsyncBlockWaitIfNeeded(op);
       return ans;
-    }
-    if (op.type == ReadOperation::OperationType::BLOCK)
-    {
-      return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
   }
@@ -1586,21 +1537,12 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
   {
     if (TryAbortAsyncStart(transfer_gen, true, true, true))
     {
-      CancelAsyncBlockWaitIfNeeded(op);
       return ErrorCode::NO_RESPONSE;
-    }
-    if (op.type == ReadOperation::OperationType::BLOCK)
-    {
-      return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
     }
     return ErrorCode::OK;
   }
   i2c_clear_status(i2c_, I2C_STATUS_ADDRHIT_MASK);
 
-  if (op.type == ReadOperation::OperationType::BLOCK)
-  {
-    return WaitForAsyncBlockResult(transfer_gen, op.data.sem_info.timeout);
-  }
   return ErrorCode::OK;
 }
 
@@ -1716,25 +1658,6 @@ ErrorCode HPMI2C::EnsureAsyncDmaReady()
 
   async_dma_ready_ = true;
   return ErrorCode::OK;
-}
-
-ErrorCode HPMI2C::WaitForAsyncBlockResult(uint32_t transfer_gen, uint32_t timeout)
-{
-  const ErrorCode ans = block_wait_.Wait(timeout);
-  if (ans == ErrorCode::TIMEOUT)
-  {
-    PendingAsyncCompletion pending{};
-    {
-      HPMI2CIrqGuard irq_guard;
-      if (AsyncTransferActive() && async_generation_ == transfer_gen)
-      {
-        AsyncCompletionStateMachine::MarkFailure(async_ctx_, status_timeout, true);
-        pending = CompleteAsyncTransferLocked(ErrorCode::TIMEOUT);
-      }
-    }
-    FinishPendingCompletion(pending, false);
-  }
-  return ans;
 }
 
 void HPMI2C::ReleaseAsyncBus()
@@ -2025,34 +1948,30 @@ ErrorCode HPMI2C::SetConfig(Configuration config)
   return ApplyConfig(config);
 }
 
-ErrorCode HPMI2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& op,
+ErrorCode HPMI2C::Read(uint16_t slave_addr, RawData read_data, Callback callback,
                        bool in_isr)
 {
   const ErrorCode arg_ans = ValidateTransferArgs(slave_addr, read_data, true);
   if (arg_ans != ErrorCode::OK || read_data.size_ == 0)
   {
-    return FinishOperation(op, in_isr, arg_ans);
+    return arg_ans == ErrorCode::OK ? FinishOperation(callback, in_isr, arg_ans)
+                                    : arg_ans;
   }
 
   if (AsyncTransferActive())
   {
-    return FinishOperation(op, in_isr, ErrorCode::BUSY);
+    return ErrorCode::BUSY;
   }
 
-  if (op.type != ReadOperation::OperationType::BLOCK)
+  if (address_mode_ == AddressMode::ADDR_7BIT)
   {
-    const ErrorCode ans = StartReadAsync(slave_addr, read_data, op);
-    if (ans != ErrorCode::OK)
-    {
-      op.UpdateStatus(in_isr, ans);
-    }
-    return ans;
+    return StartReadAsync(slave_addr, read_data, callback);
   }
 
   ErrorCode ans = EnsureControllerReady();
   if (ans != ErrorCode::OK)
   {
-    return FinishOperation(op, in_isr, ans);
+    return ans;
   }
 
   hpm_stat_t status =
@@ -2063,7 +1982,7 @@ ErrorCode HPMI2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& op
   {
     RecoverController();
   }
-  return FinishOperation(op, in_isr, ans);
+  return FinishOperation(callback, in_isr, ans);
 }
 
 ErrorCode HPMI2C::DoSequenceWrite(uint16_t slave_addr, ConstRawData write_data,
@@ -2207,98 +2126,94 @@ hpm_stat_t HPMI2C::DoManualTransferWithFlags(uint16_t slave_addr, RawData data,
 }
 
 ErrorCode HPMI2C::SequenceWrite(uint16_t slave_addr, ConstRawData write_data,
-                                SequenceFrame frame, bool check_ack, WriteOperation& op,
+                                SequenceFrame frame, bool check_ack, Callback callback,
                                 bool in_isr)
 {
   const ErrorCode arg_ans = ValidateTransferArgs(slave_addr, write_data, false);
   if (arg_ans != ErrorCode::OK)
   {
-    return FinishOperation(op, in_isr, arg_ans);
+    return arg_ans;
   }
   if (AsyncTransferActive())
   {
-    return FinishOperation(op, in_isr, ErrorCode::BUSY);
+    return ErrorCode::BUSY;
   }
-  return FinishOperation(op, in_isr,
+  return FinishOperation(callback, in_isr,
                          DoSequenceWrite(slave_addr, write_data, frame, check_ack));
 }
 
 ErrorCode HPMI2C::SequenceRead(uint16_t slave_addr, RawData read_data,
-                               SequenceFrame frame, ReadOperation& op, bool in_isr)
+                               SequenceFrame frame, Callback callback, bool in_isr)
 {
   const ErrorCode arg_ans = ValidateTransferArgs(slave_addr, read_data, false);
   if (arg_ans != ErrorCode::OK)
   {
-    return FinishOperation(op, in_isr, arg_ans);
+    return arg_ans;
   }
   if (AsyncTransferActive())
   {
-    return FinishOperation(op, in_isr, ErrorCode::BUSY);
+    return ErrorCode::BUSY;
   }
-  return FinishOperation(op, in_isr, DoSequenceRead(slave_addr, read_data, frame));
+  return FinishOperation(callback, in_isr, DoSequenceRead(slave_addr, read_data, frame));
 }
 
 ErrorCode HPMI2C::TransferWithFlags(uint16_t slave_addr, RawData data, uint16_t flags,
-                                    ReadOperation& op, bool in_isr)
+                                    Callback callback, bool in_isr)
 {
   const ErrorCode arg_ans = ValidateTransferArgs(slave_addr, data, false);
   if (arg_ans != ErrorCode::OK)
   {
-    return FinishOperation(op, in_isr, arg_ans);
+    return arg_ans;
   }
   if (AsyncTransferActive())
   {
-    return FinishOperation(op, in_isr, ErrorCode::BUSY);
+    return ErrorCode::BUSY;
   }
-  return FinishOperation(op, in_isr, DoTransferWithFlags(slave_addr, data, flags));
+  return FinishOperation(callback, in_isr, DoTransferWithFlags(slave_addr, data, flags));
 }
 
 ErrorCode HPMI2C::TransferWithFlags(uint16_t slave_addr, ConstRawData data,
-                                    uint16_t flags, WriteOperation& op, bool in_isr)
+                                    uint16_t flags, Callback callback, bool in_isr)
 {
   const ErrorCode arg_ans = ValidateTransferArgs(slave_addr, data, false);
   if (arg_ans != ErrorCode::OK)
   {
-    return FinishOperation(op, in_isr, arg_ans);
+    return arg_ans;
   }
   if (AsyncTransferActive())
   {
-    return FinishOperation(op, in_isr, ErrorCode::BUSY);
+    return ErrorCode::BUSY;
   }
   return FinishOperation(
-      op, in_isr,
+      callback, in_isr,
       DoTransferWithFlags(slave_addr, RawData(const_cast<void*>(data.addr_), data.size_),
                           static_cast<uint16_t>(flags & ~kI2CFlagRead)));
 }
 
-ErrorCode HPMI2C::Write(uint16_t slave_addr, ConstRawData write_data, WriteOperation& op,
+ErrorCode HPMI2C::Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
                         bool in_isr)
 {
   const ErrorCode arg_ans = ValidateTransferArgs(slave_addr, write_data, true);
   if (arg_ans != ErrorCode::OK || write_data.size_ == 0)
   {
-    return FinishOperation(op, in_isr, arg_ans);
+    return arg_ans == ErrorCode::OK ? FinishOperation(callback, in_isr, arg_ans)
+                                    : arg_ans;
   }
 
   if (AsyncTransferActive())
   {
-    return FinishOperation(op, in_isr, ErrorCode::BUSY);
+    return ErrorCode::BUSY;
   }
 
-  if (op.type != WriteOperation::OperationType::BLOCK)
+  if (address_mode_ == AddressMode::ADDR_7BIT)
   {
-    const ErrorCode ans = StartWriteAsync(slave_addr, write_data, op);
-    if (ans != ErrorCode::OK)
-    {
-      op.UpdateStatus(in_isr, ans);
-    }
-    return ans;
+    return StartWriteAsync(slave_addr, write_data, callback);
   }
 
   ErrorCode ans = EnsureControllerReady();
   if (ans != ErrorCode::OK)
   {
-    return FinishOperation(op, in_isr, ans);
+    return ans;
   }
 
   hpm_stat_t status = i2c_master_write(
@@ -2310,49 +2225,44 @@ ErrorCode HPMI2C::Write(uint16_t slave_addr, ConstRawData write_data, WriteOpera
   {
     RecoverController();
   }
-  return FinishOperation(op, in_isr, ans);
+  return FinishOperation(callback, in_isr, ans);
 }
 
 ErrorCode HPMI2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                          ReadOperation& op, MemAddrLength mem_addr_size, bool in_isr)
+                          Callback callback, MemAddrLength mem_addr_size, bool in_isr)
 {
   const ErrorCode arg_ans = ValidateTransferArgs(slave_addr, read_data, true);
   if (arg_ans != ErrorCode::OK || read_data.size_ == 0)
   {
-    return FinishOperation(op, in_isr, arg_ans);
+    return arg_ans == ErrorCode::OK ? FinishOperation(callback, in_isr, arg_ans)
+                                    : arg_ans;
   }
 
   if (AsyncTransferActive())
   {
-    return FinishOperation(op, in_isr, ErrorCode::BUSY);
+    return ErrorCode::BUSY;
   }
 
-  if (op.type != ReadOperation::OperationType::BLOCK)
+  if (address_mode_ == AddressMode::ADDR_7BIT)
   {
-    const ErrorCode ans =
-        StartMemReadAsync(slave_addr, mem_addr, read_data, op, mem_addr_size);
-    if (ans != ErrorCode::OK)
-    {
-      op.UpdateStatus(in_isr, ans);
-    }
-    return ans;
+    return StartMemReadAsync(slave_addr, mem_addr, read_data, callback, mem_addr_size);
   }
 
   uint32_t addr_size = 0;
   ErrorCode ans = ResolveMemAddressSize(mem_addr_size, addr_size);
   if (ans != ErrorCode::OK)
   {
-    return FinishOperation(op, in_isr, ans);
+    return ans;
   }
   if (addr_size > I2C_SOC_TRANSFER_COUNT_MAX)
   {
-    return FinishOperation(op, in_isr, ErrorCode::SIZE_ERR);
+    return ErrorCode::SIZE_ERR;
   }
 
   ans = EnsureControllerReady();
   if (ans != ErrorCode::OK)
   {
-    return FinishOperation(op, in_isr, ans);
+    return ans;
   }
 
   uint8_t addr[2] = {};
@@ -2378,29 +2288,29 @@ ErrorCode HPMI2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_d
       RecoverController();
     }
   }
-  return FinishOperation(op, in_isr, ans);
+  return FinishOperation(callback, in_isr, ans);
 }
 
 ErrorCode HPMI2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
-                           ConstRawData write_data, WriteOperation& op,
+                           ConstRawData write_data, Callback callback,
                            MemAddrLength mem_addr_size, bool in_isr)
 {
   uint32_t addr_size = 0;
   ErrorCode ans = ValidateMemWriteArgs(slave_addr, write_data, mem_addr_size, addr_size);
   if (ans != ErrorCode::OK)
   {
-    return FinishOperation(op, in_isr, ans);
+    return ans;
   }
 
   if (AsyncTransferActive())
   {
-    return FinishOperation(op, in_isr, ErrorCode::BUSY);
+    return ErrorCode::BUSY;
   }
 
   ans = EnsureControllerReady();
   if (ans != ErrorCode::OK)
   {
-    return FinishOperation(op, in_isr, ans);
+    return ans;
   }
 
   uint8_t addr[2] = {};
@@ -2450,7 +2360,7 @@ ErrorCode HPMI2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
       RecoverController();
     }
   }
-  return FinishOperation(op, in_isr, ans);
+  return FinishOperation(callback, in_isr, ans);
 }
 
 #else
@@ -2547,79 +2457,95 @@ ErrorCode HPMI2C::SetConfig(Configuration config)
   return ErrorCode::NOT_SUPPORT;
 }
 
-ErrorCode HPMI2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& op,
+ErrorCode HPMI2C::Read(uint16_t slave_addr, RawData read_data, Callback callback,
                        bool in_isr)
 {
   UNUSED(slave_addr);
   UNUSED(read_data);
-  return FinishOperation(op, in_isr, ErrorCode::NOT_SUPPORT);
+  UNUSED(callback);
+  UNUSED(in_isr);
+  return ErrorCode::NOT_SUPPORT;
 }
 
-ErrorCode HPMI2C::Write(uint16_t slave_addr, ConstRawData write_data, WriteOperation& op,
+ErrorCode HPMI2C::Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
                         bool in_isr)
 {
   UNUSED(slave_addr);
   UNUSED(write_data);
-  return FinishOperation(op, in_isr, ErrorCode::NOT_SUPPORT);
+  UNUSED(callback);
+  UNUSED(in_isr);
+  return ErrorCode::NOT_SUPPORT;
 }
 
 ErrorCode HPMI2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                          ReadOperation& op, MemAddrLength mem_addr_size, bool in_isr)
+                          Callback callback, MemAddrLength mem_addr_size, bool in_isr)
 {
   UNUSED(slave_addr);
   UNUSED(mem_addr);
   UNUSED(read_data);
+  UNUSED(callback);
   UNUSED(mem_addr_size);
-  return FinishOperation(op, in_isr, ErrorCode::NOT_SUPPORT);
+  UNUSED(in_isr);
+  return ErrorCode::NOT_SUPPORT;
 }
 
 ErrorCode HPMI2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
-                           ConstRawData write_data, WriteOperation& op,
+                           ConstRawData write_data, Callback callback,
                            MemAddrLength mem_addr_size, bool in_isr)
 {
   UNUSED(slave_addr);
   UNUSED(mem_addr);
   UNUSED(write_data);
+  UNUSED(callback);
   UNUSED(mem_addr_size);
-  return FinishOperation(op, in_isr, ErrorCode::NOT_SUPPORT);
+  UNUSED(in_isr);
+  return ErrorCode::NOT_SUPPORT;
 }
 
 ErrorCode HPMI2C::SequenceWrite(uint16_t slave_addr, ConstRawData write_data,
-                                SequenceFrame frame, bool check_ack, WriteOperation& op,
+                                SequenceFrame frame, bool check_ack, Callback callback,
                                 bool in_isr)
 {
   UNUSED(slave_addr);
   UNUSED(write_data);
   UNUSED(frame);
   UNUSED(check_ack);
-  return FinishOperation(op, in_isr, ErrorCode::NOT_SUPPORT);
+  UNUSED(callback);
+  UNUSED(in_isr);
+  return ErrorCode::NOT_SUPPORT;
 }
 
 ErrorCode HPMI2C::SequenceRead(uint16_t slave_addr, RawData read_data,
-                               SequenceFrame frame, ReadOperation& op, bool in_isr)
+                               SequenceFrame frame, Callback callback, bool in_isr)
 {
   UNUSED(slave_addr);
   UNUSED(read_data);
   UNUSED(frame);
-  return FinishOperation(op, in_isr, ErrorCode::NOT_SUPPORT);
+  UNUSED(callback);
+  UNUSED(in_isr);
+  return ErrorCode::NOT_SUPPORT;
 }
 
 ErrorCode HPMI2C::TransferWithFlags(uint16_t slave_addr, RawData data, uint16_t flags,
-                                    ReadOperation& op, bool in_isr)
+                                    Callback callback, bool in_isr)
 {
   UNUSED(slave_addr);
   UNUSED(data);
   UNUSED(flags);
-  return FinishOperation(op, in_isr, ErrorCode::NOT_SUPPORT);
+  UNUSED(callback);
+  UNUSED(in_isr);
+  return ErrorCode::NOT_SUPPORT;
 }
 
 ErrorCode HPMI2C::TransferWithFlags(uint16_t slave_addr, ConstRawData data,
-                                    uint16_t flags, WriteOperation& op, bool in_isr)
+                                    uint16_t flags, Callback callback, bool in_isr)
 {
   UNUSED(slave_addr);
   UNUSED(data);
   UNUSED(flags);
-  return FinishOperation(op, in_isr, ErrorCode::NOT_SUPPORT);
+  UNUSED(callback);
+  UNUSED(in_isr);
+  return ErrorCode::NOT_SUPPORT;
 }
 
 #endif

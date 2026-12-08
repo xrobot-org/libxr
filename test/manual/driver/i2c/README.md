@@ -31,12 +31,11 @@ Add `test/` and `test/manual/driver/` to the application's include paths and cal
 ```cpp
 #include "i2c/test_i2c.hpp"
 
-void CheckRegisters(LibXR::I2C& bus, LibXR::Semaphore& semaphore, uint16_t device,
-                    uint16_t reg, LibXR::I2C::MemAddrLength address_length,
+void CheckRegisters(LibXR::I2CDevice& device, LibXR::Semaphore& semaphore, uint16_t reg,
+                    LibXR::I2C::MemAddrLength address_length,
                     LibXR::ConstRawData expected, LibXR::RawData buffer)
 {
-  LibXR::Test::TestI2CMemRead(bus, semaphore, device, reg, address_length, expected,
-                              buffer);
+  LibXR::Test::TestI2CMemRead(device, semaphore, reg, address_length, expected, buffer);
 }
 ```
 
@@ -59,7 +58,7 @@ The final arguments are `timeout_ms` and `iterations`, defaulting to 1000 ms and
 `TestI2CMemWriteRead` alternates two caller-provided patterns. After each write completes, wait the specified interval, read back and compare every byte. Patterns must be distinct, equal-sized and legal for the selected region; the test does not invent inverted values for unknown control bits.
 
 ```cpp
-LibXR::Test::TestI2CMemWriteRead(bus, semaphore, device, reg, address_length,
+LibXR::Test::TestI2CMemWriteRead(device, semaphore, reg, address_length,
                                 first_pattern, second_pattern, buffer);
 ```
 
@@ -82,13 +81,13 @@ Success leaves the second pattern in place. If old values must be preserved, the
 `TestI2CConfig()` applies a caller-supplied clock configuration, repeatedly reads a fixed register with BLOCK `MemRead()`, and checks data and total duration. Use the same register, expected-byte and buffer requirements as the fixed-read test. It does not write register data; call the existing write/readback test separately.
 
 ```cpp
-uint64_t CheckI2CConfig(LibXR::I2C& bus, LibXR::Semaphore& semaphore,
-                        LibXR::I2C::Configuration config, uint16_t device, uint16_t reg,
+uint64_t CheckI2CConfig(LibXR::I2CDevice& device, LibXR::Semaphore& semaphore, LibXR::I2C::Configuration config,
+                        uint16_t reg,
                         LibXR::I2C::MemAddrLength address_length,
                         LibXR::ConstRawData expected, LibXR::RawData buffer,
                         uint64_t min_us, uint64_t max_us)
 {
-  return LibXR::Test::TestI2CConfig(bus, semaphore, config, device, reg, address_length,
+  return LibXR::Test::TestI2CConfig(device, semaphore, config, reg, address_length,
                                    expected, buffer, min_us, max_us);
 }
 ```
@@ -122,3 +121,7 @@ Callbacks may run inline during submission or later in a task or ISR. The test d
 CI 不自动运行这些设备测试。`TestI2CMemRead()` 和 `TestI2CMemWriteRead()` 通过，只证明相应读写路径；它们不检查总线速率。所有结果都不能直接推广到未执行的长包 DMA、普通 `Read/Write` 或异常恢复。设备型号、具体地址、寄存器与接线留在调用工程中。
 
 CI does not run these device tests automatically. `TestI2CMemRead()` and `TestI2CMemWriteRead()` validate the exercised read/write paths, not bus speed. Results do not extend to untested long-transfer DMA, plain `Read/Write` or error recovery. Keep device models, addresses, registers and wiring in the calling project.
+
+## Shared-bus API migration
+
+Pass a Device handle registered once during initialization, not the raw Bus. The helper acquires a scoped lock; configuration and all physical operations run under that ownership. I2C addresses are supplied to `RegisterDevice(address)` rather than repeated at every helper call. BLOCK timeout covers pending acquisition only; an active transfer is awaited through physical completion.

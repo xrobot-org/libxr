@@ -6,6 +6,7 @@
 #include "ch32_dma.hpp"
 #include "ch32_gpio.hpp"
 #include "libxr_mem.hpp"
+#include "timebase.hpp"
 
 using namespace LibXR;
 
@@ -254,6 +255,11 @@ CH32SPI::CH32SPI(ch32_spi_id_t id, RawData dma_rx, RawData dma_tx, GPIO_TypeDef*
 // SetConfig updates polarity / phase and synchronizes the base-class configuration.
 ErrorCode CH32SPI::SetConfig(SPI::Configuration config)
 {
+  if (DmaBusy())
+  {
+    return ErrorCode::BUSY;
+  }
+
   // 1) 把 SPI::Prescaler → CH32 Prescaler 宏
   uint16_t ch32_presc = 0;
   if (!MapEnumToCH32Prescaler(config.prescaler, ch32_presc))
@@ -311,232 +317,50 @@ ErrorCode CH32SPI::PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len)
       rx[i] = static_cast<uint8_t>(d & 0xff);
     }
   }
-  return ErrorCode::OK;
+  return WaitTransferIdle();
 }
 
 ErrorCode CH32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
-                                OperationRW& op, bool in_isr)
+                                Callback callback, bool in_isr)
 {
-  const uint32_t RSZ = read_data.size_;
-  const uint32_t WSZ = write_data.size_;
-  const uint32_t NEED = (RSZ > WSZ) ? RSZ : WSZ;
-
-  if (NEED == 0)
-  {
-    if (op.type != OperationRW::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
-    return ErrorCode::OK;
-  }
-
+  const size_t need = max(read_data.size_, write_data.size_);
   if (DmaBusy())
   {
     return ErrorCode::BUSY;
   }
-
+  if ((read_data.size_ && !read_data.addr_) || (write_data.size_ && !write_data.addr_))
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  if (!need)
+  {
+    callback.Run(in_isr, ErrorCode::OK);
+    return ErrorCode::OK;
+  }
   RawData rx = GetRxBuffer();
   RawData tx = GetTxBuffer();
-
-  ASSERT_FROM_CALLBACK(rx.size_ >= NEED, in_isr);
-  ASSERT_FROM_CALLBACK(tx.size_ >= NEED, in_isr);
-
-  if (NEED > dma_enable_min_size_)
+  if (need > UINT16_MAX || rx.size_ < need || tx.size_ < need)
   {
-    mem_read_ = false;
+    return ErrorCode::SIZE_ERR;
+  }
+  transfer_second_ = false;
+  PrepareTxBuffer(write_data, need);
+  if (need > dma_enable_min_size_)
+  {
     read_buff_ = read_data;
-    rw_op_ = op;
+    completion_ = callback;
     busy_ = true;
-
-    PrepareTxBuffer(write_data, NEED);
-
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
-    StartDmaDuplex(NEED);
-
-    op.MarkAsRunning();
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      return WaitBlock(op.data.sem_info.timeout);
-    }
+    StartDmaDuplex(need);
     return ErrorCode::OK;
   }
-  else
+  ErrorCode result = PollingTransfer(static_cast<uint8_t*>(rx.addr_),
+                                     static_cast<uint8_t*>(tx.addr_), need);
+  if (result == ErrorCode::OK && read_data.size_ && read_data.addr_ != rx.addr_)
   {
-    // 轮询路径（使用活动缓冲）
-    uint8_t* rxp = static_cast<uint8_t*>(rx.addr_);
-    uint8_t* txp = static_cast<uint8_t*>(tx.addr_);
-
-    // 准备 tx
-    if (WSZ)
-    {
-      Memory::FastCopy(txp, write_data.addr_, WSZ);
-      if (NEED > WSZ)
-      {
-        Memory::FastSet(txp + WSZ, 0x00, NEED - WSZ);
-      }
-    }
-    else
-    {
-      Memory::FastSet(txp, 0x00, NEED);
-    }
-
-    ErrorCode ec = PollingTransfer(rxp, txp, NEED);
-
-    if (RSZ)
-    {
-      Memory::FastCopy(read_data.addr_, rxp, RSZ);
-    }
-
-    SwitchBuffer();
-
-    if (op.type != OperationRW::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ec);
-    }
-    return ec;
+    Memory::FastCopy(read_data.addr_, rx.addr_, read_data.size_);
   }
-}
-
-ErrorCode CH32SPI::MemRead(uint16_t reg, RawData read_data, OperationRW& op, bool in_isr)
-{
-  const uint32_t N = read_data.size_;
-  if (N == 0)
-  {
-    if (op.type != OperationRW::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
-    return ErrorCode::OK;
-  }
-
-  if (DmaBusy())
-  {
-    return ErrorCode::BUSY;
-  }
-
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
-
-  ASSERT_FROM_CALLBACK(rx.size_ >= N + 1, in_isr);
-  ASSERT_FROM_CALLBACK(tx.size_ >= N + 1, in_isr);
-
-  const uint32_t TOTAL = N + 1;
-
-  if (TOTAL > dma_enable_min_size_)
-  {
-    uint8_t* txp = static_cast<uint8_t*>(tx.addr_);
-    txp[0] = static_cast<uint8_t>(reg | 0x80);
-    Memory::FastSet(txp + 1, 0x00, N);
-
-    mem_read_ = true;
-    read_buff_ = read_data;
-    rw_op_ = op;
-    busy_ = true;
-
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
-    StartDmaDuplex(TOTAL);
-    op.MarkAsRunning();
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      return WaitBlock(op.data.sem_info.timeout);
-    }
-    return ErrorCode::OK;
-  }
-  else
-  {
-    // 轮询
-    uint8_t* rxp = static_cast<uint8_t*>(rx.addr_);
-    uint8_t* txp = static_cast<uint8_t*>(tx.addr_);
-    txp[0] = static_cast<uint8_t>(reg | 0x80);
-    Memory::FastSet(txp + 1, 0x00, N);
-
-    ErrorCode ec = PollingTransfer(rxp, txp, TOTAL);
-    Memory::FastCopy(read_data.addr_, rxp + 1, N);
-
-    SwitchBuffer();
-
-    if (op.type != OperationRW::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ec);
-    }
-    return ec;
-  }
-}
-
-ErrorCode CH32SPI::MemWrite(uint16_t reg, ConstRawData write_data, OperationRW& op,
-                            bool in_isr)
-{
-  const uint32_t N = write_data.size_;
-  if (N == 0)
-  {
-    if (op.type != OperationRW::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
-    return ErrorCode::OK;
-  }
-
-  if (DmaBusy())
-  {
-    return ErrorCode::BUSY;
-  }
-
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
-  (void)rx;  // RX 仅用于丢弃
-
-  ASSERT_FROM_CALLBACK(tx.size_ >= N + 1, in_isr);
-
-  const uint32_t TOTAL = N + 1;
-
-  if (TOTAL > dma_enable_min_size_)
-  {
-    uint8_t* txp = static_cast<uint8_t*>(tx.addr_);
-    txp[0] = static_cast<uint8_t>(reg & 0x7F);
-    Memory::FastCopy(txp + 1, write_data.addr_, N);
-
-    mem_read_ = false;
-    read_buff_ = {nullptr, 0};
-    rw_op_ = op;
-    busy_ = true;
-
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
-    StartDmaDuplex(TOTAL);
-
-    op.MarkAsRunning();
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      return WaitBlock(op.data.sem_info.timeout);
-    }
-    return ErrorCode::OK;
-  }
-  else
-  {
-    // 轮询
-    uint8_t* rxp = static_cast<uint8_t*>(rx.addr_);
-    uint8_t* txp = static_cast<uint8_t*>(tx.addr_);
-    txp[0] = static_cast<uint8_t>(reg & 0x7F);
-    Memory::FastCopy(txp + 1, write_data.addr_, N);
-
-    ErrorCode ec = PollingTransfer(rxp, txp, TOTAL);
-
-    SwitchBuffer();
-
-    if (op.type != OperationRW::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ec);
-    }
-    return ec;
-  }
+  callback.Run(in_isr, result);
+  return ErrorCode::OK;
 }
 
 void CH32SPI::PrepareTxBuffer(ConstRawData write_data, uint32_t need_len, uint32_t prefix,
@@ -563,9 +387,10 @@ void CH32SPI::PrepareTxBuffer(ConstRawData write_data, uint32_t need_len, uint32
 
 void CH32SPI::StartDmaDuplex(uint32_t count)
 {
-  ++dma_transfer_;
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
+  DMA_ClearITPendingBit(CH32_SPI_RX_DMA_IT_MAP[id_]);
+  DMA_ClearITPendingBit(CH32_SPI_TX_DMA_IT_MAP[id_]);
+  RawData rx = GetRxBuffer(transfer_second_);
+  RawData tx = GetTxBuffer(transfer_second_);
 
   dma_rx_channel_->MADDR = reinterpret_cast<uint32_t>(rx.addr_);
   dma_rx_channel_->CNTR = count;
@@ -582,70 +407,28 @@ void CH32SPI::StartDmaDuplex(uint32_t count)
 
 void CH32SPI::StopDma()
 {
+  SPI_I2S_DMACmd(instance_, SPI_I2S_DMAReq_Rx | SPI_I2S_DMAReq_Tx, DISABLE);
   DMA_Cmd(dma_tx_channel_, DISABLE);
   DMA_Cmd(dma_rx_channel_, DISABLE);
+  dma_tx_channel_->CNTR = 0;
+  dma_rx_channel_->CNTR = 0;
+  DMA_ClearITPendingBit(CH32_SPI_RX_DMA_IT_MAP[id_]);
+  DMA_ClearITPendingBit(CH32_SPI_TX_DMA_IT_MAP[id_]);
 }
 
-// 阻塞传输超时后停掉这次传输的 DMA 并清掉忙状态，否则 RX 通道会接着取走后面传输的
-// 字节，DmaBusy() 也一直为真。
-// After a blocking transfer times out, stop its DMA and clear the busy state; otherwise
-// the RX channel goes on taking the bytes of later transfers and DmaBusy() stays true.
-ErrorCode CH32SPI::WaitBlock(uint32_t timeout)
+ErrorCode CH32SPI::WaitTransferIdle()
 {
-  const uint32_t transfer = dma_transfer_;
-  const ErrorCode ec = block_wait_.Wait(timeout);
-  if (ec != ErrorCode::OK)
+  const auto begin = Timebase::GetMicroseconds();
+  while (SPI_I2S_GetFlagStatus(instance_, SPI_I2S_FLAG_BSY) != RESET)
   {
-    AbortDma(transfer);
-  }
-  return ec;
-}
-
-// 完成中断可能在等待超时之后才结束这次传输，之后别的调用者可能已开始下一次传输：
-// 关中断确认这次传输仍在进行，才停它的 DMA。busy_ 保持到 SPI 空闲，期间不会开始新传输。
-// The completion interrupt may finish this transfer after the wait timed out, and another
-// caller may then have started the next one: the DMA is stopped only when, with
-// interrupts off, this transfer still runs. busy_ stays set until the SPI is idle, so no
-// transfer starts meanwhile.
-void CH32SPI::AbortDma(uint32_t transfer)
-{
-  __disable_irq();
-  std::atomic_signal_fence(std::memory_order_seq_cst);
-  const bool RUNNING = busy_ && dma_transfer_ == transfer;
-  if (RUNNING)
-  {
-    SPI_I2S_DMACmd(instance_, SPI_I2S_DMAReq_Rx | SPI_I2S_DMAReq_Tx, DISABLE);
-    StopDma();
-    dma_rx_channel_->CNTR = 0;
-    dma_tx_channel_->CNTR = 0;
-    DMA_ClearITPendingBit(CH32_SPI_RX_DMA_IT_MAP[id_]);
-    DMA_ClearITPendingBit(CH32_SPI_TX_DMA_IT_MAP[id_]);
-  }
-  std::atomic_signal_fence(std::memory_order_seq_cst);
-  __enable_irq();
-  if (!RUNNING)
-  {
-    return;
-  }
-
-  // 已在发送缓冲和移位寄存器里的字节仍会发出：等 SPI 空闲（有上限，多于 PCLK/256 下
-  // 两个字节的时间），再丢掉收到的字节（读 DATAR 再读 STATR 也清掉 OVR）。
-  // Bytes already in the transmit buffer and the shift register still go out: wait until
-  // the SPI is idle (bounded, longer than two bytes at PCLK/256), then drop the received
-  // bytes (reading DATAR, then STATR, also clears OVR).
-  constexpr uint32_t IDLE_SPINS = 0x10000u;
-  for (uint32_t spin = 0; spin < IDLE_SPINS; ++spin)
-  {
-    if (SPI_I2S_GetFlagStatus(instance_, SPI_I2S_FLAG_TXE) == SET &&
-        SPI_I2S_GetFlagStatus(instance_, SPI_I2S_FLAG_BSY) == RESET)
+    if ((Timebase::GetMicroseconds() - begin).ToMicrosecond() >= 20000U)
     {
-      break;
+      SPI_Cmd(instance_, DISABLE);
+      SPI_Cmd(instance_, ENABLE);
+      return ErrorCode::FAILED;
     }
   }
-  (void)instance_->DATAR;
-  (void)instance_->STATR;
-  read_buff_.size_ = 0;
-  busy_ = false;
+  return ErrorCode::OK;
 }
 
 void CH32SPI::RxDmaIRQHandler()
@@ -654,45 +437,23 @@ void CH32SPI::RxDmaIRQHandler()
   {
     return;
   }
-
-  DMA_ClearITPendingBit(CH32_SPI_RX_DMA_IT_MAP[id_]);
-
-  SPI_I2S_DMACmd(instance_, SPI_I2S_DMAReq_Rx, DISABLE);
-  DMA_Cmd(dma_rx_channel_, DISABLE);
-
   if (!busy_)
   {
+    DMA_ClearITPendingBit(CH32_SPI_RX_DMA_IT_MAP[id_]);
     return;
   }
-
-  // 拷贝读数据（若有）
-  const bool has_user_read_copy = (read_buff_.size_ > 0);
-  if (has_user_read_copy)
+  StopDma();
+  const auto result = WaitTransferIdle();
+  const auto rx = GetRxBuffer(transfer_second_);
+  if (result == ErrorCode::OK && read_buff_.size_ && read_buff_.addr_ != rx.addr_)
   {
-    RawData rx = GetRxBuffer();
-    uint8_t* rxp = static_cast<uint8_t*>(rx.addr_);
-    if (mem_read_)
-    {
-      Memory::FastCopy(read_buff_.addr_, rxp + 1, read_buff_.size_);
-    }
-    else
-    {
-      Memory::FastCopy(read_buff_.addr_, rxp, read_buff_.size_);
-    }
-    read_buff_.size_ = 0;
+    Memory::FastCopy(read_buff_.addr_, rx.addr_, read_buff_.size_);
   }
-
-  // 双缓冲切换与状态更新
-  SwitchBuffer();
+  auto callback = completion_;
+  completion_ = {};
+  read_buff_ = {};
   busy_ = false;
-  if (rw_op_.type == OperationRW::OperationType::BLOCK)
-  {
-    (void)block_wait_.TryPost(true, ErrorCode::OK);
-  }
-  else
-  {
-    rw_op_.UpdateStatus(true, ErrorCode::OK);
-  }
+  callback.Run(true, result);
 }
 
 void CH32SPI::TxDmaIRQHandler()
@@ -701,73 +462,43 @@ void CH32SPI::TxDmaIRQHandler()
   {
     return;
   }
+  // RX owns duplex retirement and stops both channels. RX may preempt this
+  // handler and start a successor, so an old TX tail must never disable DMA.
   DMA_ClearITPendingBit(CH32_SPI_TX_DMA_IT_MAP[id_]);
-
-  SPI_I2S_DMACmd(instance_, SPI_I2S_DMAReq_Tx, DISABLE);
-  DMA_Cmd(dma_tx_channel_, DISABLE);
-
-  if (!busy_)
-  {
-    return;
-  }
 }
 
 // 零拷贝传输路径。
 // Zero-copy transfer path.
-ErrorCode CH32SPI::Transfer(size_t size, OperationRW& op, bool in_isr)
+ErrorCode CH32SPI::Transfer(bool second, size_t size, Callback callback, bool in_isr)
 {
   if (DmaBusy())
   {
     return ErrorCode::BUSY;
   }
-
-  if (size == 0)
+  auto rx = GetRxBuffer(second);
+  auto tx = GetTxBuffer(second);
+  if (size > UINT16_MAX || size > rx.size_ || size > tx.size_)
   {
-    if (op.type != OperationRW::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
+    return ErrorCode::SIZE_ERR;
+  }
+  if (!size)
+  {
+    callback.Run(in_isr, ErrorCode::OK);
     return ErrorCode::OK;
   }
-
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
-  ASSERT_FROM_CALLBACK(rx.size_ >= size, in_isr);
-  ASSERT_FROM_CALLBACK(tx.size_ >= size, in_isr);
-
+  transfer_second_ = second;
   if (size > dma_enable_min_size_)
   {
-    rw_op_ = op;
-    read_buff_ = {nullptr, 0};
-    mem_read_ = false;
+    completion_ = callback;
+    read_buff_ = {};
     busy_ = true;
-
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
-    StartDmaDuplex(static_cast<uint32_t>(size));
-
-    op.MarkAsRunning();
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      return WaitBlock(op.data.sem_info.timeout);
-    }
+    StartDmaDuplex(size);
     return ErrorCode::OK;
   }
-
-  // 小包轮询
-  ErrorCode ec =
-      PollingTransfer(static_cast<uint8_t*>(rx.addr_),
-                      static_cast<const uint8_t*>(tx.addr_), static_cast<uint32_t>(size));
-
-  SwitchBuffer();
-
-  if (op.type != OperationRW::OperationType::BLOCK)
-  {
-    op.UpdateStatus(in_isr, ec);
-  }
-  return ec;
+  const auto result = PollingTransfer(static_cast<uint8_t*>(rx.addr_),
+                                      static_cast<const uint8_t*>(tx.addr_), size);
+  callback.Run(in_isr, result);
+  return ErrorCode::OK;
 }
 
 // 总线最大时钟频率（Hz）。

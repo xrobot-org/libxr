@@ -14,6 +14,7 @@
 #include "i2c.hpp"
 #include "libxr_rw.hpp"
 #include "libxr_type.hpp"
+#include "serialized_service.hpp"
 #include "timebase.hpp"
 
 namespace LibXR
@@ -53,17 +54,17 @@ class CH32I2C : public I2C
           uint32_t dma_enable_min_size = 3, uint32_t default_clock_hz = 400000,
           bool ten_bit_addr = false, std::optional<uint8_t> irq_priority = std::nullopt);
 
-  ErrorCode Read(uint16_t slave_addr, RawData read_data, ReadOperation& op,
+  ErrorCode Read(uint16_t slave_addr, RawData read_data, Callback callback,
                  bool in_isr) override;
 
-  ErrorCode Write(uint16_t slave_addr, ConstRawData write_data, WriteOperation& op,
+  ErrorCode Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
                   bool in_isr) override;
 
   ErrorCode MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                    ReadOperation& op, MemAddrLength mem_addr_size, bool in_isr) override;
+                    Callback callback, MemAddrLength mem_addr_size, bool in_isr) override;
 
   ErrorCode MemWrite(uint16_t slave_addr, uint16_t mem_addr, ConstRawData write_data,
-                     WriteOperation& op, MemAddrLength mem_addr_size,
+                     Callback callback, MemAddrLength mem_addr_size,
                      bool in_isr) override;
 
   ErrorCode SetConfig(Configuration config) override;
@@ -128,7 +129,17 @@ class CH32I2C : public I2C
   // Caller has either checked idle state or stopped DMA for recovery.
   void ApplyConfig(Configuration config);
 
-  void AbortTransfer(ErrorCode ec);
+  enum : uint32_t
+  {
+    IRQ_RX_DONE = 1U,
+    IRQ_TX_DONE = 2U,
+    IRQ_ERROR = 4U,
+    IRQ_CHECK = 8U
+  };
+
+  uint32_t CaptureInterruptEvents();
+  void ServiceInterrupt();
+  SerializedService irq_service_;
   void RecoverAfterImmediateFailure();
 
  public:
@@ -141,9 +152,8 @@ class CH32I2C : public I2C
 
   RawData dma_buff_;  ///< 内部 DMA 暂存缓冲区 / Internal DMA staging buffer.
 
-  ReadOperation read_op_;    ///< 当前读操作完成句柄 / Pending read completion operation.
-  WriteOperation write_op_;  ///< 当前写操作完成句柄 / Pending write completion operation.
-  RawData read_buff_;        ///< 当前读请求目标缓冲区 / Active read destination buffer.
+  Callback completion_;  ///< 当前异步传输完成回调 / Pending transfer completion callback.
+  RawData read_buff_;    ///< 当前读请求目标缓冲区 / Active read destination buffer.
   bool read_ =
       false;  ///< 当前传输方向标志（true 为读） / Current direction flag (true for read).
   bool busy_ = false;  ///< 传输忙碌标志 / Active transfer busy flag.
@@ -159,7 +169,8 @@ class CH32I2C : public I2C
 
   bool ten_bit_addr_ =
       false;  ///< 是否启用 10 位从机地址 / Whether 10-bit slave addressing is enabled.
-  AsyncBlockWait block_wait_{};  ///< 阻塞等待辅助对象 / Blocking wait helper.
+  /// 完成轮询传输并触发回调 / Complete a polling transfer and dispatch callback.
+  ErrorCode CompletePolling(Callback callback, bool in_isr, ErrorCode result);
 };
 
 }  // namespace LibXR

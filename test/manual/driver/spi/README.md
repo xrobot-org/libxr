@@ -23,7 +23,7 @@ Add `test/` and `test/manual/driver/` to the application's include paths and cal
 ```cpp
 #include "spi/test_spi.hpp"
 
-void CheckSPI(LibXR::SPI& spi, LibXR::Semaphore& semaphore, LibXR::RawData tx,
+void CheckSPI(LibXR::SPIDevice& spi, LibXR::Semaphore& semaphore, LibXR::RawData tx,
               LibXR::RawData rx, std::initializer_list<size_t> lengths)
 {
   LibXR::Test::TestSPILoopback(spi, semaphore, tx, rx, lengths);
@@ -67,7 +67,7 @@ Both work buffers are overwritten and retain the final frame on success. No help
 Use an 8-bit full-duplex master with MOSI wired to MISO and double buffering disabled. Supply equal-size, separate work buffers; their size is the transfer length and must meet backend capacity, alignment and memory-access requirements. Start with an idle bus and an initialized microsecond timebase of sufficient resolution.
 
 ```cpp
-uint64_t CheckSPIConfig(LibXR::SPI& spi, LibXR::Semaphore& semaphore,
+uint64_t CheckSPIConfig(LibXR::SPIDevice& spi, LibXR::Semaphore& semaphore,
                         LibXR::SPI::Configuration config, LibXR::RawData tx,
                         LibXR::RawData rx, uint64_t min_us, uint64_t max_us)
 {
@@ -91,6 +91,10 @@ Call with A, A, B, A to check repeated setup, switching and restoration. Other p
 
 ## 验证范围 / Scope
 
-这项回环检查等长全双工数据通路。它不验证单独 `Read()`／`Write()` 的空方向处理、`MemRead()`／`MemWrite()` 的从机协议、`Transfer()` 或双缓冲的专门行为。片选时序、实际时钟频率和模式是否符合外部设备要求，也不能仅靠同一控制器的自回环证明。
+这项回环检查等长全双工数据通路。它不验证单独 `Read()`／`Write()` 的空方向处理、模块自行编码的从机寄存器协议、`Transfer()` 或双缓冲的专门行为。片选时序、实际时钟频率和模式是否符合外部设备要求，也不能仅靠同一控制器的自回环证明。
 
-This loopback checks equal-length full-duplex data transfers. It does not validate empty-direction handling in separate `Read()`/`Write()` calls, slave protocols in `MemRead()`/`MemWrite()`, or the dedicated behavior of `Transfer()` and double buffering. Self-loopback on one controller also cannot independently prove chip-select timing, actual clock frequency or mode compliance with an external device.
+This loopback checks equal-length full-duplex data transfers. It does not validate empty-direction handling in separate `Read()`/`Write()` calls, register protocols encoded by modules, or the dedicated behavior of `Transfer()` and double buffering. Self-loopback on one controller also cannot independently prove chip-select timing, actual clock frequency or mode compliance with an external device.
+
+## Shared-bus API migration
+
+Pass a Device handle registered once during initialization, not the raw Bus. The helper acquires a scoped lock; configuration and all physical operations run under that ownership. BLOCK timeout covers pending acquisition only; an active transfer is awaited through physical completion.

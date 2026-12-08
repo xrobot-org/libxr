@@ -16,8 +16,6 @@ constexpr uint32_t MSPM0_I2C_WAIT_IDLE_TIMEOUT = 300000;
 constexpr uint32_t MSPM0_I2C_WAIT_BUS_TIMEOUT = 300000;
 constexpr uint32_t MSPM0_I2C_WAIT_FIFO_TIMEOUT = 300000;
 constexpr uint32_t MSPM0_I2C_POLLING_ATTEMPTS = 2;
-constexpr uint32_t MSPM0_I2C_MEMREAD_RS_ATTEMPTS = 2;
-constexpr uint32_t MSPM0_I2C_MEMREAD_FALLBACK_ATTEMPTS = 3;
 
 constexpr uint16_t MSPM0_I2C_MAX_TRANSFER_SIZE = 0x0FFF;
 
@@ -623,24 +621,22 @@ ErrorCode MSPM0I2C::DmaRead7(uint16_t addr7, RawData read_data)
   return last_error;
 }
 
-ErrorCode MSPM0I2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& op,
+ErrorCode MSPM0I2C::Read(uint16_t slave_addr, RawData read_data, Callback callback,
                          bool in_isr)
 {
+  if (read_data.size_ && !read_data.addr_)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+
   if (read_data.size_ == 0)
   {
-    if (op.type != ReadOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
+    callback.Run(in_isr, ErrorCode::OK);
     return ErrorCode::OK;
   }
 
   if (!mspm0_i2c_is_valid_addr7(slave_addr))
   {
-    if (op.type != ReadOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::ARG_ERR);
-    }
     return ErrorCode::ARG_ERR;
   }
 
@@ -655,31 +651,30 @@ ErrorCode MSPM0I2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& 
     ans = PollingRead7(ADDR7, static_cast<uint8_t*>(read_data.addr_), read_data.size_);
   }
 
-  if (op.type != ReadOperation::OperationType::BLOCK)
+  if (ans != ErrorCode::OK)
   {
-    op.UpdateStatus(in_isr, ans);
+    mspm0_i2c_recover_controller(res_.instance);
   }
-  return ans;
+  callback.Run(in_isr, ans);
+  return ErrorCode::OK;
 }
 
-ErrorCode MSPM0I2C::Write(uint16_t slave_addr, ConstRawData write_data,
-                          WriteOperation& op, bool in_isr)
+ErrorCode MSPM0I2C::Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
+                          bool in_isr)
 {
+  if (write_data.size_ && !write_data.addr_)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+
   if (write_data.size_ == 0)
   {
-    if (op.type != WriteOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
+    callback.Run(in_isr, ErrorCode::OK);
     return ErrorCode::OK;
   }
 
   if (!mspm0_i2c_is_valid_addr7(slave_addr))
   {
-    if (op.type != WriteOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::ARG_ERR);
-    }
     return ErrorCode::ARG_ERR;
   }
 
@@ -695,23 +690,30 @@ ErrorCode MSPM0I2C::Write(uint16_t slave_addr, ConstRawData write_data,
                         write_data.size_);
   }
 
-  if (op.type != WriteOperation::OperationType::BLOCK)
+  if (ans != ErrorCode::OK)
   {
-    op.UpdateStatus(in_isr, ans);
+    mspm0_i2c_recover_controller(res_.instance);
   }
-  return ans;
+  callback.Run(in_isr, ans);
+  return ErrorCode::OK;
 }
 
 ErrorCode MSPM0I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
-                             ConstRawData write_data, WriteOperation& op,
+                             ConstRawData write_data, Callback callback,
                              MemAddrLength mem_addr_size, bool in_isr)
 {
+  if (mem_addr_size != MemAddrLength::BYTE_8 && mem_addr_size != MemAddrLength::BYTE_16)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+
+  if (write_data.size_ && !write_data.addr_)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+
   if (!mspm0_i2c_is_valid_addr7(slave_addr))
   {
-    if (op.type != WriteOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::ARG_ERR);
-    }
     return ErrorCode::ARG_ERR;
   }
   const size_t ADDR_SIZE = (mem_addr_size == MemAddrLength::BYTE_8) ? 1 : 2;
@@ -740,31 +742,34 @@ ErrorCode MSPM0I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
     memcpy(tx + ADDR_SIZE, write_data.addr_, write_data.size_);
   }
 
-  return Write(slave_addr, ConstRawData(tx, TOTAL_SIZE), op, in_isr);
+  return Write(slave_addr, ConstRawData(tx, TOTAL_SIZE), callback, in_isr);
 }
 
 ErrorCode MSPM0I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                            ReadOperation& op, MemAddrLength mem_addr_size, bool in_isr)
+                            Callback callback, MemAddrLength mem_addr_size, bool in_isr)
 {
+  if (mem_addr_size != MemAddrLength::BYTE_8 && mem_addr_size != MemAddrLength::BYTE_16)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+
+  if (read_data.size_ && !read_data.addr_)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+
   if (read_data.size_ > MSPM0_I2C_MAX_TRANSFER_SIZE)
   {
     return ErrorCode::ARG_ERR;
   }
   if (read_data.size_ == 0)
   {
-    if (op.type != ReadOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
+    callback.Run(in_isr, ErrorCode::OK);
     return ErrorCode::OK;
   }
 
   if (!mspm0_i2c_is_valid_addr7(slave_addr))
   {
-    if (op.type != ReadOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::ARG_ERR);
-    }
     return ErrorCode::ARG_ERR;
   }
 
@@ -788,11 +793,12 @@ ErrorCode MSPM0I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read
 
   auto finalize = [&](ErrorCode code)
   {
-    if (op.type != ReadOperation::OperationType::BLOCK)
+    if (code != ErrorCode::OK)
     {
-      op.UpdateStatus(in_isr, code);
+      mspm0_i2c_recover_controller(res_.instance);
     }
-    return code;
+    callback.Run(in_isr, code);
+    return ErrorCode::OK;
   };
 
   auto try_repeated_start = [&]() -> ErrorCode
@@ -889,31 +895,5 @@ ErrorCode MSPM0I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read
     return CheckControllerError();
   };
 
-  ErrorCode last_error = ErrorCode::FAILED;
-  for (uint32_t attempt = 0; attempt < MSPM0_I2C_MEMREAD_RS_ATTEMPTS; ++attempt)
-  {
-    last_error = try_repeated_start();
-    if (last_error == ErrorCode::OK)
-    {
-      return finalize(ErrorCode::OK);
-    }
-    mspm0_i2c_recover_controller(res_.instance);
-  }
-
-  for (uint32_t attempt = 0; attempt < MSPM0_I2C_MEMREAD_FALLBACK_ATTEMPTS; ++attempt)
-  {
-    last_error = PollingWrite7(ADDR7, addr_bytes, ADDR_SIZE);
-    if (last_error == ErrorCode::OK)
-    {
-      last_error =
-          PollingRead7(ADDR7, static_cast<uint8_t*>(read_data.addr_), read_data.size_);
-      if (last_error == ErrorCode::OK)
-      {
-        return finalize(ErrorCode::OK);
-      }
-    }
-    mspm0_i2c_recover_controller(res_.instance);
-  }
-
-  return finalize(last_error);
+  return finalize(try_repeated_start());
 }

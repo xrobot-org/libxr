@@ -110,24 +110,6 @@
       "count": 1
     },
     {
-      "rule": "no-umbrella-include",
-      "path": "driver/ch/ch32_spi.hpp",
-      "target": "libxr.hpp",
-      "count": 1
-    },
-    {
-      "rule": "no-umbrella-include",
-      "path": "driver/ch/ch32_spi_def.hpp",
-      "target": "libxr.hpp",
-      "count": 1
-    },
-    {
-      "rule": "no-umbrella-include",
-      "path": "src/driver/spi.hpp",
-      "target": "libxr.hpp",
-      "count": 1
-    },
-    {
       "rule": "structure-no-mutex",
       "path": "src/structure/rbt.hpp",
       "target": "src/system/mutex.hpp",

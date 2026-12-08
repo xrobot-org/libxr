@@ -525,43 +525,18 @@ void CH32I2C::StartRxDma(uint32_t len)
   DMA_Cmd(dma_rx_channel_, ENABLE);
 }
 
-void CH32I2C::AbortTransfer(ErrorCode ec)
+ErrorCode CH32I2C::CompletePolling(Callback callback, bool in_isr, ErrorCode result)
 {
-  I2C_DMACmd(instance_, DISABLE);
-  I2C_DMALastTransferCmd(instance_, DISABLE);
-  DMA_Cmd(dma_tx_channel_, DISABLE);
-  DMA_Cmd(dma_rx_channel_, DISABLE);
-
-  // 恢复默认 ACK/NACK 配置
-  I2C_AcknowledgeConfig(instance_, ENABLE);
-  I2C_NACKPositionConfig(instance_, I2C_NACKPosition_Current);
-
-  I2C_GenerateSTOP(instance_, ENABLE);
-
-  busy_ = false;
-
-  if (read_)
+  if (result != ErrorCode::OK || !WaitFlag(I2C_FLAG_BUSY, RESET, K_DEFAULT_TIMEOUT_US))
   {
-    if (read_op_.type == ReadOperation::OperationType::BLOCK)
+    if (result == ErrorCode::OK)
     {
-      (void)block_wait_.TryPost(true, ec);
+      result = ErrorCode::TIMEOUT;
     }
-    else
-    {
-      read_op_.UpdateStatus(true, ec);
-    }
+    RecoverAfterImmediateFailure();
   }
-  else
-  {
-    if (write_op_.type == WriteOperation::OperationType::BLOCK)
-    {
-      (void)block_wait_.TryPost(true, ec);
-    }
-    else
-    {
-      write_op_.UpdateStatus(true, ec);
-    }
-  }
+  callback.Run(in_isr, result);
+  return ErrorCode::OK;
 }
 
 void CH32I2C::RecoverAfterImmediateFailure()
@@ -599,26 +574,30 @@ void CH32I2C::RecoverAfterImmediateFailure()
 
   busy_ = false;
   read_ = false;
-  read_op_ = {};
-  write_op_ = {};
+  completion_ = {};
   read_buff_ = {nullptr, 0};
   I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
   recovering_ = false;
 }
 
-ErrorCode CH32I2C::Write(uint16_t slave_addr, ConstRawData write_data, WriteOperation& op,
+ErrorCode CH32I2C::Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
                          bool in_isr)
 {
   if (write_data.size_ == 0)
   {
-    if (op.type != WriteOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
+    callback.Run(in_isr, ErrorCode::OK);
+
     return ErrorCode::OK;
   }
 
-  ASSERT_FROM_CALLBACK(write_data.size_ <= dma_buff_.size_, in_isr);
+  if (write_data.size_ > dma_buff_.size_ || write_data.size_ > UINT16_MAX)
+  {
+    return ErrorCode::SIZE_ERR;
+  }
+  if (!write_data.addr_)
+  {
+    return ErrorCode::ARG_ERR;
+  }
   if (DmaBusy())
   {
     return ErrorCode::BUSY;
@@ -630,6 +609,7 @@ ErrorCode CH32I2C::Write(uint16_t slave_addr, ConstRawData write_data, WriteOper
   ErrorCode ec = MasterStartAndAddress(slave_addr, I2C_Direction_Transmitter);
   if (ec != ErrorCode::OK)
   {
+    RecoverAfterImmediateFailure();
     return ec;
   }
 
@@ -641,47 +621,39 @@ ErrorCode CH32I2C::Write(uint16_t slave_addr, ConstRawData write_data, WriteOper
     I2C_GenerateSTOP(instance_, ENABLE);
     I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
 
-    if (op.type != WriteOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ec);
-    }
-    return ec;
+    return CompletePolling(callback, in_isr, ec);
   }
 
   // 长传输：DMA
   Memory::FastCopy(dma_buff_.addr_, write_data.addr_, write_data.size_);
 
-  write_op_ = op;
+  completion_ = callback;
   busy_ = true;
 
-  if (op.type == WriteOperation::OperationType::BLOCK)
-  {
-    block_wait_.Start(*op.data.sem_info.sem);
-  }
-  op.MarkAsRunning();
-  I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
   StartTxDma(write_data.size_);
+  I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
 
-  if (op.type == WriteOperation::OperationType::BLOCK)
-  {
-    return block_wait_.Wait(op.data.sem_info.timeout);
-  }
   return ErrorCode::OK;
 }
 
-ErrorCode CH32I2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& op,
+ErrorCode CH32I2C::Read(uint16_t slave_addr, RawData read_data, Callback callback,
                         bool in_isr)
 {
   if (read_data.size_ == 0)
   {
-    if (op.type != ReadOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
+    callback.Run(in_isr, ErrorCode::OK);
+
     return ErrorCode::OK;
   }
 
-  ASSERT_FROM_CALLBACK(read_data.size_ <= dma_buff_.size_, in_isr);
+  if (read_data.size_ > dma_buff_.size_ || read_data.size_ > UINT16_MAX)
+  {
+    return ErrorCode::SIZE_ERR;
+  }
+  if (!read_data.addr_)
+  {
+    return ErrorCode::ARG_ERR;
+  }
   if (DmaBusy())
   {
     return ErrorCode::BUSY;
@@ -693,6 +665,7 @@ ErrorCode CH32I2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& o
   ErrorCode ec = MasterStartAndAddress(slave_addr, I2C_Direction_Receiver);
   if (ec != ErrorCode::OK)
   {
+    RecoverAfterImmediateFailure();
     return ec;
   }
 
@@ -701,47 +674,40 @@ ErrorCode CH32I2C::Read(uint16_t slave_addr, RawData read_data, ReadOperation& o
   {
     ec = PollingReadBytes(reinterpret_cast<uint8_t*>(read_data.addr_), read_data.size_);
     I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
-    if (op.type != ReadOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ec);
-    }
-    return ec;
+
+    return CompletePolling(callback, in_isr, ec);
   }
 
   // 长传输：DMA
-  read_op_ = op;
+  completion_ = callback;
   read_buff_ = read_data;
   busy_ = true;
 
-  if (op.type == ReadOperation::OperationType::BLOCK)
-  {
-    block_wait_.Start(*op.data.sem_info.sem);
-  }
-  op.MarkAsRunning();
-  I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
   StartRxDma(read_data.size_);
+  I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
 
-  if (op.type == ReadOperation::OperationType::BLOCK)
-  {
-    return block_wait_.Wait(op.data.sem_info.timeout);
-  }
   return ErrorCode::OK;
 }
 
 ErrorCode CH32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
-                            ConstRawData write_data, WriteOperation& op,
+                            ConstRawData write_data, Callback callback,
                             MemAddrLength mem_addr_size, bool in_isr)
 {
   if (write_data.size_ == 0)
   {
-    if (op.type != WriteOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
+    callback.Run(in_isr, ErrorCode::OK);
+
     return ErrorCode::OK;
   }
 
-  ASSERT_FROM_CALLBACK(write_data.size_ <= dma_buff_.size_, in_isr);
+  if (write_data.size_ > dma_buff_.size_ || write_data.size_ > UINT16_MAX)
+  {
+    return ErrorCode::SIZE_ERR;
+  }
+  if (!write_data.addr_)
+  {
+    return ErrorCode::ARG_ERR;
+  }
   if (DmaBusy())
   {
     return ErrorCode::BUSY;
@@ -753,6 +719,7 @@ ErrorCode CH32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
   ErrorCode ec = MasterStartAndAddress(slave_addr, I2C_Direction_Transmitter);
   if (ec != ErrorCode::OK)
   {
+    RecoverAfterImmediateFailure();
     return ec;
   }
 
@@ -760,11 +727,8 @@ ErrorCode CH32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
   if (ec != ErrorCode::OK)
   {
     I2C_GenerateSTOP(instance_, ENABLE);
-    if (op.type != WriteOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ec);
-    }
-    return ec;
+
+    return CompletePolling(callback, in_isr, ec);
   }
 
   if (write_data.size_ <= dma_enable_min_size_)
@@ -774,46 +738,38 @@ ErrorCode CH32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
     I2C_GenerateSTOP(instance_, ENABLE);
     I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
 
-    if (op.type != WriteOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ec);
-    }
-    return ec;
+    return CompletePolling(callback, in_isr, ec);
   }
 
   Memory::FastCopy(dma_buff_.addr_, write_data.addr_, write_data.size_);
 
-  write_op_ = op;
+  completion_ = callback;
   busy_ = true;
 
-  if (op.type == WriteOperation::OperationType::BLOCK)
-  {
-    block_wait_.Start(*op.data.sem_info.sem);
-  }
-  op.MarkAsRunning();
-  I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
   StartTxDma(write_data.size_);
+  I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
 
-  if (op.type == WriteOperation::OperationType::BLOCK)
-  {
-    return block_wait_.Wait(op.data.sem_info.timeout);
-  }
   return ErrorCode::OK;
 }
 
 ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                           ReadOperation& op, MemAddrLength mem_addr_size, bool in_isr)
+                           Callback callback, MemAddrLength mem_addr_size, bool in_isr)
 {
   if (read_data.size_ == 0)
   {
-    if (op.type != ReadOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
+    callback.Run(in_isr, ErrorCode::OK);
+
     return ErrorCode::OK;
   }
 
-  ASSERT_FROM_CALLBACK(read_data.size_ <= dma_buff_.size_, in_isr);
+  if (read_data.size_ > dma_buff_.size_ || read_data.size_ > UINT16_MAX)
+  {
+    return ErrorCode::SIZE_ERR;
+  }
+  if (!read_data.addr_)
+  {
+    return ErrorCode::ARG_ERR;
+  }
   if (DmaBusy())
   {
     return ErrorCode::BUSY;
@@ -826,6 +782,7 @@ ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_
   ErrorCode ec = MasterStartAndAddress(slave_addr, I2C_Direction_Transmitter);
   if (ec != ErrorCode::OK)
   {
+    RecoverAfterImmediateFailure();
     return ec;
   }
 
@@ -833,11 +790,8 @@ ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_
   if (ec != ErrorCode::OK)
   {
     I2C_GenerateSTOP(instance_, ENABLE);
-    if (op.type != ReadOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ec);
-    }
-    return ec;
+
+    return CompletePolling(callback, in_isr, ec);
   }
 
   // 2) Repeated START + 读地址阶段
@@ -850,11 +804,8 @@ ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_
     {
       I2C_GenerateSTOP(instance_, ENABLE);
       ec = ErrorCode::BUSY;
-      if (op.type != ReadOperation::OperationType::BLOCK)
-      {
-        op.UpdateStatus(in_isr, ec);
-      }
-      return ec;
+
+      return CompletePolling(callback, in_isr, ec);
     }
 
     I2C_Send7bitAddress(instance_, ADDR8, I2C_Direction_Receiver);
@@ -862,11 +813,8 @@ ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_
     {
       I2C_GenerateSTOP(instance_, ENABLE);
       ec = ErrorCode::BUSY;
-      if (op.type != ReadOperation::OperationType::BLOCK)
-      {
-        op.UpdateStatus(in_isr, ec);
-      }
-      return ec;
+
+      return CompletePolling(callback, in_isr, ec);
     }
     ClearAddrFlag();
   }
@@ -880,11 +828,8 @@ ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_
     {
       I2C_GenerateSTOP(instance_, ENABLE);
       ec = ErrorCode::BUSY;
-      if (op.type != ReadOperation::OperationType::BLOCK)
-      {
-        op.UpdateStatus(in_isr, ec);
-      }
-      return ec;
+
+      return CompletePolling(callback, in_isr, ec);
     }
 
     I2C_Send7bitAddress(instance_, HEADER, I2C_Direction_Receiver);
@@ -892,11 +837,8 @@ ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_
     {
       I2C_GenerateSTOP(instance_, ENABLE);
       ec = ErrorCode::BUSY;
-      if (op.type != ReadOperation::OperationType::BLOCK)
-      {
-        op.UpdateStatus(in_isr, ec);
-      }
-      return ec;
+
+      return CompletePolling(callback, in_isr, ec);
     }
     ClearAddrFlag();
   }
@@ -906,124 +848,143 @@ ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_
   {
     ec = PollingReadBytes(reinterpret_cast<uint8_t*>(read_data.addr_), read_data.size_);
     I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
-    if (op.type != ReadOperation::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ec);
-    }
-    return ec;
+
+    return CompletePolling(callback, in_isr, ec);
   }
 
   // 长传输：DMA
-  read_op_ = op;
+  completion_ = callback;
   read_buff_ = read_data;
   busy_ = true;
 
-  if (op.type == ReadOperation::OperationType::BLOCK)
-  {
-    block_wait_.Start(*op.data.sem_info.sem);
-  }
-  op.MarkAsRunning();
-  I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
   StartRxDma(read_data.size_);
+  I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
 
-  if (op.type == ReadOperation::OperationType::BLOCK)
-  {
-    return block_wait_.Wait(op.data.sem_info.timeout);
-  }
   return ErrorCode::OK;
 }
 
-void CH32I2C::TxDmaIRQHandler()
+uint32_t CH32I2C::CaptureInterruptEvents()
 {
-  if (DMA_GetITStatus(CH32_I2C_TX_DMA_IT_MAP[id_]) == RESET)
+  uint32_t events = 0U;
+  if (DMA_GetITStatus(CH32_I2C_RX_DMA_IT_MAP[id_]) != RESET)
   {
-    return;
+    DMA_ClearITPendingBit(CH32_I2C_RX_DMA_IT_MAP[id_]);
+    events |= IRQ_RX_DONE;
   }
-  DMA_ClearITPendingBit(CH32_I2C_TX_DMA_IT_MAP[id_]);
-
-  DMA_Cmd(dma_tx_channel_, DISABLE);
-  I2C_DMACmd(instance_, DISABLE);
-
-  if (recovering_ || !busy_)
+  if (DMA_GetITStatus(CH32_I2C_TX_DMA_IT_MAP[id_]) != RESET)
   {
-    return;
+    DMA_ClearITPendingBit(CH32_I2C_TX_DMA_IT_MAP[id_]);
+    events |= IRQ_TX_DONE;
   }
-
-  (void)WaitFlag(I2C_FLAG_BTF, SET, 20000);
-  I2C_GenerateSTOP(instance_, ENABLE);
-
-  busy_ = false;
-  if (write_op_.type == WriteOperation::OperationType::BLOCK)
+  const uint32_t errors[] = {I2C_FLAG_BERR,    I2C_FLAG_ARLO,    I2C_FLAG_AF,
+                             I2C_FLAG_OVR,     I2C_FLAG_TIMEOUT, I2C_FLAG_PECERR,
+                             I2C_FLAG_SMBALERT};
+  for (uint32_t error : errors)
   {
-    (void)block_wait_.TryPost(true, ErrorCode::OK);
-  }
-  else
-  {
-    write_op_.UpdateStatus(true, ErrorCode::OK);
-  }
-}
-
-void CH32I2C::RxDmaIRQHandler()
-{
-  if (DMA_GetITStatus(CH32_I2C_RX_DMA_IT_MAP[id_]) == RESET)
-  {
-    return;
-  }
-  DMA_ClearITPendingBit(CH32_I2C_RX_DMA_IT_MAP[id_]);
-
-  DMA_Cmd(dma_rx_channel_, DISABLE);
-  I2C_DMACmd(instance_, DISABLE);
-  I2C_DMALastTransferCmd(instance_, DISABLE);
-
-  if (recovering_ || !busy_)
-  {
-    return;
-  }
-
-  I2C_GenerateSTOP(instance_, ENABLE);
-
-  if (read_buff_.size_ > 0)
-  {
-    Memory::FastCopy(read_buff_.addr_, dma_buff_.addr_, read_buff_.size_);
-    read_buff_.size_ = 0;
-  }
-
-  // 恢复默认 ACK/NACK 配置
-  I2C_AcknowledgeConfig(instance_, ENABLE);
-  I2C_NACKPositionConfig(instance_, I2C_NACKPosition_Current);
-
-  busy_ = false;
-  if (read_op_.type == ReadOperation::OperationType::BLOCK)
-  {
-    (void)block_wait_.TryPost(true, ErrorCode::OK);
-  }
-  else
-  {
-    read_op_.UpdateStatus(true, ErrorCode::OK);
-  }
-}
-
-void CH32I2C::ErrorIRQHandler()
-{
-  bool has_err = false;
-
-  const uint32_t ITS[] = {I2C_IT_BERR,    I2C_IT_ARLO,   I2C_IT_AF,      I2C_IT_OVR,
-                          I2C_IT_TIMEOUT, I2C_IT_PECERR, I2C_IT_SMBALERT};
-
-  for (uint32_t it : ITS)
-  {
-    if (I2C_GetITStatus(instance_, it) == SET)
+    if (I2C_GetFlagStatus(instance_, error) == SET)
     {
-      I2C_ClearITPendingBit(instance_, it);
-      has_err = true;
+      I2C_ClearFlag(instance_, error);
+      events |= IRQ_ERROR;
     }
   }
+  return events;
+}
 
-  if (has_err && busy_ && !recovering_)
+void CH32I2C::ServiceInterrupt()
+{
+  // The winning IRQ owns retirement. Its notification stays on that IRQ's stack
+  // until all nested IRQ carriers have returned and the service has drained.
+  Callback notification;
+  ErrorCode result = ErrorCode::OK;
+  bool finished = false;
+  const bool owner = irq_service_.Invoke(
+      IRQ_CHECK, true,
+      [this, &notification, &result, &finished](uint32_t events, bool)
+      {
+        events |= CaptureInterruptEvents();
+        if (finished)
+        {
+          // A higher-priority error may have arrived during the old DMA cleanup.
+          // No successor can start before the saved notification is delivered.
+          if ((events & IRQ_ERROR) != 0U && result == ErrorCode::OK)
+          {
+            result = ErrorCode::FAILED;
+            RecoverAfterImmediateFailure();
+          }
+          return;
+        }
+        if (recovering_ || !busy_ ||
+            (events & (IRQ_ERROR | (read_ ? IRQ_RX_DONE : IRQ_TX_DONE))) == 0U)
+        {
+          return;
+        }
+
+        notification = completion_;
+        finished = true;
+        I2C_ITConfig(instance_, I2C_IT_ERR, DISABLE);
+        if ((events & IRQ_ERROR) != 0U)
+        {
+          result = ErrorCode::FAILED;
+        }
+        else
+        {
+          DMA_Cmd(read_ ? dma_rx_channel_ : dma_tx_channel_, DISABLE);
+          I2C_DMACmd(instance_, DISABLE);
+          if (read_)
+          {
+            I2C_DMALastTransferCmd(instance_, DISABLE);
+          }
+          else if (!WaitFlag(I2C_FLAG_BTF, SET, K_DEFAULT_TIMEOUT_US))
+          {
+            result = ErrorCode::TIMEOUT;
+          }
+          I2C_GenerateSTOP(instance_, ENABLE);
+          if (!WaitFlag(I2C_FLAG_BUSY, RESET, K_DEFAULT_TIMEOUT_US))
+          {
+            result = ErrorCode::TIMEOUT;
+          }
+          if ((CaptureInterruptEvents() & IRQ_ERROR) != 0U)
+          {
+            result = ErrorCode::FAILED;
+          }
+        }
+        if (result != ErrorCode::OK)
+        {
+          RecoverAfterImmediateFailure();
+          return;
+        }
+        if (read_ && read_buff_.size_ && read_buff_.addr_ != dma_buff_.addr_)
+        {
+          Memory::FastCopy(read_buff_.addr_, dma_buff_.addr_, read_buff_.size_);
+        }
+        read_buff_ = {};
+        completion_ = {};
+        read_ = false;
+        busy_ = false;
+        I2C_AcknowledgeConfig(instance_, ENABLE);
+        I2C_NACKPositionConfig(instance_, I2C_NACKPosition_Current);
+        I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
+      });
+  if (!owner)
   {
-    AbortTransfer(ErrorCode::FAILED);
+    // CH32 runs these IRQs on one core: a losing nested IRQ has interrupted the
+    // owner. Acknowledge its level-triggered causes before returning, then leave
+    // durable facts for that suspended owner rather than spinning or notifying.
+    irq_service_.Publish(CaptureInterruptEvents());
+    return;
+  }
+  if (finished)
+  {
+    // No old descriptor or controller action follows callback-driven reentry.
+    notification.Run(true, result);
   }
 }
+
+void CH32I2C::TxDmaIRQHandler() { ServiceInterrupt(); }
+
+void CH32I2C::RxDmaIRQHandler() { ServiceInterrupt(); }
+
+void CH32I2C::ErrorIRQHandler() { ServiceInterrupt(); }
 
 // I2C ER IRQ entry.
 extern "C"
