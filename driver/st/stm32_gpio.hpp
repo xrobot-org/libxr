@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 #include "gpio.hpp"
 #include "main.h"
 
@@ -51,6 +53,14 @@
 #if XR_STM32_GPIO_HAS_F1_LAYOUT && XR_STM32_GPIO_HAS_MODER_LAYOUT
 #error \
     "Ambiguous STM32 GPIO layout detection: both F1 and MODER layout signatures are present."
+#endif
+
+#if defined(STM32WB0x_HAL_GPIO_H) || defined(STM32WL3x_HAL_GPIO_H) || \
+    defined(STM32WL4x_HAL_GPIO_H) ||                                  \
+    (defined(GPIO_MODE_IT_LEVEL_HIGH) && defined(GPIO_MODE_IT_LEVEL_LOW))
+#define XR_STM32_GPIO_PORT_EXTI 1
+#else
+#define XR_STM32_GPIO_PORT_EXTI 0
 #endif
 
 namespace LibXR
@@ -233,8 +243,31 @@ class STM32GPIO final : public GPIO
     return ErrorCode::OK;
   }
 
+#if XR_STM32_GPIO_PORT_EXTI
+#ifdef GPIOD
+  static constexpr std::size_t kPortCount =
+      4U;  ///< 支持 Port EXTI 映射的 GPIO 端口数 / Number of GPIO ports mapped for port
+           ///< EXTI.
+#elif defined(GPIOC)
+  static constexpr std::size_t kPortCount =
+      3U;  ///< 支持 Port EXTI 映射的 GPIO 端口数 / Number of GPIO ports mapped for port
+           ///< EXTI.
+#elif defined(GPIOB)
+  static constexpr std::size_t kPortCount =
+      2U;  ///< 支持 Port EXTI 映射的 GPIO 端口数 / Number of GPIO ports mapped for port
+           ///< EXTI.
+#else
+  static constexpr std::size_t kPortCount =
+      1U;  ///< 支持 Port EXTI 映射的 GPIO 端口数 / Number of GPIO ports mapped for port
+           ///< EXTI.
+#endif
+  static STM32GPIO* map[kPortCount]
+                       [16];  ///< 按端口与 EXTI 线路号索引的 GPIO 实例表 / GPIO instance
+                              ///< map indexed by port and EXTI line. NOLINT
+#else
   static STM32GPIO* map[16];  ///< 按 EXTI 线路号索引的 GPIO 实例表 / GPIO instance map
                               ///< indexed by EXTI line. NOLINT
+#endif
 
  private:
   GPIO_TypeDef* port_;
