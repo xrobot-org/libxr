@@ -272,37 +272,6 @@ bool IsKeyNameTerminated(size_t key_offset, const KeyInfo& key)
 }
 
 /**
- * @brief 在主块链表里按名称查找有效键，不触发回收
- *        Find a live key by name in the main chain without recycling.
- * @param name 待查找键名 / Key name to search for.
- * @param dead_keys 返回找到之前经过的失效键数量 / Receives the number of dead keys
- *        passed before the match.
- * @return 找到时返回键头偏移，找不到返回 `0`
- *         Returns the key-header offset when found, otherwise `0`.
- */
-size_t FindKey(const char* name, size_t& dead_keys)
-{
-  size_t key_offset = GetSentinelOffset(BlockType::MAIN);
-  KeyInfo key;
-  ReadFlashOrExit(key_offset, key);
-  dead_keys = 0;
-
-  while (NextChainKey(BlockType::MAIN, key_offset, key))
-  {
-    if (!IsKeyLive(key))
-    {
-      dead_keys++;
-      continue;
-    }
-    if (!KeyNameCompare(key_offset, name))
-    {
-      return key_offset;
-    }
-  }
-  return 0;
-}
-
-/**
  * @brief 在主块里按名称查找有效键 / Find a live key by name in the main block.
  * @param name 待查找键名 / Key name to search for.
  * @return 找到时返回键头偏移，找不到返回 `0`
@@ -314,8 +283,22 @@ size_t FindKey(const char* name, size_t& dead_keys)
  */
 size_t SearchKey(const char* name)
 {
-  size_t dead_keys = 0;
-  return FindKey(name, dead_keys);
+  size_t key_offset = GetSentinelOffset(BlockType::MAIN);
+  KeyInfo key;
+  ReadFlashOrExit(key_offset, key);
+
+  while (NextChainKey(BlockType::MAIN, key_offset, key))
+  {
+    if (!IsKeyLive(key))
+    {
+      continue;
+    }
+    if (!KeyNameCompare(key_offset, name))
+    {
+      return key_offset;
+    }
+  }
+  return 0;
 }
 
 /**
@@ -479,8 +462,7 @@ bool CompleteUnlinkedKey(size_t last_key_offset, size_t key_offset, size_t& dead
 
   char name[0x80] = {};
   ReadFlashOrExit(GetKeyName(key_offset), RawData(name, key.GetNameLength()));
-  size_t ignored_dead = 0;
-  const size_t old_offset = FindKey(name, ignored_dead);
+  const size_t old_offset = SearchKey(name);
   if (old_offset != 0)
   {
     KeyInfo old_key;
