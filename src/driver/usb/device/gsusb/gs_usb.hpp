@@ -16,7 +16,6 @@
 #include "libxr_def.hpp"
 #include "libxr_mem.hpp"
 #include "structure/queue/spsc_queue.hpp"
-#include "structure/slot_pool.hpp"
 #include "timebase.hpp"
 #include "timer.hpp"
 
@@ -308,7 +307,6 @@ class GsUsbClass : public DeviceClass
       fd_enabled_[ch].store(0U, std::memory_order_release);
       berr_enabled_[ch].store(0U, std::memory_order_release);
       timestamps_enabled_[ch].store(0U, std::memory_order_release);
-      session_gen_[ch].fetch_add(1U, std::memory_order_acq_rel);
     }
     for (uint8_t ch = 0U; ch < CAN_CH_NUM; ++ch)
     {
@@ -595,7 +593,6 @@ class GsUsbClass : public DeviceClass
   {
     WireHeader hdr;         ///< 帧头 / Header
     uint32_t timestamp_us;  ///< 入队时的时间戳 / Timestamp taken at enqueue
-    uint32_t session_gen;   ///< 入队时的会话代次 / Channel session generation at enqueue
     uint8_t data[64];       ///< 数据：经典 8 字节，FD 64 字节 / Data: 8 classic, 64 FD
   };
 
@@ -664,7 +661,7 @@ class GsUsbClass : public DeviceClass
     for (uint8_t ch = 0U; ch < CAN_CH_NUM; ++ch)
     {
       rx_queues_[ch] = new LibXR::SPSCQueue<QueueItem>(rx_queue_size);
-      err_queues_[ch] = new LibXR::SlotPool<QueueItem>(ERR_QUEUE_SIZE);
+      err_queues_[ch] = new LibXR::SPSCQueue<QueueItem>(ERR_QUEUE_SIZE);
       stage_queues_[ch] = new LibXR::SPSCQueue<QueueItem>(tx_stage_size);
     }
     InitFeatures();
@@ -941,7 +938,6 @@ class GsUsbClass : public DeviceClass
       fd_config_[ch] = fd_cfg;
     }
     config_[ch] = cfg;
-    session_gen_[ch].fetch_add(1U, std::memory_order_acq_rel);
     DropStagedFrames(ch);
     DropChannelFrames(in_isr, ch);
     timestamps_enabled_[ch].store(
@@ -984,21 +980,32 @@ class GsUsbClass : public DeviceClass
   /// its channel
   void OnCanRx(bool in_isr, uint8_t ch, const LibXR::CAN::ClassicPack& pack)
   {
-    const uint32_t session_gen = session_gen_[ch].load(std::memory_order_acquire);
     QueueItem item;
     if (pack.type == LibXR::CAN::Type::ERROR)
     {
-      // 错误帧可能同时来自错误中断与接收中断（例如 RX_OVERRUN），因此错误队列使用多生产者
-      // 安全的 SlotPool。
-      // Error frames may come from both error and RX interrupts (e.g. RX_OVERRUN), so
-      // err_queues_ uses a multi-producer-safe SlotPool.
-      if (MakeErrorFrame(ch, pack, item))
+      // gs_usb 通过通道下一帧的 CAN_FLAG_OVERFLOW 上报接收溢出，避免无 Warning/Passive
+      // 位的 CAN_ERR_CRTL 帧被 Linux gs_update_state() 误判回 ERROR_ACTIVE，且在默认
+      // 关闭 berr-reporting 时仍能上报。
+      // Report RX overrun via CAN_FLAG_OVERFLOW on the channel's next frame instead of
+      // CAN_ERR_CRTL, so Linux gs_update_state() does not reset controller state to
+      // ERROR_ACTIVE and overruns are still reported when berr-reporting is off.
+      if (LibXR::CAN::IsErrorId(pack.id) &&
+          LibXR::CAN::ToErrorID(pack.id) == LibXR::CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN)
       {
-        item.session_gen = session_gen;
-        if (err_queues_[ch]->Put(item) == ErrorCode::OK)
+        if (can_enabled_[ch].load(std::memory_order_acquire) != 0U)
         {
-          RequestService(in_isr);
+          rx_drop_[ch].fetch_add(1U, std::memory_order_relaxed);
         }
+        return;
+      }
+      // 错误帧来自 CAN 的错误中断，与接收中断不一定同优先级，所以有自己的队列，每个队列
+      // 只有一个生产者。
+      // Error frames come from the CAN error interrupt, whose priority may differ from
+      // the receive interrupt's, so they have their own queue and each queue has one
+      // producer.
+      if (MakeErrorFrame(ch, pack, item) && err_queues_[ch]->Push(item) == ErrorCode::OK)
+      {
+        RequestService(in_isr);
       }
       return;
     }
@@ -1025,7 +1032,6 @@ class GsUsbClass : public DeviceClass
     const uint8_t dlc = pack.dlc <= 8U ? pack.dlc : 8U;
     item.hdr = {ECHO_ID_RX, id, dlc, ch, 0U, 0U};
     item.timestamp_us = MakeTimestampUs(ch);
-    item.session_gen = session_gen;
     std::memcpy(item.data, pack.data, dlc);
     std::memset(item.data + dlc, 0, WIRE_CLASSIC_DATA_SIZE - dlc);
     PushRx(in_isr, ch, item);
@@ -1034,7 +1040,6 @@ class GsUsbClass : public DeviceClass
   /// 收到 FD 帧：入本通道的队列 / An FD frame arrived: queue it on its channel
   void OnFdCanRx(bool in_isr, uint8_t ch, const LibXR::FDCAN::FDPack& pack)
   {
-    const uint32_t session_gen = session_gen_[ch].load(std::memory_order_acquire);
     if (fd_enabled_[ch].load(std::memory_order_acquire) == 0U)
     {
       return;
@@ -1052,7 +1057,6 @@ class GsUsbClass : public DeviceClass
     QueueItem item;
     item.hdr = {ECHO_ID_RX, id, LenToDlc(len), ch, GsUsb::CAN_FLAG_FD, 0U};
     item.timestamp_us = MakeTimestampUs(ch);
-    item.session_gen = session_gen;
     LibXR::Memory::FastCopy(item.data, pack.data, len);
     std::memset(item.data + len, 0, WIRE_FD_DATA_SIZE - len);
     PushRx(in_isr, ch, item);
@@ -1085,7 +1089,6 @@ class GsUsbClass : public DeviceClass
     {
       return false;
     }
-    constexpr uint8_t CRTL_RX_OVERFLOW = 0x01U;
     constexpr uint8_t CRTL_RX_WARNING = 0x04U;
     constexpr uint8_t CRTL_TX_WARNING = 0x08U;
     constexpr uint8_t CRTL_RX_PASSIVE = 0x10U;
@@ -1163,9 +1166,7 @@ class GsUsbClass : public DeviceClass
         break;
 
       case LibXR::CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN:
-        id |= GsUsb::CAN_ERR_CRTL;
-        d[1] = CRTL_RX_OVERFLOW;
-        break;
+        return false;
 
       default:
         id |= GsUsb::CAN_ERR_PROT;
@@ -1309,22 +1310,11 @@ class GsUsbClass : public DeviceClass
       {
         continue;
       }
-      const uint32_t session_gen = session_gen_[ch].load(std::memory_order_acquire);
-      while (err_queues_[ch]->Get(item) == ErrorCode::OK)
+      if (err_queues_[ch]->Pop(item) == ErrorCode::OK ||
+          rx_queues_[ch]->Pop(item) == ErrorCode::OK)
       {
-        if (item.session_gen == session_gen)
-        {
-          rr_ = static_cast<uint8_t>((ch + 1U) % CAN_CH_NUM);
-          return true;
-        }
-      }
-      while (rx_queues_[ch]->Pop(item) == ErrorCode::OK)
-      {
-        if (item.session_gen == session_gen)
-        {
-          rr_ = static_cast<uint8_t>((ch + 1U) % CAN_CH_NUM);
-          return true;
-        }
+        rr_ = static_cast<uint8_t>((ch + 1U) % CAN_CH_NUM);
+        return true;
       }
     }
     return false;
@@ -1380,12 +1370,10 @@ class GsUsbClass : public DeviceClass
     }
     for (uint8_t ch = 0U; ch < CAN_CH_NUM; ++ch)
     {
-      session_gen_[ch].fetch_add(1U, std::memory_order_acq_rel);
       while (rx_queues_[ch]->Pop() == ErrorCode::OK)
       {
       }
-      QueueItem discarded_err{};
-      while (err_queues_[ch]->Get(discarded_err) == ErrorCode::OK)
+      while (err_queues_[ch]->Pop() == ErrorCode::OK)
       {
       }
       rx_drop_reported_[ch] = rx_drop_[ch].load(std::memory_order_relaxed);
@@ -1402,8 +1390,7 @@ class GsUsbClass : public DeviceClass
     while (rx_queues_[ch]->Pop() == ErrorCode::OK)
     {
     }
-    QueueItem discarded_err{};
-    while (err_queues_[ch]->Get(discarded_err) == ErrorCode::OK)
+    while (err_queues_[ch]->Pop() == ErrorCode::OK)
     {
     }
     rx_drop_reported_[ch] = rx_drop_[ch].load(std::memory_order_relaxed);
@@ -1791,9 +1778,9 @@ class GsUsbClass : public DeviceClass
   /// 每通道接收队列，生产者是 CAN 接收回调 / Per-channel receive queue, filled by the
   /// CAN receive callback
   LibXR::SPSCQueue<QueueItem>* rx_queues_[CanChNum] = {};
-  /// 每通道错误帧槽池，可由 CAN 错误/接收回调并发写入 / Per-channel error-frame
-  /// pool, written concurrently from CAN error and RX overrun callbacks
-  LibXR::SlotPool<QueueItem>* err_queues_[CanChNum] = {};
+  /// 每通道错误帧队列，生产者是 CAN 错误回调 / Per-channel error-frame queue, filled by
+  /// the CAN error callback
+  LibXR::SPSCQueue<QueueItem>* err_queues_[CanChNum] = {};
   /// 每通道发送暂存队列；只在 owner 上下文中读写 / Per-channel TX staging queue; owner
   /// context only
   LibXR::SPSCQueue<QueueItem>* stage_queues_[CanChNum] = {};
@@ -1857,10 +1844,6 @@ class GsUsbClass : public DeviceClass
   /// 丢帧计数；本通道的 CAN 回调加，owner 读 / Drop count; added by the channel's CAN
   /// callback, read by the owner
   std::atomic<uint32_t> rx_drop_[CanChNum] = {};
-  /// 会话代次；owner 复位/解绑/清队列时递增，CAN 回调入队前采样供消费端过滤旧会话帧。
-  /// Session generation; incremented by owner on reset/unbind/discard, sampled before
-  /// enqueue so the consumer drops frames from prior sessions.
-  std::atomic<uint32_t> session_gen_[CanChNum] = {};
   /// USER_ID 的内存值；owner 写，定时任务读 / USER_ID in memory; written by the owner,
   /// read by the timer task
   std::atomic<uint32_t> user_id_{0U};
