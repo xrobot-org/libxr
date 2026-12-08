@@ -10,13 +10,6 @@ using namespace LibXR;
 
 HPMPowerManager::HPMPowerManager() {}
 
-/**
- * @brief PPOR 软件复位整机 / Resets the whole device through the PPOR
- *
- * 做法与 SDK 的 DFU 触发例程一致：使能软件复位源后按 24 个计数（约 1 微秒）触发复位。
- * The same sequence as the DFU trigger sample of the SDK: enable the software reset
- * source, then issue the reset after 24 counters (about one microsecond).
- */
 void HPMPowerManager::Reset()
 {
   ppor_reset_mask_set_source_enable(HPM_PPOR, ppor_reset_software);
@@ -26,16 +19,6 @@ void HPMPowerManager::Reset()
   }
 }
 
-/**
- * @brief 进入 power down 模式 / Enters the power down mode
- *
- * 有 PDGO 的 SoC（HPM5300 系列等）按 SDK 电源模式例程的做法设置关断计数后等待断电，
- * 由 RESETN 或 WAKEUP 引脚唤醒；没有 PDGO 的 SoC 退化为关中断后执行 WFI 等待。
- * SoCs with a PDGO (the HPM5300 series among others) set the turn-off counter as the
- * power mode sample of the SDK does and wait for the power down, woken up by the RESETN
- * or WAKEUP pin; SoCs without a PDGO fall back to disabling interrupts and executing
- * WFI.
- */
 void HPMPowerManager::Shutdown()
 {
 #ifdef HPM_PDGO_BASE
@@ -52,14 +35,6 @@ void HPMPowerManager::Shutdown()
 #endif
 }
 
-/**
- * @brief 进入 ROM ISP / Enters the ROM ISP
- *
- * 关中断后调用 ROM API 进入 ISP，外设由 ROM 自动探测；正常不返回，返回时复位整机。
- * Disables the interrupts and calls the ROM API to enter the ISP, with the peripheral
- * auto-detected by the ROM; the call does not return normally, and a return resets the
- * device.
- */
 void HPMPowerManager::JumpToBootloader()
 {
   disable_global_irq(CSR_MSTATUS_MIE_MASK);

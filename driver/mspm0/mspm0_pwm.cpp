@@ -1,16 +1,120 @@
 #include "mspm0_pwm.hpp"
 
+#include <atomic>
+#include <cstdint>
+
 using namespace LibXR;
 
-static constexpr uint32_t MAX_TIMER_LOAD = 65535;
-static constexpr uint32_t MAX_PRESCALER = 256;
-static constexpr uint32_t MAX_DIVIDE_RATIO = 8;
+namespace
+{
+
+constexpr uint32_t MAX_TIMER_LOAD = 65535;
+constexpr uint32_t MAX_PRESCALER = 256;
+constexpr uint32_t MAX_DIVIDE_RATIO = 8;
+constexpr size_t MAX_CACHED_TIMERS = 16U;
+
+enum class CacheRecordResult : uint8_t
+{
+  OK,
+  CLOCK_MISMATCH,
+  FULL,
+  CLOCK_OVERFLOW,
+};
+
+struct TimerClockCacheEntry
+{
+  GPTIMER_Regs* timer = nullptr;
+  uint32_t source_clock = 0U;
+  uint16_t tolerance = 0U;
+};
+
+constinit TimerClockCacheEntry g_timer_clock_cache[MAX_CACHED_TIMERS];
+
+class PrimaskGuard
+{
+ public:
+  PrimaskGuard() : primask_(__get_PRIMASK())
+  {
+    __disable_irq();
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+  }
+
+  ~PrimaskGuard()
+  {
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    __set_PRIMASK(primask_);
+  }
+
+  PrimaskGuard(const PrimaskGuard&) = delete;
+  PrimaskGuard& operator=(const PrimaskGuard&) = delete;
+
+ private:
+  uint32_t primask_;
+};
+
+uint32_t LookupTimerSourceClockLocked(GPTIMER_Regs* timer)
+{
+  for (size_t i = 0U; i < MAX_CACHED_TIMERS; ++i)
+  {
+    if (g_timer_clock_cache[i].timer == timer)
+    {
+      return g_timer_clock_cache[i].source_clock;
+    }
+    if (g_timer_clock_cache[i].timer == nullptr)
+    {
+      break;
+    }
+  }
+  return 0U;
+}
+
+CacheRecordResult RecordTimerSourceClockLocked(GPTIMER_Regs* timer, uint32_t source_clock,
+                                               uint16_t tolerance)
+{
+  for (size_t i = 0U; i < MAX_CACHED_TIMERS; ++i)
+  {
+    if (g_timer_clock_cache[i].timer == timer)
+    {
+      const uint32_t cached = g_timer_clock_cache[i].source_clock;
+      const uint32_t diff =
+          (cached > source_clock) ? (cached - source_clock) : (source_clock - cached);
+      const uint16_t allowed = (g_timer_clock_cache[i].tolerance > tolerance)
+                                   ? g_timer_clock_cache[i].tolerance
+                                   : tolerance;
+      if (diff > allowed)
+      {
+        return CacheRecordResult::CLOCK_MISMATCH;
+      }
+      if (source_clock > cached && tolerance < g_timer_clock_cache[i].tolerance)
+      {
+        g_timer_clock_cache[i].source_clock = source_clock;
+      }
+      return CacheRecordResult::OK;
+    }
+    if (g_timer_clock_cache[i].timer == nullptr)
+    {
+      g_timer_clock_cache[i].timer = timer;
+      g_timer_clock_cache[i].source_clock = source_clock;
+      g_timer_clock_cache[i].tolerance = tolerance;
+      return CacheRecordResult::OK;
+    }
+  }
+  return CacheRecordResult::FULL;
+}
+
+}  // namespace
 
 MSPM0PWM::MSPM0PWM(MSPM0PWM::Resources res)
     : timer_(res.timer), channel_(res.channel), clock_freq_(res.clock_freq)
 {
   ASSERT(timer_ != nullptr);
   ASSERT(clock_freq_ > 0);
+  CacheRecordResult record_result = CacheRecordResult::OK;
+  {
+    PrimaskGuard guard;
+    record_result = RecordTimerSourceClockLocked(timer_, clock_freq_, 0U);
+  }
+  ASSERT(record_result == CacheRecordResult::OK);
 }
 
 ErrorCode MSPM0PWM::SetDutyCycle(float value)
@@ -55,10 +159,37 @@ ErrorCode MSPM0PWM::SetDutyCycle(float value)
 
 uint32_t MSPM0PWM::SourceClockFromSysCfg(GPTIMER_Regs* timer, uint32_t timer_clock_hz)
 {
-  DL_Timer_ClockConfig config;
-  DL_Timer_getClockConfig(timer, &config);
-  return timer_clock_hz * (static_cast<uint32_t>(config.divideRatio) + 1U) *
-         (static_cast<uint32_t>(config.prescale) + 1U);
+  ASSERT(timer != nullptr);
+  ASSERT(timer_clock_hz > 0U);
+
+  uint32_t source_clock = 0U;
+  CacheRecordResult record_result = CacheRecordResult::OK;
+  {
+    PrimaskGuard guard;
+    source_clock = LookupTimerSourceClockLocked(timer);
+    if (source_clock != 0U)
+    {
+      return source_clock;
+    }
+
+    DL_Timer_ClockConfig config;
+    DL_Timer_getClockConfig(timer, &config);
+    const uint32_t total_div = (static_cast<uint32_t>(config.divideRatio) + 1U) *
+                               (static_cast<uint32_t>(config.prescale) + 1U);
+    const uint64_t product = static_cast<uint64_t>(timer_clock_hz) * total_div;
+    if (product == 0U || product > UINT32_MAX)
+    {
+      record_result = CacheRecordResult::CLOCK_OVERFLOW;
+    }
+    else
+    {
+      source_clock = static_cast<uint32_t>(product);
+      record_result = RecordTimerSourceClockLocked(timer, source_clock,
+                                                   static_cast<uint16_t>(total_div));
+    }
+  }
+  ASSERT(record_result == CacheRecordResult::OK);
+  return source_clock;
 }
 
 ErrorCode MSPM0PWM::SetConfig(Configuration config)
