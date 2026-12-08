@@ -62,10 +62,18 @@ class DatabaseRaw : public Database
 #include "layout.hpp"
 
   /**
-   * @brief 查找时触发回收的失效键阈值 / Tombstone threshold that triggers recycle
-   *        during lookup
+   * @brief 运行期标记待回收的失效键阈值；超阈值时置 `need_recycle_` 留到下次初始化回收，
+   *        空间不足时仍立刻回收
+   *        Tombstone threshold for flagging a deferred recycle; runtime lookups set
+   *        `need_recycle_` for the next init, while low free space still recycles at once
    */
   size_t recycle_threshold_ = 0;
+
+  /**
+   * @brief 是否已检测到运行期失效键超过阈值、待回收 /
+   *        Whether runtime dead keys have exceeded the threshold and wait for recycle
+   */
+  bool need_recycle_ = false;
 
   /**
    * @brief 当前后端绑定的 Flash 设备引用 / Reference to the Flash device bound to this

@@ -137,6 +137,94 @@ void TestDatabaseRawRequiresExactStoredSize()
   TEST_ASSERT(ReopenDatabaseValue(path, 0, "shape") == 0x11223344U);
 }
 
+class EraseCountingFlash : public LinuxBinaryFileFlash<XR_DB_FLASH_SIZE>
+{
+ public:
+  explicit EraseCountingFlash(const char* path)
+      : LinuxBinaryFileFlash<XR_DB_FLASH_SIZE>(path, XR_DB_MIN_ERASE_SIZE,
+                                               XR_DB_MIN_WRITE_SIZE, false, true)
+  {
+  }
+
+  ErrorCode Erase(size_t offset, size_t size) override
+  {
+    erase_count++;
+    return LinuxBinaryFileFlash<XR_DB_FLASH_SIZE>::Erase(offset, size);
+  }
+
+  size_t erase_count = 0;
+};
+
+void TestDatabaseRawDefersThresholdRecycleUntilReopen()
+{
+  const char* path = "/tmp/flash_test_raw_defer_threshold_recycle.bin";
+  {
+    EraseCountingFlash flash(path);
+    DatabaseRaw<16> db(flash, 3);
+    db.Restore();
+    DatabaseRaw<16>::Key<uint32_t> key(db, "counter", 0U);
+    flash.erase_count = 0;
+
+    for (uint32_t v = 1; v <= 6; ++v)
+    {
+      TEST_ASSERT(key.Set(v) == ErrorCode::OK);
+    }
+    TEST_ASSERT(flash.erase_count == 0);
+    TEST_ASSERT(db.NeedsRecycle());
+    TEST_ASSERT(key.Load() == ErrorCode::OK);
+    TEST_ASSERT(key.data_ == 6U);
+    TEST_ASSERT(flash.erase_count == 0);
+    TEST_ASSERT(db.NeedsRecycle());
+  }
+
+  {
+    EraseCountingFlash flash(path);
+    DatabaseRaw<16> db(flash, 3);
+    TEST_ASSERT(flash.erase_count > 0);
+    TEST_ASSERT(!db.NeedsRecycle());
+    DatabaseRaw<16>::Key<uint32_t> key(db, "counter", 0U);
+    TEST_ASSERT(key.data_ == 6U);
+  }
+}
+
+void TestDatabaseRawRecyclesImmediatelyWhenFull()
+{
+  const char* path = "/tmp/flash_test_raw_full_immediate_recycle.bin";
+  uint32_t expected_value = 0U;
+  {
+    EraseCountingFlash flash(path);
+    DatabaseRaw<16> db(flash, 2);
+    db.Restore();
+    DatabaseRaw<16>::Key<uint32_t> key(db, "seq", 0U);
+    flash.erase_count = 0;
+
+    bool saw_deferred_flag = false;
+    for (uint32_t v = 1; v <= 30; ++v)
+    {
+      TEST_ASSERT(key.Set(v) == ErrorCode::OK);
+      if (flash.erase_count == 0)
+      {
+        if (db.NeedsRecycle())
+        {
+          saw_deferred_flag = true;
+        }
+      }
+      else
+      {
+        expected_value = v;
+        break;
+      }
+    }
+    TEST_ASSERT(saw_deferred_flag);
+    TEST_ASSERT(flash.erase_count > 0);
+    TEST_ASSERT(!db.NeedsRecycle());
+    TEST_ASSERT(key.Load() == ErrorCode::OK);
+    TEST_ASSERT(key.data_ == expected_value);
+  }
+
+  TEST_ASSERT(ReopenDatabaseValue(path, 0U, "seq") == expected_value);
+}
+
 }  // namespace
 
 void RunLinuxDatabaseRawSmokeTests()
@@ -145,6 +233,8 @@ void RunLinuxDatabaseRawSmokeTests()
   TestDatabasePartialBackupRecovery();
   TestDatabaseRawSaveCurrentValue();
   TestDatabaseRawRequiresExactStoredSize();
+  TestDatabaseRawDefersThresholdRecycleUntilReopen();
+  TestDatabaseRawRecyclesImmediatelyWhenFull();
 }
 
 namespace

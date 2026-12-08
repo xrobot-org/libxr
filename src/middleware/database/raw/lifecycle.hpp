@@ -129,7 +129,15 @@ void Restore()
 {
   InitBlock(BlockType::MAIN);
   PrepareBackup();
+  need_recycle_ = false;
 }
+
+/**
+ * @brief 查询运行期是否已累计超过阈值的失效键、待回收
+ *        Query whether runtime dead keys have exceeded the recycle threshold.
+ * @return 若待回收则返回 `true` / Returns `true` when a recycle is pending.
+ */
+bool NeedsRecycle() const { return need_recycle_; }
 
 /**
  * @brief 回收 Flash 空间，整理数据
@@ -207,6 +215,7 @@ ErrorCode Recycle()
   CopyBlockPrefixAndChecksum(BlockType::MAIN, BlockType::BACKUP, used_size);
 
   PrepareBackup();
+  need_recycle_ = false;
 
   return ErrorCode::OK;
 }
