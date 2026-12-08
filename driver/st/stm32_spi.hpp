@@ -79,9 +79,8 @@ class STM32SPI : public SPI
   uint32_t dma_enable_min_size_ =
       3;  ///< 启用 DMA 的最小传输字节数 / Minimum transfer size for DMA.
 
-  Callback completion_;       ///< 当前传输完成回调 / Active transfer completion callback.
-  RawData transfer_rx_;       ///< 当前传输接收缓冲 / Active transfer receive buffer.
-  size_t transfer_size_ = 0;  ///< 当前传输字节数 / Active transfer byte count.
+  Callback completion_;  ///< 当前传输完成回调 / Active transfer completion callback.
+  RawData transfer_rx_;  ///< 当前传输接收缓冲 / Active transfer receive buffer.
   bool transfer_active_ = false;  ///< 传输进行中标志 / Active transfer flag.
   bool dma_read_ = false;         ///< 是否使用 DMA 接收 / Whether RX used DMA.
 

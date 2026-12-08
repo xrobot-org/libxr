@@ -368,25 +368,26 @@ ErrorCode CH32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
   return ErrorCode::OK;
 }
 
-void CH32SPI::PrepareTxBuffer(ConstRawData write_data, uint32_t need_len, uint32_t prefix,
-                              uint8_t dummy)
+void CH32SPI::PrepareTxBuffer(ConstRawData write_data, uint32_t need_len)
 {
   RawData tx = GetTxBuffer();
   uint8_t* txp = static_cast<uint8_t*>(tx.addr_);
 
   if (write_data.size_ > 0)
   {
-    const uint32_t COPY =
-        (write_data.size_ > need_len - prefix) ? (need_len - prefix) : write_data.size_;
-    Memory::FastCopy(txp + prefix, write_data.addr_, COPY);
-    if (prefix + COPY < need_len)
+    const uint32_t COPY = (write_data.size_ > need_len) ? need_len : write_data.size_;
+    if (txp != write_data.addr_)
     {
-      Memory::FastSet(txp + prefix + COPY, dummy, need_len - prefix - COPY);
+      Memory::FastCopy(txp, write_data.addr_, COPY);
+    }
+    if (COPY < need_len)
+    {
+      Memory::FastSet(txp + COPY, 0x00, need_len - COPY);
     }
   }
   else
   {
-    Memory::FastSet(txp + prefix, dummy, need_len - prefix);
+    Memory::FastSet(txp, 0x00, need_len);
   }
 }
 

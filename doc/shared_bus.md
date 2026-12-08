@@ -91,7 +91,7 @@ callback completion, and release in the last transfer's callback with
 
 Ordinary calls omit the optional `BusLock*`. To execute inside the exclusive scope,
 pass its permission explicitly. Before using another Device on the same bus, call
-`lock.Migrate(other, in_isr)` and check the result. Migration is allowed only between
+`lock.Migrate(other)` and check the result. Migration is allowed only between
 physical transfers and to an idle target. It never overwrites another caller's pending
 request. Unlock resumes normal round-robin after the latest anchor.
 

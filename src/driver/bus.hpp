@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <type_traits>
 #include <utility>
 
 #include "operation.hpp"
@@ -38,7 +39,7 @@ class BusLock
    * @return 目标或当前传输忙则 BUSY，跨总线或无权限则 ARG_ERR /
    *         BUSY for occupied target/current transfer; ARG_ERR for invalid ownership.
    */
-  ErrorCode Migrate(const BusDevice& target, bool in_isr = false);
+  ErrorCode Migrate(const BusDevice& target);
 
  private:
   friend class Bus;
@@ -103,13 +104,28 @@ struct BusRequest
     TRANSFER,  ///< 物理传输请求 / Physical transfer request.
     LOCK       ///< 异步锁获取请求 / Async lock acquisition request.
   };
-  Kind kind_ = Kind::TRANSFER;        ///< 请求类型 / Request kind.
-  Operation<ErrorCode> op_;           ///< 外部完成操作 / Caller completion operation.
-  Callback<BusLock&> lock_callback_;  ///< 异步授锁回调 / Async lock-grant callback.
-  BusWait* waiter_ = nullptr;         ///< 阻塞等待状态指针 / Blocking wait pointer.
+  /** @brief 构造默认请求载荷 / Construct a default request payload. */
+  BusRequest() : op_() {}
+  /** @brief 复制请求载荷 / Copy a request payload. */
+  BusRequest(const BusRequest&) = default;
+  /** @brief 赋值请求载荷 / Assign a request payload. */
+  BusRequest& operator=(const BusRequest&) = default;
+  Kind kind_ = Kind::TRANSFER;  ///< 请求类型 / Request kind.
+  union
+  {
+    Operation<ErrorCode> op_;           ///< 外部完成操作 / Caller completion operation.
+    Callback<BusLock&> lock_callback_;  ///< 异步授锁回调 / Async lock-grant callback.
+  };
+  BusWait* waiter_ = nullptr;  ///< 阻塞等待状态指针 / Blocking wait pointer.
 };
 
 static_assert(alignof(BusWait) >= 4 && alignof(BusRequest) >= 4);
+static_assert(std::is_trivially_copy_constructible_v<Operation<ErrorCode>> &&
+              std::is_trivially_copy_assignable_v<Operation<ErrorCode>> &&
+              std::is_trivially_destructible_v<Operation<ErrorCode>> &&
+              std::is_trivially_copy_constructible_v<Callback<BusLock&>> &&
+              std::is_trivially_copy_assignable_v<Callback<BusLock&>> &&
+              std::is_trivially_destructible_v<Callback<BusLock&>>);
 
 // Permanent registration and one request slot; protocol nodes append their metadata.
 /** @brief 总线调度中的永久设备节点 / Permanent device node in bus scheduling. */
@@ -120,7 +136,7 @@ struct BusNode
   /** @brief 结束物理事务回调类型 / Callback type to finish a physical transfer. */
   using FinishFun = void (*)(BusNode&);
   /** @brief 构造永久总线节点 / Construct a permanent bus node. */
-  BusNode(Bus& bus, StartFun start, FinishFun finish)
+  BusNode(Bus& bus, StartFun start, FinishFun finish = nullptr)
       : bus_(bus), start_(start), finish_(finish)
   {
   }

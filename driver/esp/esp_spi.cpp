@@ -115,19 +115,15 @@ ESP32SPI::ESP32SPI(spi_host_device_t host, int sclk_pin, int miso_pin, int mosi_
       miso_pin_(miso_pin),
       mosi_pin_(mosi_pin),
       dma_enable_min_size_(dma_enable_min_size),
-      dma_requested_(enable_dma),
-      dma_rx_raw_(dma_rx),
-      dma_tx_raw_(dma_tx),
-      dbuf_rx_block_size_(dma_rx.size_ / 2U),
-      dbuf_tx_block_size_(dma_tx.size_ / 2U)
+      dma_requested_(enable_dma)
 {
   ASSERT(host_ != SPI1_HOST);
   ASSERT(host_ < SPI_HOST_MAX);
   ASSERT(static_cast<int>(host_) < SOC_SPI_PERIPH_NUM);
-  ASSERT(dma_rx_raw_.addr_ != nullptr);
-  ASSERT(dma_tx_raw_.addr_ != nullptr);
-  ASSERT(dma_rx_raw_.size_ > 0U);
-  ASSERT(dma_tx_raw_.size_ > 0U);
+  ASSERT(dma_rx.addr_ != nullptr);
+  ASSERT(dma_tx.addr_ != nullptr);
+  ASSERT(dma_rx.size_ > 0U);
+  ASSERT(dma_tx.size_ > 0U);
 
   if (InitializeHardware() != ErrorCode::OK)
   {
@@ -149,7 +145,7 @@ ESP32SPI::ESP32SPI(spi_host_device_t host, int sclk_pin, int miso_pin, int mosi_
 
   if (dma_requested_)
   {
-    const ErrorCode dma_ans = InitDmaBackend();
+    const ErrorCode dma_ans = InitDmaBackend(dma_rx.size_, dma_tx.size_);
     REQUIRE(dma_ans == ErrorCode::OK);
     if (dma_ans != ErrorCode::OK)
     {
@@ -307,7 +303,7 @@ ErrorCode ESP32SPI::InstallInterrupt()
   return ErrorCode::OK;
 }
 
-ErrorCode ESP32SPI::InitDmaBackend()
+ErrorCode ESP32SPI::InitDmaBackend(size_t rx_size, size_t tx_size)
 {
   if (dma_enabled_)
   {
@@ -320,7 +316,7 @@ ErrorCode ESP32SPI::InitDmaBackend()
     return ErrorCode::INIT_ERR;
   }
 
-  const size_t cfg_max_size = std::max(dma_rx_raw_.size_, dma_tx_raw_.size_);
+  const size_t cfg_max_size = std::max(rx_size, tx_size);
   int actual_max_size = 0;
   if (spicommon_dma_desc_alloc(ctx, static_cast<int>(cfg_max_size), &actual_max_size) !=
       ESP_OK)
@@ -331,9 +327,8 @@ ErrorCode ESP32SPI::InitDmaBackend()
 
   dma_ctx_ = ctx;
   dma_enabled_ = true;
-  dma_max_transfer_bytes_ =
-      std::min<size_t>({static_cast<size_t>(actual_max_size), dma_rx_raw_.size_,
-                        dma_tx_raw_.size_, MAX_DMA_TRANSFER_BYTES});
+  dma_max_transfer_bytes_ = std::min<size_t>(
+      {static_cast<size_t>(actual_max_size), rx_size, tx_size, MAX_DMA_TRANSFER_BYTES});
 
   if (dma_max_transfer_bytes_ == 0U)
   {
@@ -395,8 +390,8 @@ void IRAM_ATTR ESP32SPI::FinishAsync(bool in_isr, ErrorCode ec)
 #endif
 
 #if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE || SOC_PSRAM_DMA_CAPABLE
-  if ((ec == ErrorCode::OK) && async_dma_rx_enabled_ &&
-      !CacheSyncDmaBuffer(async_rx_.addr_, async_dma_size_, false))
+  if ((ec == ErrorCode::OK) && (async_rx_.size_ > 0U) &&
+      !CacheSyncDmaBuffer(async_rx_.addr_, async_rx_.size_, false))
   {
     ec = ErrorCode::FAILED;
   }
@@ -411,8 +406,6 @@ void IRAM_ATTR ESP32SPI::FinishAsync(bool in_isr, ErrorCode ec)
   auto callback = completion_;
   completion_ = {};
   async_running_ = false;
-  async_dma_size_ = 0U;
-  async_dma_rx_enabled_ = false;
   async_rx_ = {};
   read_back_ = {nullptr, 0};
   Release();
@@ -437,11 +430,6 @@ ErrorCode ESP32SPI::SetConfig(SPI::Configuration config)
   if (auto ec = ValidateConfig(config); ec != ErrorCode::OK)
   {
     return ec;
-  }
-  if (config.double_buffer &&
-      ((dbuf_rx_block_size_ == 0U) || (dbuf_tx_block_size_ == 0U)))
-  {
-    return ErrorCode::SIZE_ERR;
   }
 
   const uint32_t div = PrescalerToDiv(config.prescaler);
@@ -512,12 +500,6 @@ ErrorCode ESP32SPI::EnsureReadyAndAcquire()
 ErrorCode ESP32SPI::FinalizeSyncResult(Callback callback, bool in_isr, ErrorCode ec)
 {
   callback.Run(in_isr, ec);
-  return ErrorCode::OK;
-}
-
-ErrorCode ESP32SPI::CompleteZeroSize(Callback callback, bool in_isr)
-{
-  callback.Run(in_isr, ErrorCode::OK);
   return ErrorCode::OK;
 }
 
@@ -632,8 +614,6 @@ ErrorCode ESP32SPI::StartAsyncTransfer(const uint8_t* tx, uint8_t* rx, size_t si
   completion_ = callback;
   read_back_ = read_back;
   async_rx_ = {rx, rx_enabled ? size : 0U};
-  async_dma_size_ = size;
-  async_dma_rx_enabled_ = rx_enabled;
   started = true;
 
   // On ESP32 classic, enable data lines only after DMA descriptors/channels are
@@ -755,7 +735,7 @@ ErrorCode ESP32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
   const size_t need = std::max(read_data.size_, write_data.size_);
   if (need == 0U)
   {
-    return CompleteZeroSize(callback, in_isr);
+    return FinalizeSyncResult(callback, in_isr, ErrorCode::OK);
   }
 
   const ErrorCode lock_ec = EnsureReadyAndAcquire();
@@ -808,7 +788,7 @@ ErrorCode ESP32SPI::Transfer(bool second, size_t size, Callback callback, bool i
 {
   if (size == 0U)
   {
-    return CompleteZeroSize(callback, in_isr);
+    return FinalizeSyncResult(callback, in_isr, ErrorCode::OK);
   }
 
   const ErrorCode lock_ec = EnsureReadyAndAcquire();

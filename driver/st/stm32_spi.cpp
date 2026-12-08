@@ -452,8 +452,7 @@ ErrorCode STM32SPI::StartTransfer(RawData read_data, ConstRawData write_data, bo
   }
   completion_ = callback;
   read_buff_ = shared ? RawData{} : read_data;
-  transfer_rx_ = read ? rx : RawData{};
-  transfer_size_ = size;
+  transfer_rx_ = read ? RawData{rx.addr_, size} : RawData{};
   dma_read_ = use_dma && read;
   transfer_active_ = true;
   auto* rx_ptr = static_cast<uint8_t*>(rx.addr_);
@@ -519,7 +518,7 @@ void STM32SPI::FinishTransfer(bool in_isr, ErrorCode result)
   {
     if (dma_read_)
     {
-      STM32_InvalidateDCacheByAddr(transfer_rx_.addr_, transfer_size_);
+      STM32_InvalidateDCacheByAddr(transfer_rx_.addr_, transfer_rx_.size_);
     }
     if (result == ErrorCode::OK && read_buff_.size_ &&
         read_buff_.addr_ != transfer_rx_.addr_)

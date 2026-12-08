@@ -82,7 +82,7 @@ class ESP32SPI : public SPI
 
   ErrorCode InstallInterrupt();
 
-  ErrorCode InitDmaBackend();
+  ErrorCode InitDmaBackend(size_t rx_size, size_t tx_size);
 
   static void SpiIsrEntry(void* arg);
 
@@ -97,8 +97,6 @@ class ESP32SPI : public SPI
   ErrorCode EnsureReadyAndAcquire();
 
   static ErrorCode FinalizeSyncResult(Callback callback, bool in_isr, ErrorCode ec);
-
-  static ErrorCode CompleteZeroSize(Callback callback, bool in_isr);
 
   ErrorCode ReturnAsyncStartResult(ErrorCode ec, bool started);
 
@@ -142,18 +140,12 @@ class ESP32SPI : public SPI
   bool initialized_ = false;
   uint32_t dma_enable_min_size_ = 3U;
   bool dma_requested_ = true;
-  RawData dma_rx_raw_ = {nullptr, 0};
-  RawData dma_tx_raw_ = {nullptr, 0};
-  size_t dbuf_rx_block_size_ = 0;
-  size_t dbuf_tx_block_size_ = 0;
   intr_handle_t intr_handle_ = nullptr;
   bool intr_installed_ = false;
   bool dma_enabled_ = false;
   void* dma_ctx_ = nullptr;
   size_t dma_max_transfer_bytes_ = 0;
   bool async_running_ = false;
-  size_t async_dma_size_ = 0;
-  bool async_dma_rx_enabled_ = false;
   RawData read_back_ = {nullptr, 0};
   Callback completion_;
   RawData async_rx_;

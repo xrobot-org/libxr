@@ -6,10 +6,7 @@ namespace
 {
 struct I2CNode : Detail::BusNode
 {
-  I2CNode(I2C& bus, uint16_t address)
-      : BusNode(bus, StartTransfer, [](BusNode&) {}), address_(address)
-  {
-  }
+  I2CNode(I2C& bus, uint16_t address) : BusNode(bus, StartTransfer), address_(address) {}
   const uint16_t address_;
   bool read_ = false;
   bool memory_ = false;

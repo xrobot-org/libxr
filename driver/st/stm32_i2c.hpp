@@ -157,8 +157,6 @@ class STM32I2C : public I2C
   bool dma_read_ = false;         ///< 是否使用 DMA 接收 / Whether RX used DMA.
   RawData read_buff_;             ///< 当前读目标缓冲区 / Active read destination buffer.
 
-  bool read_ =
-      false;  ///< 当前方向标志（true 为读） / Current direction flag (true for read).
   bool recovering_ =
       false;  ///< 总线错误恢复进行中标志 / Bus error recovery in progress flag.
 

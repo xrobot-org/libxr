@@ -350,7 +350,7 @@ void TestLockCallbackChain()
       {
         TEST_ASSERT(ec == ErrorCode::OK);
         ++c->calls;
-        TEST_ASSERT(c->lock->Migrate(*c->b, isr) == ErrorCode::OK);
+        TEST_ASSERT(c->lock->Migrate(*c->b) == ErrorCode::OK);
         TEST_ASSERT(c->b->Write(*c->data, *c->last, c->lock, isr) == ErrorCode::OK);
       },
       &ctx);
@@ -678,23 +678,19 @@ void TestDoubleBufferConfigValidation()
 
   SPI::Configuration cfg{};
   cfg.double_buffer = false;
-  TEST_ASSERT(odd_rx_spi.ValidateConfig(cfg) == ErrorCode::OK);
   TEST_ASSERT(odd_rx_spi.SetConfig(cfg) == ErrorCode::OK);
 
   cfg.double_buffer = true;
-  TEST_ASSERT(odd_rx_spi.ValidateConfig(cfg) == ErrorCode::SIZE_ERR);
   TEST_ASSERT(odd_rx_spi.SetConfig(cfg) == ErrorCode::SIZE_ERR);
   TEST_ASSERT(!odd_rx_spi.IsDoubleBuffer());
 
   std::array<uint8_t, 64> even_rx{};
   std::array<uint8_t, 63> odd_tx{};
   FakeSPI odd_tx_spi({even_rx.data(), even_rx.size()}, {odd_tx.data(), odd_tx.size()});
-  TEST_ASSERT(odd_tx_spi.ValidateConfig(cfg) == ErrorCode::SIZE_ERR);
   TEST_ASSERT(odd_tx_spi.SetConfig(cfg) == ErrorCode::SIZE_ERR);
   TEST_ASSERT(!odd_tx_spi.IsDoubleBuffer());
 
   FakeSPI even_spi({even_rx.data(), even_rx.size()}, {even_tx.data(), even_tx.size()});
-  TEST_ASSERT(even_spi.ValidateConfig(cfg) == ErrorCode::OK);
   TEST_ASSERT(even_spi.SetConfig(cfg) == ErrorCode::OK);
   TEST_ASSERT(even_spi.IsDoubleBuffer());
 }

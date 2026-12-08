@@ -175,7 +175,6 @@ static void RecoverPhysicalTransfer(STM32I2C* i2c)
     RestoreI2CFilterState(hi2c, filter_state);
   }
 
-  i2c->read_ = false;
   i2c->read_buff_ = {nullptr, 0};
   i2c->recovering_ = false;
 }
@@ -728,7 +727,6 @@ ErrorCode STM32I2C::StartTransfer(uint16_t slave_addr, uint16_t mem_addr, RawDat
       STM32_CleanDCacheByAddr(data, size);
     }
   }
-  read_ = read;
   dma_read_ = dma && read;
   read_buff_ = rx;
   completion_ = callback;
@@ -753,7 +751,6 @@ ErrorCode STM32I2C::StartTransfer(uint16_t slave_addr, uint16_t mem_addr, RawDat
       const auto error = MapHalStartFailure(i2c_handle_, status);
       transfer_active_ = false;
       completion_ = {};
-      read_ = false;
       dma_read_ = false;
       read_buff_ = {};
       if (status != HAL_BUSY || i2c_handle_->State != HAL_I2C_STATE_READY)
@@ -802,7 +799,6 @@ void STM32I2C::FinishTransfer(bool in_isr, ErrorCode result)
       Memory::FastCopy(read_buff_.addr_, dma_buff_.addr_, read_buff_.size_);
     }
   }
-  read_ = false;
   read_buff_ = {};
   dma_read_ = false;
   callback.Run(in_isr, result);

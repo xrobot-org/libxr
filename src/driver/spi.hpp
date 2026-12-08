@@ -313,6 +313,7 @@ class SPI : public Bus
    */
   inline bool IsDoubleBuffer() const { return config_.double_buffer; }
 
+ protected:
   /**
    * @brief 校验 SPI 配置是否与缓冲区布局兼容
    *        Validate SPI configuration against buffer layout.

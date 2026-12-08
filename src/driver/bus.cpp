@@ -105,7 +105,10 @@ void Bus::BackendComplete(bool in_isr, Bus* bus, ErrorCode result)
 
 void Bus::Complete(Detail::BusNode& node, ErrorCode result, bool in_isr)
 {
-  node.finish_(node);
+  if (node.finish_ != nullptr)
+  {
+    node.finish_(node);
+  }
   auto request = node.request_;
   if (request.waiter_ != nullptr)
   {
@@ -227,7 +230,7 @@ void BusLock::Unlock(bool in_isr)
   }
 }
 
-ErrorCode BusLock::Migrate(const BusDevice& target, bool)
+ErrorCode BusLock::Migrate(const BusDevice& target)
 {
   if (&target.node_->bus_ != &bus_ ||
       bus_.lock_state_.load(std::memory_order_acquire) != Bus::LockState::HELD)

@@ -104,7 +104,6 @@ SPI::Prescaler MSPM0SPI::GetMaxPrescaler() const { return SPI::Prescaler::DIV_51
 ErrorCode MSPM0SPI::PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len)
 {
   constexpr uint32_t POLLING_TIMEOUT_US = 20000U;
-  constexpr uint32_t POLLING_FALLBACK_SPIN_BUDGET = 1000000U;
 
   if (len == 0)
   {
@@ -113,19 +112,10 @@ ErrorCode MSPM0SPI::PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len
 
   const uint64_t START_US = static_cast<uint64_t>(Timebase::GetMicroseconds());
 
-  uint32_t spin_budget = POLLING_FALLBACK_SPIN_BUDGET;
   auto polling_timed_out = [&]() -> bool
   {
     const uint64_t NOW_US = static_cast<uint64_t>(Timebase::GetMicroseconds());
-    if ((NOW_US - START_US) >= POLLING_TIMEOUT_US)
-    {
-      return true;
-    }
-    if (spin_budget > 0U)
-    {
-      --spin_budget;
-    }
-    return false;
+    return (NOW_US - START_US) >= POLLING_TIMEOUT_US;
   };
 
   for (uint32_t i = 0; i < len; ++i)
@@ -179,8 +169,6 @@ bool MSPM0SPI::DmaBusy() const
 
 void MSPM0SPI::StartDmaDuplex(uint32_t count)
 {
-  masked_interrupts_for_tx_only_ = 0;
-
   RawData rx = GetRxBuffer(transfer_second_);
   RawData tx = GetTxBuffer(transfer_second_);
 
@@ -206,8 +194,6 @@ void MSPM0SPI::StartDmaRxOnly(uint32_t offset, uint32_t count)
   DEV_ASSERT(count > 0U);
   DEV_ASSERT(count <= RX_ONLY_REPEAT_TX_MAX_FRAMES);
   DEV_ASSERT((offset + count) <= rx.size_);
-
-  masked_interrupts_for_tx_only_ = 0;
 
   auto* rx_bytes = static_cast<uint8_t*>(rx.addr_);
 
@@ -239,12 +225,6 @@ void MSPM0SPI::StopDma()
 
   rx_only_offset_ = 0U;
   rx_only_remaining_ = 0U;
-
-  if (masked_interrupts_for_tx_only_ != 0U)
-  {
-    DL_SPI_enableInterrupt(res_.instance, masked_interrupts_for_tx_only_);
-    masked_interrupts_for_tx_only_ = 0U;
-  }
 }
 
 ErrorCode MSPM0SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,

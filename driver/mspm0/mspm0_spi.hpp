@@ -135,7 +135,6 @@ class MSPM0SPI : public SPI
   bool transfer_second_ = false;
   RawData read_buff_;
   DmaMode dma_mode_ = DmaMode::DUPLEX;
-  uint32_t masked_interrupts_for_tx_only_ = 0;
   uint32_t rx_only_offset_ = 0;
   uint32_t rx_only_remaining_ = 0;
   volatile bool busy_ = false;
