@@ -55,8 +55,8 @@
     "Ambiguous STM32 GPIO layout detection: both F1 and MODER layout signatures are present."
 #endif
 
-#if defined(STM32WB0x_HAL_GPIO_H) || defined(STM32WL3x_HAL_GPIO_H) || \
-    defined(STM32WL4x_HAL_GPIO_H) ||                                  \
+#if defined(STM32WB0x_HAL_GPIO_H) || defined(STM32WL3x_HAL_GPIO_H) ||  \
+    defined(STM32WL4x_HAL_GPIO_H) || defined(STM32WL4xx_HAL_GPIO_H) || \
     (defined(GPIO_MODE_IT_LEVEL_HIGH) && defined(GPIO_MODE_IT_LEVEL_LOW))
 #define XR_STM32_GPIO_PORT_EXTI 1
 #else

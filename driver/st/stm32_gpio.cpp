@@ -1,6 +1,8 @@
 #include "stm32_gpio.hpp"
 
+#if defined(HAL_GPIO_MODULE_ENABLED) && XR_STM32_GPIO_PORT_EXTI
 #include <type_traits>
+#endif
 
 #ifdef HAL_GPIO_MODULE_ENABLED
 
@@ -101,14 +103,14 @@ static void STM32_GPIO_EXTI_Dispatch(GPIO_TypeDef* port, uint16_t pin)
   }
 }
 
+static_assert(std::is_same_v<decltype(&::HAL_GPIO_EXTI_Callback),
+                             void (*)(GPIO_TypeDef*, uint16_t)>,
+              "Unexpected HAL_GPIO_EXTI_Callback signature for port_gpio EXTI.");
+
 extern "C" void HAL_GPIO_EXTI_Callback(GPIO_TypeDef* GPIOx, uint16_t GPIO_Pin)
 {
   STM32_GPIO_EXTI_Dispatch(GPIOx, GPIO_Pin);
 }
-
-static_assert(
-    std::is_same_v<decltype(&HAL_GPIO_EXTI_Callback), void (*)(GPIO_TypeDef*, uint16_t)>,
-    "Unexpected HAL_GPIO_EXTI_Callback signature for port_gpio EXTI.");
 #else
 static void STM32_GPIO_EXTI_Dispatch(uint16_t pin)
 {
@@ -123,9 +125,6 @@ extern "C" void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
   STM32_GPIO_EXTI_Dispatch(GPIO_Pin);
 }
-
-static_assert(std::is_same_v<decltype(&HAL_GPIO_EXTI_Callback), void (*)(uint16_t)>,
-              "Unexpected HAL_GPIO_EXTI_Callback signature for classic EXTI.");
 
 extern "C" void HAL_GPIO_EXTI_Rising_Callback(uint16_t GPIO_Pin)
 {
