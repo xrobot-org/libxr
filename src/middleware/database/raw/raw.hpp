@@ -62,18 +62,15 @@ class DatabaseRaw : public Database
 #include "layout.hpp"
 
   /**
-   * @brief 运行期标记待回收的失效键阈值；超阈值时置 `need_recycle_` 留到下次初始化回收，
-   *        空间不足时仍立刻回收
-   *        Tombstone threshold for flagging a deferred recycle; runtime lookups set
-   *        `need_recycle_` for the next init, while low free space still recycles at once
+   * @brief 失效键回收阈值；运行期查找仅忽略失效键不立刻擦除，达到阈值后留待下次 `Init()`
+   *        回收（单 Bank 大扇区板卡需保证 `DatabaseRaw` 构造前的初始看门狗窗口足够覆盖
+   *        启动期回收），只有块写满时才在运行期立刻回收
+   *        Tombstone threshold for recycling; runtime lookups defer threshold
+   *        compaction until the next `Init()` (single-bank large-sector targets must
+   *        keep the pre-construction watchdog window wider than startup recycle), while
+   *        a full block still recycles immediately at runtime
    */
   size_t recycle_threshold_ = 0;
-
-  /**
-   * @brief 是否已检测到运行期失效键超过阈值、待回收 /
-   *        Whether runtime dead keys have exceeded the threshold and wait for recycle
-   */
-  bool need_recycle_ = false;
 
   /**
    * @brief 当前后端绑定的 Flash 设备引用 / Reference to the Flash device bound to this

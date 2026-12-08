@@ -303,27 +303,19 @@ size_t FindKey(const char* name, size_t& dead_keys)
 }
 
 /**
- * @brief 在主块里按名称查找键，并在失效键超过阈值时记录待回收标记
- *        Search one key by name in the main block and flag deferred recycle when
- *        too many tombstones are observed.
+ * @brief 在主块里按名称查找有效键 / Find a live key by name in the main block.
  * @param name 待查找键名 / Key name to search for.
  * @return 找到时返回键头偏移，找不到返回 `0`
  *         Returns the key-header offset when found, otherwise `0`.
- * @note 运行期不在此处同步擦除回收，仅置位 `need_recycle_` 留待下次初始化回收；
- *       只有写入时空间不足才立刻触发 `Recycle()`。
- *       Runtime lookups do not erase blocks inline here; they only set
- *       `need_recycle_` for the next initialization, while writes still trigger
- *       immediate `Recycle()` when free space runs out.
+ * @note 运行期不因失效键数量在此触发擦除回收，超阈值回收留待下次 `Init()`；只有写入时
+ *       空间不足才立刻触发 `Recycle()`。
+ *       Runtime lookups do not trigger threshold recycling here, deferring it until
+ *       the next `Init()`, while writes still recycle at once when free space runs out.
  */
 size_t SearchKey(const char* name)
 {
   size_t dead_keys = 0;
-  const size_t ans = FindKey(name, dead_keys);
-  if (dead_keys > recycle_threshold_)
-  {
-    need_recycle_ = true;
-  }
-  return ans;
+  return FindKey(name, dead_keys);
 }
 
 /**
