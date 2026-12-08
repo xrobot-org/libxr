@@ -18,7 +18,7 @@ enum class CacheRecordResult : uint8_t
   OK,
   CLOCK_MISMATCH,
   FULL,
-  OVERFLOW,
+  CLOCK_OVERFLOW,
 };
 
 struct TimerClockCacheEntry
@@ -85,10 +85,9 @@ CacheRecordResult RecordTimerSourceClockLocked(GPTIMER_Regs* timer, uint32_t sou
       {
         return CacheRecordResult::CLOCK_MISMATCH;
       }
-      if (diff > 0U && tolerance < g_timer_clock_cache[i].tolerance)
+      if (source_clock > cached && tolerance < g_timer_clock_cache[i].tolerance)
       {
         g_timer_clock_cache[i].source_clock = source_clock;
-        g_timer_clock_cache[i].tolerance = tolerance;
       }
       return CacheRecordResult::OK;
     }
@@ -180,7 +179,7 @@ uint32_t MSPM0PWM::SourceClockFromSysCfg(GPTIMER_Regs* timer, uint32_t timer_clo
     const uint64_t product = static_cast<uint64_t>(timer_clock_hz) * total_div;
     if (product == 0U || product > UINT32_MAX)
     {
-      record_result = CacheRecordResult::OVERFLOW;
+      record_result = CacheRecordResult::CLOCK_OVERFLOW;
     }
     else
     {
