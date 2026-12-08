@@ -46,10 +46,7 @@ ErrorCode Bus::Acquire(Detail::BusNode& node, Callback<BusLock&> callback,
     node.state_.store(0U, std::memory_order_release);
     return ErrorCode::BUSY;
   }
-  node.request_ = {};
-  node.request_.kind_ = Detail::BusRequest::Kind::LOCK;
-  node.request_.lock_callback_ = callback;
-  node.request_.waiter_ = waiter;
+  node.request_ = Detail::BusRequest(callback, waiter);
   node.state_.store(waiter != nullptr ? reinterpret_cast<uintptr_t>(waiter)
                                       : reinterpret_cast<uintptr_t>(&node.request_),
                     std::memory_order_release);

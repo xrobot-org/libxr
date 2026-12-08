@@ -106,6 +106,16 @@ struct BusRequest
   };
   /** @brief 构造默认请求载荷 / Construct a default request payload. */
   BusRequest() : op_() {}
+  /** @brief 构造传输请求载荷 / Construct a transfer request payload. */
+  explicit BusRequest(const Operation<ErrorCode>& op, BusWait* waiter = nullptr)
+      : kind_(Kind::TRANSFER), op_(op), waiter_(waiter)
+  {
+  }
+  /** @brief 构造加锁请求载荷 / Construct a lock request payload. */
+  explicit BusRequest(const Callback<BusLock&>& lock_callback, BusWait* waiter = nullptr)
+      : kind_(Kind::LOCK), lock_callback_(lock_callback), waiter_(waiter)
+  {
+  }
   /** @brief 复制请求载荷 / Copy a request payload. */
   BusRequest(const BusRequest&) = default;
   /** @brief 赋值请求载荷 / Assign a request payload. */
@@ -230,9 +240,7 @@ class Bus
       return ErrorCode::BUSY;
     }
     Detail::BusWait waiter{block ? op.data.sem_info.sem : nullptr};
-    node.request_ = {};
-    node.request_.op_ = op;
-    node.request_.waiter_ = block ? &waiter : nullptr;
+    node.request_ = Detail::BusRequest(op, block ? &waiter : nullptr);
     prepare();
     op.MarkAsRunning();
     const uintptr_t ticket = (block ? reinterpret_cast<uintptr_t>(&waiter)
