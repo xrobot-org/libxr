@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -185,6 +186,12 @@ class StubCan : public LibXR::CAN
   }
   ErrorCode GetErrorState(ErrorState& state) const override
   {
+    if (on_get_error_state)
+    {
+      auto cb = std::move(on_get_error_state);
+      on_get_error_state = nullptr;
+      cb();
+    }
     if (!has_state)
     {
       return ErrorCode::NOT_SUPPORT;
@@ -211,6 +218,7 @@ class StubCan : public LibXR::CAN
   ErrorState error_state{};
   ErrorCode configure_result = ErrorCode::OK;
   TxQueueModel queue;
+  mutable std::function<void()> on_get_error_state;
 };
 
 /// 记录发送、可注入接收的 FDCAN / FDCAN that records sends and injects receives
@@ -941,6 +949,45 @@ void TestToHost()
     const Bytes& overrun = f.Sent().back();
     TEST_ASSERT(U32(overrun, 4) == (Gs::CAN_ERR_FLAG | Gs::CAN_ERR_CRTL | 0x200U));
     TEST_ASSERT(overrun[12] == 0U && overrun[13] == 0x01U);
+
+    // 竞态回归：回调检查 berr_enabled_ 之后、Put 之前被 RESET/START
+    // 抢占，旧错误帧不泄漏到新会话 Race regression: preempted after berr_enabled_ check
+    // before Put by RESET/START; stale error must not leak
+    {
+      const size_t before = f.Sent().size();
+      f.can0.on_get_error_state = [&]()
+      {
+        Mode(f.dev, f.hw, 0U, Gs::CanMode::RESET);
+        Mode(f.dev, f.hw, 0U, Gs::CanMode::START, Gs::GSCAN_MODE_BERR_REPORTING);
+      };
+      f.can0.Inject(LibXR::CAN::FromErrorID(LibXR::CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN),
+                    {}, LibXR::CAN::Type::ERROR);
+      Drain(f.dev, f.hw.ep1_in);
+      TEST_ASSERT(f.Sent().size() == before);
+
+      f.can0.Inject(LibXR::CAN::FromErrorID(LibXR::CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN),
+                    {}, LibXR::CAN::Type::ERROR);
+      Drain(f.dev, f.hw.ep1_in);
+      TEST_ASSERT(f.Sent().size() == before + 1U);
+    }
+
+    // 竞态回归：回调检查后仅发生 RESET 排空，回调恢复入队后再重新
+    // START，旧错误帧同样不泄漏 Race regression: RESET drains mid-callback, callback
+    // finishes Put, then new START runs
+    {
+      const size_t before = f.Sent().size();
+      f.can0.on_get_error_state = [&]() { Mode(f.dev, f.hw, 0U, Gs::CanMode::RESET); };
+      f.can0.Inject(LibXR::CAN::FromErrorID(LibXR::CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN),
+                    {}, LibXR::CAN::Type::ERROR);
+      Mode(f.dev, f.hw, 0U, Gs::CanMode::START, Gs::GSCAN_MODE_BERR_REPORTING);
+      Drain(f.dev, f.hw.ep1_in);
+      TEST_ASSERT(f.Sent().size() == before);
+
+      f.can0.Inject(LibXR::CAN::FromErrorID(LibXR::CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN),
+                    {}, LibXR::CAN::Type::ERROR);
+      Drain(f.dev, f.hw.ep1_in);
+      TEST_ASSERT(f.Sent().size() == before + 1U);
+    }
 
     // 错误报告关掉后不上报 / Nothing once error reporting is off
     VendorOut(f.dev, f.hw, Gs::BReq::BERR, 0U, U32s({0U}));
