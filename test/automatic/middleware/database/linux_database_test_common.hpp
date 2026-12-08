@@ -21,6 +21,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <new>
 #include <vector>
 
@@ -622,30 +623,42 @@ constexpr const char* POWER_CUT_NAME_B = "blob-thirteen";
 
 template <typename OpenDatabase>
 void RunPowerCutScript(OpenDatabase& open, Flash& flash, PowerCutShared& shared,
-                       int steps)
+                       int steps, int reopen_every = 0)
 {
   shared.step = 0;
   auto db = open(flash);
   shared.step = 1;
-  Database::Key<uint32_t> a(*db, "a", PowerCutA(0));
+  auto a = std::make_unique<Database::Key<uint32_t>>(*db, "a", PowerCutA(0));
   shared.step = 2;
-  Database::Key<PowerCutBlob> b(*db, POWER_CUT_NAME_B, PowerCutB(0));
+  auto b =
+      std::make_unique<Database::Key<PowerCutBlob>>(*db, POWER_CUT_NAME_B, PowerCutB(0));
   shared.step = 3;
-  Database::Key<uint64_t> c(*db, "c", PowerCutC(0));
+  auto c = std::make_unique<Database::Key<uint64_t>>(*db, "c", PowerCutC(0));
   for (int step = 4; step < steps; ++step)
   {
     shared.step = step;
+    if (reopen_every > 0 && step > 4 && ((step - 4) % reopen_every == 0))
+    {
+      a.reset();
+      b.reset();
+      c.reset();
+      db = open(flash);
+      a = std::make_unique<Database::Key<uint32_t>>(*db, "a", PowerCutA(0));
+      b = std::make_unique<Database::Key<PowerCutBlob>>(*db, POWER_CUT_NAME_B,
+                                                        PowerCutB(0));
+      c = std::make_unique<Database::Key<uint64_t>>(*db, "c", PowerCutC(0));
+    }
     const auto n = static_cast<uint32_t>((step - 1) / 3);
     switch ((step - 1) % 3)
     {
       case 0:
-        TEST_ASSERT(a.Set(PowerCutA(n)) == ErrorCode::OK);
+        TEST_ASSERT(a->Set(PowerCutA(n)) == ErrorCode::OK);
         break;
       case 1:
-        TEST_ASSERT(b.Set(PowerCutB(n)) == ErrorCode::OK);
+        TEST_ASSERT(b->Set(PowerCutB(n)) == ErrorCode::OK);
         break;
       default:
-        TEST_ASSERT(c.Set(PowerCutC(n)) == ErrorCode::OK);
+        TEST_ASSERT(c->Set(PowerCutC(n)) == ErrorCode::OK);
         break;
     }
   }
@@ -663,6 +676,8 @@ void RunPowerCutScript(OpenDatabase& open, Flash& flash, PowerCutShared& shared,
  * @param torn_erase_rounds 擦除被打断时每一位回到 1 的概率为 1/2^n，0 表示不模拟
  *        Each bit returns to 1 with probability 1/2^n when an erase is cut; 0 turns
  *        this off.
+ * @param reopen_every 每隔多少步重新打开一次数据库以覆盖启动期回收；0 表示不重开
+ *        Reopen the database every N steps to exercise startup recycle; 0 disables it.
  *
  * 被打断的那一步涉及的键必须是旧值或新值（新增被打断时可以不存在），其他键必须保持
  * 原值；重新打开和之后的写入都不能对已编程单元二次编程。
@@ -672,7 +687,7 @@ void RunPowerCutScript(OpenDatabase& open, Flash& flash, PowerCutShared& shared,
  */
 template <typename OpenDatabase>
 void RunPowerCutCases(OpenDatabase open, size_t min_erase_size, size_t min_write_size,
-                      int steps, int torn_erase_rounds)
+                      int steps, int torn_erase_rounds, int reopen_every = 0)
 {
   constexpr uint32_t MISSING_A = 0x5A5A5A5AU;
   constexpr uint64_t MISSING_C = 0x5A5A5A5A5A5A5A5AULL;
@@ -704,7 +719,7 @@ void RunPowerCutCases(OpenDatabase open, size_t min_erase_size, size_t min_write
       if (child == 0)
       {
         PowerCutFlash flash(*shared, min_erase_size, min_write_size);
-        RunPowerCutScript(open, flash, *shared, steps);
+        RunPowerCutScript(open, flash, *shared, steps, reopen_every);
         _exit(XR_DB_POWER_CUT_SCRIPT_DONE);
       }
       int status = 0;

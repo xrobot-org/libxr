@@ -137,6 +137,98 @@ void TestDatabaseRawRequiresExactStoredSize()
   TEST_ASSERT(ReopenDatabaseValue(path, 0, "shape") == 0x11223344U);
 }
 
+class EraseCountingFlash : public LinuxBinaryFileFlash<XR_DB_FLASH_SIZE>
+{
+ public:
+  explicit EraseCountingFlash(const char* path)
+      : LinuxBinaryFileFlash<XR_DB_FLASH_SIZE>(path, XR_DB_MIN_ERASE_SIZE,
+                                               XR_DB_MIN_WRITE_SIZE, false, true)
+  {
+  }
+
+  ErrorCode Erase(size_t offset, size_t size) override
+  {
+    erase_count++;
+    return LinuxBinaryFileFlash<XR_DB_FLASH_SIZE>::Erase(offset, size);
+  }
+
+  size_t erase_count = 0;
+};
+
+void TestDatabaseRawDefersThresholdRecycleUntilReopen()
+{
+  const char* path = "/tmp/flash_test_raw_defer_threshold_recycle.bin";
+  {
+    EraseCountingFlash flash(path);
+    DatabaseRaw<16> db(flash, 3);
+    db.Restore();
+    DatabaseRaw<16>::Key<uint32_t> key(db, "counter", 0U);
+    flash.erase_count = 0;
+
+    // 恰好更新 4 次以产生 4 个失效键（> recycle_threshold = 3）：运行期读写均不触发擦除。
+    // Update exactly 4 times to leave 4 tombstones (> recycle_threshold = 3): runtime
+    // writes and loads must not erase.
+    for (uint32_t v = 1; v <= 4; ++v)
+    {
+      TEST_ASSERT(key.Set(v) == ErrorCode::OK);
+    }
+    TEST_ASSERT(flash.erase_count == 0);
+    TEST_ASSERT(key.Load() == ErrorCode::OK);
+    TEST_ASSERT(key.data_ == 4U);
+    TEST_ASSERT(flash.erase_count == 0);
+  }
+
+  {
+    EraseCountingFlash flash(path);
+    DatabaseRaw<16> db(flash, 3);
+    TEST_ASSERT(flash.erase_count > 0);
+    DatabaseRaw<16>::Key<uint32_t> key(db, "counter", 0U);
+    TEST_ASSERT(key.data_ == 4U);
+  }
+
+  // 负向对照：完成启动期回收后再次重开，不再多余擦除。
+  // Negative control: reopening again after startup recycle must not erase.
+  {
+    EraseCountingFlash flash(path);
+    DatabaseRaw<16> db(flash, 3);
+    TEST_ASSERT(flash.erase_count == 0);
+    DatabaseRaw<16>::Key<uint32_t> key(db, "counter", 0U);
+    TEST_ASSERT(key.data_ == 4U);
+  }
+}
+
+void TestDatabaseRawRecyclesImmediatelyWhenFull()
+{
+  const char* path = "/tmp/flash_test_raw_full_immediate_recycle.bin";
+  uint32_t expected_value = 0U;
+  {
+    EraseCountingFlash flash(path);
+    DatabaseRaw<16> db(flash, 2);
+    db.Restore();
+    DatabaseRaw<16>::Key<uint32_t> key(db, "seq", 0U);
+    flash.erase_count = 0;
+
+    for (uint32_t v = 1; v <= 30; ++v)
+    {
+      TEST_ASSERT(key.Set(v) == ErrorCode::OK);
+      if (v <= 4)
+      {
+        TEST_ASSERT(flash.erase_count == 0);
+      }
+      if (flash.erase_count > 0)
+      {
+        expected_value = v;
+        break;
+      }
+    }
+    TEST_ASSERT(flash.erase_count > 0);
+    TEST_ASSERT(key.Load() == ErrorCode::OK);
+    TEST_ASSERT(key.data_ == expected_value);
+  }
+
+  TEST_ASSERT(ReopenDatabaseValue(path, 0U, "seq") == expected_value);
+}
+
 }  // namespace
 
 void RunLinuxDatabaseRawSmokeTests()
@@ -145,6 +237,8 @@ void RunLinuxDatabaseRawSmokeTests()
   TestDatabasePartialBackupRecovery();
   TestDatabaseRawSaveCurrentValue();
   TestDatabaseRawRequiresExactStoredSize();
+  TestDatabaseRawDefersThresholdRecycleUntilReopen();
+  TestDatabaseRawRecyclesImmediatelyWhenFull();
 }
 
 namespace
@@ -363,17 +457,16 @@ using namespace LinuxDatabaseTestCommon;
 
 void TestDatabaseRawPowerCutDoubleWord()
 {
-  // 8 字节写入单元（G4 等带 ECC 的双字编程）：每次 Flash 操作处掉电（包括编程和擦除
-  // 被打断在中间，擦除时 1/16 或 1/512 的位回到 1），键保持旧值或新值。
-  // 8-byte write unit (double-word programming with ECC, as on G4): a power cut at any
-  // Flash operation, including a program or erase cut part-way (with 1/16 or 1/512 of
-  // the bits back to 1), leaves each key at its old or new value.
+  // 8 字节写入单元（G4 等带 ECC 的双字编程）：每隔 6 步重开以触发启动期阈值回收，覆盖
+  // 编程和擦除中途（含撕裂擦除）掉电，键保持旧值或新值。
+  // 8-byte write unit (double-word programming with ECC, as on G4): reopen every 6 steps
+  // to exercise startup threshold recycle and cover power cuts during program/erase.
   RunPowerCutCases([](Flash& flash)
                    { return std::make_unique<DatabaseRaw<8>>(flash, 3); },
-                   XR_DB_MIN_ERASE_SIZE, 8, 4 + (3 * 24), 4);
+                   XR_DB_MIN_ERASE_SIZE, 8, 4 + (3 * 24), 4, 6);
   RunPowerCutCases([](Flash& flash)
                    { return std::make_unique<DatabaseRaw<8>>(flash, 3); },
-                   XR_DB_MIN_ERASE_SIZE, 8, 4 + (3 * 24), 9);
+                   XR_DB_MIN_ERASE_SIZE, 8, 4 + (3 * 24), 9, 6);
 }
 
 void TestDatabaseRawPowerCutFullBlock()
@@ -388,10 +481,12 @@ void TestDatabaseRawPowerCutFullBlock()
 
 void TestDatabaseRawPowerCutByte()
 {
-  // 1 字节写入单元（F4 等按字节编程）。 / 1-byte write unit (byte programming, as on F4).
+  // 1 字节写入单元（F4/F7 等按字节编程）：每 6 步重开以触发启动期回收及撕裂擦除。
+  // 1-byte write unit (byte programming, as on F4/F7): reopen every 6 steps to exercise
+  // startup recycle and torn erases.
   RunPowerCutCases([](Flash& flash)
                    { return std::make_unique<DatabaseRaw<1>>(flash, 3); },
-                   XR_DB_MIN_ERASE_SIZE, 1, 4 + (3 * 10), 9);
+                   XR_DB_MIN_ERASE_SIZE, 1, 4 + (3 * 10), 9, 6);
 }
 
 }  // namespace

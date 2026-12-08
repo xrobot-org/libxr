@@ -272,26 +272,25 @@ bool IsKeyNameTerminated(size_t key_offset, const KeyInfo& key)
 }
 
 /**
- * @brief 在主块链表里按名称查找有效键，不触发回收
- *        Find a live key by name in the main chain without recycling.
+ * @brief 在主块里按名称查找有效键 / Find a live key by name in the main block.
  * @param name 待查找键名 / Key name to search for.
- * @param dead_keys 返回找到之前经过的失效键数量 / Receives the number of dead keys
- *        passed before the match.
  * @return 找到时返回键头偏移，找不到返回 `0`
  *         Returns the key-header offset when found, otherwise `0`.
+ * @note 运行期不因失效键数量在此触发擦除回收，超阈值回收留待下次 `Init()`；只有写入时
+ *       空间不足才立刻触发 `Recycle()`。
+ *       Runtime lookups do not trigger threshold recycling here, deferring it until
+ *       the next `Init()`, while writes still recycle at once when free space runs out.
  */
-size_t FindKey(const char* name, size_t& dead_keys)
+size_t SearchKey(const char* name)
 {
   size_t key_offset = GetSentinelOffset(BlockType::MAIN);
   KeyInfo key;
   ReadFlashOrExit(key_offset, key);
-  dead_keys = 0;
 
   while (NextChainKey(BlockType::MAIN, key_offset, key))
   {
     if (!IsKeyLive(key))
     {
-      dead_keys++;
       continue;
     }
     if (!KeyNameCompare(key_offset, name))
@@ -300,31 +299,6 @@ size_t FindKey(const char* name, size_t& dead_keys)
     }
   }
   return 0;
-}
-
-/**
- * @brief 在主块里按名称查找键，并在删除项过多时触发回收
- *        Search one key by name in the main block and trigger recycle when
- *        too many tombstones are observed.
- * @param name 待查找键名 / Key name to search for.
- * @return 找到时返回键头偏移，找不到返回 `0`
- *         Returns the key-header offset when found, otherwise `0`.
- * @note 这里会顺手统计沿途遇到的失效键数量；超过阈值时，查找结束后会先做一次回收，
- *       再重新查一遍。
- *       This also counts invalidated keys seen along the scan; when that
- *       count exceeds the threshold, it recycles first and then retries the
- *       lookup once.
- */
-size_t SearchKey(const char* name)
-{
-  size_t dead_keys = 0;
-  const size_t ans = FindKey(name, dead_keys);
-  if (dead_keys > recycle_threshold_)
-  {
-    Recycle();
-    return FindKey(name, dead_keys);
-  }
-  return ans;
 }
 
 /**
@@ -456,6 +430,8 @@ ErrorCode SetKey(const char* name, const void* data, size_t size, bool recycle =
  * @param last_key_offset 链尾键（可以是哨兵）的偏移 / Offset of the last key, which may
  *        be the sentinel.
  * @param key_offset 链尾之后第一个字节的偏移 / Offset of the first byte after the chain.
+ * @param dead_keys 补链时若使同名旧键失效则递增该计数
+ *        Incremented when linking invalidates an older key with the same name.
  * @return 那里是一个完整的已提交键且其后全为擦除态时补完并返回 `true`，否则返回
  *         `false`
  *         Returns `true` after completing it when a whole committed key is
@@ -466,7 +442,7 @@ ErrorCode SetKey(const char* name, const void* data, size_t size, bool recycle =
  *       committed and before it was linked: the interrupted write is finished,
  *       first marking a still-live older version of the same key dead.
  */
-bool CompleteUnlinkedKey(size_t last_key_offset, size_t key_offset)
+bool CompleteUnlinkedKey(size_t last_key_offset, size_t key_offset, size_t& dead_keys)
 {
   const size_t checksum_offset = GetChecksumOffset();
   if (key_offset + AlignSize(sizeof(KeyInfo)) > checksum_offset)
@@ -486,8 +462,7 @@ bool CompleteUnlinkedKey(size_t last_key_offset, size_t key_offset)
 
   char name[0x80] = {};
   ReadFlashOrExit(GetKeyName(key_offset), RawData(name, key.GetNameLength()));
-  size_t dead_keys = 0;
-  const size_t old_offset = FindKey(name, dead_keys);
+  const size_t old_offset = SearchKey(name);
   if (old_offset != 0)
   {
     KeyInfo old_key;
@@ -497,6 +472,7 @@ bool CompleteUnlinkedKey(size_t last_key_offset, size_t key_offset)
       return false;
     }
     ClearKeyFlag(old_offset, &KeyInfo::available_flag);
+    dead_keys++;
   }
 
   LinkKey(BlockType::MAIN, last_key_offset);
@@ -507,14 +483,16 @@ bool CompleteUnlinkedKey(size_t last_key_offset, size_t key_offset)
  * @brief 启动时检查主块链表，修复掉电留下的状态
  *        Check the main chain at startup and repair what a power loss left.
  * @note 链表完整且链尾之后全为擦除态时只按失效键数量决定是否回收；链尾之后是已提交的
- *       键时补完链接；其余情况（未提交的键、写了一半的数据、损坏的链表）用回收重建主块，
- *       只保留链表还能到达的有效键。链表中间未提交的键（旧版本留下的）按失效键处理。
+ *       键时补完链接后再按失效键数量决定是否回收；其余情况（未提交的键、写了一半的数据、
+ *       损坏的链表）用回收重建主块，只保留链表还能到达的有效键。链表中间未提交的键
+ *       （旧版本留下的）按失效键处理。
  *       When the chain is complete and everything after it is erased, only the
  *       dead-key count decides on a recycle; a committed key after the chain is
- *       linked; anything else (an uncommitted key, half-written data, a damaged
- *       chain) is cleared by rebuilding the main block through a recycle, which
- *       keeps the live keys the chain still reaches. An uncommitted key inside
- *       the chain, left by older versions, counts as dead.
+ *       linked and then checked against the dead-key threshold; anything else (an
+ *       uncommitted key, half-written data, a damaged chain) is cleared by
+ *       rebuilding the main block through a recycle, which keeps the live keys
+ *       the chain still reaches. An uncommitted key inside the chain, left by
+ *       older versions, counts as dead.
  */
 void RepairMainChain()
 {
@@ -541,8 +519,12 @@ void RepairMainChain()
     return;
   }
 
-  if (chain_complete && CompleteUnlinkedKey(key_offset, tail_offset))
+  if (chain_complete && CompleteUnlinkedKey(key_offset, tail_offset, dead_keys))
   {
+    if (dead_keys > recycle_threshold_)
+    {
+      Recycle();
+    }
     return;
   }
 
