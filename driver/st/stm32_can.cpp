@@ -545,19 +545,14 @@ void STM32CAN::ProcessErrorInterrupt()
   }
 
   const uint32_t err = hcan_->ErrorCode;
-  bool rx_overrun = false;
+  uint32_t fov_mask = 0u;
 #ifdef HAL_CAN_ERROR_RX_FOV0
-  if ((err & HAL_CAN_ERROR_RX_FOV0) != 0u)
-  {
-    rx_overrun = true;
-  }
+  fov_mask |= HAL_CAN_ERROR_RX_FOV0;
 #endif
 #ifdef HAL_CAN_ERROR_RX_FOV1
-  if ((err & HAL_CAN_ERROR_RX_FOV1) != 0u)
-  {
-    rx_overrun = true;
-  }
+  fov_mask |= HAL_CAN_ERROR_RX_FOV1;
 #endif
+  const bool rx_overrun = (err & fov_mask) != 0u;
 
   if (rx_overrun)
   {
@@ -568,14 +563,12 @@ void STM32CAN::ProcessErrorInterrupt()
     OnMessage(overrun_pack, true);
   }
 
-  uint32_t esr = hcan_->Instance->ESR;
-  const uint32_t lec = (esr >> 4) & 0x7u;
-  const bool has_esr_err = ((esr & (CAN_ESR_BOFF | CAN_ESR_EPVF | CAN_ESR_EWGF)) != 0u) ||
-                           (lec >= 0x01u && lec <= 0x06u);
-  if (rx_overrun && !has_esr_err)
+  if (rx_overrun && ((err & ~fov_mask) == 0u))
   {
     return;
   }
+
+  uint32_t esr = hcan_->Instance->ESR;
 
   CAN::ClassicPack pack{};
   pack.type = CAN::Type::ERROR;
@@ -597,6 +590,7 @@ void STM32CAN::ProcessErrorInterrupt()
   }
   else
   {
+    const uint32_t lec = (esr >> 4) & 0x7u;
     switch (lec)
     {
       case 0x01:

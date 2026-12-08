@@ -933,6 +933,15 @@ void TestToHost()
     TEST_ASSERT(U32(passive, 4) == (Gs::CAN_ERR_FLAG | Gs::CAN_ERR_CRTL | 0x200U));
     TEST_ASSERT(passive[13] == 0x20U && passive[18] == 130U && passive[19] == 0U);
 
+    // 接收溢出：置位 CAN_ERR_CRTL 与 CAN_ERR_CRTL_RX_OVERFLOW (d[1] == 0x01)
+    // RX overrun: sets CAN_ERR_CRTL and CAN_ERR_CRTL_RX_OVERFLOW (d[1] == 0x01)
+    f.can0.Inject(LibXR::CAN::FromErrorID(LibXR::CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN),
+                  {}, LibXR::CAN::Type::ERROR);
+    Drain(f.dev, f.hw.ep1_in);
+    const Bytes& overrun = f.Sent().back();
+    TEST_ASSERT(U32(overrun, 4) == (Gs::CAN_ERR_FLAG | Gs::CAN_ERR_CRTL | 0x200U));
+    TEST_ASSERT(overrun[12] == 0U && overrun[13] == 0x01U);
+
     // 错误报告关掉后不上报 / Nothing once error reporting is off
     VendorOut(f.dev, f.hw, Gs::BReq::BERR, 0U, U32s({0U}));
     f.can0.Inject(LibXR::CAN::FromErrorID(LibXR::CAN::ErrorID::CAN_ERROR_ID_ACK), {},

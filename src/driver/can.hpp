@@ -236,9 +236,13 @@ class CAN
    * @brief 添加经典 CAN 消息 / Add classic CAN message.
    * @param pack 经典 CAN 帧 / Classic CAN frame.
    * @return ErrorCode 操作结果 / Error code.
-   * @note 同一帧类型（经典帧之间）按队列成功入池发布顺序由硬件 FIFO 发出。 /
-   *       Frames of the same type (among classic frames) are transmitted via hardware
-   *       FIFO in queue-publication submission order.
+   * @note 同一调用序列连续成功提交的同一帧类型（经典帧之间）按提交顺序发出，
+   *       不在驱动发送侧按 CAN ID 重排；跨并发生产者的交错顺序及经典帧与 FD 帧
+   *       混发顺序由后端决定。 /
+   *       Frames of the same type (among classic frames) submitted sequentially by the
+   *       same caller context are transmitted in submission order without CAN-ID
+   *       reordering on the driver TX path; interleaving across concurrent producers or
+   *       between classic and FD frames is backend-defined.
    */
   virtual ErrorCode AddMessage(const ClassicPack& pack) = 0;
 
@@ -390,9 +394,13 @@ class FDCAN : public CAN
    * @brief 添加 FD CAN 消息 / Add FD CAN message.
    * @param pack FD CAN 帧 / FD CAN frame.
    * @return ErrorCode 操作结果 / Error code.
-   * @note 同一帧类型（FD 帧之间）按队列成功入池发布顺序由硬件 FIFO 发出。 /
-   *       Frames of the same type (among FD frames) are transmitted via hardware FIFO in
-   *       queue-publication submission order.
+   * @note 同一调用序列连续成功提交的同一帧类型（FD 帧之间）按提交顺序发出，
+   *       不在驱动发送侧按 CAN ID 重排；跨并发生产者的交错顺序及经典帧与 FD 帧
+   *       混发顺序由后端决定。 /
+   *       Frames of the same type (among FD frames) submitted sequentially by the same
+   *       caller context are transmitted in submission order without CAN-ID reordering
+   *       on the driver TX path; interleaving across concurrent producers or between
+   *       classic and FD frames is backend-defined.
    */
   virtual ErrorCode AddMessage(const FDPack& pack) = 0;
 

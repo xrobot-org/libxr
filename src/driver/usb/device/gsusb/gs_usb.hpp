@@ -16,6 +16,7 @@
 #include "libxr_def.hpp"
 #include "libxr_mem.hpp"
 #include "structure/queue/spsc_queue.hpp"
+#include "structure/slot_pool.hpp"
 #include "timebase.hpp"
 #include "timer.hpp"
 
@@ -661,7 +662,7 @@ class GsUsbClass : public DeviceClass
     for (uint8_t ch = 0U; ch < CAN_CH_NUM; ++ch)
     {
       rx_queues_[ch] = new LibXR::SPSCQueue<QueueItem>(rx_queue_size);
-      err_queues_[ch] = new LibXR::SPSCQueue<QueueItem>(ERR_QUEUE_SIZE);
+      err_queues_[ch] = new LibXR::SlotPool<QueueItem>(ERR_QUEUE_SIZE);
       stage_queues_[ch] = new LibXR::SPSCQueue<QueueItem>(tx_stage_size);
     }
     InitFeatures();
@@ -983,12 +984,11 @@ class GsUsbClass : public DeviceClass
     QueueItem item;
     if (pack.type == LibXR::CAN::Type::ERROR)
     {
-      // 错误帧来自 CAN 的错误中断，与接收中断不一定同优先级，所以有自己的队列，每个队列
-      // 只有一个生产者。
-      // Error frames come from the CAN error interrupt, whose priority may differ from
-      // the receive interrupt's, so they have their own queue and each queue has one
-      // producer.
-      if (MakeErrorFrame(ch, pack, item) && err_queues_[ch]->Push(item) == ErrorCode::OK)
+      // 错误帧可能同时来自错误中断与接收中断（例如 RX_OVERRUN），因此错误队列使用多生产者
+      // 安全的 SlotPool。
+      // Error frames may come from both error and RX interrupts (e.g. RX_OVERRUN), so
+      // err_queues_ uses a multi-producer-safe SlotPool.
+      if (MakeErrorFrame(ch, pack, item) && err_queues_[ch]->Put(item) == ErrorCode::OK)
       {
         RequestService(in_isr);
       }
@@ -1074,6 +1074,7 @@ class GsUsbClass : public DeviceClass
     {
       return false;
     }
+    constexpr uint8_t CRTL_RX_OVERFLOW = 0x01U;
     constexpr uint8_t CRTL_RX_WARNING = 0x04U;
     constexpr uint8_t CRTL_TX_WARNING = 0x08U;
     constexpr uint8_t CRTL_RX_PASSIVE = 0x10U;
@@ -1148,6 +1149,11 @@ class GsUsbClass : public DeviceClass
       case LibXR::CAN::ErrorID::CAN_ERROR_ID_BIT1:
         id |= GsUsb::CAN_ERR_PROT;
         d[2] = PROT_BIT1 | PROT_TX;
+        break;
+
+      case LibXR::CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN:
+        id |= GsUsb::CAN_ERR_CRTL;
+        d[1] = CRTL_RX_OVERFLOW;
         break;
 
       default:
@@ -1292,7 +1298,7 @@ class GsUsbClass : public DeviceClass
       {
         continue;
       }
-      if (err_queues_[ch]->Pop(item) == ErrorCode::OK ||
+      if (err_queues_[ch]->Get(item) == ErrorCode::OK ||
           rx_queues_[ch]->Pop(item) == ErrorCode::OK)
       {
         rr_ = static_cast<uint8_t>((ch + 1U) % CAN_CH_NUM);
@@ -1355,7 +1361,8 @@ class GsUsbClass : public DeviceClass
       while (rx_queues_[ch]->Pop() == ErrorCode::OK)
       {
       }
-      while (err_queues_[ch]->Pop() == ErrorCode::OK)
+      QueueItem discarded_err{};
+      while (err_queues_[ch]->Get(discarded_err) == ErrorCode::OK)
       {
       }
       rx_drop_reported_[ch] = rx_drop_[ch].load(std::memory_order_relaxed);
@@ -1372,7 +1379,8 @@ class GsUsbClass : public DeviceClass
     while (rx_queues_[ch]->Pop() == ErrorCode::OK)
     {
     }
-    while (err_queues_[ch]->Pop() == ErrorCode::OK)
+    QueueItem discarded_err{};
+    while (err_queues_[ch]->Get(discarded_err) == ErrorCode::OK)
     {
     }
     rx_drop_reported_[ch] = rx_drop_[ch].load(std::memory_order_relaxed);
@@ -1760,9 +1768,9 @@ class GsUsbClass : public DeviceClass
   /// 每通道接收队列，生产者是 CAN 接收回调 / Per-channel receive queue, filled by the
   /// CAN receive callback
   LibXR::SPSCQueue<QueueItem>* rx_queues_[CanChNum] = {};
-  /// 每通道错误帧队列，生产者是 CAN 错误回调 / Per-channel error-frame queue, filled by
-  /// the CAN error callback
-  LibXR::SPSCQueue<QueueItem>* err_queues_[CanChNum] = {};
+  /// 每通道错误帧槽池，可由 CAN 错误/接收回调并发写入 / Per-channel error-frame
+  /// pool, written concurrently from CAN error and RX overrun callbacks
+  LibXR::SlotPool<QueueItem>* err_queues_[CanChNum] = {};
   /// 每通道发送暂存队列；只在 owner 上下文中读写 / Per-channel TX staging queue; owner
   /// context only
   LibXR::SPSCQueue<QueueItem>* stage_queues_[CanChNum] = {};

@@ -231,8 +231,26 @@ ErrorCode STM32CANFD::Init(void)
   }
 
 #ifdef FDCAN_TXBC_TFQM
+  if (hcan_->State == HAL_FDCAN_STATE_BUSY)
+  {
+    if (HAL_FDCAN_Stop(hcan_) != HAL_OK)
+    {
+      return ErrorCode::FAILED;
+    }
+  }
 #ifdef FDCAN_CCCR_INIT
-  SET_BIT(hcan_->Instance->CCCR, FDCAN_CCCR_INIT);
+  if ((hcan_->Instance->CCCR & FDCAN_CCCR_INIT) == 0U)
+  {
+    SET_BIT(hcan_->Instance->CCCR, FDCAN_CCCR_INIT);
+    for (uint32_t i = 0U; i < 100000U && (hcan_->Instance->CCCR & FDCAN_CCCR_INIT) == 0U;
+         ++i)
+    {
+    }
+    if ((hcan_->Instance->CCCR & FDCAN_CCCR_INIT) == 0U)
+    {
+      return ErrorCode::FAILED;
+    }
+  }
 #endif
 #ifdef FDCAN_CCCR_CCE
   SET_BIT(hcan_->Instance->CCCR, FDCAN_CCCR_CCE);
@@ -428,18 +446,12 @@ ErrorCode STM32CANFD::SetConfig(const FDCAN::Configuration& cfg)
     HAL_FDCAN_DeactivateNotification(hcan_, it_mask);
   }
 
-  // 停止 FDCAN，进入 INIT / CCE 配置状态
+  // 停止 FDCAN，HAL_FDCAN_Stop 已等待 INIT 同步并置位 CCE
   if (HAL_FDCAN_Stop(hcan_) != HAL_OK)
   {
     return ErrorCode::FAILED;
   }
 
-#ifdef FDCAN_CCCR_INIT
-  SET_BIT(can->CCCR, FDCAN_CCCR_INIT);
-#endif
-#ifdef FDCAN_CCCR_CCE
-  SET_BIT(can->CCCR, FDCAN_CCCR_CCE);
-#endif
 #ifdef FDCAN_TXBC_TFQM
   CLEAR_BIT(can->TXBC, FDCAN_TXBC_TFQM);
   hcan_->Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
@@ -639,7 +651,10 @@ ErrorCode STM32CANFD::AddMessage(const FDPack& pack)
     return ErrorCode::ARG_ERR;
   }
 
-  ASSERT(pack.len <= 64u);
+  if (pack.len > 64u)
+  {
+    return ErrorCode::SIZE_ERR;
+  }
   if (pack.type != Type::STANDARD && pack.type != Type::EXTENDED)
   {
     return ErrorCode::FAILED;

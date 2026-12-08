@@ -240,6 +240,21 @@ ErrorCode CH32CAN::Init()
 #endif
   }
 
+  // 清空初始化阶段残留的硬件 RX 溢出标志，再使能运行期中断。
+  // Clear stale initialization RX overrun residue before enabling runtime IRQs.
+#ifdef CAN_FLAG_FOV0
+  if (fifo_ == 0u)
+  {
+    CAN_ClearFlag(instance_, CAN_FLAG_FOV0);
+  }
+#endif
+#ifdef CAN_FLAG_FOV1
+  if (fifo_ == 1u)
+  {
+    CAN_ClearFlag(instance_, CAN_FLAG_FOV1);
+  }
+#endif
+
   EnableIRQs();
   ch32_can_enable_nvic(id_, fifo_, irq_priority_);
 
@@ -354,22 +369,10 @@ void CH32CAN::EnableIRQs()
       CAN_ClearITPendingBit(instance_, CAN_IT_FMP0);
     }
 #endif
-#ifdef CAN_IT_FOV0
-    if (fifo_ == 0u && ((it & CAN_IT_FOV0) != 0u))
-    {
-      CAN_ClearITPendingBit(instance_, CAN_IT_FOV0);
-    }
-#endif
 #ifdef CAN_IT_FMP1
     if (fifo_ == 1u && ((it & CAN_IT_FMP1) != 0u))
     {
       CAN_ClearITPendingBit(instance_, CAN_IT_FMP1);
-    }
-#endif
-#ifdef CAN_IT_FOV1
-    if (fifo_ == 1u && ((it & CAN_IT_FOV1) != 0u))
-    {
-      CAN_ClearITPendingBit(instance_, CAN_IT_FOV1);
     }
 #endif
 
@@ -674,20 +677,6 @@ void CH32CAN::ProcessRxInterrupt()
   if (fifo_ == 1u && CAN_GetFlagStatus(instance_, CAN_FLAG_FOV1) != RESET)
   {
     CAN_ClearFlag(instance_, CAN_FLAG_FOV1);
-    rx_overrun = true;
-  }
-#endif
-#ifdef CAN_IT_FOV0
-  if (fifo_ == 0u && CAN_GetITStatus(instance_, CAN_IT_FOV0) != RESET)
-  {
-    CAN_ClearITPendingBit(instance_, CAN_IT_FOV0);
-    rx_overrun = true;
-  }
-#endif
-#ifdef CAN_IT_FOV1
-  if (fifo_ == 1u && CAN_GetITStatus(instance_, CAN_IT_FOV1) != RESET)
-  {
-    CAN_ClearITPendingBit(instance_, CAN_IT_FOV1);
     rx_overrun = true;
   }
 #endif
