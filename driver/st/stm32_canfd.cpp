@@ -191,6 +191,19 @@ uint32_t STM32CANFD::AssignedRxFifoNotification() const
 #endif
 }
 
+uint32_t STM32CANFD::AssignedRxFifoOverrunNotification() const
+{
+#if defined(FDCAN2) || defined(FDCAN3)
+  if (id_ == STM32_FDCAN1)
+  {
+    return FDCAN_IT_RX_FIFO0_MESSAGE_LOST;
+  }
+  return FDCAN_IT_RX_FIFO1_MESSAGE_LOST;
+#else
+  return FDCAN_IT_RX_FIFO0_MESSAGE_LOST;
+#endif
+}
+
 ErrorCode STM32CANFD::Init(void)
 {
   FDCAN_FilterTypeDef can_filter = {};
@@ -217,12 +230,24 @@ ErrorCode STM32CANFD::Init(void)
     return ErrorCode::FAILED;
   }
 
+#ifdef FDCAN_TXBC_TFQM
+#ifdef FDCAN_CCCR_INIT
+  SET_BIT(hcan_->Instance->CCCR, FDCAN_CCCR_INIT);
+#endif
+#ifdef FDCAN_CCCR_CCE
+  SET_BIT(hcan_->Instance->CCCR, FDCAN_CCCR_CCE);
+#endif
+  CLEAR_BIT(hcan_->Instance->TXBC, FDCAN_TXBC_TFQM);
+  hcan_->Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
+#endif
+
   if (HAL_FDCAN_Start(hcan_) != HAL_OK)
   {
     return ErrorCode::FAILED;
   }
 
-  HAL_FDCAN_ActivateNotification(hcan_, rx_fifo_it, 0);
+  HAL_FDCAN_ActivateNotification(hcan_, rx_fifo_it | AssignedRxFifoOverrunNotification(),
+                                 0);
 
   HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_ERROR_PASSIVE, 0);
   HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_ERROR_WARNING, 0);
@@ -230,7 +255,7 @@ ErrorCode STM32CANFD::Init(void)
   HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_TX_FIFO_EMPTY, 0);
   HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_TX_COMPLETE, 0xFFFFFFFF);
 
-  TxService();
+  TxService(false);
   return ErrorCode::OK;
 }
 
@@ -246,7 +271,7 @@ ErrorCode STM32CANFD::AddMessage(const ClassicPack& pack)
     return ErrorCode::FULL;
   }
 
-  TxService();
+  TxService(false);
   return ErrorCode::OK;
 }
 
@@ -385,8 +410,14 @@ ErrorCode STM32CANFD::SetConfig(const FDCAN::Configuration& cfg)
 #ifdef FDCAN_IT_RX_FIFO0_NEW_MESSAGE
   it_mask |= FDCAN_IT_RX_FIFO0_NEW_MESSAGE;
 #endif
+#ifdef FDCAN_IT_RX_FIFO0_MESSAGE_LOST
+  it_mask |= FDCAN_IT_RX_FIFO0_MESSAGE_LOST;
+#endif
 #ifdef FDCAN_IT_RX_FIFO1_NEW_MESSAGE
   it_mask |= FDCAN_IT_RX_FIFO1_NEW_MESSAGE;
+#endif
+#ifdef FDCAN_IT_RX_FIFO1_MESSAGE_LOST
+  it_mask |= FDCAN_IT_RX_FIFO1_MESSAGE_LOST;
 #endif
 #ifdef FDCAN_IT_TX_FIFO_EMPTY
   it_mask |= FDCAN_IT_TX_FIFO_EMPTY;
@@ -408,6 +439,10 @@ ErrorCode STM32CANFD::SetConfig(const FDCAN::Configuration& cfg)
 #endif
 #ifdef FDCAN_CCCR_CCE
   SET_BIT(can->CCCR, FDCAN_CCCR_CCE);
+#endif
+#ifdef FDCAN_TXBC_TFQM
+  CLEAR_BIT(can->TXBC, FDCAN_TXBC_TFQM);
+  hcan_->Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
 #endif
 
   // 模式配置：one-shot / loopback / listen-only。
@@ -574,11 +609,12 @@ ErrorCode STM32CANFD::SetConfig(const FDCAN::Configuration& cfg)
   HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_ERROR_PASSIVE, 0);
   HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_ERROR_WARNING, 0);
   HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_BUS_OFF, 0);
-  HAL_FDCAN_ActivateNotification(hcan_, AssignedRxFifoNotification(), 0);
+  HAL_FDCAN_ActivateNotification(
+      hcan_, AssignedRxFifoNotification() | AssignedRxFifoOverrunNotification(), 0);
   HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_TX_FIFO_EMPTY, 0);
   HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_TX_COMPLETE, 0xFFFFFFFF);
 
-  TxService();
+  TxService(false);
   return ErrorCode::OK;
 }
 
@@ -614,7 +650,7 @@ ErrorCode STM32CANFD::AddMessage(const FDPack& pack)
     return ErrorCode::FULL;
   }
 
-  TxService();
+  TxService(false);
   return ErrorCode::OK;
 }
 
@@ -683,7 +719,7 @@ void STM32CANFD::ProcessRxInterrupt(uint32_t fifo)
   }
 }
 
-void STM32CANFD::TxService()
+void STM32CANFD::TxService(bool in_isr)
 {
   if (hcan_ == nullptr || hcan_->Instance == nullptr)
   {
@@ -693,7 +729,7 @@ void STM32CANFD::TxService()
   constexpr uint32_t TX_EVENT = 1U;
 
   tx_service_.Invoke(
-      TX_EVENT, false,
+      TX_EVENT, in_isr,
       [this](uint32_t, bool)
       {
         while (HardwareTxQueueEmptySize() != 0u)
@@ -828,6 +864,15 @@ void STM32CANFD::ProcessErrorStatusInterrupt(uint32_t error_status_its)
   OnMessage(pack, true);
 }
 
+void STM32CANFD::ProcessRxOverrunInterrupt()
+{
+  CAN::ClassicPack pack{};
+  pack.type = CAN::Type::ERROR;
+  pack.dlc = 0;
+  pack.id = static_cast<uint32_t>(CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN);
+  OnMessage(pack, true);
+}
+
 ErrorCode STM32CANFD::GetErrorState(CAN::ErrorState& state) const
 {
   if (hcan_ == nullptr || hcan_->Instance == nullptr)
@@ -863,7 +908,7 @@ extern "C" void HAL_FDCAN_ErrorCallback(FDCAN_HandleTypeDef* hcan)
   auto can = STM32CANFD::map[STM32_FDCAN_GetID(hcan->Instance)];
   if (can)
   {
-    can->TxService();
+    can->TxService(true);
   }
 }
 
@@ -874,7 +919,7 @@ extern "C" void HAL_FDCAN_ErrorStatusCallback(FDCAN_HandleTypeDef* hfdcan,
   if (can)
   {
     can->ProcessErrorStatusInterrupt(ErrorStatusITs);
-    can->TxService();
+    can->TxService(true);
   }
 }
 
@@ -885,7 +930,7 @@ extern "C" void HAL_FDCAN_TxBufferCompleteCallback(FDCAN_HandleTypeDef* hcan,
   auto can = STM32CANFD::map[STM32_FDCAN_GetID(hcan->Instance)];
   if (can)
   {
-    can->TxService();
+    can->TxService(true);
   }
 }
 
@@ -894,16 +939,23 @@ extern "C" void HAL_FDCAN_TxFifoEmptyCallback(FDCAN_HandleTypeDef* hcan)
   auto can = STM32CANFD::map[STM32_FDCAN_GetID(hcan->Instance)];
   if (can)
   {
-    can->TxService();
+    can->TxService(true);
   }
 }
 
 extern "C" void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef* hcan, uint32_t RxFifo0ITs)
 {
-  UNUSED(RxFifo0ITs);
   auto can = STM32CANFD::map[STM32_FDCAN_GetID(hcan->Instance)];
   if (can)
   {
+#ifdef FDCAN_IT_RX_FIFO0_MESSAGE_LOST
+    if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) != 0U)
+    {
+      can->ProcessRxOverrunInterrupt();
+    }
+#else
+    UNUSED(RxFifo0ITs);
+#endif
     while (HAL_FDCAN_GetRxFifoFillLevel(hcan, FDCAN_RX_FIFO0) > 0U)
     {
       can->ProcessRxInterrupt(FDCAN_RX_FIFO0);
@@ -913,10 +965,17 @@ extern "C" void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef* hcan, uint32_t Rx
 
 extern "C" void HAL_FDCAN_RxFifo1Callback(FDCAN_HandleTypeDef* hcan, uint32_t RxFifo1ITs)
 {
-  UNUSED(RxFifo1ITs);
   auto can = STM32CANFD::map[STM32_FDCAN_GetID(hcan->Instance)];
   if (can)
   {
+#ifdef FDCAN_IT_RX_FIFO1_MESSAGE_LOST
+    if ((RxFifo1ITs & FDCAN_IT_RX_FIFO1_MESSAGE_LOST) != 0U)
+    {
+      can->ProcessRxOverrunInterrupt();
+    }
+#else
+    UNUSED(RxFifo1ITs);
+#endif
     while (HAL_FDCAN_GetRxFifoFillLevel(hcan, FDCAN_RX_FIFO1) > 0U)
     {
       can->ProcessRxInterrupt(FDCAN_RX_FIFO1);

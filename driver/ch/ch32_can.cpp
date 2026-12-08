@@ -254,12 +254,18 @@ void CH32CAN::DisableIRQs()
   if (fifo_ == 0u)
   {
     it |= CAN_IT_FMP0;
+#ifdef CAN_IT_FOV0
+    it |= CAN_IT_FOV0;
+#endif
   }
 #endif
 #ifdef CAN_IT_FMP1
   if (fifo_ == 1u)
   {
     it |= CAN_IT_FMP1;
+#ifdef CAN_IT_FOV1
+    it |= CAN_IT_FOV1;
+#endif
   }
 #endif
 
@@ -297,12 +303,18 @@ void CH32CAN::EnableIRQs()
   if (fifo_ == 0u)
   {
     it |= CAN_IT_FMP0;
+#ifdef CAN_IT_FOV0
+    it |= CAN_IT_FOV0;
+#endif
   }
 #endif
 #ifdef CAN_IT_FMP1
   if (fifo_ == 1u)
   {
     it |= CAN_IT_FMP1;
+#ifdef CAN_IT_FOV1
+    it |= CAN_IT_FOV1;
+#endif
   }
 #endif
 
@@ -342,10 +354,22 @@ void CH32CAN::EnableIRQs()
       CAN_ClearITPendingBit(instance_, CAN_IT_FMP0);
     }
 #endif
+#ifdef CAN_IT_FOV0
+    if (fifo_ == 0u && ((it & CAN_IT_FOV0) != 0u))
+    {
+      CAN_ClearITPendingBit(instance_, CAN_IT_FOV0);
+    }
+#endif
 #ifdef CAN_IT_FMP1
     if (fifo_ == 1u && ((it & CAN_IT_FMP1) != 0u))
     {
       CAN_ClearITPendingBit(instance_, CAN_IT_FMP1);
+    }
+#endif
+#ifdef CAN_IT_FOV1
+    if (fifo_ == 1u && ((it & CAN_IT_FOV1) != 0u))
+    {
+      CAN_ClearITPendingBit(instance_, CAN_IT_FOV1);
     }
 #endif
 
@@ -520,7 +544,7 @@ ErrorCode CH32CAN::SetConfig(const CAN::Configuration& cfg_in)
   if (kick_tx)
   {
     controller_normal_.store(1U, std::memory_order_release);
-    TxService();
+    TxService(false);
   }
 
   return ec;
@@ -549,7 +573,7 @@ inline void CH32CAN::BuildTxMsg(const ClassicPack& p, CanTxMsg& m)
   std::memcpy(m.Data, p.data, 8);
 }
 
-void CH32CAN::TxService()
+void CH32CAN::TxService(bool in_isr)
 {
   if (instance_ == nullptr)
   {
@@ -559,7 +583,7 @@ void CH32CAN::TxService()
   constexpr uint32_t TX_EVENT = 1U;
 
   tx_service_.Invoke(
-      TX_EVENT, false,
+      TX_EVENT, in_isr,
       [this](uint32_t, bool)
       {
         constexpr uint32_t TME_MASK =
@@ -609,7 +633,7 @@ ErrorCode CH32CAN::AddMessage(const ClassicPack& pack)
     return ErrorCode::FULL;
   }
 
-  TxService();
+  TxService(false);
   return ErrorCode::OK;
 }
 
@@ -624,10 +648,10 @@ void CH32CAN::ProcessTxInterrupt()
   if (CAN_GetITStatus(instance_, CAN_IT_TME) != RESET)
   {
     CAN_ClearITPendingBit(instance_, CAN_IT_TME);
-    TxService();
+    TxService(true);
   }
 #else
-  TxService();
+  TxService(true);
 #endif
 }
 
@@ -636,6 +660,44 @@ void CH32CAN::ProcessRxInterrupt()
   if (instance_ == nullptr)
   {
     return;
+  }
+
+  bool rx_overrun = false;
+#ifdef CAN_FLAG_FOV0
+  if (fifo_ == 0u && CAN_GetFlagStatus(instance_, CAN_FLAG_FOV0) != RESET)
+  {
+    CAN_ClearFlag(instance_, CAN_FLAG_FOV0);
+    rx_overrun = true;
+  }
+#endif
+#ifdef CAN_FLAG_FOV1
+  if (fifo_ == 1u && CAN_GetFlagStatus(instance_, CAN_FLAG_FOV1) != RESET)
+  {
+    CAN_ClearFlag(instance_, CAN_FLAG_FOV1);
+    rx_overrun = true;
+  }
+#endif
+#ifdef CAN_IT_FOV0
+  if (fifo_ == 0u && CAN_GetITStatus(instance_, CAN_IT_FOV0) != RESET)
+  {
+    CAN_ClearITPendingBit(instance_, CAN_IT_FOV0);
+    rx_overrun = true;
+  }
+#endif
+#ifdef CAN_IT_FOV1
+  if (fifo_ == 1u && CAN_GetITStatus(instance_, CAN_IT_FOV1) != RESET)
+  {
+    CAN_ClearITPendingBit(instance_, CAN_IT_FOV1);
+    rx_overrun = true;
+  }
+#endif
+  if (rx_overrun)
+  {
+    ClassicPack overrun_pack{};
+    overrun_pack.type = Type::ERROR;
+    overrun_pack.dlc = 0u;
+    overrun_pack.id = static_cast<uint32_t>(CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN);
+    OnMessage(overrun_pack, true);
   }
 
   // 先排空 RX FIFO，再确认 RX 挂起标志。

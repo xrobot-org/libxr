@@ -260,6 +260,12 @@ class STM32CANFD : public FDCAN
   void ProcessErrorStatusInterrupt(uint32_t error_status_its);
 
   /**
+   * @brief 处理接收 FIFO 溢出丢帧中断 / Handle RX FIFO message-lost overrun
+   *        interrupt.
+   */
+  void ProcessRxOverrunInterrupt();
+
+  /**
    * @brief 获取硬件发送队列空闲数 / Get free level of hardware TX queue
    *
    * @return size_t 空闲元素数量 / Number of free elements
@@ -293,10 +299,17 @@ class STM32CANFD : public FDCAN
   uint32_t AssignedRxFifoNotification() const;
 
   /**
+   * @brief 返回当前实例分配的 RX FIFO 溢出丢帧中断掩码 / Return the assigned RX FIFO
+   *        message-lost notification mask for this instance.
+   */
+  uint32_t AssignedRxFifoOverrunNotification() const;
+
+  /**
    * @brief 从发送队列提取待发帧并提交到 HAL FDCAN FIFO / Drain TX queues into HAL FDCAN
    *        TX FIFO.
+   * @param in_isr 是否处于中断上下文 / True if invoked from an ISR.
    */
-  void TxService();
+  void TxService(bool in_isr = false);
 
   SerializedService tx_service_;  ///< 发送服务串行化调度器 / TX service serializer.
 

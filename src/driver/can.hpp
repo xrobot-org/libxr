@@ -159,7 +159,8 @@ class CAN
     CAN_ERROR_ID_BIT0 = CAN_ERROR_ID_PREFIX + 8,
     CAN_ERROR_ID_BIT1 = CAN_ERROR_ID_PREFIX + 9,
     CAN_ERROR_ID_CRC = CAN_ERROR_ID_PREFIX + 10,
-    CAN_ERROR_ID_OTHER = CAN_ERROR_ID_PREFIX + 11
+    CAN_ERROR_ID_OTHER = CAN_ERROR_ID_PREFIX + 11,
+    CAN_ERROR_ID_RX_OVERRUN = CAN_ERROR_ID_PREFIX + 12  ///< 接收溢出 / RX FIFO overrun.
   };
 
   /// 将 ErrorID 转为 id / Convert ErrorID to ClassicPack::id.
@@ -235,6 +236,9 @@ class CAN
    * @brief 添加经典 CAN 消息 / Add classic CAN message.
    * @param pack 经典 CAN 帧 / Classic CAN frame.
    * @return ErrorCode 操作结果 / Error code.
+   * @note 同一帧类型（经典帧之间）按队列成功入池发布顺序由硬件 FIFO 发出。 /
+   *       Frames of the same type (among classic frames) are transmitted via hardware
+   *       FIFO in queue-publication submission order.
    */
   virtual ErrorCode AddMessage(const ClassicPack& pack) = 0;
 
@@ -386,6 +390,9 @@ class FDCAN : public CAN
    * @brief 添加 FD CAN 消息 / Add FD CAN message.
    * @param pack FD CAN 帧 / FD CAN frame.
    * @return ErrorCode 操作结果 / Error code.
+   * @note 同一帧类型（FD 帧之间）按队列成功入池发布顺序由硬件 FIFO 发出。 /
+   *       Frames of the same type (among FD frames) are transmitted via hardware FIFO in
+   *       queue-publication submission order.
    */
   virtual ErrorCode AddMessage(const FDPack& pack) = 0;
 

@@ -97,7 +97,7 @@ class CH32CAN : public CAN
   void EnableIRQs();
   void DisableIRQs();
 
-  void TxService();
+  void TxService(bool in_isr = false);
 
  private:
   CAN_TypeDef* instance_{nullptr};

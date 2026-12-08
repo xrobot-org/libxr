@@ -55,6 +55,10 @@ inline CAN::ErrorID FrameErrorID(const canfd_frame& frame, uint8_t length)
   const uint8_t controller = length >= 2 ? frame.data[1] : 0;
   if ((frame.can_id & CAN_ERR_CRTL) != 0)
   {
+    if ((controller & CAN_ERR_CRTL_RX_OVERFLOW) != 0)
+    {
+      return CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN;
+    }
     if ((controller & (CAN_ERR_CRTL_RX_PASSIVE | CAN_ERR_CRTL_TX_PASSIVE)) != 0)
     {
       return CAN::ErrorID::CAN_ERROR_ID_ERROR_PASSIVE;

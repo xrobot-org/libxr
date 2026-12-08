@@ -116,6 +116,11 @@ ErrorCode STM32CAN::Init(void)
     return ErrorCode::FAILED;
   }
 
+#ifdef CAN_MCR_TXFP
+  SET_BIT(hcan_->Instance->MCR, CAN_MCR_TXFP);
+  hcan_->Init.TransmitFifoPriority = ENABLE;
+#endif
+
   if (HAL_CAN_Start(hcan_) != HAL_OK)
   {
     return ErrorCode::FAILED;
@@ -124,10 +129,16 @@ ErrorCode STM32CAN::Init(void)
   if (fifo_ == CAN_RX_FIFO0)
   {
     HAL_CAN_ActivateNotification(hcan_, CAN_IT_RX_FIFO0_MSG_PENDING);
+#ifdef CAN_IT_RX_FIFO0_OVERRUN
+    HAL_CAN_ActivateNotification(hcan_, CAN_IT_RX_FIFO0_OVERRUN);
+#endif
   }
   else
   {
     HAL_CAN_ActivateNotification(hcan_, CAN_IT_RX_FIFO1_MSG_PENDING);
+#ifdef CAN_IT_RX_FIFO1_OVERRUN
+    HAL_CAN_ActivateNotification(hcan_, CAN_IT_RX_FIFO1_OVERRUN);
+#endif
   }
 
   HAL_CAN_ActivateNotification(hcan_, CAN_IT_ERROR);
@@ -136,7 +147,7 @@ ErrorCode STM32CAN::Init(void)
   HAL_CAN_ActivateNotification(hcan_, CAN_IT_ERROR_WARNING);
   HAL_CAN_ActivateNotification(hcan_, CAN_IT_TX_MAILBOX_EMPTY);
 
-  TxService();
+  TxService(false);
   return ErrorCode::OK;
 }
 
@@ -218,6 +229,9 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   if (fifo_ == CAN_RX_FIFO0)
   {
     it_mask |= CAN_IT_RX_FIFO0_MSG_PENDING;
+#ifdef CAN_IT_RX_FIFO0_OVERRUN
+    it_mask |= CAN_IT_RX_FIFO0_OVERRUN;
+#endif
   }
 #endif
 
@@ -225,6 +239,9 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   if (fifo_ == CAN_RX_FIFO1)
   {
     it_mask |= CAN_IT_RX_FIFO1_MSG_PENDING;
+#ifdef CAN_IT_RX_FIFO1_OVERRUN
+    it_mask |= CAN_IT_RX_FIFO1_OVERRUN;
+#endif
   }
 #endif
 
@@ -257,6 +274,11 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   {
     CLEAR_BIT(can->MCR, CAN_MCR_NART);
   }
+#endif
+
+#ifdef CAN_MCR_TXFP
+  SET_BIT(can->MCR, CAN_MCR_TXFP);
+  hcan_->Init.TransmitFifoPriority = ENABLE;
 #endif
 
   uint32_t btr_old = can->BTR;
@@ -365,6 +387,9 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   if (fifo_ == CAN_RX_FIFO0)
   {
     it_rx = CAN_IT_RX_FIFO0_MSG_PENDING;
+#ifdef CAN_IT_RX_FIFO0_OVERRUN
+    it_rx |= CAN_IT_RX_FIFO0_OVERRUN;
+#endif
   }
 #endif
 
@@ -372,6 +397,9 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   if (fifo_ == CAN_RX_FIFO1)
   {
     it_rx = CAN_IT_RX_FIFO1_MSG_PENDING;
+#ifdef CAN_IT_RX_FIFO1_OVERRUN
+    it_rx |= CAN_IT_RX_FIFO1_OVERRUN;
+#endif
   }
 #endif
 
@@ -386,7 +414,7 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   HAL_CAN_ActivateNotification(hcan_, CAN_IT_ERROR_WARNING);
   HAL_CAN_ActivateNotification(hcan_, CAN_IT_TX_MAILBOX_EMPTY);
 
-  TxService();
+  TxService(false);
   return ErrorCode::OK;
 }
 
@@ -412,7 +440,7 @@ inline void STM32CAN::BuildTxHeader(const ClassicPack& p, CAN_TxHeaderTypeDef& h
   h.TransmitGlobalTime = DISABLE;
 }
 
-void STM32CAN::TxService()
+void STM32CAN::TxService(bool in_isr)
 {
   if (hcan_ == nullptr || hcan_->Instance == nullptr)
   {
@@ -422,7 +450,7 @@ void STM32CAN::TxService()
   constexpr uint32_t TX_EVENT = 1U;
 
   tx_service_.Invoke(
-      TX_EVENT, false,
+      TX_EVENT, in_isr,
       [this](uint32_t, bool)
       {
         constexpr uint32_t TME_MASK = (CAN_TSR_TME0 | CAN_TSR_TME1 | CAN_TSR_TME2);
@@ -470,7 +498,7 @@ ErrorCode STM32CAN::AddMessage(const ClassicPack& pack)
   }
 
   // kick
-  TxService();
+  TxService(false);
   return ErrorCode::OK;
 }
 
@@ -516,7 +544,38 @@ void STM32CAN::ProcessErrorInterrupt()
     return;
   }
 
+  const uint32_t err = hcan_->ErrorCode;
+  bool rx_overrun = false;
+#ifdef HAL_CAN_ERROR_RX_FOV0
+  if ((err & HAL_CAN_ERROR_RX_FOV0) != 0u)
+  {
+    rx_overrun = true;
+  }
+#endif
+#ifdef HAL_CAN_ERROR_RX_FOV1
+  if ((err & HAL_CAN_ERROR_RX_FOV1) != 0u)
+  {
+    rx_overrun = true;
+  }
+#endif
+
+  if (rx_overrun)
+  {
+    CAN::ClassicPack overrun_pack{};
+    overrun_pack.type = CAN::Type::ERROR;
+    overrun_pack.dlc = 0;
+    overrun_pack.id = static_cast<uint32_t>(CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN);
+    OnMessage(overrun_pack, true);
+  }
+
   uint32_t esr = hcan_->Instance->ESR;
+  const uint32_t lec = (esr >> 4) & 0x7u;
+  const bool has_esr_err = ((esr & (CAN_ESR_BOFF | CAN_ESR_EPVF | CAN_ESR_EWGF)) != 0u) ||
+                           (lec >= 0x01u && lec <= 0x06u);
+  if (rx_overrun && !has_esr_err)
+  {
+    return;
+  }
 
   CAN::ClassicPack pack{};
   pack.type = CAN::Type::ERROR;
@@ -538,8 +597,6 @@ void STM32CAN::ProcessErrorInterrupt()
   }
   else
   {
-    uint32_t lec = (esr >> 4) & 0x7u;
-
     switch (lec)
     {
       case 0x01:
@@ -624,7 +681,7 @@ extern "C" void HAL_CAN_ErrorCallback(CAN_HandleTypeDef* hcan)
 
   if (can)
   {
-    can->TxService();
+    can->TxService(true);
   }
 }
 
@@ -633,7 +690,7 @@ extern "C" void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef* hcan)
   STM32CAN* can = STM32CAN::map[STM32_CAN_GetID(hcan->Instance)];
   if (can)
   {
-    can->TxService();
+    can->TxService(true);
   }
 }
 
@@ -642,7 +699,7 @@ extern "C" void HAL_CAN_TxMailbox1CompleteCallback(CAN_HandleTypeDef* hcan)
   STM32CAN* can = STM32CAN::map[STM32_CAN_GetID(hcan->Instance)];
   if (can)
   {
-    can->TxService();
+    can->TxService(true);
   }
 }
 
@@ -651,7 +708,7 @@ extern "C" void HAL_CAN_TxMailbox2CompleteCallback(CAN_HandleTypeDef* hcan)
   STM32CAN* can = STM32CAN::map[STM32_CAN_GetID(hcan->Instance)];
   if (can)
   {
-    can->TxService();
+    can->TxService(true);
   }
 }
 

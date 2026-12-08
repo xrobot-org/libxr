@@ -130,8 +130,9 @@ class STM32CAN : public CAN
 
   /**
    * @brief 从发送队列提取待发帧并提交到 HAL 邮箱 / Drain TX queue into HAL TX mailbox.
+   * @param in_isr 是否处于中断上下文 / True if invoked from an ISR.
    */
-  void TxService();
+  void TxService(bool in_isr = false);
 };
 }  // namespace LibXR
 
