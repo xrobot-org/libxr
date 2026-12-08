@@ -983,6 +983,21 @@ class GsUsbClass : public DeviceClass
     QueueItem item;
     if (pack.type == LibXR::CAN::Type::ERROR)
     {
+      // gs_usb 通过通道下一帧的 CAN_FLAG_OVERFLOW 上报接收溢出，避免无 Warning/Passive
+      // 位的 CAN_ERR_CRTL 帧被 Linux gs_update_state() 误判回 ERROR_ACTIVE，且在默认
+      // 关闭 berr-reporting 时仍能上报。
+      // Report RX overrun via CAN_FLAG_OVERFLOW on the channel's next frame instead of
+      // CAN_ERR_CRTL, so Linux gs_update_state() does not reset controller state to
+      // ERROR_ACTIVE and overruns are still reported when berr-reporting is off.
+      if (LibXR::CAN::IsErrorId(pack.id) &&
+          LibXR::CAN::ToErrorID(pack.id) == LibXR::CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN)
+      {
+        if (can_enabled_[ch].load(std::memory_order_acquire) != 0U)
+        {
+          rx_drop_[ch].fetch_add(1U, std::memory_order_relaxed);
+        }
+        return;
+      }
       // 错误帧来自 CAN 的错误中断，与接收中断不一定同优先级，所以有自己的队列，每个队列
       // 只有一个生产者。
       // Error frames come from the CAN error interrupt, whose priority may differ from
@@ -1149,6 +1164,9 @@ class GsUsbClass : public DeviceClass
         id |= GsUsb::CAN_ERR_PROT;
         d[2] = PROT_BIT1 | PROT_TX;
         break;
+
+      case LibXR::CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN:
+        return false;
 
       default:
         id |= GsUsb::CAN_ERR_PROT;

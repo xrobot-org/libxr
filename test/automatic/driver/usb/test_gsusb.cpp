@@ -933,11 +933,35 @@ void TestToHost()
     TEST_ASSERT(U32(passive, 4) == (Gs::CAN_ERR_FLAG | Gs::CAN_ERR_CRTL | 0x200U));
     TEST_ASSERT(passive[13] == 0x20U && passive[18] == 130U && passive[19] == 0U);
 
-    // 错误报告关掉后不上报 / Nothing once error reporting is off
+    // 接收溢出：记录到 rx_drop_，由通道下一帧带 CAN_FLAG_OVERFLOW 上报，不发 CAN_ERR_CRTL
+    // RX overrun: recorded into rx_drop_, rides on next frame via CAN_FLAG_OVERFLOW (no
+    // CAN_ERR_CRTL)
+    f.can0.Inject(LibXR::CAN::FromErrorID(LibXR::CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN),
+                  {}, LibXR::CAN::Type::ERROR);
+    TEST_ASSERT(!f.hw.ep1_in.inflight);
+    f.can0.Inject(0x321U, {0xAAU});
+    Drain(f.dev, f.hw.ep1_in);
+    TEST_ASSERT(U32(f.Sent().back(), 4) == 0x321U &&
+                (f.Sent().back()[10] & Gs::CAN_FLAG_OVERFLOW) != 0U);
+    f.can0.Inject(0x322U, {0xBBU});
+    Drain(f.dev, f.hw.ep1_in);
+    TEST_ASSERT(U32(f.Sent().back(), 4) == 0x322U &&
+                (f.Sent().back()[10] & Gs::CAN_FLAG_OVERFLOW) == 0U);
+
+    // 错误报告关掉后常规错误不上报，但接收溢出仍通过 CAN_FLAG_OVERFLOW 上报
+    // Once BERR is off, bus errors stay silent while RX overrun still sets
+    // CAN_FLAG_OVERFLOW
     VendorOut(f.dev, f.hw, Gs::BReq::BERR, 0U, U32s({0U}));
     f.can0.Inject(LibXR::CAN::FromErrorID(LibXR::CAN::ErrorID::CAN_ERROR_ID_ACK), {},
                   LibXR::CAN::Type::ERROR);
     TEST_ASSERT(!f.hw.ep1_in.inflight);
+    f.can0.Inject(LibXR::CAN::FromErrorID(LibXR::CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN),
+                  {}, LibXR::CAN::Type::ERROR);
+    TEST_ASSERT(!f.hw.ep1_in.inflight);
+    f.can0.Inject(0x323U, {0xCCU});
+    Drain(f.dev, f.hw.ep1_in);
+    TEST_ASSERT(U32(f.Sent().back(), 4) == 0x323U &&
+                (f.Sent().back()[10] & Gs::CAN_FLAG_OVERFLOW) != 0U);
   }
 
   // 回显队列满：留住 OUT 槽、不再挂接收（主机被 NAK），每帧只到 CAN 一次；IN 腾出空间

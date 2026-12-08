@@ -21,6 +21,11 @@ namespace LibXR
  * Designed to keep behavior aligned with the STM32 CAN driver.
  *
  * @note 基于 WCH StdPeriph CAN 接口实现 / Implemented on top of WCH StdPeriph CAN APIs.
+ * @note 若在构造参数保留默认 `std::nullopt` 而由外部配置中断优先级，同一 CAN 实例的
+ * RX0/RX1 与 SCE（以及共享
+ * `USB_LP_CAN1_RX0`）中断须具备相同抢占优先级，防止错误帧嵌套重入。 When leaving
+ * `irq_priority` as `std::nullopt`, keep RX0/RX1 and SCE (plus shared `USB_LP_CAN1_RX0`)
+ * at the same preemption priority to prevent nested error-callback reentry.
  */
 class CH32CAN : public CAN
 {
@@ -97,7 +102,7 @@ class CH32CAN : public CAN
   void EnableIRQs();
   void DisableIRQs();
 
-  void TxService();
+  void TxService(bool in_isr = false);
 
  private:
   CAN_TypeDef* instance_{nullptr};

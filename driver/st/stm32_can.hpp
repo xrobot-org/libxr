@@ -38,6 +38,12 @@ namespace LibXR
 {
 /**
  * @brief STM32 CAN 驱动实现 / STM32 CAN driver implementation
+ * @note 若同一 CAN 实例的多条中断向量（RX0/RX1/TX/SCE）都会进入 HAL 错误/接收回调，
+ *       CubeMX/NVIC 配置须为它们分配相同抢占优先级，防止互相嵌套并发修改 `ErrorCode`
+ *       或重入同一订阅者回调。
+ *       When multiple IRQ vectors of the same CAN instance (RX0/RX1/TX/SCE) invoke HAL
+ *       error or RX callbacks, assign them the same NVIC preemption priority so they
+ * cannot nest concurrently over `hcan_->ErrorCode` or reenter subscriber callbacks.
  */
 class STM32CAN : public CAN
 {
@@ -130,8 +136,9 @@ class STM32CAN : public CAN
 
   /**
    * @brief 从发送队列提取待发帧并提交到 HAL 邮箱 / Drain TX queue into HAL TX mailbox.
+   * @param in_isr 是否处于中断上下文 / True if invoked from an ISR.
    */
-  void TxService();
+  void TxService(bool in_isr = false);
 };
 }  // namespace LibXR
 
