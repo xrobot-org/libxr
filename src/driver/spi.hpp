@@ -313,6 +313,24 @@ class SPI : public Bus
    */
   inline bool IsDoubleBuffer() const { return config_.double_buffer; }
 
+  /**
+   * @brief 校验 SPI 配置是否与缓冲区布局兼容
+   *        Validate SPI configuration against buffer layout.
+   * @param config 待校验配置 / Configuration to validate.
+   * @return 兼容返回 OK，双缓冲下存在奇数长度缓冲区返回 SIZE_ERR
+   *         ErrorCode::OK if valid, ErrorCode::SIZE_ERR if double buffering is
+   *         requested with an odd-sized buffer.
+   */
+  ErrorCode ValidateConfig(const Configuration& config) const
+  {
+    if (config.double_buffer &&
+        (((rx_buffer_.size_ % 2U) != 0U) || ((tx_buffer_.size_ % 2U) != 0U)))
+    {
+      return ErrorCode::SIZE_ERR;
+    }
+    return ErrorCode::OK;
+  }
+
  private:
   Configuration config_;
   RawData rx_buffer_, tx_buffer_;

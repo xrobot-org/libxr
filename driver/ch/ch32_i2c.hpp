@@ -105,9 +105,9 @@ class CH32I2C : public I2C
 
   bool WaitEvent(uint32_t evt, uint32_t timeout_us = K_DEFAULT_TIMEOUT_US);
   bool WaitFlag(uint32_t flag, FlagStatus st, uint32_t timeout_us = K_DEFAULT_TIMEOUT_US);
-  ErrorCode WaitEventOrRecover(uint32_t evt, uint32_t timeout_us = K_DEFAULT_TIMEOUT_US);
-  ErrorCode WaitFlagOrRecover(uint32_t flag, FlagStatus st,
-                              uint32_t timeout_us = K_DEFAULT_TIMEOUT_US);
+  ErrorCode WaitEventStatus(uint32_t evt, uint32_t timeout_us = K_DEFAULT_TIMEOUT_US);
+  ErrorCode WaitFlagStatus(uint32_t flag, FlagStatus st,
+                           uint32_t timeout_us = K_DEFAULT_TIMEOUT_US);
 
   void ClearAddrFlag();
 

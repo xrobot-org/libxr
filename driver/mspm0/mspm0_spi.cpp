@@ -61,6 +61,10 @@ ErrorCode MSPM0SPI::SetConfig(SPI::Configuration config)
   {
     return ErrorCode::BUSY;
   }
+  if (auto ec = ValidateConfig(config); ec != ErrorCode::OK)
+  {
+    return ec;
+  }
 
   DL_SPI_FRAME_FORMAT frame_format = DL_SPI_FRAME_FORMAT_MOTO4_POL0_PHA0;
   if (config.clock_polarity == ClockPolarity::LOW)

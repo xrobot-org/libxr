@@ -434,10 +434,14 @@ ErrorCode ESP32SPI::SetConfig(SPI::Configuration config)
   {
     return ErrorCode::ARG_ERR;
   }
+  if (auto ec = ValidateConfig(config); ec != ErrorCode::OK)
+  {
+    return ec;
+  }
   if (config.double_buffer &&
       ((dbuf_rx_block_size_ == 0U) || (dbuf_tx_block_size_ == 0U)))
   {
-    return ErrorCode::ARG_ERR;
+    return ErrorCode::SIZE_ERR;
   }
 
   const uint32_t div = PrescalerToDiv(config.prescaler);

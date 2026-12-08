@@ -307,7 +307,7 @@ ErrorCode MSPM0I2C::PollingWrite7(uint16_t addr7, const uint8_t* data, size_t si
   }
   if (size > MSPM0_I2C_MAX_TRANSFER_SIZE)
   {
-    return ErrorCode::ARG_ERR;
+    return ErrorCode::SIZE_ERR;
   }
 
   auto attempt_once = [&]() -> ErrorCode
@@ -376,7 +376,7 @@ ErrorCode MSPM0I2C::PollingRead7(uint16_t addr7, uint8_t* data, size_t size)
   }
   if (size > MSPM0_I2C_MAX_TRANSFER_SIZE)
   {
-    return ErrorCode::ARG_ERR;
+    return ErrorCode::SIZE_ERR;
   }
 
   auto attempt_once = [&]() -> ErrorCode
@@ -461,7 +461,7 @@ ErrorCode MSPM0I2C::DmaWrite7(uint16_t addr7, ConstRawData write_data)
   }
   if (write_data.size_ > MSPM0_I2C_MAX_TRANSFER_SIZE)
   {
-    return ErrorCode::ARG_ERR;
+    return ErrorCode::SIZE_ERR;
   }
 
   auto stop_dma = [&]()
@@ -545,7 +545,7 @@ ErrorCode MSPM0I2C::DmaRead7(uint16_t addr7, RawData read_data)
   }
   if (read_data.size_ > MSPM0_I2C_MAX_TRANSFER_SIZE)
   {
-    return ErrorCode::ARG_ERR;
+    return ErrorCode::SIZE_ERR;
   }
 
   auto stop_dma = [&]()
@@ -720,11 +720,11 @@ ErrorCode MSPM0I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
   const size_t TOTAL_SIZE = ADDR_SIZE + write_data.size_;
   if (TOTAL_SIZE > MSPM0_I2C_MAX_TRANSFER_SIZE)
   {
-    return ErrorCode::ARG_ERR;
+    return ErrorCode::SIZE_ERR;
   }
   if (TOTAL_SIZE > stage_buffer_.size_)
   {
-    return ErrorCode::ARG_ERR;
+    return ErrorCode::SIZE_ERR;
   }
 
   auto* tx = static_cast<uint8_t*>(stage_buffer_.addr_);
@@ -760,7 +760,7 @@ ErrorCode MSPM0I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read
 
   if (read_data.size_ > MSPM0_I2C_MAX_TRANSFER_SIZE)
   {
-    return ErrorCode::ARG_ERR;
+    return ErrorCode::SIZE_ERR;
   }
   if (read_data.size_ == 0)
   {
@@ -778,7 +778,7 @@ ErrorCode MSPM0I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read
   auto* addr_bytes = static_cast<uint8_t*>(stage_buffer_.addr_);
   if (stage_buffer_.size_ < ADDR_SIZE)
   {
-    return ErrorCode::ARG_ERR;
+    return ErrorCode::SIZE_ERR;
   }
 
   if (ADDR_SIZE == 1)

@@ -107,6 +107,10 @@ ErrorCode STM32SPI::SetConfig(SPI::Configuration config)
   {
     return ErrorCode::BUSY;
   }
+  if (auto ec = ValidateConfig(config); ec != ErrorCode::OK)
+  {
+    return ec;
+  }
 
   uint32_t clk_polarity = SPI_POLARITY_LOW;
   switch (config.clock_polarity)

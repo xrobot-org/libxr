@@ -247,6 +247,7 @@ CH32SPI::CH32SPI(ch32_spi_id_t id, RawData dma_rx, RawData dma_tx, GPIO_TypeDef*
 
   // 同步基类配置，供速率查询辅助逻辑使用。
   // Sync the base-class configuration for rate-query helpers.
+  ASSERT(ValidateConfig(config) == ErrorCode::OK);
   GetConfig() = config;
   GetConfig().prescaler = MapCH32PrescalerToEnum(prescaler_);
 }
@@ -258,6 +259,10 @@ ErrorCode CH32SPI::SetConfig(SPI::Configuration config)
   if (DmaBusy())
   {
     return ErrorCode::BUSY;
+  }
+  if (auto ec = ValidateConfig(config); ec != ErrorCode::OK)
+  {
+    return ec;
   }
 
   // 1) 把 SPI::Prescaler → CH32 Prescaler 宏

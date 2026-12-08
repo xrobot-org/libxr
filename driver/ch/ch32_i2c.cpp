@@ -243,24 +243,44 @@ bool CH32I2C::WaitFlag(uint32_t flag, FlagStatus st, uint32_t timeout_us)
   return false;
 }
 
-ErrorCode CH32I2C::WaitEventOrRecover(uint32_t evt, uint32_t timeout_us)
+ErrorCode CH32I2C::WaitEventStatus(uint32_t evt, uint32_t timeout_us)
 {
   if (WaitEvent(evt, timeout_us))
   {
     return ErrorCode::OK;
   }
-  RecoverAfterImmediateFailure();
-  return ErrorCode::BUSY;
+  const uint32_t sr1 = instance_->STAR1;
+  if ((sr1 & (I2C_FLAG_AF & 0xFFFFu)) != 0u)
+  {
+    return ErrorCode::NO_RESPONSE;
+  }
+  if ((sr1 & CH32_I2C_ERROR_FLAGS) != 0u)
+  {
+    return ErrorCode::FAILED;
+  }
+  return ErrorCode::TIMEOUT;
 }
 
-ErrorCode CH32I2C::WaitFlagOrRecover(uint32_t flag, FlagStatus st, uint32_t timeout_us)
+ErrorCode CH32I2C::WaitFlagStatus(uint32_t flag, FlagStatus st, uint32_t timeout_us)
 {
   if (WaitFlag(flag, st, timeout_us))
   {
     return ErrorCode::OK;
   }
-  RecoverAfterImmediateFailure();
-  return ErrorCode::BUSY;
+  if (flag == I2C_FLAG_BUSY && st == RESET)
+  {
+    return ErrorCode::BUSY;
+  }
+  const uint32_t sr1 = instance_->STAR1;
+  if ((sr1 & (I2C_FLAG_AF & 0xFFFFu)) != 0u)
+  {
+    return ErrorCode::NO_RESPONSE;
+  }
+  if ((sr1 & CH32_I2C_ERROR_FLAGS) != 0u)
+  {
+    return ErrorCode::FAILED;
+  }
+  return ErrorCode::TIMEOUT;
 }
 
 void CH32I2C::ClearAddrFlag()
@@ -276,14 +296,14 @@ ErrorCode CH32I2C::MasterStartAndAddress10Bit(uint16_t addr10, uint8_t final_dir
   addr10 = Addr10Clamp(addr10);
 
   // 等待 BUSY 释放
-  if (auto ec = WaitFlagOrRecover(I2C_FLAG_BUSY, RESET); ec != ErrorCode::OK)
+  if (auto ec = WaitFlagStatus(I2C_FLAG_BUSY, RESET); ec != ErrorCode::OK)
   {
     return ec;
   }
 
   // --- 1) START ---
   I2C_GenerateSTART(instance_, ENABLE);
-  if (auto ec = WaitEventOrRecover(I2C_EVENT_MASTER_MODE_SELECT); ec != ErrorCode::OK)
+  if (auto ec = WaitEventStatus(I2C_EVENT_MASTER_MODE_SELECT); ec != ErrorCode::OK)
   {
     return ec;
   }
@@ -294,7 +314,7 @@ ErrorCode CH32I2C::MasterStartAndAddress10Bit(uint16_t addr10, uint8_t final_dir
   I2C_Send7bitAddress(instance_, HEADER, I2C_Direction_Transmitter);
 
   // 等待 EVT9（ADD10）
-  if (auto ec = WaitEventOrRecover(I2C_EVENT_MASTER_MODE_ADDRESS10); ec != ErrorCode::OK)
+  if (auto ec = WaitEventStatus(I2C_EVENT_MASTER_MODE_ADDRESS10); ec != ErrorCode::OK)
   {
     return ec;
   }
@@ -303,7 +323,7 @@ ErrorCode CH32I2C::MasterStartAndAddress10Bit(uint16_t addr10, uint8_t final_dir
   I2C_SendData(instance_, static_cast<uint8_t>(addr10 & 0xFF));
 
   // 等待 EVT6（作为 Transmitter 完成地址阶段）
-  if (auto ec = WaitEventOrRecover(I2C_EVENT_MASTER_TRANSMITTER_MODE_SELECTED);
+  if (auto ec = WaitEventStatus(I2C_EVENT_MASTER_TRANSMITTER_MODE_SELECTED);
       ec != ErrorCode::OK)
   {
     return ec;
@@ -317,13 +337,13 @@ ErrorCode CH32I2C::MasterStartAndAddress10Bit(uint16_t addr10, uint8_t final_dir
 
   // --- 4) 若最终为读：Repeated START + 头字节（R/W=1） ---
   I2C_GenerateSTART(instance_, ENABLE);
-  if (auto ec = WaitEventOrRecover(I2C_EVENT_MASTER_MODE_SELECT); ec != ErrorCode::OK)
+  if (auto ec = WaitEventStatus(I2C_EVENT_MASTER_MODE_SELECT); ec != ErrorCode::OK)
   {
     return ec;
   }
 
   I2C_Send7bitAddress(instance_, HEADER, I2C_Direction_Receiver);
-  if (auto ec = WaitEventOrRecover(I2C_EVENT_MASTER_RECEIVER_MODE_SELECTED);
+  if (auto ec = WaitEventStatus(I2C_EVENT_MASTER_RECEIVER_MODE_SELECTED);
       ec != ErrorCode::OK)
   {
     return ec;
@@ -340,13 +360,13 @@ ErrorCode CH32I2C::MasterStartAndAddress(uint16_t slave_addr, uint8_t dir)
     // 7-bit：输入为原始 7-bit 地址
     const uint8_t ADDR8 = Addr7ToAddr8(slave_addr);
 
-    if (auto ec = WaitFlagOrRecover(I2C_FLAG_BUSY, RESET); ec != ErrorCode::OK)
+    if (auto ec = WaitFlagStatus(I2C_FLAG_BUSY, RESET); ec != ErrorCode::OK)
     {
       return ec;
     }
 
     I2C_GenerateSTART(instance_, ENABLE);
-    if (auto ec = WaitEventOrRecover(I2C_EVENT_MASTER_MODE_SELECT); ec != ErrorCode::OK)
+    if (auto ec = WaitEventStatus(I2C_EVENT_MASTER_MODE_SELECT); ec != ErrorCode::OK)
     {
       return ec;
     }
@@ -355,7 +375,7 @@ ErrorCode CH32I2C::MasterStartAndAddress(uint16_t slave_addr, uint8_t dir)
 
     if (dir == I2C_Direction_Transmitter)
     {
-      if (auto ec = WaitEventOrRecover(I2C_EVENT_MASTER_TRANSMITTER_MODE_SELECTED);
+      if (auto ec = WaitEventStatus(I2C_EVENT_MASTER_TRANSMITTER_MODE_SELECTED);
           ec != ErrorCode::OK)
       {
         return ec;
@@ -363,7 +383,7 @@ ErrorCode CH32I2C::MasterStartAndAddress(uint16_t slave_addr, uint8_t dir)
     }
     else
     {
-      if (auto ec = WaitEventOrRecover(I2C_EVENT_MASTER_RECEIVER_MODE_SELECTED);
+      if (auto ec = WaitEventStatus(I2C_EVENT_MASTER_RECEIVER_MODE_SELECTED);
           ec != ErrorCode::OK)
       {
         return ec;
@@ -382,12 +402,12 @@ ErrorCode CH32I2C::SendMemAddr(uint16_t mem_addr, MemAddrLength len)
 {
   if (len == MemAddrLength::BYTE_16)
   {
-    if (auto ec = WaitFlagOrRecover(I2C_FLAG_TXE, SET); ec != ErrorCode::OK)
+    if (auto ec = WaitFlagStatus(I2C_FLAG_TXE, SET); ec != ErrorCode::OK)
     {
       return ec;
     }
     I2C_SendData(instance_, static_cast<uint8_t>((mem_addr >> 8) & 0xFF));
-    if (auto ec = WaitFlagOrRecover(I2C_FLAG_TXE, SET); ec != ErrorCode::OK)
+    if (auto ec = WaitFlagStatus(I2C_FLAG_TXE, SET); ec != ErrorCode::OK)
     {
       return ec;
     }
@@ -395,14 +415,14 @@ ErrorCode CH32I2C::SendMemAddr(uint16_t mem_addr, MemAddrLength len)
   }
   else
   {
-    if (auto ec = WaitFlagOrRecover(I2C_FLAG_TXE, SET); ec != ErrorCode::OK)
+    if (auto ec = WaitFlagStatus(I2C_FLAG_TXE, SET); ec != ErrorCode::OK)
     {
       return ec;
     }
     I2C_SendData(instance_, static_cast<uint8_t>(mem_addr & 0xFF));
   }
 
-  if (auto ec = WaitFlagOrRecover(I2C_FLAG_BTF, SET); ec != ErrorCode::OK)
+  if (auto ec = WaitFlagStatus(I2C_FLAG_BTF, SET); ec != ErrorCode::OK)
   {
     return ec;
   }
@@ -413,13 +433,13 @@ ErrorCode CH32I2C::PollingWriteBytes(const uint8_t* data, uint32_t len)
 {
   for (uint32_t i = 0; i < len; ++i)
   {
-    if (auto ec = WaitFlagOrRecover(I2C_FLAG_TXE, SET); ec != ErrorCode::OK)
+    if (auto ec = WaitFlagStatus(I2C_FLAG_TXE, SET); ec != ErrorCode::OK)
     {
       return ec;
     }
     I2C_SendData(instance_, data[i]);
   }
-  if (auto ec = WaitFlagOrRecover(I2C_FLAG_BTF, SET); ec != ErrorCode::OK)
+  if (auto ec = WaitFlagStatus(I2C_FLAG_BTF, SET); ec != ErrorCode::OK)
   {
     return ec;
   }
@@ -438,7 +458,7 @@ ErrorCode CH32I2C::PollingReadBytes(uint8_t* data, uint32_t len)
   {
     I2C_AcknowledgeConfig(instance_, DISABLE);
     I2C_GenerateSTOP(instance_, ENABLE);
-    if (auto ec = WaitFlagOrRecover(I2C_FLAG_RXNE, SET); ec != ErrorCode::OK)
+    if (auto ec = WaitFlagStatus(I2C_FLAG_RXNE, SET); ec != ErrorCode::OK)
     {
       return ec;
     }
@@ -453,7 +473,7 @@ ErrorCode CH32I2C::PollingReadBytes(uint8_t* data, uint32_t len)
     I2C_NACKPositionConfig(instance_, I2C_NACKPosition_Next);
     I2C_AcknowledgeConfig(instance_, DISABLE);
 
-    if (auto ec = WaitFlagOrRecover(I2C_FLAG_BTF, SET); ec != ErrorCode::OK)
+    if (auto ec = WaitFlagStatus(I2C_FLAG_BTF, SET); ec != ErrorCode::OK)
     {
       return ec;
     }
@@ -474,7 +494,7 @@ ErrorCode CH32I2C::PollingReadBytes(uint8_t* data, uint32_t len)
   uint32_t idx = 0;
   while (len > 3)
   {
-    if (auto ec = WaitFlagOrRecover(I2C_FLAG_RXNE, SET); ec != ErrorCode::OK)
+    if (auto ec = WaitFlagStatus(I2C_FLAG_RXNE, SET); ec != ErrorCode::OK)
     {
       return ec;
     }
@@ -483,7 +503,7 @@ ErrorCode CH32I2C::PollingReadBytes(uint8_t* data, uint32_t len)
   }
 
   // 剩余 3 字节处理
-  if (auto ec = WaitFlagOrRecover(I2C_FLAG_BTF, SET); ec != ErrorCode::OK)
+  if (auto ec = WaitFlagStatus(I2C_FLAG_BTF, SET); ec != ErrorCode::OK)
   {
     return ec;
   }
@@ -492,7 +512,7 @@ ErrorCode CH32I2C::PollingReadBytes(uint8_t* data, uint32_t len)
   I2C_GenerateSTOP(instance_, ENABLE);
   data[idx++] = I2C_ReceiveData(instance_);
 
-  if (auto ec = WaitFlagOrRecover(I2C_FLAG_RXNE, SET); ec != ErrorCode::OK)
+  if (auto ec = WaitFlagStatus(I2C_FLAG_RXNE, SET); ec != ErrorCode::OK)
   {
     return ec;
   }
@@ -560,11 +580,19 @@ void CH32I2C::RecoverAfterImmediateFailure()
     I2C_ClearITPendingBit(instance_, it);
   }
 
-  I2C_GenerateSTOP(instance_, ENABLE);
-  if (!WaitFlag(I2C_FLAG_BUSY, RESET, K_DEFAULT_TIMEOUT_US))
+  if (I2C_GetFlagStatus(instance_, I2C_FLAG_BUSY) != RESET)
   {
-    // DMA is stopped; recovery must not use the public BUSY admission check.
-    ApplyConfig(cfg_);
+    I2C_GenerateSTOP(instance_, ENABLE);
+    if (!WaitFlag(I2C_FLAG_BUSY, RESET, K_DEFAULT_TIMEOUT_US))
+    {
+      // DMA is stopped; recovery must not use the public BUSY admission check.
+      ApplyConfig(cfg_);
+    }
+    else
+    {
+      I2C_AcknowledgeConfig(instance_, ENABLE);
+      I2C_NACKPositionConfig(instance_, I2C_NACKPosition_Current);
+    }
   }
   else
   {
@@ -618,8 +646,11 @@ ErrorCode CH32I2C::Write(uint16_t slave_addr, ConstRawData write_data, Callback 
   {
     ec = PollingWriteBytes(reinterpret_cast<const uint8_t*>(write_data.addr_),
                            write_data.size_);
-    I2C_GenerateSTOP(instance_, ENABLE);
-    I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
+    if (ec == ErrorCode::OK)
+    {
+      I2C_GenerateSTOP(instance_, ENABLE);
+      I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
+    }
 
     return CompletePolling(callback, in_isr, ec);
   }
@@ -673,7 +704,10 @@ ErrorCode CH32I2C::Read(uint16_t slave_addr, RawData read_data, Callback callbac
   if (read_data.size_ <= dma_enable_min_size_)
   {
     ec = PollingReadBytes(reinterpret_cast<uint8_t*>(read_data.addr_), read_data.size_);
-    I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
+    if (ec == ErrorCode::OK)
+    {
+      I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
+    }
 
     return CompletePolling(callback, in_isr, ec);
   }
@@ -726,17 +760,19 @@ ErrorCode CH32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
   ec = SendMemAddr(mem_addr, mem_addr_size);
   if (ec != ErrorCode::OK)
   {
-    I2C_GenerateSTOP(instance_, ENABLE);
-
-    return CompletePolling(callback, in_isr, ec);
+    RecoverAfterImmediateFailure();
+    return ec;
   }
 
   if (write_data.size_ <= dma_enable_min_size_)
   {
     ec = PollingWriteBytes(reinterpret_cast<const uint8_t*>(write_data.addr_),
                            write_data.size_);
-    I2C_GenerateSTOP(instance_, ENABLE);
-    I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
+    if (ec == ErrorCode::OK)
+    {
+      I2C_GenerateSTOP(instance_, ENABLE);
+      I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
+    }
 
     return CompletePolling(callback, in_isr, ec);
   }
@@ -789,9 +825,8 @@ ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_
   ec = SendMemAddr(mem_addr, mem_addr_size);
   if (ec != ErrorCode::OK)
   {
-    I2C_GenerateSTOP(instance_, ENABLE);
-
-    return CompletePolling(callback, in_isr, ec);
+    RecoverAfterImmediateFailure();
+    return ec;
   }
 
   // 2) Repeated START + 读地址阶段
@@ -800,21 +835,19 @@ ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_
     const uint8_t ADDR8 = Addr7ToAddr8(slave_addr);
 
     I2C_GenerateSTART(instance_, ENABLE);
-    if (!WaitEvent(I2C_EVENT_MASTER_MODE_SELECT))
+    ec = WaitEventStatus(I2C_EVENT_MASTER_MODE_SELECT);
+    if (ec != ErrorCode::OK)
     {
-      I2C_GenerateSTOP(instance_, ENABLE);
-      ec = ErrorCode::BUSY;
-
-      return CompletePolling(callback, in_isr, ec);
+      RecoverAfterImmediateFailure();
+      return ec;
     }
 
     I2C_Send7bitAddress(instance_, ADDR8, I2C_Direction_Receiver);
-    if (!WaitEvent(I2C_EVENT_MASTER_RECEIVER_MODE_SELECTED))
+    ec = WaitEventStatus(I2C_EVENT_MASTER_RECEIVER_MODE_SELECTED);
+    if (ec != ErrorCode::OK)
     {
-      I2C_GenerateSTOP(instance_, ENABLE);
-      ec = ErrorCode::BUSY;
-
-      return CompletePolling(callback, in_isr, ec);
+      RecoverAfterImmediateFailure();
+      return ec;
     }
     ClearAddrFlag();
   }
@@ -824,21 +857,19 @@ ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_
     const uint8_t HEADER = static_cast<uint8_t>(0xF0 | ((ADDR10 >> 7) & 0x06));
 
     I2C_GenerateSTART(instance_, ENABLE);
-    if (!WaitEvent(I2C_EVENT_MASTER_MODE_SELECT))
+    ec = WaitEventStatus(I2C_EVENT_MASTER_MODE_SELECT);
+    if (ec != ErrorCode::OK)
     {
-      I2C_GenerateSTOP(instance_, ENABLE);
-      ec = ErrorCode::BUSY;
-
-      return CompletePolling(callback, in_isr, ec);
+      RecoverAfterImmediateFailure();
+      return ec;
     }
 
     I2C_Send7bitAddress(instance_, HEADER, I2C_Direction_Receiver);
-    if (!WaitEvent(I2C_EVENT_MASTER_RECEIVER_MODE_SELECTED))
+    ec = WaitEventStatus(I2C_EVENT_MASTER_RECEIVER_MODE_SELECTED);
+    if (ec != ErrorCode::OK)
     {
-      I2C_GenerateSTOP(instance_, ENABLE);
-      ec = ErrorCode::BUSY;
-
-      return CompletePolling(callback, in_isr, ec);
+      RecoverAfterImmediateFailure();
+      return ec;
     }
     ClearAddrFlag();
   }
@@ -847,7 +878,10 @@ ErrorCode CH32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_
   if (read_data.size_ <= dma_enable_min_size_)
   {
     ec = PollingReadBytes(reinterpret_cast<uint8_t*>(read_data.addr_), read_data.size_);
-    I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
+    if (ec == ErrorCode::OK)
+    {
+      I2C_ITConfig(instance_, I2C_IT_ERR, ENABLE);
+    }
 
     return CompletePolling(callback, in_isr, ec);
   }

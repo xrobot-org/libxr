@@ -46,6 +46,7 @@ struct FakeSPI : SPI
             {tx_storage.data(), tx_storage.size()})
   {
   }
+  FakeSPI(RawData rx_buf, RawData tx_buf) : SPI(rx_buf, tx_buf) {}
   Callback pending;
   RawData rx;
   ConstRawData tx;
@@ -57,6 +58,10 @@ struct FakeSPI : SPI
   std::vector<uint8_t> order;
   ErrorCode SetConfig(Configuration cfg) override
   {
+    if (auto ec = ValidateConfig(cfg); ec != ErrorCode::OK)
+    {
+      return ec;
+    }
     GetConfig() = cfg;
     return ErrorCode::OK;
   }
@@ -665,6 +670,35 @@ void TestOperationModeValidationAndNone()
   TEST_ASSERT(cs_a.value && bus.starts.load() == 3);
 }
 
+void TestDoubleBufferConfigValidation()
+{
+  std::array<uint8_t, 65> odd_rx{};
+  std::array<uint8_t, 64> even_tx{};
+  FakeSPI odd_rx_spi({odd_rx.data(), odd_rx.size()}, {even_tx.data(), even_tx.size()});
+
+  SPI::Configuration cfg{};
+  cfg.double_buffer = false;
+  TEST_ASSERT(odd_rx_spi.ValidateConfig(cfg) == ErrorCode::OK);
+  TEST_ASSERT(odd_rx_spi.SetConfig(cfg) == ErrorCode::OK);
+
+  cfg.double_buffer = true;
+  TEST_ASSERT(odd_rx_spi.ValidateConfig(cfg) == ErrorCode::SIZE_ERR);
+  TEST_ASSERT(odd_rx_spi.SetConfig(cfg) == ErrorCode::SIZE_ERR);
+  TEST_ASSERT(!odd_rx_spi.IsDoubleBuffer());
+
+  std::array<uint8_t, 64> even_rx{};
+  std::array<uint8_t, 63> odd_tx{};
+  FakeSPI odd_tx_spi({even_rx.data(), even_rx.size()}, {odd_tx.data(), odd_tx.size()});
+  TEST_ASSERT(odd_tx_spi.ValidateConfig(cfg) == ErrorCode::SIZE_ERR);
+  TEST_ASSERT(odd_tx_spi.SetConfig(cfg) == ErrorCode::SIZE_ERR);
+  TEST_ASSERT(!odd_tx_spi.IsDoubleBuffer());
+
+  FakeSPI even_spi({even_rx.data(), even_rx.size()}, {even_tx.data(), even_tx.size()});
+  TEST_ASSERT(even_spi.ValidateConfig(cfg) == ErrorCode::OK);
+  TEST_ASSERT(even_spi.SetConfig(cfg) == ErrorCode::OK);
+  TEST_ASSERT(even_spi.IsDoubleBuffer());
+}
+
 }  // namespace
 
 void test_bus()
@@ -684,4 +718,5 @@ void test_bus()
   TestConcurrentLockScopes();
   TestMigrateLeavesOrdinarySourceRequestPending();
   TestOperationModeValidationAndNone();
+  TestDoubleBufferConfigValidation();
 }
