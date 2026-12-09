@@ -10,58 +10,13 @@
  * hookless executable, as well as LinuxPowerManager construction and rejection.
  */
 
-#include <cstring>
-#include <string_view>
-
-#include "gpio.hpp"
-#include "libxr.hpp"
 #include "linux_power.hpp"
 #include "power.hpp"
+#include "power_test_helpers.hpp"
 #include "test_assert.hpp"
 
 namespace
 {
-
-struct ScopedStdioCapture
-{
-  explicit ScopedStdioCapture()
-      : prev_write(LibXR::STDIO::write_),
-        prev_mutex(LibXR::STDIO::write_mutex_),
-        prev_stream(LibXR::STDIO::write_stream_)
-  {
-    LibXR::STDIO::write_ = &pipe.GetWritePort();
-    LibXR::STDIO::write_mutex_ = &mutex;
-    LibXR::STDIO::write_stream_ = nullptr;
-  }
-
-  ~ScopedStdioCapture()
-  {
-    LibXR::STDIO::write_ = prev_write;
-    LibXR::STDIO::write_mutex_ = prev_mutex;
-    LibXR::STDIO::write_stream_ = prev_stream;
-  }
-
-  std::string_view ReadAll()
-  {
-    const size_t avail = pipe.GetReadPort().Size();
-    TEST_ASSERT(avail < sizeof(buf));
-    if (avail > 0U)
-    {
-      LibXR::ReadOperation op;
-      TEST_ASSERT(pipe.GetReadPort()(LibXR::RawData{buf, avail}, op) ==
-                  LibXR::ErrorCode::OK);
-    }
-    buf[avail] = '\0';
-    return std::string_view(buf, avail);
-  }
-
-  LibXR::Pipe pipe{128};
-  LibXR::Mutex mutex;
-  LibXR::WritePort* prev_write = nullptr;
-  LibXR::Mutex* prev_mutex = nullptr;
-  LibXR::WritePort::Stream* prev_stream = nullptr;
-  char buf[128] = {};
-};
 
 class ConfigurablePower : public LibXR::PowerManager
 {
@@ -115,37 +70,6 @@ class DefaultBasePower : public LibXR::PowerManager
   int shutdowns = 0;
 };
 
-class FixedGPIO : public LibXR::GPIO
-{
- public:
-  explicit FixedGPIO(bool level) : level_(level) {}
-
-  bool Read() override { return level_; }
-  void Write(bool) override {}
-  LibXR::ErrorCode EnableInterrupt() override { return LibXR::ErrorCode::OK; }
-  LibXR::ErrorCode DisableInterrupt() override { return LibXR::ErrorCode::OK; }
-  LibXR::ErrorCode SetConfig(Configuration) override { return LibXR::ErrorCode::OK; }
-
- private:
-  bool level_;
-};
-
-int Run(LibXR::RamFS::File& command, const char* arg)
-{
-  char name[] = "power";
-  char buffer[16] = {};
-  char* argv[2] = {name, buffer};
-  if (arg == nullptr)
-  {
-    return command.Run(1, argv);
-  }
-  for (int i = 0; arg[i] != '\0' && i < 15; i++)
-  {
-    buffer[i] = arg[i];
-  }
-  return command.Run(2, argv);
-}
-
 }  // namespace
 
 void test_power()
@@ -168,25 +92,30 @@ void test_power()
     auto* command = ramfs.FindFile("power");
     TEST_ASSERT(command != nullptr && command->IsExecutable());
 
-    TEST_ASSERT(Run(*command, "reset") == 0);
+    TEST_ASSERT(power_test::Run(*command, "reset") == 0);
     TEST_ASSERT(power.resets == 2);
-    TEST_ASSERT(Run(*command, "shutdown") == 0);
+    TEST_ASSERT(power_test::Run(*command, "shutdown") == 0);
     TEST_ASSERT(power.shutdowns == 1);
 
     {
-      ScopedStdioCapture capture;
-      TEST_ASSERT(Run(*command, "bootloader") == -1);
+      power_test::ScopedStdioCapture capture;
+      TEST_ASSERT(power_test::Run(*command, nullptr) == -1);
       TEST_ASSERT(capture.ReadAll() == "usage: power reset|shutdown\r\n");
     }
     {
-      ScopedStdioCapture capture;
-      TEST_ASSERT(Run(*command, "app") == -1);
+      power_test::ScopedStdioCapture capture;
+      TEST_ASSERT(power_test::Run(*command, "bootloader") == -1);
+      TEST_ASSERT(capture.ReadAll() == "usage: power reset|shutdown\r\n");
+    }
+    {
+      power_test::ScopedStdioCapture capture;
+      TEST_ASSERT(power_test::Run(*command, "app") == -1);
       TEST_ASSERT(capture.ReadAll() == "usage: power reset|shutdown\r\n");
     }
     TEST_ASSERT(power.resets == 2 && power.shutdowns == 1);
 
     // 无 bootloader 能力时，按键匹配也不应触发 Reset()。
-    FixedGPIO high(true);
+    power_test::FixedGPIO high(true);
     power.CheckBootloaderPin(high, true);
     TEST_ASSERT(power.resets == 2);
   }
@@ -197,22 +126,24 @@ void test_power()
     ConfigurablePower power(true, false, 0x80020000U);
     TEST_ASSERT(power.HasBootloader());
     TEST_ASSERT(!power.HasApp());
+    TEST_ASSERT(power.JumpToApp(0x80020000U) == LibXR::ErrorCode::NOT_SUPPORT);
+    TEST_ASSERT(power.apps == 0);
     power.RegisterCommand(ramfs);
 
     auto* command = ramfs.FindFile("power");
     TEST_ASSERT(command != nullptr);
-    TEST_ASSERT(Run(*command, "bootloader") == 0);
+    TEST_ASSERT(power_test::Run(*command, "bootloader") == 0);
     TEST_ASSERT(power.bootloaders == 1);
 
     {
-      ScopedStdioCapture capture;
-      TEST_ASSERT(Run(*command, "app") == -1);
+      power_test::ScopedStdioCapture capture;
+      TEST_ASSERT(power_test::Run(*command, "app") == -1);
       TEST_ASSERT(capture.ReadAll() == "usage: power reset|shutdown|bootloader\r\n");
     }
     TEST_ASSERT(power.apps == 0);
 
-    FixedGPIO low(false);
-    FixedGPIO high(true);
+    power_test::FixedGPIO low(false);
+    power_test::FixedGPIO high(true);
     power.CheckBootloaderPin(high, false);
     TEST_ASSERT(power.bootloaders == 1);
     power.CheckBootloaderPin(low, false);
@@ -232,21 +163,24 @@ void test_power()
     auto* command = ramfs.FindFile("power");
     TEST_ASSERT(command != nullptr);
     {
-      ScopedStdioCapture capture;
-      TEST_ASSERT(Run(*command, "bootloader") == -1);
+      power_test::ScopedStdioCapture capture;
+      TEST_ASSERT(power_test::Run(*command, "bootloader") == -1);
       TEST_ASSERT(capture.ReadAll() == "usage: power reset|shutdown|app\r\n");
     }
 
-    TEST_ASSERT(Run(*command, "app") == 0);
+    TEST_ASSERT(power_test::Run(*command, "app") == 0);
     TEST_ASSERT(power.apps == 1 && power.last_app_addr == 0x08020000U);
 
     power.app_result = LibXR::ErrorCode::FAILED;
     {
-      ScopedStdioCapture capture;
-      TEST_ASSERT(Run(*command, "app") == -1);
+      power_test::ScopedStdioCapture capture;
+      TEST_ASSERT(power_test::Run(*command, "app") == -1);
       TEST_ASSERT(capture.ReadAll() == "power app failed\r\n");
     }
     TEST_ASSERT(power.apps == 2 && power.resets == 0);
+
+    power.JumpToBootloader();
+    TEST_ASSERT(power.bootloaders == 0 && power.resets == 1);
 
     // 传入了 JumpToApp 实现但未传非零地址时，power app 也不开放。
     ConfigurablePower unset_addr(false, true, 0U);
@@ -263,12 +197,12 @@ void test_power()
     TEST_ASSERT(command != nullptr);
 
     {
-      ScopedStdioCapture capture;
-      TEST_ASSERT(Run(*command, "invalid") == -1);
+      power_test::ScopedStdioCapture capture;
+      TEST_ASSERT(power_test::Run(*command, "invalid") == -1);
       TEST_ASSERT(capture.ReadAll() == "usage: power reset|shutdown|bootloader|app\r\n");
     }
-    TEST_ASSERT(Run(*command, "bootloader") == 0 && power.bootloaders == 1);
-    TEST_ASSERT(Run(*command, "app") == 0 && power.apps == 1 &&
+    TEST_ASSERT(power_test::Run(*command, "bootloader") == 0 && power.bootloaders == 1);
+    TEST_ASSERT(power_test::Run(*command, "app") == 0 && power.apps == 1 &&
                 power.last_app_addr == 0x80020004U);
   }
 

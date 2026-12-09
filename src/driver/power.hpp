@@ -20,7 +20,8 @@ extern "C"
    * control or reset synchronously without throwing exceptions across the C ABI. If it
    * returns, `PowerManager::JumpToBootloader()` calls `Reset()` once. Declares `extern
    * "C"` linkage; C++ translation units get signature checking by including `power.hpp`,
-   * while plain C files can declare matching `uintptr_t` prototypes.
+   * while plain C files can declare matching `void libxr_jump_to_bootloader(void)` /
+   * `int libxr_jump_to_app(uintptr_t addr)` prototypes.
    */
   void libxr_jump_to_bootloader(void);
 
@@ -129,10 +130,11 @@ class PowerManager
    * @brief 跳转到启动加载器 / Jumps to the bootloader
    *
    * 优先调用外部钩子 `libxr_jump_to_bootloader()`（若返回则执行一次 `Reset()`）；
-   * 未定义外部钩子时调用受保护虚函数 `EnterBootloader()`（未实现的平台退化为
-   * `Reset()`）。 Calls the external hook `libxr_jump_to_bootloader()` first (falling
-   * back once to `Reset()` if it returns); otherwise delegates to `EnterBootloader()`
-   * (which falls back to `Reset()` on platforms without a built-in bootloader).
+   * 未定义外部钩子时，仅在 `HasPlatformBootloader()` 为真时调用受保护虚函数
+   * `EnterBootloader()`，否则安全回退到 `Reset()`。
+   * Calls the external hook `libxr_jump_to_bootloader()` first (falling back once to
+   * `Reset()` if it returns); otherwise calls `EnterBootloader()` only when
+   * `HasPlatformBootloader()` is `true`, and falls back to `Reset()` otherwise.
    */
   void JumpToBootloader();
 
@@ -142,11 +144,14 @@ class PowerManager
    * @param addr 目标应用入口或向量表地址，不可为 `0` /
    *             Target application entry or vector table address, must be non-zero
    * @return 地址为 `0` 返回 `ErrorCode::ARG_ERR`；已定义 `libxr_jump_to_app` 时返回其结果
-   *         （`0` 映射为 `OK`，非 `0` 映射为 `FAILED`，不复位）；否则转交
-   * `EnterApp(addr)` （默认返回 `NOT_SUPPORT`）。 Returns `ErrorCode::ARG_ERR` when
-   * `addr` is `0`; calls `libxr_jump_to_app(addr)` when linked (`0` -> `OK`, non-zero ->
-   * `FAILED` without reset); otherwise delegates to `EnterApp(addr)` (defaults to
-   * `NOT_SUPPORT`).
+   *         （`0` 映射为 `OK`，非 `0` 映射为 `FAILED`，不复位）；否则仅在
+   *         `HasPlatformJumpToApp()` 为真时转交 `EnterApp(addr)`，不然返回
+   *         `ErrorCode::NOT_SUPPORT`。
+   *         Returns `ErrorCode::ARG_ERR` when `addr` is `0`; calls
+   *         `libxr_jump_to_app(addr)` when linked (`0` -> `OK`, non-zero -> `FAILED`
+   *         without reset); otherwise calls `EnterApp(addr)` only when
+   *         `HasPlatformJumpToApp()` is `true`, and returns `ErrorCode::NOT_SUPPORT`
+   *         otherwise.
    */
   ErrorCode JumpToApp(std::uintptr_t addr);
 

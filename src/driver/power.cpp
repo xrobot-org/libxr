@@ -4,6 +4,11 @@
 
 #include "stdio.hpp"
 
+// HasExternal* 与 JumpTo* 必须保持在 power.cpp 类外实现，不可内联回 power.hpp；
+// 否则包含非 weak 原型的其他翻译单元会将 `!= nullptr` 常量折叠为 true 并触发 -Waddress。
+// Keep HasExternal* and JumpTo* definitions out-of-line in power.cpp; inlining them
+// into power.hpp would expose non-weak prototypes to callers and constant-fold
+// `!= nullptr` to true with `-Waddress`.
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
 extern "C" __attribute__((weak)) void libxr_jump_to_bootloader(void);
 extern "C" __attribute__((weak)) int libxr_jump_to_app(std::uintptr_t addr);
@@ -116,7 +121,12 @@ void PowerManager::JumpToBootloader()
     return;
   }
 #endif
-  EnterBootloader();
+  if (HasPlatformBootloader())
+  {
+    EnterBootloader();
+    return;
+  }
+  Reset();
 }
 
 ErrorCode PowerManager::JumpToApp(std::uintptr_t addr)
@@ -131,7 +141,11 @@ ErrorCode PowerManager::JumpToApp(std::uintptr_t addr)
     return (libxr_jump_to_app(addr) == 0) ? ErrorCode::OK : ErrorCode::FAILED;
   }
 #endif
-  return EnterApp(addr);
+  if (HasPlatformJumpToApp())
+  {
+    return EnterApp(addr);
+  }
+  return ErrorCode::NOT_SUPPORT;
 }
 
 void PowerManager::RegisterCommand(RamFS& ramfs)

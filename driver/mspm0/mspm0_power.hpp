@@ -32,9 +32,6 @@ class MSPM0PowerManager : public PowerManager
   void EnterBootloader() override;
 
   bool HasPlatformBootloader() const override { return true; }
-
- private:
-  void ReleaseShutdownIo();
 };
 
 }  // namespace LibXR
