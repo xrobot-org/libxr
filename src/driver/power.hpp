@@ -13,10 +13,14 @@ extern "C"
    *        Optional BSP bootloader jump hook (define strongly in the final target)
    *
    * 存在外部定义时优先于平台内置入口；须同步完成跳转或复位，禁止抛出异常穿过 C ABI。
-   * 若意外返回，基类 `JumpToBootloader()` 会兜底调用一次 `Reset()`。
+   * 若意外返回，基类 `JumpToBootloader()` 会兜底调用一次 `Reset()`。公开原型提供
+   * `extern "C"` 链接约定；C++ 翻译单元包含 `power.hpp` 即可获编译器签名校验，纯 C
+   * 文件可自行声明同签名原型。
    * When defined by the BSP, overrides the platform bootloader entry; must transfer
    * control or reset synchronously without throwing exceptions across the C ABI. If it
-   * returns, `PowerManager::JumpToBootloader()` calls `Reset()` once.
+   * returns, `PowerManager::JumpToBootloader()` calls `Reset()` once. Declares `extern
+   * "C"` linkage; C++ translation units get signature checking by including `power.hpp`,
+   * while plain C files can declare matching `uintptr_t` prototypes.
    */
   void libxr_jump_to_bootloader(void);
 
@@ -24,13 +28,17 @@ extern "C"
    * @brief 可选的 BSP 应用跳转钩子（强定义放在最终可执行目标中） /
    *        Optional BSP application jump hook (define strongly in the final target)
    *
-   * @param addr 构造时传入的非零目标应用地址 / Non-zero target application address
+   * @param addr 本次 `JumpToApp(addr)` 传入的非零目标应用地址（终端命令 `power app`
+   *             固定传入构造期配置地址） / Non-zero target application address passed to
+   *             `JumpToApp(addr)` (`power app` always passes the constructor-configured
+   * address)
    * @return 实际交接控制权后不会返回；`0` 表示成功（`ErrorCode::OK`），非 `0` 表示拒绝
    *         （`ErrorCode::FAILED`），返回非 `0` 前须保持或恢复调用方所需运行状态，且
-   *         禁止抛出异常穿过 C ABI。
+   *         禁止抛出异常穿过 C ABI。C++ 翻译单元包含 `power.hpp` 即可获编译器签名校验。
    *         Does not return once control transfers; returning `0` reports `OK`, whereas
    *         returning non-zero rejects the jump (`FAILED`), must leave caller runtime
-   * state intact, and must not throw exceptions across the C ABI.
+   *         state intact, and must not throw exceptions across the C ABI. Include
+   *         `power.hpp` in C++ translation units for compiler signature checking.
    */
   int libxr_jump_to_app(std::uintptr_t addr);
 }
@@ -187,15 +195,16 @@ class PowerManager
    * @brief 启动时按引脚电平进入启动加载器 / Pin-level bootloader entry at startup
    *
    * 当 `HasBootloader()` 为真且 `pin` 电平等于 `level` 时调用 `JumpToBootloader()`，
-   * 否则直接返回，避免无 bootloader 的板子在按键保持时反复复位。若配置了外部
-   * `libxr_jump_to_bootloader` 钩子且该钩子可能返回触发兜底 `Reset()`，在按键保持
-   * 期间重入启动仍会重复触发，相关 BSP 须自行做跨复位防重入。在初始化早期调用一次，
+   * 否则直接返回，避免无 bootloader 的板子在按键保持时反复复位。无论外部钩子返回后由
+   * 基类兜底 `Reset()`，还是 bootloader 接管后再次启动同一应用，只要引脚在重启后仍保持
+   * 有效电平就会再次触发；相关 BSP 须自行做跨复位防重入。在初始化早期调用一次，
    * 引脚的输入方向和上下拉由工程配置决定，这里不修改；悬空的引脚可能误触发。
    * Reads `pin` once and calls `JumpToBootloader()` when `HasBootloader()` is `true` and
-   * `pin` reads `level`, otherwise returns immediately without resetting. If a BSP hook
-   * may return and trigger fallback `Reset()` while the pin stays asserted, that BSP must
-   * prevent cross-reset retry loops itself. Called once early during initialization; pin
-   * direction and pull come from project configuration.
+   * `pin` reads `level`, otherwise returns immediately without resetting. A retry loop
+   * can occur across resets whenever the pin stays asserted—whether a hook returns and
+   * triggers fallback `Reset()` or a bootloader takes over and boots back into the same
+   * application—so the BSP must prevent cross-reset re-entry itself. Called once early
+   * during initialization; pin direction and pull come from project configuration.
    *
    * @param pin 检测的引脚 / The pin to check
    * @param level 进入启动加载器的电平 / The level that enters the bootloader
