@@ -225,11 +225,18 @@ class PowerManager
   virtual void EnterBootloader() { Reset(); }
 
   /**
-   * @brief 平台是否向终端命令与启动引脚开放内置 bootloader 能力（不含外部钩子） /
-   *        Whether the platform advertises built-in bootloader capability to `power` and
-   *        `CheckBootloaderPin` (excluding external hooks)
+   * @brief 平台是否启用内置 bootloader 能力（不含外部钩子） /
+   *        Whether built-in bootloader capability is enabled (excluding external hooks)
+   *
+   * 同时控制 `HasBootloader()`、终端命令 `power bootloader`、`CheckBootloaderPin()`
+   * 以及无外部钩子时直接调用 `JumpToBootloader()` 是否分发到 `EnterBootloader()`（为
+   * `false` 时直接调用安全回退到 `Reset()`）。
+   * Gates `HasBootloader()`, the `power bootloader` CLI command,
+   * `CheckBootloaderPin()`, and whether direct `JumpToBootloader()` calls dispatch to
+   * `EnterBootloader()` when no external hook is linked (falling back to `Reset()` when
+   * `false`).
    * @return 开放平台内置能力时返回 `true` /
-   *         `true` when the platform advertises built-in bootloader capability
+   *         `true` when the platform enables built-in bootloader capability
    */
   virtual bool HasPlatformBootloader() const { return false; }
 
@@ -248,10 +255,17 @@ class PowerManager
   }
 
   /**
-   * @brief 平台是否内置直接应用跳转实现（不含外部钩子） /
-   *        Whether the platform implements direct application jumps
+   * @brief 平台是否启用内置应用跳转实现（不含外部钩子） /
+   *        Whether built-in direct application jump is enabled (excluding external hooks)
+   *
+   * 同时控制 `HasApp()`、终端命令 `power app` 以及无外部钩子时直接调用
+   * `JumpToApp()` 是否分发到 `EnterApp()`（为 `false` 时返回
+   * `ErrorCode::NOT_SUPPORT`）。
+   * Gates `HasApp()`, the `power app` CLI command, and whether direct `JumpToApp()`
+   * calls dispatch to `EnterApp()` when no external hook is linked (returning
+   * `ErrorCode::NOT_SUPPORT` when `false`).
    * @return 具备平台实现时返回 `true` /
-   *         `true` when the platform implements `EnterApp()`
+   *         `true` when the platform enables `EnterApp()`
    */
   virtual bool HasPlatformJumpToApp() const { return false; }
 
