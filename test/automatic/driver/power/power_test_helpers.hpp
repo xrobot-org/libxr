@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 #include "gpio.hpp"
 #include "libxr.hpp"
+#include "power.hpp"
 #include "ramfs.hpp"
 #include "test_assert.hpp"
 
@@ -13,7 +15,7 @@ namespace power_test
 
 struct ScopedStdioCapture
 {
-  explicit ScopedStdioCapture()
+  ScopedStdioCapture()
       : prev_write(LibXR::STDIO::write_),
         prev_mutex(LibXR::STDIO::write_mutex_),
         prev_stream(LibXR::STDIO::write_stream_)
@@ -52,11 +54,48 @@ struct ScopedStdioCapture
   char buf[128] = {};
 };
 
+class MockPower : public LibXR::PowerManager
+{
+ public:
+  MockPower(bool platform_bootloader, bool platform_app, std::uintptr_t app_addr = 0U)
+      : PowerManager(app_addr),
+        platform_bootloader_(platform_bootloader),
+        platform_app_(platform_app)
+  {
+  }
+
+  void Reset() override { resets++; }
+  void Shutdown() override { shutdowns++; }
+
+  int resets = 0;
+  int shutdowns = 0;
+  int bootloaders = 0;
+  int apps = 0;
+  std::uintptr_t last_app_addr = 0U;
+  LibXR::ErrorCode app_result = LibXR::ErrorCode::OK;
+
+ protected:
+  void EnterBootloader() override { bootloaders++; }
+  bool HasPlatformBootloader() const override { return platform_bootloader_; }
+
+  LibXR::ErrorCode EnterApp(std::uintptr_t addr) override
+  {
+    last_app_addr = addr;
+    apps++;
+    return app_result;
+  }
+
+  bool HasPlatformJumpToApp() const override { return platform_app_; }
+
+ private:
+  bool platform_bootloader_ = false;
+  bool platform_app_ = false;
+};
+
 class FixedGPIO : public LibXR::GPIO
 {
  public:
   explicit FixedGPIO(bool level) : level_(level) {}
-
   bool Read() override { return level_; }
   void Write(bool) override {}
   LibXR::ErrorCode EnableInterrupt() override { return LibXR::ErrorCode::OK; }
@@ -81,6 +120,14 @@ inline int Run(LibXR::RamFS::File& command, const char* arg)
     buffer[i] = arg[i];
   }
   return command.Run(2, argv);
+}
+
+inline void ExpectCmd(LibXR::RamFS::File& command, const char* arg, int expected_rc,
+                      std::string_view expected_out)
+{
+  ScopedStdioCapture capture;
+  TEST_ASSERT(Run(command, arg) == expected_rc);
+  TEST_ASSERT(capture.ReadAll() == expected_out);
 }
 
 }  // namespace power_test

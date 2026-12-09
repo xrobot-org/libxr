@@ -4,11 +4,7 @@
 
 #include "stdio.hpp"
 
-// HasExternal* 与 JumpTo* 必须保持在 power.cpp 类外实现，不可内联回 power.hpp；
-// 否则包含非 weak 原型的其他翻译单元会将 `!= nullptr` 常量折叠为 true 并触发 -Waddress。
-// Keep HasExternal* and JumpTo* definitions out-of-line in power.cpp; inlining them
-// into power.hpp would expose non-weak prototypes to callers and constant-fold
-// `!= nullptr` to true with `-Waddress`.
+// Keep HasExternal* and JumpTo* out-of-line so `!= nullptr` checks see weak symbols.
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
 extern "C" __attribute__((weak)) void libxr_jump_to_bootloader(void);
 extern "C" __attribute__((weak)) int libxr_jump_to_app(std::uintptr_t addr);
@@ -21,58 +17,49 @@ namespace
 
 void PrintUsage(bool has_bootloader, bool has_app)
 {
-  if (has_bootloader && has_app)
+  STDIO::Print<"usage: power reset|shutdown">();
+  if (has_bootloader)
   {
-    STDIO::Print<"usage: power reset|shutdown|bootloader|app\r\n">();
+    STDIO::Print<"|bootloader">();
   }
-  else if (has_bootloader)
+  if (has_app)
   {
-    STDIO::Print<"usage: power reset|shutdown|bootloader\r\n">();
+    STDIO::Print<"|app">();
   }
-  else if (has_app)
-  {
-    STDIO::Print<"usage: power reset|shutdown|app\r\n">();
-  }
-  else
-  {
-    STDIO::Print<"usage: power reset|shutdown\r\n">();
-  }
+  STDIO::Print<"\r\n">();
 }
 
-/**
- * @brief power 命令的执行函数 / Executes the power command
- *
- * argv[0] 是命令名，argv[1] 选择操作。
- * argv[0] is the command name and argv[1] selects the action.
- */
 int PowerCommand(PowerManager* power, int argc, char** argv)
 {
   const bool has_bootloader = power->HasBootloader();
   const bool has_app = power->HasApp();
 
-  if (argc == 2 && std::strcmp(argv[1], "reset") == 0)
+  if (argc == 2)
   {
-    power->Reset();
-    return 0;
-  }
-  if (argc == 2 && std::strcmp(argv[1], "shutdown") == 0)
-  {
-    power->Shutdown();
-    return 0;
-  }
-  if (has_bootloader && argc == 2 && std::strcmp(argv[1], "bootloader") == 0)
-  {
-    power->JumpToBootloader();
-    return 0;
-  }
-  if (has_app && argc == 2 && std::strcmp(argv[1], "app") == 0)
-  {
-    if (power->JumpToApp(power->GetAppAddress()) == ErrorCode::OK)
+    if (std::strcmp(argv[1], "reset") == 0)
     {
+      power->Reset();
       return 0;
     }
-    STDIO::Print<"power app failed\r\n">();
-    return -1;
+    if (std::strcmp(argv[1], "shutdown") == 0)
+    {
+      power->Shutdown();
+      return 0;
+    }
+    if (has_bootloader && std::strcmp(argv[1], "bootloader") == 0)
+    {
+      power->JumpToBootloader();
+      return 0;
+    }
+    if (has_app && std::strcmp(argv[1], "app") == 0)
+    {
+      if (power->JumpToApp(power->GetAppAddress()) == ErrorCode::OK)
+      {
+        return 0;
+      }
+      STDIO::Print<"power app failed\r\n">();
+      return -1;
+    }
   }
   PrintUsage(has_bootloader, has_app);
   return -1;
