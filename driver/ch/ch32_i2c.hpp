@@ -23,8 +23,9 @@ namespace LibXR
 
 /**
  * @class CH32I2C
- * @brief CH32 I2C 主机驱动实现，支持 7/10 位寻址与 DMA/轮询传输
- *        CH32 I2C master driver supporting 7/10-bit addressing and DMA/polling transfers.
+ * @brief CH32 I2C 主机驱动实现，支持 7/10 位寻址与 DMA / 中断异步传输
+ *        CH32 I2C master driver supporting 7/10-bit addressing and DMA / interrupt-driven
+ *        asynchronous transfers.
  *
  * @note 在途异步传输的软超时通过 `DriverAsyncCondition`（见
  * `driver_async_condition.hpp`） 触发：FreeRTOS / ThreadX
@@ -72,39 +73,37 @@ class CH32I2C : public I2C
    * @details `slave_addr` 使用不带 R/W 位的原始 7 位或 10 位地址。
    *          `slave_addr` uses raw 7-bit or 10-bit addresses without the R/W bit.
    * @param id I2C 外设编号 / I2C peripheral ID.
-   * @param dma_buff DMA 缓冲区 / DMA buffer.
+   * @param dma_buff DMA 缓冲区（`enable_dma == false` 时可传空） / DMA staging buffer
+   *                 (may be empty when `enable_dma == false`).
    * @param scl_port SCL 端口 / SCL GPIO port.
    * @param scl_pin SCL 引脚 / SCL GPIO pin.
    * @param sda_port SDA 端口 / SDA GPIO port.
    * @param sda_pin SDA 引脚 / SDA GPIO pin.
    * @param pin_remap 引脚重映射 / Pin remap configuration.
-   * @param dma_enable_min_size 启用 DMA 的最小传输长度 / Minimum size to enable DMA.
    * @param default_clock_hz 默认时钟频率 (Hz) / Default clock frequency in Hz.
    * @param ten_bit_addr 是否启用 10 位地址 / Enable 10-bit addressing.
    * @param irq_priority 可选 PFIC 原始 `IPRIOR` 编码字节（非逻辑等级；有效位主要在
    *                     `[7:5]`，抢占/子优先级划分取决于芯片与嵌套配置），用于所启用的
-   *                     DMA 与 I2C 错误中断线；留空（`std::nullopt`）保持 BSP 当前配置。
+   *                     DMA 与 I2C 中断线；留空（`std::nullopt`）保持 BSP 当前配置。
    * / Optional raw PFIC `IPRIOR` byte (not an unshifted level; effective bits are mainly
-   * `[7:5]`, split per chip/nesting config) for enabled DMA and I2C error IRQs;
+   * `[7:5]`, split per chip/nesting config) for enabled DMA and I2C IRQs;
    * `std::nullopt` keeps BSP settings.
+   * @param enable_dma 是否启用 DMA（false 时全程使用纯中断异步传输） / Whether to enable
+   *                   DMA (when false, transfers use interrupt-driven async mode).
    */
   CH32I2C(ch32_i2c_id_t id, RawData dma_buff, GPIO_TypeDef* scl_port, uint16_t scl_pin,
           GPIO_TypeDef* sda_port, uint16_t sda_pin, uint32_t pin_remap = 0,
-          uint32_t dma_enable_min_size = 3, uint32_t default_clock_hz = 400000,
-          bool ten_bit_addr = false, std::optional<uint8_t> irq_priority = std::nullopt);
+          uint32_t default_clock_hz = 400000, bool ten_bit_addr = false,
+          std::optional<uint8_t> irq_priority = std::nullopt, bool enable_dma = true);
 
   ErrorCode Read(uint16_t slave_addr, RawData read_data, Callback callback,
-                 bool in_isr) override;
+                 bool in_isr = false) override;
 
-  ErrorCode Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
-                  bool in_isr) override;
+  ErrorCode Write(uint16_t slave_addr, ConstRawData prefix, ConstRawData write_data,
+                  Callback callback, bool in_isr = false) override;
 
-  ErrorCode MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                    Callback callback, MemAddrLength mem_addr_size, bool in_isr) override;
-
-  ErrorCode MemWrite(uint16_t slave_addr, uint16_t mem_addr, ConstRawData write_data,
-                     Callback callback, MemAddrLength mem_addr_size,
-                     bool in_isr) override;
+  ErrorCode WriteRead(uint16_t slave_addr, ConstRawData write_data, RawData read_data,
+                      Callback callback, bool in_isr = false) override;
 
   ErrorCode SetConfig(Configuration config) override;
 
@@ -126,9 +125,10 @@ class CH32I2C : public I2C
   /// 默认超时（微秒） / Default timeout in microseconds
   static constexpr uint32_t K_DEFAULT_TIMEOUT_US = 20000;  // 20ms
 
-  inline bool DmaBusy() const
+  inline bool Busy() const
   {
-    return (dma_rx_channel_->CNTR != 0) || (dma_tx_channel_->CNTR != 0) || busy_;
+    return busy_ || (enable_dma_ &&
+                     ((dma_rx_channel_->CNTR != 0) || (dma_tx_channel_->CNTR != 0)));
   }
 
   static inline uint8_t Addr7ToAddr8(uint16_t addr7)
@@ -145,25 +145,9 @@ class CH32I2C : public I2C
     return static_cast<uint16_t>(addr10 & 0x3FF);
   }
 
-  bool WaitEvent(uint32_t evt, uint32_t timeout_us = K_DEFAULT_TIMEOUT_US);
   bool WaitFlag(uint32_t flag, FlagStatus st, uint32_t timeout_us = K_DEFAULT_TIMEOUT_US);
-  ErrorCode WaitEventStatus(uint32_t evt, uint32_t timeout_us = K_DEFAULT_TIMEOUT_US);
-  ErrorCode WaitFlagStatus(uint32_t flag, FlagStatus st,
-                           uint32_t timeout_us = K_DEFAULT_TIMEOUT_US);
 
   void ClearAddrFlag();
-
-  ErrorCode MasterStartAndAddress(uint16_t slave_addr, uint8_t dir);
-
-  // 10 位地址流程：先以写方向发送地址阶段，读流程再发重复起始切到读方向。
-  // 10-bit address flow: use write direction for address phase, then repeated start
-  // with read direction when needed.
-  ErrorCode MasterStartAndAddress10Bit(uint16_t addr10, uint8_t final_dir);
-
-  ErrorCode SendMemAddr(uint16_t mem_addr, MemAddrLength len);
-
-  ErrorCode PollingWriteBytes(const uint8_t* data, uint32_t len);
-  ErrorCode PollingReadBytes(uint8_t* data, uint32_t len);
 
   void StartTxDma(uint32_t len);
   void StartRxDma(uint32_t len);
@@ -186,7 +170,7 @@ class CH32I2C : public I2C
     START_TX,
     ADDR10_WR,
     ADDR_TX,
-    MEM_ADDR,
+    TX_IT,
     START_RX,
     ADDR_RX,
     TX_DMA,
@@ -195,12 +179,13 @@ class CH32I2C : public I2C
     RX_IT
   };
 
+  bool HasMoreTxBytes() const;
+  bool NextTxByte(uint8_t& out);
   uint32_t CaptureInterruptEvents();
   void ServiceInterrupt(bool from_event = false);
-  ErrorCode StartAsyncTransfer(uint16_t slave_addr, uint16_t mem_addr,
-                               MemAddrLength mem_len_enum, bool has_mem,
-                               uint32_t data_len, const void* tx_ptr, RawData rx_data,
-                               bool read, Callback callback, bool in_isr);
+  ErrorCode StartAsyncTransfer(uint16_t slave_addr, ConstRawData tx_prefix,
+                               ConstRawData tx_data, RawData rx_data, bool read,
+                               Callback callback, bool in_isr);
   SerializedService irq_service_;
   void RecoverAfterImmediateFailure(bool in_isr = false);
   uint32_t NextAsyncGenerationLocked();
@@ -214,8 +199,7 @@ class CH32I2C : public I2C
   DMA_Channel_TypeDef* dma_rx_channel_;  ///< RX DMA 通道 / RX DMA channel.
   DMA_Channel_TypeDef* dma_tx_channel_;  ///< TX DMA 通道 / TX DMA channel.
   ch32_i2c_id_t id_;                     ///< I2C 实例编号 / I2C instance ID.
-  uint32_t dma_enable_min_size_;  ///< 启用 DMA 的最小传输字节数 / Minimum transfer size
-                                  ///< for DMA.
+  bool enable_dma_ = true;               ///< 是否启用 DMA / DMA enable flag.
 
   RawData dma_buff_;  ///< 内部 DMA 暂存缓冲区 / Internal DMA staging buffer.
 
@@ -239,10 +223,14 @@ class CH32I2C : public I2C
   AsyncState async_state_ =
       AsyncState::IDLE;             ///< 异步状态机状态 / Async state machine state.
   uint16_t async_slave_addr_ = 0U;  ///< 异步传输目标从机地址 / Async slave address.
-  uint8_t async_mem_addr_[2] = {};  ///< 异步寄存器地址缓冲 / Async memory address bytes.
-  uint8_t async_mem_len_ = 0U;  ///< 异步寄存器地址字节数 / Async memory address length.
-  uint8_t async_mem_idx_ = 0U;  ///< 异步寄存器地址发送索引 / Async memory address index.
-  uint32_t async_data_len_ = 0U;  ///< 异步数据阶段长度 / Async data phase byte count.
+  const uint8_t* async_tx_segs_[2] = {nullptr,
+                                      nullptr};  ///< 异步发送段指针 / Async TX segments.
+  uint32_t async_tx_lens_[2] = {0U, 0U};  ///< 异步发送段长度 / Async TX segment lengths.
+  uint8_t async_tx_seg_idx_ = 0U;         ///< 当前发送段索引 / Active TX segment index.
+  uint32_t async_tx_seg_off_ = 0U;  ///< 当前段内偏移 / Offset inside active TX segment.
+  uint32_t async_tx_total_ = 0U;    ///< 发送阶段总字节数 / Total TX bytes.
+  uint32_t async_data_len_ = 0U;    ///< 接收阶段字节数 / Active RX byte count.
+  uint32_t async_rx_idx_ = 0U;      ///< 中断接收索引 / Interrupt RX byte index.
   ErrorCode last_err_ =
       ErrorCode::OK;  ///< 最近异步错误码 / Last latched async error code.
   DriverAsyncCondition
@@ -259,8 +247,6 @@ class CH32I2C : public I2C
       0U;  ///< 当前在途传输的超时预算（毫秒） / Current transfer timeout budget (ms).
   uint32_t watchdog_start_ms_ =
       0U;  ///< 当前在途传输起始时间戳（毫秒） / Transfer start timestamp (ms).
-  /// 完成轮询传输并触发回调 / Complete a polling transfer and dispatch callback.
-  ErrorCode CompletePolling(Callback callback, bool in_isr, ErrorCode result);
 };
 
 }  // namespace LibXR

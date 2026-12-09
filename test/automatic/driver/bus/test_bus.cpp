@@ -120,42 +120,120 @@ struct FakeSPI : SPI
 
 struct FakeI2C : I2C
 {
-  uint16_t address = 0, reg = 0;
-  MemAddrLength width = MemAddrLength::BYTE_8;
+  uint16_t address = 0;
+  std::vector<uint8_t> last_prefix, last_tx;
   unsigned kind = 0;
+  unsigned calls = 0;
+  bool deferred = false;
+  Callback pending_cb;
+  RawData pending_rx;
+  bool has_pending = false;
+
   ErrorCode SetConfig(Configuration) override { return ErrorCode::OK; }
   ErrorCode Read(uint16_t a, RawData data, Callback cb, bool isr) override
   {
+    ++calls;
     address = a;
     kind = 0;
-    std::memset(data.addr_, 0x61, data.size_);
+    last_prefix.clear();
+    last_tx.clear();
+    if (data.size_ > 0 && !data.addr_)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+    if (deferred)
+    {
+      pending_cb = cb;
+      pending_rx = data;
+      has_pending = true;
+      return ErrorCode::OK;
+    }
+    if (data.size_ > 0)
+    {
+      std::memset(data.addr_, 0x61, data.size_);
+    }
     cb.Run(isr, ErrorCode::OK);
     return ErrorCode::OK;
   }
-  ErrorCode Write(uint16_t a, ConstRawData, Callback cb, bool isr) override
+  ErrorCode Write(uint16_t a, ConstRawData prefix, ConstRawData data, Callback cb,
+                  bool isr) override
   {
+    ++calls;
     address = a;
     kind = 1;
+    if ((prefix.size_ > 0 && !prefix.addr_) || (data.size_ > 0 && !data.addr_))
+    {
+      return ErrorCode::ARG_ERR;
+    }
+    last_prefix.clear();
+    last_tx.clear();
+    if (prefix.size_ > 0)
+    {
+      const auto* p = static_cast<const uint8_t*>(prefix.addr_);
+      last_prefix.assign(p, p + prefix.size_);
+    }
+    if (data.size_ > 0)
+    {
+      const auto* d = static_cast<const uint8_t*>(data.addr_);
+      last_tx.assign(d, d + data.size_);
+    }
+    if (deferred)
+    {
+      pending_cb = cb;
+      pending_rx = {};
+      has_pending = true;
+      return ErrorCode::OK;
+    }
     cb.Run(isr, ErrorCode::OK);
     return ErrorCode::OK;
   }
-  ErrorCode MemRead(uint16_t a, uint16_t r, RawData data, Callback cb, MemAddrLength len,
-                    bool isr) override
+  ErrorCode WriteRead(uint16_t a, ConstRawData write_data, RawData read_data, Callback cb,
+                      bool isr) override
   {
-    reg = r;
-    width = len;
-    auto ec = Read(a, data, cb, isr);
+    ++calls;
+    address = a;
     kind = 2;
-    return ec;
+    if ((write_data.size_ > 0 && !write_data.addr_) ||
+        (read_data.size_ > 0 && !read_data.addr_))
+    {
+      return ErrorCode::ARG_ERR;
+    }
+    last_prefix.clear();
+    last_tx.clear();
+    if (write_data.size_ > 0)
+    {
+      const auto* w = static_cast<const uint8_t*>(write_data.addr_);
+      last_tx.assign(w, w + write_data.size_);
+    }
+    if (deferred)
+    {
+      pending_cb = cb;
+      pending_rx = read_data;
+      has_pending = true;
+      return ErrorCode::OK;
+    }
+    if (read_data.size_ > 0)
+    {
+      std::memset(read_data.addr_, 0x62, read_data.size_);
+    }
+    cb.Run(isr, ErrorCode::OK);
+    return ErrorCode::OK;
   }
-  ErrorCode MemWrite(uint16_t a, uint16_t r, ConstRawData data, Callback cb,
-                     MemAddrLength len, bool isr) override
+  void Finish()
   {
-    reg = r;
-    width = len;
-    auto ec = Write(a, data, cb, isr);
-    kind = 3;
-    return ec;
+    if (!has_pending)
+    {
+      return;
+    }
+    if (pending_rx.size_ > 0)
+    {
+      std::memset(pending_rx.addr_, 0x63, pending_rx.size_);
+    }
+    auto cb = pending_cb;
+    pending_cb = {};
+    pending_rx = {};
+    has_pending = false;
+    cb.Run(true, ErrorCode::OK);
   }
 };
 
@@ -392,13 +470,70 @@ void TestI2CAddressAndMemory()
   auto a = bus.RegisterDevice(0x68), b = bus.RegisterDevice(0x1e);
   Semaphore sem;
   ReadOperation op(sem, 10);
-  uint8_t data[4]{};
+  WriteOperation wop(sem, 10);
+  uint8_t data[4]{0xAA, 0xBB, 0xCC, 0xDD};
+  uint8_t tx_cmd[3]{0x9F, 0x01, 0x02};
   TEST_ASSERT(a.Read(data, op) == ErrorCode::OK && bus.address == 0x68 &&
               data[0] == 0x61);
+  TEST_ASSERT(b.Write(ConstRawData{tx_cmd, sizeof(tx_cmd)}, wop) == ErrorCode::OK &&
+              bus.kind == 1 && bus.last_prefix.empty() &&
+              (bus.last_tx == std::vector<uint8_t>{0x9F, 0x01, 0x02}));
+  TEST_ASSERT(b.WriteRead(ConstRawData{tx_cmd, sizeof(tx_cmd)}, data, op) ==
+                  ErrorCode::OK &&
+              bus.kind == 2 && bus.address == 0x1e && data[0] == 0x62 &&
+              (bus.last_tx == std::vector<uint8_t>{0x9F, 0x01, 0x02}));
   TEST_ASSERT(b.MemRead(0x1234, data, op, I2C::MemAddrLength::BYTE_16) == ErrorCode::OK);
-  TEST_ASSERT(bus.address == 0x1e && bus.reg == 0x1234 &&
-              bus.width == I2C::MemAddrLength::BYTE_16 && bus.kind == 2);
-  TEST_ASSERT(a.MemWrite(0x23, data, op) == ErrorCode::OK && bus.kind == 3);
+  TEST_ASSERT(bus.address == 0x1e && bus.kind == 2 &&
+              (bus.last_tx == std::vector<uint8_t>{0x12, 0x34}));
+  TEST_ASSERT(a.MemWrite(0x23, ConstRawData{data, 2}, wop) == ErrorCode::OK &&
+              bus.kind == 1 && (bus.last_prefix == std::vector<uint8_t>{0x23}) &&
+              (bus.last_tx == std::vector<uint8_t>{0x62, 0x62}));
+  TEST_ASSERT(a.MemRead(0x0100, data, op, I2C::MemAddrLength::BYTE_8) ==
+              ErrorCode::ARG_ERR);
+  TEST_ASSERT(a.MemWrite(0x0100, ConstRawData{data, 2}, wop,
+                         I2C::MemAddrLength::BYTE_8) == ErrorCode::ARG_ERR);
+
+  // Verify deferred async lifetime: node mem_addr_buf_ stays valid until ISR Finish(),
+  // and concurrent reuse on the same I2CDevice returns BUSY without overwriting it.
+  bus.deferred = true;
+  std::atomic<Status> async_status{Status::READY};
+  ReadOperation async_op(async_status);
+  TEST_ASSERT(a.MemRead(0xAB, data, async_op, I2C::MemAddrLength::BYTE_8) ==
+                  ErrorCode::OK &&
+              async_status.load() == Status::RUNNING &&
+              (bus.last_tx == std::vector<uint8_t>{0xAB}));
+  TEST_ASSERT(a.MemWrite(0xCD, ConstRawData{tx_cmd, 1}, wop) == ErrorCode::BUSY);
+  bus.Finish();
+  TEST_ASSERT(async_status.load() == Status::DONE && data[0] == 0x63 &&
+              (bus.last_tx == std::vector<uint8_t>{0xAB}));
+
+  // Verify I2C::WriteData convenience helper calls Write with empty prefix.
+  std::atomic<Status> wd_status{Status::READY};
+  WriteOperation wd_op(wd_status);
+  auto wd_cb = Callback<ErrorCode>::Create(
+      [](bool, WriteOperation* o, ErrorCode ec) { o->UpdateStatus(false, ec); }, &wd_op);
+  TEST_ASSERT(bus.WriteData(0x42, ConstRawData{tx_cmd, 2}, wd_cb) == ErrorCode::OK &&
+              bus.has_pending && bus.last_prefix.empty() &&
+              (bus.last_tx == std::vector<uint8_t>{0x9F, 0x01}));
+  bus.Finish();
+  TEST_ASSERT(wd_status.load() == Status::DONE);
+
+  // Verify single-sided and zero-length WriteRead / Read / Write / MemWrite with nullptr.
+  bus.deferred = false;
+  const unsigned before_zero = bus.calls;
+  TEST_ASSERT(a.Read({nullptr, 0}, op) == ErrorCode::OK && bus.calls == before_zero);
+  TEST_ASSERT(a.Write({nullptr, 0}, wop) == ErrorCode::OK && bus.calls == before_zero);
+  TEST_ASSERT(a.WriteRead({nullptr, 0}, {nullptr, 0}, op) == ErrorCode::OK &&
+              bus.calls == before_zero);
+  TEST_ASSERT(a.WriteRead({nullptr, 0}, {data, 2}, op) == ErrorCode::OK &&
+              bus.calls == before_zero + 1 && bus.kind == 0 && data[0] == 0x61);
+  TEST_ASSERT(a.WriteRead({tx_cmd, 2}, {nullptr, 0}, op) == ErrorCode::OK &&
+              bus.calls == before_zero + 2 && bus.kind == 1 &&
+              (bus.last_tx == std::vector<uint8_t>{0x9F, 0x01}));
+  TEST_ASSERT(a.MemWrite(0x55, {nullptr, 0}, wop) == ErrorCode::OK && bus.kind == 1 &&
+              (bus.last_prefix == std::vector<uint8_t>{0x55}) && bus.last_tx.empty());
+  TEST_ASSERT(a.MemRead(0x56, {nullptr, 0}, op) == ErrorCode::OK && bus.kind == 1 &&
+              (bus.last_prefix == std::vector<uint8_t>{0x56}) && bus.last_tx.empty());
 }
 
 void TestConcurrentPublication()

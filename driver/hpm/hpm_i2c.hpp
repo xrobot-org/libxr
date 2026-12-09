@@ -237,7 +237,7 @@ class HPMI2C final : public I2C
     NONE,
     READ,
     WRITE,
-    MEM_READ
+    WRITE_READ
   };
 
   /**
@@ -296,13 +296,16 @@ class HPMI2C final : public I2C
    *                     to the async I2C IRQ; the shared `dma_mgr` DMA IRQ priority is
    *                     monotonically raised to at least `irq_priority` and never
    *                     lowered.
+   * @param enable_dma 是否启用 DMA 异步传输；`false` 时跳过 HDMA 分配并改用 I2C FIFO
+   *                   中断全异步驱动 / Whether to enable DMA async transfers (`false`
+   * skips HDMA allocation and uses I2C FIFO interrupt-driven async mode).
    *
    * @note 构造函数会在外设指针为空、源时钟无法解析或初始配置无效时断言失败 /
    * The constructor asserts when the peripheral pointer is null, the source clock
    * cannot be resolved, or the initial configuration is invalid.
    */
   HPMI2C(LibXRHpmI2cType* i2c, clock_name_t clock, I2C::Configuration config,
-         uint32_t irq_priority = 1U);
+         uint32_t irq_priority = 1U, bool enable_dma = true);
 
   /**
    * @brief 设置 HPM 主机寻址模式并重建控制器 / Set HPM master addressing mode and
@@ -412,115 +415,41 @@ class HPMI2C final : public I2C
                               Callback callback, bool in_isr = false);
 
   /**
-   * @brief 从 I2C 从设备读取字节 / Read bytes from an I2C slave.
-   * @param slave_addr 当前寻址模式下的从设备地址，不包含 R/W 位 /
-   * Slave address for the current addressing mode, without the R/W bit.
-   * @param read_data 目标缓冲区；size_ 为 0 时不访问总线并返回 OK。非零长度时
-   * addr_ 必须非空，且 size_ 不超过 I2C_SOC_TRANSFER_COUNT_MAX /
-   * Destination buffer. A zero-size buffer completes with OK without bus access.
-   * For non-zero size, addr_ must be non-null and size_ must not exceed
-   * I2C_SOC_TRANSFER_COUNT_MAX.
+   * @brief 全异步 I2C 读 / Asynchronous I2C read.
+   * @param slave_addr 7-bit 从设备地址，不包含 R/W 位 / 7-bit slave address without R/W.
+   * @param read_data 目标缓冲区；size_ 为 0 时直接成功回调 / Destination buffer.
    * @param callback 完成回调 / Completion callback.
-   * @param in_isr 完成回调分发时的中断上下文标志 /
-   * ISR-context flag forwarded to synchronous completion callback handling.
-   * @return 成功接纳返回 OK（保证触发一次 callback）；空缓冲指针返回 PTR_NULL；从地址超出
-   * 范围返回 ARG_ERR；长度超限返回 SIZE_ERR；其余返回 HPM SDK 状态转换后的错误码 /
-   * Returns OK when accepted (guarantees callback runs once), PTR_NULL for null non-empty
-   * buffer, SIZE_ERR for oversized transfer, ARG_ERR for invalid slave addresses, or
-   * converted HPM SDK status on synchronous start/setup failure.
+   * @param in_isr 是否从 ISR 上下文发起 / Whether invoked from ISR context.
+   * @return 接纳状态码（`OK` 表示已接纳并将完成回调） / Acceptance ErrorCode.
    */
   ErrorCode Read(uint16_t slave_addr, RawData read_data, Callback callback,
                  bool in_isr = false) override;
 
   /**
-   * @brief 向 I2C 从设备写入字节 / Write bytes to an I2C slave.
-   * @param slave_addr 当前寻址模式下的从设备地址，不包含 R/W 位 /
-   * Slave address for the current addressing mode, without the R/W bit.
-   * @param write_data 源缓冲区；size_ 为 0 时不访问总线并返回 OK。非零长度时
-   * addr_ 必须非空，且 size_ 不超过 I2C_SOC_TRANSFER_COUNT_MAX /
-   * Source buffer. A zero-size buffer completes with OK without bus access.
-   * For non-zero size, addr_ must be non-null and size_ must not exceed
-   * I2C_SOC_TRANSFER_COUNT_MAX.
+   * @brief 全异步两段 I2C 写（无中间 STOP） / Asynchronous two-segment I2C write without
+   *        intermediate STOP.
+   * @param slave_addr 7-bit 从设备地址，不包含 R/W 位 / 7-bit slave address without R/W.
+   * @param prefix 前缀数据段（可为空） / Prefix buffer (may be empty).
+   * @param write_data 载荷数据段（可为空） / Payload buffer (may be empty).
    * @param callback 完成回调 / Completion callback.
-   * @param in_isr 完成回调分发时的中断上下文标志 /
-   * ISR-context flag forwarded to synchronous completion callback handling.
-   * @return 成功接纳返回 OK（保证触发一次 callback）；空缓冲指针返回 PTR_NULL；从地址超出
-   * 范围返回 ARG_ERR；长度超限返回 SIZE_ERR；其余返回 HPM SDK 状态转换后的错误码 /
-   * Returns OK when accepted (guarantees callback runs once), PTR_NULL for null non-empty
-   * buffer, SIZE_ERR for oversized transfer, ARG_ERR for invalid slave addresses, or
-   * converted HPM SDK status on synchronous start/setup failure.
+   * @param in_isr 是否从 ISR 上下文发起 / Whether invoked from ISR context.
+   * @return 接纳状态码（`OK` 表示已接纳并将完成回调） / Acceptance ErrorCode.
    */
-  ErrorCode Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
-                  bool in_isr = false) override;
+  ErrorCode Write(uint16_t slave_addr, ConstRawData prefix, ConstRawData write_data,
+                  Callback callback, bool in_isr = false) override;
 
   /**
-   * @brief 从 I2C 从设备寄存器或存储器地址读取字节 /
-   * Read bytes from an I2C slave register or memory address.
-   *
-   * 该接口先发送寄存器/存储器地址，再进入读阶段。BYTE_8 只发送 mem_addr 低 8 位；
-   * BYTE_16 按高字节在前、低字节在后的顺序发送。
-   * This API sends the register/memory address before the read phase. BYTE_8 sends
-   * only the low 8 bits of mem_addr; BYTE_16 sends the high byte first, then the
-   * low byte.
-   *
-   * @param slave_addr 当前寻址模式下的从设备地址，不包含 R/W 位 /
-   * Slave address for the current addressing mode, without the R/W bit.
-   * @param mem_addr 读阶段前发送的寄存器或存储器地址 /
-   * Register or memory address sent before reading.
-   * @param read_data 目标缓冲区；size_ 为 0 时不访问总线并返回 OK。非零长度时
-   * addr_ 必须非空，且 size_ 不超过 I2C_SOC_TRANSFER_COUNT_MAX /
-   * Destination buffer. A zero-size buffer completes with OK without bus access.
-   * For non-zero size, addr_ must be non-null and size_ must not exceed
-   * I2C_SOC_TRANSFER_COUNT_MAX.
+   * @brief 全异步写后 Repeated START 读 / Asynchronous write followed by repeated-START
+   *        read.
+   * @param slave_addr 7-bit 从设备地址，不包含 R/W 位 / 7-bit slave address without R/W.
+   * @param write_data 写阶段数据 / Write-phase payload.
+   * @param read_data 读阶段目标缓冲区 / Read-phase destination buffer.
    * @param callback 完成回调 / Completion callback.
-   * @param mem_addr_size 寄存器地址宽度：BYTE_8 或 BYTE_16 /
-   * Register address width: BYTE_8 or BYTE_16.
-   * @param in_isr 完成回调分发时的中断上下文标志 /
-   * ISR-context flag forwarded to synchronous completion callback handling.
-   * @return 成功接纳返回 OK（保证触发一次 callback）；空缓冲指针返回 PTR_NULL；参数异常
-   * 返回 ARG_ERR；长度超限返回 SIZE_ERR；其余返回 HPM SDK 状态转换后的错误码 /
-   * Returns OK when accepted (guarantees callback runs once), PTR_NULL for null non-empty
-   * buffer, SIZE_ERR for oversized read payload, ARG_ERR for invalid address/width,
-   * or converted HPM SDK status on synchronous start/setup failure.
+   * @param in_isr 是否从 ISR 上下文发起 / Whether invoked from ISR context.
+   * @return 接纳状态码（`OK` 表示已接纳并将完成回调） / Acceptance ErrorCode.
    */
-  ErrorCode MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                    Callback callback,
-                    MemAddrLength mem_addr_size = MemAddrLength::BYTE_8,
-                    bool in_isr = false) override;
-
-  /**
-   * @brief 向 I2C 从设备寄存器或存储器地址写入字节 /
-   * Write bytes to an I2C slave register or memory address.
-   *
-   * 该接口先发送寄存器/存储器地址，再发送载荷。BYTE_8 只发送 mem_addr 低 8 位；
-   * BYTE_16 按高字节在前、低字节在后的顺序发送。零长度载荷合法，只写地址字节。
-   * This API sends the register/memory address before the payload. BYTE_8 sends only
-   * the low 8 bits of mem_addr; BYTE_16 sends the high byte first, then the low byte.
-   * A zero-size payload is valid and writes only the address bytes.
-   *
-   * @param slave_addr 当前寻址模式下的从设备地址，不包含 R/W 位 /
-   * Slave address for the current addressing mode, without the R/W bit.
-   * @param mem_addr 载荷前发送的寄存器或存储器地址 /
-   * Register or memory address sent before the payload.
-   * @param write_data 源载荷缓冲区；非零长度时 addr_ 必须非空；地址字节加载荷长度
-   * 不能超过 I2C_SOC_TRANSFER_COUNT_MAX /
-   * Source payload buffer. For non-zero size, addr_ must be non-null. Address bytes
-   * plus payload size must not exceed I2C_SOC_TRANSFER_COUNT_MAX.
-   * @param callback 完成回调 / Completion callback.
-   * @param mem_addr_size 寄存器地址宽度：BYTE_8 或 BYTE_16 /
-   * Register address width: BYTE_8 or BYTE_16.
-   * @param in_isr 完成回调分发时的中断上下文标志 /
-   * ISR-context flag forwarded to synchronous completion callback handling.
-   * @return 成功接纳返回 OK（保证触发一次 callback）；空载荷指针返回 PTR_NULL；参数异常
-   * 返回 ARG_ERR；地址加载荷超限返回 SIZE_ERR；其余返回 HPM SDK 状态转换后的错误码 /
-   * Returns OK when accepted (guarantees callback runs once), PTR_NULL for null non-empty
-   * payload, SIZE_ERR when address bytes plus payload exceed hardware limit, ARG_ERR
-   * for invalid address/width, or converted HPM SDK status on start/setup failure.
-   */
-  ErrorCode MemWrite(uint16_t slave_addr, uint16_t mem_addr, ConstRawData write_data,
-                     Callback callback,
-                     MemAddrLength mem_addr_size = MemAddrLength::BYTE_8,
-                     bool in_isr = false) override;
+  ErrorCode WriteRead(uint16_t slave_addr, ConstRawData write_data, RawData read_data,
+                      Callback callback, bool in_isr = false) override;
 
   /**
    * @brief 应用 I2C 时序配置 / Apply I2C timing configuration.
@@ -561,15 +490,17 @@ class HPMI2C final : public I2C
   {
     AsyncTransferKind kind = AsyncTransferKind::NONE;
     uint16_t slave_addr = 0U;
-    MemAddrLength mem_addr_size = MemAddrLength::BYTE_8;
-    uint16_t mem_addr = 0U;
-    uint32_t mem_addr_size_in_byte = 0U;
-    uint8_t mem_addr_bytes[2] = {};
+    const uint8_t* tx_segs[2] = {nullptr, nullptr};
+    size_t tx_lens[2] = {0U, 0U};
+    uint8_t tx_seg_idx = 0U;
+    size_t tx_seg_off = 0U;
+    size_t tx_total = 0U;
     uint16_t flags = 0U;
     RawData read_data = {nullptr, 0};
-    ConstRawData write_data = {nullptr, 0};
+    size_t rx_received = 0U;
     Callback completion{};
-    bool mem_addr_phase = false;
+    bool write_phase = false;
+    bool use_dma = false;
     std::atomic<hpm_stat_t> final_status{
         status_success};  ///< DMA/IRQ 共享最终状态 / Final status shared by DMA/IRQ.
     std::atomic<bool> should_recover{
@@ -678,25 +609,6 @@ class HPMI2C final : public I2C
                                  bool allow_zero_size) const;
 
   /**
-   * @brief 校验寄存器写事务入口参数并解析寄存器地址长度 /
-   * Validate memory-write entry arguments and resolve memory-address length.
-   */
-  ErrorCode ValidateMemWriteArgs(uint16_t slave_addr, ConstRawData write_data,
-                                 MemAddrLength mem_addr_size, uint32_t& addr_size) const;
-
-  /**
-   * @brief 解析寄存器地址宽度枚举到字节数 /
-   * Resolve register-address enum to byte count.
-   */
-  static ErrorCode ResolveMemAddressSize(MemAddrLength len, uint32_t& addr_size);
-
-  /**
-   * @brief 按 BYTE_8/BYTE_16 格式填充寄存器地址字节 /
-   * Fill register address bytes according to BYTE_8/BYTE_16 format.
-   */
-  static void FillMemAddress(uint16_t mem_addr, MemAddrLength len, uint8_t out[2]);
-
-  /**
    * @brief 执行一段顺序写事务，不做状态分发 / Execute one sequential write frame
    * without LibXR status dispatch.
    */
@@ -764,26 +676,15 @@ class HPMI2C final : public I2C
                           bool recover_controller);
 
   /**
-   * @brief 后台主机写事务提交 /
-   * Submit one asynchronous master write transaction.
+   * @brief 统一异步 I2C 传输提交 / Submit one asynchronous I2C transfer.
    */
-  ErrorCode StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
-                            Callback callback, bool in_isr);
+  ErrorCode StartAsyncTransfer(uint16_t slave_addr, ConstRawData prefix,
+                               ConstRawData write_data, RawData read_data, bool read,
+                               Callback callback, bool in_isr);
 
-  /**
-   * @brief 后台主机读事务提交 /
-   * Submit one asynchronous master read transaction.
-   */
-  ErrorCode StartReadAsync(uint16_t slave_addr, RawData read_data, Callback callback,
-                           bool in_isr);
-
-  /**
-   * @brief 后台寄存器读事务提交 /
-   * Submit one asynchronous memory/register read transaction.
-   */
-  ErrorCode StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                              Callback callback, MemAddrLength mem_addr_size,
-                              bool in_isr);
+  bool HasMoreTxBytesLocked() const;
+  void FillTxFifoLocked();
+  void DrainRxFifoLocked();
 
   /**
    * @brief DMA manager 资源就绪检查 / Ensure DMA manager resource is ready.
@@ -803,9 +704,9 @@ class HPMI2C final : public I2C
 
   /**
    * @brief 打开当前实例异步完成所需的 I2C IRQ /
-   * Enable the I2C IRQ needed by the current instance's asynchronous completion path.
+   * Enable the I2C IRQ events needed for the current transfer.
    */
-  ErrorCode EnableAsyncI2cIrq();
+  ErrorCode EnableAsyncI2cIrq(uint32_t event_mask = 0U);
 
   /**
    * @brief 在持有 MIE 临界区锁状态下分配下一个非零且未占用的异步代际号 /
@@ -1008,8 +909,10 @@ class HPMI2C final : public I2C
       0U;  ///< 当前 I2C 对应的 DMAMUX source / DMAMUX source for this I2C.
   bool async_dma_ready_ =
       false;  ///< DMA 资源是否已经初始化 / Whether DMA resource has been initialized.
+  bool dma_enabled_ =
+      true;  ///< 是否启用 DMA（否则走 FIFO IRQ） / Whether DMA is enabled.
   uint8_t async_mem_tx_buf_[kAsyncMemWriteMaxPayload + 2U] =
-      {};  ///< ISR 异步 MemWrite 暂存缓冲区 / Staging buffer for ISR async MemWrite.
+      {};  ///< 跨段写暂存缓冲区 / Staging buffer for two-segment DMA write.
 };
 
 }  // namespace LibXR

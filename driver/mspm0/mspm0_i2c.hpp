@@ -32,14 +32,14 @@ class MSPM0I2C : public I2C
   /**
    * @brief 构造 MSPM0I2C 主机驱动实例 / Construct an `MSPM0I2C` master driver instance.
    * @param res 硬件资源描述 / Hardware resource descriptor.
-   * @param stage_buffer DMA 暂存缓冲区 / DMA staging buffer.
-   * @param dma_enable_min_size 启用 DMA 的最小传输字节数 / Minimum transfer size for DMA.
+   * @param stage_buffer 多段写拼接暂存缓冲区（无 DMA 或单段场景可传空） / Optional
+   *                     staging buffer for multi-segment DMA writes (may be empty).
    * @param config 初始 I2C 总线配置 / Initial I2C configuration.
    * @param irq_priority NVIC 中断优先级（默认 `1`，范围 `1..((1<<__NVIC_PRIO_BITS)-1)`）
    * / NVIC interrupt priority (default `1`).
    */
-  MSPM0I2C(Resources res, RawData stage_buffer, uint32_t dma_enable_min_size = 8,
-           I2C::Configuration config = {100000}, uint32_t irq_priority = 1);
+  MSPM0I2C(Resources res, RawData stage_buffer = {}, I2C::Configuration config = {100000},
+           uint32_t irq_priority = 1);
 
   /// 外部 ISR 分发入口 / External ISR dispatch entry point.
   static void OnInterrupt(uint8_t index);
@@ -47,18 +47,11 @@ class MSPM0I2C : public I2C
   ErrorCode Read(uint16_t slave_addr, RawData read_data, Callback callback,
                  bool in_isr = false) override;
 
-  ErrorCode Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
-                  bool in_isr = false) override;
+  ErrorCode Write(uint16_t slave_addr, ConstRawData prefix, ConstRawData write_data,
+                  Callback callback, bool in_isr = false) override;
 
-  ErrorCode MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                    Callback callback,
-                    MemAddrLength mem_addr_size = MemAddrLength::BYTE_8,
-                    bool in_isr = false) override;
-
-  ErrorCode MemWrite(uint16_t slave_addr, uint16_t mem_addr, ConstRawData write_data,
-                     Callback callback,
-                     MemAddrLength mem_addr_size = MemAddrLength::BYTE_8,
-                     bool in_isr = false) override;
+  ErrorCode WriteRead(uint16_t slave_addr, ConstRawData write_data, RawData read_data,
+                      Callback callback, bool in_isr = false) override;
 
   ErrorCode SetConfig(Configuration config) override;
 
@@ -102,66 +95,65 @@ class MSPM0I2C : public I2C
     IDLE = 0,
     TX_DATA,
     RX_DATA,
-    MEM_READ_ADDR,
-    MEM_READ_DATA
+    WRITE_READ_TX,
+    WRITE_READ_RX
   };
 
+  bool HasMoreTxBytes() const;
+  size_t FillTxFifoFromSegments();
   void HandleInterrupt();
   void FinishAsync(bool in_isr, ErrorCode result);
-  ErrorCode StartAsyncWrite(uint16_t addr7, const uint8_t* data, size_t size,
-                            Callback callback);
-  ErrorCode StartAsyncRead(uint16_t addr7, uint8_t* data, size_t size, Callback callback);
-  ErrorCode StartAsyncMemRead(uint16_t addr7, const uint8_t* addr_bytes, size_t addr_size,
-                              uint8_t* rx_data, size_t rx_size, Callback callback);
-
-  ErrorCode WaitControllerIdle() const;
-
-  ErrorCode WaitTransactionDone() const;
-
-  ErrorCode WaitBusIdle() const;
+  ErrorCode StartAsyncTransfer(uint16_t addr7, ConstRawData prefix,
+                               ConstRawData write_data, RawData read_data, bool read,
+                               Callback callback, bool in_isr);
+  void StartRxStage(uint16_t addr7, uint8_t* rx_ptr, size_t rx_len, bool use_dma);
 
   ErrorCode CheckControllerError() const;
-
-  ErrorCode PollingWrite7(uint16_t addr7, const uint8_t* data, size_t size);
-
-  ErrorCode PollingRead7(uint16_t addr7, uint8_t* data, size_t size);
-
-  ErrorCode DmaWrite7(uint16_t addr7, ConstRawData write_data);
-
-  ErrorCode DmaRead7(uint16_t addr7, RawData read_data);
-
-  ErrorCode WaitDmaTransferDone(uint8_t channel_id) const;
 
   static MSPM0I2C* instance_map_[MAX_I2C_INSTANCES];
 
   Resources res_;
   RawData stage_buffer_;
-  uint32_t dma_enable_min_size_;
   bool dma_enabled_ = false;
   bool async_busy_ = false;
   AsyncState async_state_ = AsyncState::IDLE;
   Callback completion_{};
   uint16_t async_slave_addr_ = 0U;
-  const uint8_t* async_tx_ptr_ = nullptr;
+  const uint8_t* async_tx_segs_[2] = {nullptr, nullptr};
+  size_t async_tx_lens_[2] = {0U, 0U};
+  uint8_t async_tx_seg_idx_ = 0U;
+  size_t async_tx_seg_off_ = 0U;
   size_t async_tx_len_ = 0U;
-  size_t async_tx_sent_ = 0U;
   uint8_t* async_rx_ptr_ = nullptr;
   size_t async_rx_len_ = 0U;
   size_t async_rx_received_ = 0U;
+  bool async_dma_tx_ = false;
+  bool async_dma_rx_ = false;
+  bool async_rx_stop_seen_ = false;
+  bool async_rx_dma_done_ = false;
 };
 
 /**
  * @brief 由 SysConfig 宏生成 MSPM0I2C 构造参数 / MSPM0I2C constructor arguments from
  *        SysConfig macros.
+ * @param name SysConfig 中定义的 I2C 外设名称前缀 / Peripheral macro prefix defined in
+ * SysConfig.
  * @param clock_hz I2C 输入时钟，即该实例所在电源域的 BUSCLK（PD0 为 ULPCLK，PD1 为
  *        MCLK）；SysConfig 不导出该频率 / I2C input clock, the BUSCLK of the instance's
  *        power domain (ULPCLK for PD0, MCLK for PD1); SysConfig does not export it.
+ * @param stage_addr 多段写暂存缓冲区地址（可为 `nullptr`） / Staging buffer pointer
+ * (nullable).
+ * @param stage_size 多段写暂存缓冲区字节数（可为 `0`） / Staging buffer size in bytes
+ * (may be `0`).
  */
-#define MSPM0_I2C_INIT(name, clock_hz, stage_addr, stage_size, dma_min_size)           \
+#define MSPM0_I2C_INIT(name, clock_hz, stage_addr, stage_size)                         \
   ::LibXR::MSPM0I2C::Resources{name##_INST, name##_INST_INT_IRQN,                      \
                                static_cast<uint32_t>(clock_hz),                        \
                                static_cast<uint32_t>(name##_BUS_SPEED_HZ),             \
                                ::LibXR::MSPM0I2C::ResolveIndex(name##_INST_INT_IRQN)}, \
-      ::LibXR::RawData{(stage_addr), (stage_size)}, (dma_min_size)
+      ::LibXR::RawData                                                                 \
+  {                                                                                    \
+    (stage_addr), (stage_size)                                                         \
+  }
 
 }  // namespace LibXR

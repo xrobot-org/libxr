@@ -2,9 +2,9 @@
  * @file test_i2c.hpp
  * @brief I2C 寄存器读写测试 / I2C register read and write tests.
  *
- * 用阻塞、轮询和回调方式检查固定寄存器，以及两组调用方数据的写入回读。
+ * 用阻塞（BLOCK）、状态轮询和回调方式检查固定寄存器，以及两组调用方数据的写入回读。
  * Check fixed registers and write/readback of two caller-supplied patterns in
- * blocking, polling and callback modes. Device-specific values belong to the caller.
+ * BLOCK, status polling and callback modes. Device-specific values belong to the caller.
  * 配置测试另检查固定寄存器读数及传输耗时。
  * A separate configuration test checks fixed-register data and transfer time.
  */

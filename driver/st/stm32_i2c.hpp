@@ -56,21 +56,23 @@ class STM32I2C : public I2C
  public:
   /**
    * @brief 构造 I2C 对象 / Construct I2C object
+   * @param hi2c HAL I2C 句柄 / HAL I2C handle
+   * @param buff 内部暂存缓冲区（用于 DMA 与两段写拼包）/ Internal staging buffer
+   *             (used for DMA and concatenated two-part writes)
    */
-  STM32I2C(I2C_HandleTypeDef* hi2c, RawData dma_buff, uint32_t dma_enable_min_size = 3);
+  STM32I2C(I2C_HandleTypeDef* hi2c, RawData buff);
 
+  /** @copydoc LibXR::I2C::Read */
   ErrorCode Read(uint16_t slave_addr, RawData read_data, Callback callback,
                  bool in_isr) override;
 
-  ErrorCode Write(uint16_t slave_addr, ConstRawData write_data, Callback callback,
-                  bool in_isr) override;
+  /** @copydoc LibXR::I2C::Write */
+  ErrorCode Write(uint16_t slave_addr, ConstRawData prefix, ConstRawData write_data,
+                  Callback callback, bool in_isr) override;
 
-  ErrorCode MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                    Callback callback, MemAddrLength mem_addr_size, bool in_isr) override;
-
-  ErrorCode MemWrite(uint16_t slave_addr, uint16_t mem_addr, ConstRawData write_data,
-                     Callback callback, MemAddrLength mem_addr_size,
-                     bool in_isr) override;
+  /** @copydoc LibXR::I2C::WriteRead */
+  ErrorCode WriteRead(uint16_t slave_addr, ConstRawData write_data, RawData read_data,
+                      Callback callback, bool in_isr) override;
 
   template <typename, typename = void>
   struct HasTiming : std::false_type
@@ -147,10 +149,8 @@ class STM32I2C : public I2C
 
   stm32_i2c_id_t id_;              ///< STM32 I2C 实例编号 / STM32 I2C instance ID.
   I2C_HandleTypeDef* i2c_handle_;  ///< HAL I2C 句柄 / HAL I2C handle.
-  uint32_t dma_enable_min_size_;   ///< 启用 DMA 的最小传输字节数 / Minimum transfer size
-                                   ///< for DMA.
 
-  RawData dma_buff_;  ///< 内部 DMA 暂存缓冲区 / Internal DMA staging buffer.
+  RawData buff_;  ///< 内部 DMA 与拼包暂存缓冲区 / Internal DMA & staging buffer.
 
   Callback completion_;  ///< 当前异步传输完成回调 / Active transfer completion callback.
   bool transfer_active_ = false;  ///< 传输进行中标志 / Active transfer flag.
@@ -161,19 +161,41 @@ class STM32I2C : public I2C
       false;  ///< 总线错误恢复进行中标志 / Bus error recovery in progress flag.
 
   /**
+   * @brief 组合读写传输阶段状态 / Sequential write-then-read transfer phase.
+   */
+  enum class SeqPhase : uint8_t
+  {
+    NONE,                ///< 无组合阶段 / No sequential phase active.
+    WRITE_THEN_READ_TX,  ///< 写后读的写阶段 / TX phase of sequential WriteRead.
+    WRITE_THEN_READ_RX   ///< 写后读的读阶段 / RX phase of sequential WriteRead.
+  };
+  SeqPhase seq_phase_ =
+      SeqPhase::NONE;       ///< 组合读写序列阶段 / Combined sequence transfer phase.
+  uint16_t seq_addr_ = 0U;  ///< 组合读写第二阶段地址 / Encoded address for sequence RX.
+
+  /**
+   * @brief 检查控制器当前是否处于忙或恢复状态 / Check whether the I2C controller is
+   *        currently busy or recovering.
+   * @param in_isr 是否处于中断上下文 / Whether running in ISR context.
+   * @return 若忙或正在恢复则返回 true / True if busy or recovering.
+   */
+  bool IsControllerBusy(bool in_isr) const;
+
+  /**
    * @brief 完成并结算当前 I2C 传输 / Finish and settle the active I2C transfer.
    * @param in_isr 是否处于中断上下文 / Whether running in ISR context.
    * @param result 传输结果状态 / Transfer completion result.
    */
   void FinishTransfer(bool in_isr, ErrorCode result);
 
+  /**
+   * @brief 处理主机发送完成回调（含 WriteRead 阶段衔接）/ Handle master TX completion
+   *        and advance sequential WriteRead phase if active.
+   */
+  void HandleMasterTxComplete();
+
   static STM32I2C* map[STM32_I2C_NUMBER];  ///< 按实例 ID 索引的驱动映射表 / Driver map
                                            ///< indexed by I2C ID. NOLINT
-
- private:
-  ErrorCode StartTransfer(uint16_t slave_addr, uint16_t mem_addr, RawData rx,
-                          ConstRawData tx, bool read, bool memory, MemAddrLength length,
-                          Callback callback, bool in_isr);
 };
 }  // namespace LibXR
 

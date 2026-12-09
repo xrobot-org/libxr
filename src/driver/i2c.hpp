@@ -5,6 +5,11 @@
 
 namespace LibXR
 {
+namespace Detail
+{
+struct I2CNode;
+}  // namespace Detail
+
 class I2CDevice;
 
 /**
@@ -38,32 +43,54 @@ class I2C : public Bus
    *                   without R/W bit; addressing width follows backend config.
    */
   I2CDevice RegisterDevice(uint16_t slave_addr);
-  /** @brief 原始 I2C 读 / Raw I2C read. */
+  /**
+   * @brief 原始全异步 I2C 读 / Raw asynchronous I2C read.
+   * @note 必须全异步执行，不进行同步轮询。`data.size_ == 0` 立即成功回调；
+   *       `data.size_ > 0 && !data.addr_` 返回 `ARG_ERR` 且不回调。
+   *       Must execute asynchronously without synchronous polling. `data.size_ == 0`
+   *       completes immediately with `OK`; non-zero size with null pointer rejects
+   *       with `ARG_ERR` and no callback. Buffers are borrowed through completion.
+   */
   virtual ErrorCode Read(uint16_t slave_addr, RawData data, Callback callback,
                          bool in_isr = false) = 0;
-  /** @brief 原始 I2C 写 / Raw I2C write. */
-  virtual ErrorCode Write(uint16_t slave_addr, ConstRawData data, Callback callback,
-                          bool in_isr = false) = 0;
+  /**
+   * @brief 原始全异步两段写（不发中间 STOP）/ Raw asynchronous two-part write without
+   *        intermediate STOP.
+   * @note 允许 `prefix.size_ == 0` 或 `data.size_ == 0`；两者皆为 0 立即成功回调。
+   *       任意非零长度段为空指针时返回 `ARG_ERR` 且不回调。禁止同步轮询。
+   *       Allows zero-length `prefix` or `data`; if both are zero, completes immediately
+   *       with `OK`. Non-zero segment with null pointer rejects with `ARG_ERR` and no
+   *       callback. Prefix and data buffers are borrowed through completion.
+   */
+  virtual ErrorCode Write(uint16_t slave_addr, ConstRawData prefix, ConstRawData data,
+                          Callback callback, bool in_isr = false) = 0;
+  /**
+   * @brief 原始纯数据写便捷重载（无名称隐藏）/ Raw data-only write convenience helper.
+   */
+  ErrorCode WriteData(uint16_t slave_addr, ConstRawData data, Callback callback,
+                      bool in_isr = false)
+  {
+    return Write(slave_addr, ConstRawData{}, data, callback, in_isr);
+  }
+  /**
+   * @brief 原始全异步写后 Repeated START 读 / Raw asynchronous write followed by
+   *        repeated-START read.
+   * @note 双向均非零时为一笔不可分割事务，写完后发 Repeated START 紧接读，不发中间
+   *       STOP。`write_data.size_ == 0` 等同纯 `Read`；`read_data.size_ == 0` 等同纯
+   *       `Write({}, write_data, ...)`；两者皆为 0 立即成功回调。非零段空指针返回
+   *       `ARG_ERR` 且不回调。
+   *       When both sizes are non-zero, forms one indivisible transaction bridged by
+   *       repeated START without intermediate STOP. Single-sided zero length degrades to
+   *       pure `Read` or pure `Write`; both zero completes immediately with `OK`.
+   */
+  virtual ErrorCode WriteRead(uint16_t slave_addr, ConstRawData write_data,
+                              RawData read_data, Callback callback,
+                              bool in_isr = false) = 0;
   /**
    * @brief 持锁修改全局配置，不隐式等待 / Change global config under ownership, no
    * implicit wait.
    */
   virtual ErrorCode SetConfig(Configuration config) = 0;
-  /**
-   * @brief 地址前缀写 + repeated START 读 / Address-prefix write + repeated START read.
-   * @note 8/16 位寄存器地址便捷接口，不是任意器件协议。16 位地址高字节在前。
-   *       Convenience for 8/16-bit register addresses, MSB first for 16-bit addresses;
-   *       not a universal device protocol. One indivisible physical transaction.
-   */
-  virtual ErrorCode MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData data,
-                            Callback callback,
-                            MemAddrLength length = MemAddrLength::BYTE_8,
-                            bool in_isr = false) = 0;
-  /** @brief 寄存器地址前缀写 / Memory-address-prefixed I2C write. */
-  virtual ErrorCode MemWrite(uint16_t slave_addr, uint16_t mem_addr, ConstRawData data,
-                             Callback callback,
-                             MemAddrLength length = MemAddrLength::BYTE_8,
-                             bool in_isr = false) = 0;
 };
 
 /**
@@ -81,6 +108,12 @@ class I2CDevice : public BusDevice
   /** @brief 调度一次 I2C 写传输 / Schedule an I2C write transfer. */
   ErrorCode Write(ConstRawData data, WriteOperation& op, BusLock* lock = nullptr,
                   bool in_isr = false);
+  /**
+   * @brief 调度一次先写后 Repeated START 读 / Schedule a write-then-repeated-START-read
+   *        transaction.
+   */
+  ErrorCode WriteRead(ConstRawData write_data, RawData read_data, ReadOperation& op,
+                      BusLock* lock = nullptr, bool in_isr = false);
   /** @brief 调度一次寄存器读 / Schedule a memory-address-prefixed read. */
   ErrorCode MemRead(uint16_t reg, RawData data, ReadOperation& op,
                     I2C::MemAddrLength length = I2C::MemAddrLength::BYTE_8,
@@ -94,8 +127,17 @@ class I2CDevice : public BusDevice
 
  private:
   friend class I2C;
+  friend struct Detail::I2CNode;
+  enum class OpKind : uint8_t
+  {
+    READ,
+    WRITE,
+    WRITE_READ,
+    MEM_READ,
+    MEM_WRITE
+  };
   explicit I2CDevice(Detail::BusNode& node) : BusDevice(node) {}
-  ErrorCode Request(bool read, bool memory, uint16_t reg, RawData rx, ConstRawData tx,
+  ErrorCode Request(OpKind kind, uint16_t reg, RawData rx, ConstRawData tx,
                     I2C::MemAddrLength length, Operation<ErrorCode>& op, BusLock* lock,
                     bool in_isr);
 };

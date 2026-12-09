@@ -66,7 +66,6 @@ class ESP32SPI : public SPI
  private:
   static constexpr size_t MAX_POLLING_TRANSFER_BYTES = SOC_SPI_MAXIMUM_BUFFER_SIZE;
   static constexpr size_t MAX_DMA_TRANSFER_BYTES = SPI_LL_DMA_MAX_BIT_LEN / 8U;
-  static constexpr uint64_t BLOCKING_POLLING_MAX_WIRE_US = 50ULL;
 
   bool Acquire();
 
@@ -92,9 +91,7 @@ class ESP32SPI : public SPI
 
   bool CanUseDma(size_t size) const;
 
-  bool ShouldUseDma(size_t size, bool in_isr) const;
-
-  ErrorCode EnsureReadyAndAcquire();
+  ErrorCode EnsureReadyAndAcquire(bool in_isr);
 
   static ErrorCode FinalizeSyncResult(Callback callback, bool in_isr, ErrorCode ec);
 
@@ -104,11 +101,18 @@ class ESP32SPI : public SPI
                                bool enable_rx, RawData read_back, Callback callback,
                                bool& started);
 
+  void StartItTransfer(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx,
+                       RawData read_back, Callback callback);
+
+  void StartNextItChunk();
+
   void ConfigureTransferRegisters(size_t size);
 
-  ErrorCode ExecuteChunk(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx);
+  ErrorCode ExecuteChunk(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx,
+                         bool in_isr);
 
-  ErrorCode ExecuteTransfer(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx);
+  ErrorCode ExecuteTransfer(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx,
+                            bool in_isr);
 
   spi_host_device_t host_;
   spi_dev_t* hw_ = nullptr;
@@ -138,6 +142,7 @@ class ESP32SPI : public SPI
 
   AtomicFlag busy_{};
   bool initialized_ = false;
+  bool needs_recovery_ = false;
   uint32_t dma_enable_min_size_ = 3U;
   bool dma_requested_ = true;
   intr_handle_t intr_handle_ = nullptr;
@@ -146,6 +151,13 @@ class ESP32SPI : public SPI
   void* dma_ctx_ = nullptr;
   size_t dma_max_transfer_bytes_ = 0;
   bool async_running_ = false;
+  bool it_active_ = false;
+  const uint8_t* it_tx_ptr_ = nullptr;
+  uint8_t* it_rx_ptr_ = nullptr;
+  size_t it_total_ = 0U;
+  size_t it_offset_ = 0U;
+  size_t it_chunk_ = 0U;
+  bool it_enable_rx_ = false;
   RawData read_back_ = {nullptr, 0};
   Callback completion_;
   RawData async_rx_;
