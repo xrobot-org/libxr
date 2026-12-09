@@ -11,6 +11,7 @@
 #endif
 
 #include "ch32_i2c_def.hpp"
+#include "driver_async_condition.hpp"
 #include "i2c.hpp"
 #include "libxr_rw.hpp"
 #include "libxr_type.hpp"
@@ -24,6 +25,15 @@ namespace LibXR
  * @class CH32I2C
  * @brief CH32 I2C 主机驱动实现，支持 7/10 位寻址与 DMA/轮询传输
  *        CH32 I2C master driver supporting 7/10-bit addressing and DMA/polling transfers.
+ *
+ * @note 在途异步传输的软超时通过 `DriverAsyncCondition`（见
+ * `driver_async_condition.hpp`） 触发：FreeRTOS / ThreadX
+ * 由系统层自动提供节拍；裸机工程须在首笔异步传输前调用
+ *       `DriverAsyncCondition::RegisterTickSource()` 并按固定间隔调用 `OnTick()`
+ * 才会启用看门狗。 In-flight async transfer timeouts use `DriverAsyncCondition`: FreeRTOS
+ * and ThreadX provide the tick automatically, while bare-metal builds must call
+ *       `DriverAsyncCondition::RegisterTickSource()` and `OnTick()` periodically before
+ *       the first async transfer to enable the watchdog.
  */
 class CH32I2C : public I2C
 {
@@ -164,6 +174,11 @@ class CH32I2C : public I2C
                                bool read, Callback callback, bool in_isr);
   SerializedService irq_service_;
   void RecoverAfterImmediateFailure(bool in_isr = false);
+  uint32_t NextAsyncGenerationLocked();
+  void ArmAsyncWatchdogLocked(uint32_t transfer_gen, uint32_t timeout_ms);
+  void DisarmAsyncWatchdogLocked();
+  static bool OnTimeoutCheck(void* arg);
+  static void OnTimeoutDone(void* arg, ErrorCode result);
 
  public:
   I2C_TypeDef* instance_;  ///< CH32 I2C 外设寄存器基址 / I2C peripheral registers.
@@ -201,6 +216,20 @@ class CH32I2C : public I2C
   uint32_t async_data_len_ = 0U;  ///< 异步数据阶段长度 / Async data phase byte count.
   ErrorCode last_err_ =
       ErrorCode::OK;  ///< 最近异步错误码 / Last latched async error code.
+  DriverAsyncCondition
+      async_timeout_cond_;  ///< 在途传输看门狗 / Active transfer timeout watchdog.
+  uint32_t async_generation_ =
+      0U;  ///< 异步传输代际计数 / Async transfer generation counter.
+  uint32_t watchdog_running_gen_ = 0U;  ///< 看门狗视角的当前在途传输代际（0 为空闲） /
+                                        ///< Active transfer gen for watchdog.
+  uint32_t watchdog_armed_gen_ =
+      0U;  ///< 独占绑定到 async_timeout_cond_ 的代际令牌 / Exclusive wait token.
+  uint32_t watchdog_timeout_gen_ =
+      0U;  ///< 已触发待由 I2C ER IRQ 处理的超时代际 / Pending timed-out generation.
+  uint32_t watchdog_budget_ms_ =
+      0U;  ///< 当前在途传输的超时预算（毫秒） / Current transfer timeout budget (ms).
+  uint32_t watchdog_start_ms_ =
+      0U;  ///< 当前在途传输起始时间戳（毫秒） / Transfer start timestamp (ms).
   /// 完成轮询传输并触发回调 / Complete a polling transfer and dispatch callback.
   ErrorCode CompletePolling(Callback callback, bool in_isr, ErrorCode result);
 };

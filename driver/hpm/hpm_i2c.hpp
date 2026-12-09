@@ -10,6 +10,10 @@
  * 等关键主机状态的错误映射。多系列兼容依赖 `HPMSOC_HAS_HPMSDK_I2C`、
  * `__has_include("hpm_i2c_drv.h")`、实例/IRQ/DMA request header 宏和
  * `I2C_SOC_TRANSFER_COUNT_MAX` 等 SDK 限制宏；硬件时序和 bus recovery 仍待上板验证。
+ * 在途异步传输的软超时通过 `DriverAsyncCondition`（见 `driver_async_condition.hpp`）
+ * 触发：FreeRTOS / ThreadX 由系统层自动提供节拍；裸机工程须在首笔异步传输前调用
+ * `DriverAsyncCondition::RegisterTickSource()` 并按固定间隔调用 `OnTick()`
+ * 才会启用看门狗。
  *
  * This file implements the LibXR `I2C` abstraction on top of the HPM SDK
  * `hpm_i2c_drv` APIs, covering blocking byte-stream transfers, register-address
@@ -18,10 +22,15 @@
  * `HPMSOC_HAS_HPMSDK_I2C`, `__has_include("hpm_i2c_drv.h")`, instance/IRQ/DMA
  * request header macros, and SDK limit macros such as `I2C_SOC_TRANSFER_COUNT_MAX`;
  * hardware timing and bus recovery still require board validation.
+ * In-flight async transfer timeouts use `DriverAsyncCondition`: FreeRTOS and
+ * ThreadX provide the tick automatically, while bare-metal builds must call
+ * `DriverAsyncCondition::RegisterTickSource()` and `OnTick()` periodically before
+ * the first async transfer to enable the watchdog.
  */
 
 #include <atomic>
 
+#include "driver_async_condition.hpp"
 #include "hpm_clock_drv.h"
 #include "hpm_soc.h"
 #include "i2c.hpp"
@@ -755,10 +764,46 @@ class HPMI2C final : public I2C
   void ReleaseAsyncBus();
 
   /**
+   * @brief 在全局实例表中注册当前 I2C 并一次性开启 PLIC 中断源 /
+   * Register the I2C instance in the global map and enable its PLIC source once.
+   */
+  ErrorCode EnsureAsyncI2cIrqRegistered();
+
+  /**
    * @brief 打开当前实例异步完成所需的 I2C IRQ /
    * Enable the I2C IRQ needed by the current instance's asynchronous completion path.
    */
   ErrorCode EnableAsyncI2cIrq();
+
+  /**
+   * @brief 在持有 MIE 临界区锁状态下分配下一个非零且未占用的异步代际号 /
+   * Allocate the next non-zero, unreferenced async generation counter under the MIE lock.
+   */
+  uint32_t NextAsyncGenerationLocked();
+
+  /**
+   * @brief 在持有 MIE 临界区锁状态下武装在途异步传输看门狗 /
+   * Arm the active-transfer timeout watchdog under the MIE lock.
+   */
+  void ArmAsyncWatchdogLocked(uint32_t transfer_gen, uint32_t timeout_ms);
+
+  /**
+   * @brief 在持有 MIE 临界区锁状态下撤销在途异步传输看门狗 /
+   * Disarm the active-transfer timeout watchdog under the MIE lock.
+   */
+  void DisarmAsyncWatchdogLocked();
+
+  /**
+   * @brief DriverAsyncCondition 节拍条件检查回调 /
+   * DriverAsyncCondition tick check callback.
+   */
+  static bool OnTimeoutCheck(void* arg);
+
+  /**
+   * @brief DriverAsyncCondition 节拍完成回调 /
+   * DriverAsyncCondition tick completion callback.
+   */
+  static void OnTimeoutDone(void* arg, ErrorCode result);
 
   /**
    * @brief 关闭当前实例异步完成所需的 I2C IRQ /
@@ -910,6 +955,21 @@ class HPMI2C final : public I2C
       0U};  ///< 异步完成抢占标志 / Async completion claim flag.
   uint32_t async_generation_ =
       0U;  ///< 异步传输代际计数 / Async transfer generation counter.
+  uint32_t async_dma_gen_ =
+      0U;  ///< 当前 DMA 通道绑定的传输代际 / Generation bound to active DMA channel.
+  int32_t async_irq_ = -1;  ///< 缓存的 PLIC IRQ 号 / Cached PLIC IRQ number.
+  DriverAsyncCondition
+      async_timeout_cond_;  ///< 在途传输看门狗 / Active transfer timeout watchdog.
+  uint32_t watchdog_running_gen_ = 0U;  ///< 看门狗视角的当前在途传输代际（0 为空闲） /
+                                        ///< Active transfer gen for watchdog.
+  uint32_t watchdog_armed_gen_ =
+      0U;  ///< 独占绑定到 async_timeout_cond_ 的代际令牌 / Exclusive wait token.
+  uint32_t watchdog_timeout_gen_ =
+      0U;  ///< 已触发待由 I2C IRQ 处理的超时代际 / Pending timed-out generation.
+  uint32_t watchdog_budget_ms_ =
+      0U;  ///< 当前在途传输的超时预算（毫秒） / Current transfer timeout budget (ms).
+  uint32_t watchdog_start_ms_ =
+      0U;  ///< 当前在途传输起始时间戳（毫秒） / Transfer start timestamp (ms).
   dma_resource_t async_dma_resource_{nullptr, 0U,
                                      -1};  ///< DMA 资源句柄 / DMA resource handle.
   uint8_t async_dma_source_ =

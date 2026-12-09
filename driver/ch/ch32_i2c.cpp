@@ -2,10 +2,12 @@
 // ch32_i2c.cpp
 #include "ch32_i2c.hpp"
 
+#include <atomic>
 #include <cstring>
 
 #include "ch32_dma.hpp"
 #include "ch32_gpio.hpp"
+#include "ch32_interrupt_guard.h"
 #include "libxr_mem.hpp"
 
 using namespace LibXR;
@@ -19,6 +21,45 @@ constexpr uint32_t CH32_I2C_ERROR_FLAGS =
     ((I2C_FLAG_BERR & 0xFFFFu) | (I2C_FLAG_ARLO & 0xFFFFu) | (I2C_FLAG_AF & 0xFFFFu) |
      (I2C_FLAG_OVR & 0xFFFFu) | (I2C_FLAG_PECERR & 0xFFFFu) |
      (I2C_FLAG_TIMEOUT & 0xFFFFu) | (I2C_FLAG_SMBALERT & 0xFFFFu));
+constexpr uint32_t kMinAsyncTimeoutMs = 20U;
+
+class Ch32IrqGuard
+{
+ public:
+  Ch32IrqGuard() : irq_state_(libxr_ch32_interrupt_save_and_disable())
+  {
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+  }
+
+  ~Ch32IrqGuard()
+  {
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    libxr_ch32_interrupt_restore(irq_state_);
+  }
+
+  Ch32IrqGuard(const Ch32IrqGuard&) = delete;
+  Ch32IrqGuard& operator=(const Ch32IrqGuard&) = delete;
+
+ private:
+  uint32_t irq_state_;
+};
+
+uint32_t ComputeAsyncTimeoutMs(uint32_t wire_bytes, uint32_t scl_hz)
+{
+  const uint64_t rate = (scl_hz == 0U) ? 100000ULL : static_cast<uint64_t>(scl_hz);
+  const uint64_t transfer_ms =
+      (9000ULL * static_cast<uint64_t>(wire_bytes) + rate - 1ULL) / rate;
+  const uint64_t total_ms = transfer_ms + static_cast<uint64_t>(kMinAsyncTimeoutMs);
+  return static_cast<uint32_t>(
+      total_ms > static_cast<uint64_t>(DriverAsyncCondition::MAX_WAIT_MS)
+          ? DriverAsyncCondition::MAX_WAIT_MS
+          : total_ms);
+}
+
+uint32_t ReadNowMs()
+{
+  return Timebase::IsReady() ? static_cast<uint32_t>(Timebase::GetMilliseconds()) : 0U;
+}
 
 }  // namespace
 
@@ -44,7 +85,8 @@ CH32I2C::CH32I2C(ch32_i2c_id_t id, RawData dma_buff, GPIO_TypeDef* scl_port,
       scl_pin_(scl_pin),
       sda_port_(sda_port),
       sda_pin_(sda_pin),
-      ten_bit_addr_(ten_bit_addr)
+      ten_bit_addr_(ten_bit_addr),
+      async_timeout_cond_(OnTimeoutCheck, OnTimeoutDone, this)
 {
   ASSERT(instance_ != nullptr);
   ASSERT(dma_buff_.addr_ != nullptr && dma_buff_.size_ > 0);
@@ -563,9 +605,99 @@ ErrorCode CH32I2C::CompletePolling(Callback callback, bool in_isr, ErrorCode res
   return ErrorCode::OK;
 }
 
+uint32_t CH32I2C::NextAsyncGenerationLocked()
+{
+  do
+  {
+    ++async_generation_;
+  } while (async_generation_ == 0U || async_generation_ == watchdog_armed_gen_ ||
+           async_generation_ == watchdog_timeout_gen_);
+  return async_generation_;
+}
+
+void CH32I2C::ArmAsyncWatchdogLocked(uint32_t transfer_gen, uint32_t timeout_ms)
+{
+  watchdog_running_gen_ = transfer_gen;
+  watchdog_budget_ms_ = timeout_ms;
+  watchdog_start_ms_ = ReadNowMs();
+  if (watchdog_armed_gen_ == 0U)
+  {
+    watchdog_armed_gen_ = transfer_gen;
+    (void)async_timeout_cond_.Start(0U, timeout_ms);
+  }
+}
+
+void CH32I2C::DisarmAsyncWatchdogLocked()
+{
+  watchdog_running_gen_ = 0U;
+  watchdog_timeout_gen_ = 0U;
+}
+
+bool CH32I2C::OnTimeoutCheck(void* arg)
+{
+  auto* self = static_cast<CH32I2C*>(arg);
+  if (self == nullptr)
+  {
+    return true;
+  }
+  Ch32IrqGuard irq_guard;
+  return self->watchdog_running_gen_ != self->watchdog_armed_gen_;
+}
+
+void CH32I2C::OnTimeoutDone(void* arg, ErrorCode result)
+{
+  auto* self = static_cast<CH32I2C*>(arg);
+  if (self == nullptr)
+  {
+    return;
+  }
+
+  bool pend_irq = false;
+  IRQn_Type target_irq = CH32_I2C_ER_IRQ_MAP[self->id_];
+  {
+    Ch32IrqGuard irq_guard;
+    const uint32_t finished_gen = self->watchdog_armed_gen_;
+    self->watchdog_armed_gen_ = 0U;
+
+    if (result == ErrorCode::TIMEOUT && finished_gen != 0U &&
+        self->watchdog_running_gen_ == finished_gen)
+    {
+      self->watchdog_timeout_gen_ = finished_gen;
+      pend_irq = true;
+    }
+    else if (self->watchdog_running_gen_ != 0U)
+    {
+      const uint32_t elapsed_ms = ReadNowMs() - self->watchdog_start_ms_;
+      if (elapsed_ms >= self->watchdog_budget_ms_)
+      {
+        self->watchdog_timeout_gen_ = self->watchdog_running_gen_;
+        pend_irq = true;
+      }
+      else
+      {
+        self->watchdog_armed_gen_ = self->watchdog_running_gen_;
+        (void)self->async_timeout_cond_.Start(0U, self->watchdog_budget_ms_ - elapsed_ms);
+      }
+    }
+  }
+
+  if (pend_irq)
+  {
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#if defined(__riscv)
+    __asm volatile("fence iorw, iorw" ::: "memory");
+#endif
+    NVIC_SetPendingIRQ(target_irq);
+  }
+}
+
 void CH32I2C::RecoverAfterImmediateFailure(bool in_isr)
 {
-  recovering_ = true;
+  {
+    Ch32IrqGuard irq_guard;
+    DisarmAsyncWatchdogLocked();
+    recovering_ = true;
+  }
   I2C_ITConfig(instance_, static_cast<uint16_t>(I2C_IT_EVT | I2C_IT_BUF | I2C_IT_ERR),
                DISABLE);
   I2C_DMACmd(instance_, DISABLE);
@@ -695,12 +827,22 @@ ErrorCode CH32I2C::StartAsyncTransfer(uint16_t slave_addr, uint16_t mem_addr,
 
   async_state_ =
       (!read || has_mem || ten_bit_addr_) ? AsyncState::START_TX : AsyncState::START_RX;
-  busy_ = true;
+
+  const uint32_t wire_bytes = (ten_bit_addr_ ? 2U : 1U) +
+                              (has_mem ? async_mem_len_ : 0U) +
+                              ((read && (has_mem || ten_bit_addr_)) ? 1U : 0U) + data_len;
+  const uint32_t timeout_ms = ComputeAsyncTimeoutMs(wire_bytes, cfg_.clock_speed);
 
   I2C_AcknowledgeConfig(instance_, ENABLE);
   I2C_NACKPositionConfig(instance_, I2C_NACKPosition_Current);
-  I2C_GenerateSTART(instance_, ENABLE);
-  I2C_ITConfig(instance_, static_cast<uint16_t>(I2C_IT_EVT | I2C_IT_ERR), ENABLE);
+  {
+    Ch32IrqGuard irq_guard;
+    const uint32_t transfer_gen = NextAsyncGenerationLocked();
+    busy_ = true;
+    I2C_GenerateSTART(instance_, ENABLE);
+    I2C_ITConfig(instance_, static_cast<uint16_t>(I2C_IT_EVT | I2C_IT_ERR), ENABLE);
+    ArmAsyncWatchdogLocked(transfer_gen, timeout_ms);
+  }
   return ErrorCode::OK;
 }
 
@@ -1056,6 +1198,25 @@ void CH32I2C::ServiceInterrupt(bool from_event)
           return;
         }
 
+        bool timed_out = false;
+        {
+          Ch32IrqGuard irq_guard;
+          if (watchdog_timeout_gen_ != 0U &&
+              watchdog_timeout_gen_ == watchdog_running_gen_)
+          {
+            DisarmAsyncWatchdogLocked();
+            timed_out = true;
+          }
+        }
+        if (timed_out)
+        {
+          notification = completion_;
+          finished = true;
+          result = ErrorCode::TIMEOUT;
+          RecoverAfterImmediateFailure(true);
+          return;
+        }
+
         const uint32_t sr1 = instance_->STAR1;
         constexpr uint32_t kFlagSb = I2C_FLAG_SB & 0xFFFFu;
         constexpr uint32_t kFlagAddr = I2C_FLAG_ADDR & 0xFFFFu;
@@ -1335,7 +1496,11 @@ void CH32I2C::ServiceInterrupt(bool from_event)
         read_buff_ = {};
         completion_ = {};
         read_ = false;
-        busy_ = false;
+        {
+          Ch32IrqGuard irq_guard;
+          DisarmAsyncWatchdogLocked();
+          busy_ = false;
+        }
         async_state_ = AsyncState::IDLE;
         async_mem_len_ = 0U;
         async_mem_idx_ = 0U;
@@ -1371,7 +1536,11 @@ void CH32I2C::RxDmaIRQHandler() { ServiceInterrupt(false); }
 
 void CH32I2C::EventIRQHandler() { ServiceInterrupt(true); }
 
-void CH32I2C::ErrorIRQHandler() { ServiceInterrupt(false); }
+void CH32I2C::ErrorIRQHandler()
+{
+  NVIC_ClearPendingIRQ(CH32_I2C_ER_IRQ_MAP[id_]);
+  ServiceInterrupt(false);
+}
 
 // I2C EV / ER IRQ entries.
 extern "C"
