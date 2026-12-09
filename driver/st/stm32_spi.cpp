@@ -440,7 +440,12 @@ ErrorCode STM32SPI::StartTransfer(RawData read_data, ConstRawData write_data, bo
                       size - write_data.size_);
     }
   }
-  const bool use_dma = size > dma_enable_min_size_;
+  const bool has_dma = (!write || spi_handle_->hdmatx != nullptr) &&
+                       (!read || spi_handle_->hdmarx != nullptr);
+  // In ISR context, avoid blocking HAL polling (HAL_GetTick()-based) which stalls the
+  // ISR or deadlocks when interrupt priority >= SysTick.
+  const bool use_dma = (size > dma_enable_min_size_) || (in_isr && has_dma);
+  const bool use_it = in_isr && !use_dma;
   if (use_dma && write)
   {
     STM32_CleanDCacheByAddr(tx.addr_, size);
@@ -457,20 +462,23 @@ ErrorCode STM32SPI::StartTransfer(RawData read_data, ConstRawData write_data, bo
   transfer_active_ = true;
   auto* rx_ptr = static_cast<uint8_t*>(rx.addr_);
   auto* tx_ptr = static_cast<uint8_t*>(tx.addr_);
-  if (use_dma)
+  if (use_dma || use_it)
   {
     HAL_StatusTypeDef status;
     if (read && write)
     {
-      status = HAL_SPI_TransmitReceive_DMA(spi_handle_, tx_ptr, rx_ptr, size);
+      status = use_dma ? HAL_SPI_TransmitReceive_DMA(spi_handle_, tx_ptr, rx_ptr, size)
+                       : HAL_SPI_TransmitReceive_IT(spi_handle_, tx_ptr, rx_ptr, size);
     }
     else if (write)
     {
-      status = HAL_SPI_Transmit_DMA(spi_handle_, tx_ptr, size);
+      status = use_dma ? HAL_SPI_Transmit_DMA(spi_handle_, tx_ptr, size)
+                       : HAL_SPI_Transmit_IT(spi_handle_, tx_ptr, size);
     }
     else
     {
-      status = HAL_SPI_Receive_DMA(spi_handle_, rx_ptr, size);
+      status = use_dma ? HAL_SPI_Receive_DMA(spi_handle_, rx_ptr, size)
+                       : HAL_SPI_Receive_IT(spi_handle_, rx_ptr, size);
     }
     if (status != HAL_OK)
     {

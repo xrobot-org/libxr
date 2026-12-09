@@ -74,6 +74,9 @@ class CH32I2C : public I2C
   /// DMA 发送中断回调入口 / DMA TX interrupt handler entry.
   void TxDmaIRQHandler();
 
+  /// 事件中断回调 / I2C event IRQ callback
+  void EventIRQHandler();
+
   /// 错误中断回调 / I2C error IRQ callback
   void ErrorIRQHandler();
 
@@ -134,13 +137,33 @@ class CH32I2C : public I2C
     IRQ_RX_DONE = 1U,
     IRQ_TX_DONE = 2U,
     IRQ_ERROR = 4U,
-    IRQ_CHECK = 8U
+    IRQ_EVENT = 8U,
+    IRQ_CHECK = 16U
+  };
+
+  enum class AsyncState : uint8_t
+  {
+    IDLE = 0,
+    START_TX,
+    ADDR10_WR,
+    ADDR_TX,
+    MEM_ADDR,
+    START_RX,
+    ADDR_RX,
+    TX_DMA,
+    TX_WAIT_BTF,
+    RX_DMA,
+    RX_IT
   };
 
   uint32_t CaptureInterruptEvents();
-  void ServiceInterrupt();
+  void ServiceInterrupt(bool from_event = false);
+  ErrorCode StartAsyncTransfer(uint16_t slave_addr, uint16_t mem_addr,
+                               MemAddrLength mem_len_enum, bool has_mem,
+                               uint32_t data_len, const void* tx_ptr, RawData rx_data,
+                               bool read, Callback callback, bool in_isr);
   SerializedService irq_service_;
-  void RecoverAfterImmediateFailure();
+  void RecoverAfterImmediateFailure(bool in_isr = false);
 
  public:
   I2C_TypeDef* instance_;  ///< CH32 I2C 外设寄存器基址 / I2C peripheral registers.
@@ -169,6 +192,15 @@ class CH32I2C : public I2C
 
   bool ten_bit_addr_ =
       false;  ///< 是否启用 10 位从机地址 / Whether 10-bit slave addressing is enabled.
+  AsyncState async_state_ =
+      AsyncState::IDLE;             ///< 异步状态机状态 / Async state machine state.
+  uint16_t async_slave_addr_ = 0U;  ///< 异步传输目标从机地址 / Async slave address.
+  uint8_t async_mem_addr_[2] = {};  ///< 异步寄存器地址缓冲 / Async memory address bytes.
+  uint8_t async_mem_len_ = 0U;  ///< 异步寄存器地址字节数 / Async memory address length.
+  uint8_t async_mem_idx_ = 0U;  ///< 异步寄存器地址发送索引 / Async memory address index.
+  uint32_t async_data_len_ = 0U;  ///< 异步数据阶段长度 / Async data phase byte count.
+  ErrorCode last_err_ =
+      ErrorCode::OK;  ///< 最近异步错误码 / Last latched async error code.
   /// 完成轮询传输并触发回调 / Complete a polling transfer and dispatch callback.
   ErrorCode CompletePolling(Callback callback, bool in_isr, ErrorCode result);
 };

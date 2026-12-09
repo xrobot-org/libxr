@@ -19,6 +19,19 @@ constexpr uint32_t MSPM0_I2C_POLLING_ATTEMPTS = 2;
 
 constexpr uint16_t MSPM0_I2C_MAX_TRANSFER_SIZE = 0x0FFF;
 
+constexpr uint32_t MSPM0_I2C_ASYNC_TX_IRQ_BASE =
+    DL_I2C_INTERRUPT_CONTROLLER_TX_DONE | DL_I2C_INTERRUPT_CONTROLLER_STOP |
+    DL_I2C_INTERRUPT_CONTROLLER_NACK | DL_I2C_INTERRUPT_CONTROLLER_ARBITRATION_LOST;
+
+constexpr uint32_t MSPM0_I2C_ASYNC_RX_IRQ_MASK =
+    DL_I2C_INTERRUPT_CONTROLLER_RXFIFO_TRIGGER | DL_I2C_INTERRUPT_CONTROLLER_RX_DONE |
+    DL_I2C_INTERRUPT_CONTROLLER_STOP | DL_I2C_INTERRUPT_CONTROLLER_NACK |
+    DL_I2C_INTERRUPT_CONTROLLER_ARBITRATION_LOST;
+
+constexpr uint32_t MSPM0_I2C_ASYNC_MEM_ADDR_IRQ_MASK =
+    DL_I2C_INTERRUPT_CONTROLLER_TX_DONE | DL_I2C_INTERRUPT_CONTROLLER_NACK |
+    DL_I2C_INTERRUPT_CONTROLLER_ARBITRATION_LOST;
+
 // 两个 DMA 绑定都存在时才启用 DMA；未绑定时保留轮询 I2C。
 // Enable DMA only when both channels are bound; otherwise retain polling I2C.
 #if defined(DMA_CH_TX_CHAN_ID) != defined(DMA_CH_RX_CHAN_ID)
@@ -119,18 +132,24 @@ void mspm0_i2c_recover_controller(I2C_Regs* instance)
 
 }  // namespace
 
+MSPM0I2C* MSPM0I2C::instance_map_[MAX_I2C_INSTANCES] = {nullptr};
+
 MSPM0I2C::MSPM0I2C(Resources res, RawData stage_buffer, uint32_t dma_enable_min_size,
-                   I2C::Configuration config)
+                   I2C::Configuration config, uint32_t irq_priority)
     : I2C(),
       res_(res),
       stage_buffer_(stage_buffer),
       dma_enable_min_size_(dma_enable_min_size)
 {
+  REQUIRE(irq_priority >= 1U && irq_priority < (1U << __NVIC_PRIO_BITS));
   ASSERT(res_.instance != nullptr);
   ASSERT(res_.clock_freq > 0);
   ASSERT(res_.index < MAX_I2C_INSTANCES);
+  ASSERT(instance_map_[res_.index] == nullptr);
   ASSERT(stage_buffer_.addr_ != nullptr);
   ASSERT(stage_buffer_.size_ > 0);
+
+  instance_map_[res_.index] = this;
 
   if (config.clock_speed == 0)
   {
@@ -148,6 +167,10 @@ MSPM0I2C::MSPM0I2C(Resources res, RawData stage_buffer, uint32_t dma_enable_min_
 
   const ErrorCode SET_CFG_ANS = SetConfig(config);
   REQUIRE(SET_CFG_ANS == ErrorCode::OK);
+
+  NVIC_SetPriority(res_.irqn, irq_priority);
+  NVIC_ClearPendingIRQ(res_.irqn);
+  NVIC_EnableIRQ(res_.irqn);
 }
 
 ErrorCode MSPM0I2C::CheckControllerError() const
@@ -237,7 +260,8 @@ ErrorCode MSPM0I2C::SetConfig(Configuration config)
     return ErrorCode::NOT_SUPPORT;
   }
 
-  if ((DL_I2C_getControllerStatus(res_.instance) &
+  if (async_busy_ ||
+      (DL_I2C_getControllerStatus(res_.instance) &
        (DL_I2C_CONTROLLER_STATUS_BUSY | DL_I2C_CONTROLLER_STATUS_BUSY_BUS)) != 0U)
   {
     return ErrorCode::BUSY;
@@ -629,6 +653,11 @@ ErrorCode MSPM0I2C::Read(uint16_t slave_addr, RawData read_data, Callback callba
     return ErrorCode::ARG_ERR;
   }
 
+  if (async_busy_)
+  {
+    return ErrorCode::BUSY;
+  }
+
   if (read_data.size_ == 0)
   {
     callback.Run(in_isr, ErrorCode::OK);
@@ -638,6 +667,12 @@ ErrorCode MSPM0I2C::Read(uint16_t slave_addr, RawData read_data, Callback callba
   if (!mspm0_i2c_is_valid_addr7(slave_addr))
   {
     return ErrorCode::ARG_ERR;
+  }
+
+  if (in_isr)
+  {
+    return StartAsyncRead(slave_addr, static_cast<uint8_t*>(read_data.addr_),
+                          read_data.size_, callback);
   }
 
   const uint16_t ADDR7 = slave_addr;
@@ -667,6 +702,11 @@ ErrorCode MSPM0I2C::Write(uint16_t slave_addr, ConstRawData write_data, Callback
     return ErrorCode::ARG_ERR;
   }
 
+  if (async_busy_)
+  {
+    return ErrorCode::BUSY;
+  }
+
   if (write_data.size_ == 0)
   {
     callback.Run(in_isr, ErrorCode::OK);
@@ -676,6 +716,12 @@ ErrorCode MSPM0I2C::Write(uint16_t slave_addr, ConstRawData write_data, Callback
   if (!mspm0_i2c_is_valid_addr7(slave_addr))
   {
     return ErrorCode::ARG_ERR;
+  }
+
+  if (in_isr)
+  {
+    return StartAsyncWrite(slave_addr, static_cast<const uint8_t*>(write_data.addr_),
+                           write_data.size_, callback);
   }
 
   const uint16_t ADDR7 = slave_addr;
@@ -710,6 +756,11 @@ ErrorCode MSPM0I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
   if (write_data.size_ && !write_data.addr_)
   {
     return ErrorCode::ARG_ERR;
+  }
+
+  if (async_busy_)
+  {
+    return ErrorCode::BUSY;
   }
 
   if (!mspm0_i2c_is_valid_addr7(slave_addr))
@@ -758,6 +809,11 @@ ErrorCode MSPM0I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read
     return ErrorCode::ARG_ERR;
   }
 
+  if (async_busy_)
+  {
+    return ErrorCode::BUSY;
+  }
+
   if (read_data.size_ > MSPM0_I2C_MAX_TRANSFER_SIZE)
   {
     return ErrorCode::SIZE_ERR;
@@ -789,6 +845,13 @@ ErrorCode MSPM0I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read
   {
     addr_bytes[0] = static_cast<uint8_t>((mem_addr >> 8) & 0xFF);
     addr_bytes[1] = static_cast<uint8_t>(mem_addr & 0xFF);
+  }
+
+  if (in_isr)
+  {
+    return StartAsyncMemRead(ADDR7, addr_bytes, ADDR_SIZE,
+                             static_cast<uint8_t*>(read_data.addr_), read_data.size_,
+                             callback);
   }
 
   auto finalize = [&](ErrorCode code)
@@ -897,3 +960,282 @@ ErrorCode MSPM0I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read
 
   return finalize(try_repeated_start());
 }
+
+ErrorCode MSPM0I2C::StartAsyncWrite(uint16_t addr7, const uint8_t* data, size_t size,
+                                    Callback callback)
+{
+  if (size > MSPM0_I2C_MAX_TRANSFER_SIZE)
+  {
+    return ErrorCode::SIZE_ERR;
+  }
+  if ((DL_I2C_getControllerStatus(res_.instance) &
+       (DL_I2C_CONTROLLER_STATUS_BUSY | DL_I2C_CONTROLLER_STATUS_BUSY_BUS)) != 0U)
+  {
+    return ErrorCode::BUSY;
+  }
+
+  DL_I2C_disableInterrupt(res_.instance, 0xFFFFFFFFU);
+  DL_I2C_clearInterruptStatus(res_.instance, 0xFFFFFFFFU);
+
+  async_slave_addr_ = addr7;
+  async_tx_ptr_ = data;
+  async_tx_len_ = size;
+  async_tx_sent_ =
+      DL_I2C_fillControllerTXFIFO(res_.instance, data, static_cast<uint16_t>(size));
+  async_rx_ptr_ = nullptr;
+  async_rx_len_ = 0U;
+  async_rx_received_ = 0U;
+  completion_ = callback;
+  async_state_ = AsyncState::TX_DATA;
+  async_busy_ = true;
+
+  uint32_t irq_mask = MSPM0_I2C_ASYNC_TX_IRQ_BASE;
+  if (async_tx_sent_ < async_tx_len_)
+  {
+    irq_mask |= DL_I2C_INTERRUPT_CONTROLLER_TXFIFO_TRIGGER;
+  }
+  NVIC_ClearPendingIRQ(res_.irqn);
+  DL_I2C_enableInterrupt(res_.instance, irq_mask);
+  DL_I2C_startControllerTransfer(res_.instance, addr7, DL_I2C_CONTROLLER_DIRECTION_TX,
+                                 static_cast<uint16_t>(size));
+  return ErrorCode::OK;
+}
+
+ErrorCode MSPM0I2C::StartAsyncRead(uint16_t addr7, uint8_t* data, size_t size,
+                                   Callback callback)
+{
+  if (size > MSPM0_I2C_MAX_TRANSFER_SIZE)
+  {
+    return ErrorCode::SIZE_ERR;
+  }
+  if ((DL_I2C_getControllerStatus(res_.instance) &
+       (DL_I2C_CONTROLLER_STATUS_BUSY | DL_I2C_CONTROLLER_STATUS_BUSY_BUS)) != 0U)
+  {
+    return ErrorCode::BUSY;
+  }
+
+  DL_I2C_disableInterrupt(res_.instance, 0xFFFFFFFFU);
+  DL_I2C_clearInterruptStatus(res_.instance, 0xFFFFFFFFU);
+  while (!DL_I2C_isControllerRXFIFOEmpty(res_.instance))
+  {
+    (void)DL_I2C_receiveControllerData(res_.instance);
+  }
+
+  async_slave_addr_ = addr7;
+  async_tx_ptr_ = nullptr;
+  async_tx_len_ = 0U;
+  async_tx_sent_ = 0U;
+  async_rx_ptr_ = data;
+  async_rx_len_ = size;
+  async_rx_received_ = 0U;
+  completion_ = callback;
+  async_state_ = AsyncState::RX_DATA;
+  async_busy_ = true;
+
+  NVIC_ClearPendingIRQ(res_.irqn);
+  DL_I2C_enableInterrupt(res_.instance, MSPM0_I2C_ASYNC_RX_IRQ_MASK);
+  DL_I2C_startControllerTransfer(res_.instance, addr7, DL_I2C_CONTROLLER_DIRECTION_RX,
+                                 static_cast<uint16_t>(size));
+  return ErrorCode::OK;
+}
+
+ErrorCode MSPM0I2C::StartAsyncMemRead(uint16_t addr7, const uint8_t* addr_bytes,
+                                      size_t addr_size, uint8_t* rx_data, size_t rx_size,
+                                      Callback callback)
+{
+  if ((DL_I2C_getControllerStatus(res_.instance) &
+       (DL_I2C_CONTROLLER_STATUS_BUSY | DL_I2C_CONTROLLER_STATUS_BUSY_BUS)) != 0U)
+  {
+    return ErrorCode::BUSY;
+  }
+
+  DL_I2C_disableInterrupt(res_.instance, 0xFFFFFFFFU);
+  DL_I2C_clearInterruptStatus(res_.instance, 0xFFFFFFFFU);
+
+  const uint16_t addr_sent = DL_I2C_fillControllerTXFIFO(
+      res_.instance, addr_bytes, static_cast<uint16_t>(addr_size));
+  if (addr_sent != addr_size)
+  {
+    mspm0_i2c_recover_controller(res_.instance);
+    return ErrorCode::FAILED;
+  }
+
+  async_slave_addr_ = addr7;
+  async_tx_ptr_ = nullptr;
+  async_tx_len_ = 0U;
+  async_tx_sent_ = 0U;
+  async_rx_ptr_ = rx_data;
+  async_rx_len_ = rx_size;
+  async_rx_received_ = 0U;
+  completion_ = callback;
+  async_state_ = AsyncState::MEM_READ_ADDR;
+  async_busy_ = true;
+
+  NVIC_ClearPendingIRQ(res_.irqn);
+  DL_I2C_enableInterrupt(res_.instance, MSPM0_I2C_ASYNC_MEM_ADDR_IRQ_MASK);
+  DL_I2C_startControllerTransferAdvanced(
+      res_.instance, addr7, DL_I2C_CONTROLLER_DIRECTION_TX,
+      static_cast<uint16_t>(addr_size), DL_I2C_CONTROLLER_START_ENABLE,
+      DL_I2C_CONTROLLER_STOP_DISABLE, DL_I2C_CONTROLLER_ACK_ENABLE);
+  return ErrorCode::OK;
+}
+
+void MSPM0I2C::FinishAsync(bool in_isr, ErrorCode result)
+{
+  auto callback = completion_;
+  completion_ = {};
+  async_state_ = AsyncState::IDLE;
+  async_tx_ptr_ = nullptr;
+  async_tx_len_ = 0U;
+  async_tx_sent_ = 0U;
+  async_rx_ptr_ = nullptr;
+  async_rx_len_ = 0U;
+  async_rx_received_ = 0U;
+  async_busy_ = false;
+  callback.Run(in_isr, result);
+}
+
+void MSPM0I2C::OnInterrupt(uint8_t index)
+{
+  if (index >= MAX_I2C_INSTANCES)
+  {
+    return;
+  }
+  MSPM0I2C* i2c = instance_map_[index];
+  if (i2c != nullptr)
+  {
+    i2c->HandleInterrupt();
+  }
+}
+
+void MSPM0I2C::HandleInterrupt()
+{
+  const uint32_t status = DL_I2C_getEnabledInterruptStatus(res_.instance, 0xFFFFFFFFU);
+  DL_I2C_clearInterruptStatus(res_.instance, status);
+
+  if (!async_busy_ || async_state_ == AsyncState::IDLE)
+  {
+    DL_I2C_disableInterrupt(res_.instance, 0xFFFFFFFFU);
+    return;
+  }
+
+  if ((status & (DL_I2C_INTERRUPT_CONTROLLER_NACK |
+                 DL_I2C_INTERRUPT_CONTROLLER_ARBITRATION_LOST)) != 0U ||
+      CheckControllerError() != ErrorCode::OK)
+  {
+    const ErrorCode err = ((status & DL_I2C_INTERRUPT_CONTROLLER_NACK) != 0U)
+                              ? ErrorCode::NO_RESPONSE
+                              : ErrorCode::FAILED;
+    mspm0_i2c_recover_controller(res_.instance);
+    FinishAsync(true, err);
+    return;
+  }
+
+  switch (async_state_)
+  {
+    case AsyncState::TX_DATA:
+      if ((status & DL_I2C_INTERRUPT_CONTROLLER_TXFIFO_TRIGGER) != 0U)
+      {
+        if (async_tx_sent_ < async_tx_len_)
+        {
+          async_tx_sent_ += DL_I2C_fillControllerTXFIFO(
+              res_.instance, async_tx_ptr_ + async_tx_sent_,
+              static_cast<uint16_t>(async_tx_len_ - async_tx_sent_));
+        }
+        if (async_tx_sent_ >= async_tx_len_)
+        {
+          DL_I2C_disableInterrupt(res_.instance,
+                                  DL_I2C_INTERRUPT_CONTROLLER_TXFIFO_TRIGGER);
+        }
+      }
+      if ((status & DL_I2C_INTERRUPT_CONTROLLER_STOP) != 0U)
+      {
+        const ErrorCode err =
+            (async_tx_sent_ >= async_tx_len_) ? ErrorCode::OK : ErrorCode::FAILED;
+        if (err != ErrorCode::OK)
+        {
+          mspm0_i2c_recover_controller(res_.instance);
+        }
+        else
+        {
+          DL_I2C_disableInterrupt(res_.instance, 0xFFFFFFFFU);
+        }
+        FinishAsync(true, err);
+      }
+      break;
+
+    case AsyncState::MEM_READ_ADDR:
+      if ((status & DL_I2C_INTERRUPT_CONTROLLER_TX_DONE) != 0U)
+      {
+        while (!DL_I2C_isControllerRXFIFOEmpty(res_.instance))
+        {
+          (void)DL_I2C_receiveControllerData(res_.instance);
+        }
+        async_state_ = AsyncState::MEM_READ_DATA;
+        async_rx_received_ = 0U;
+        DL_I2C_disableInterrupt(res_.instance, 0xFFFFFFFFU);
+        DL_I2C_clearInterruptStatus(res_.instance, 0xFFFFFFFFU);
+        DL_I2C_enableInterrupt(res_.instance, MSPM0_I2C_ASYNC_RX_IRQ_MASK);
+        DL_I2C_startControllerTransferAdvanced(
+            res_.instance, async_slave_addr_, DL_I2C_CONTROLLER_DIRECTION_RX,
+            static_cast<uint16_t>(async_rx_len_), DL_I2C_CONTROLLER_START_ENABLE,
+            DL_I2C_CONTROLLER_STOP_ENABLE, DL_I2C_CONTROLLER_ACK_DISABLE);
+      }
+      break;
+
+    case AsyncState::RX_DATA:
+    case AsyncState::MEM_READ_DATA:
+      while (!DL_I2C_isControllerRXFIFOEmpty(res_.instance) &&
+             async_rx_received_ < async_rx_len_)
+      {
+        async_rx_ptr_[async_rx_received_++] = DL_I2C_receiveControllerData(res_.instance);
+      }
+      if ((status & DL_I2C_INTERRUPT_CONTROLLER_STOP) != 0U)
+      {
+        const ErrorCode err =
+            (async_rx_received_ == async_rx_len_) ? ErrorCode::OK : ErrorCode::FAILED;
+        if (err != ErrorCode::OK)
+        {
+          mspm0_i2c_recover_controller(res_.instance);
+        }
+        else
+        {
+          DL_I2C_disableInterrupt(res_.instance, 0xFFFFFFFFU);
+        }
+        FinishAsync(true, err);
+      }
+      break;
+
+    case AsyncState::IDLE:
+    default:
+      break;
+  }
+}
+
+#if defined(I2C0_BASE)
+extern "C" void I2C0_IRQHandler(void)  // NOLINT
+{
+  LibXR::MSPM0I2C::OnInterrupt(0);
+}
+#endif
+
+#if defined(I2C1_BASE)
+extern "C" void I2C1_IRQHandler(void)  // NOLINT
+{
+  LibXR::MSPM0I2C::OnInterrupt(1);
+}
+#endif
+
+#if defined(I2C2_BASE)
+extern "C" void I2C2_IRQHandler(void)  // NOLINT
+{
+  LibXR::MSPM0I2C::OnInterrupt(2);
+}
+#endif
+
+#if defined(I2C3_BASE)
+extern "C" void I2C3_IRQHandler(void)  // NOLINT
+{
+  LibXR::MSPM0I2C::OnInterrupt(3);
+}
+#endif

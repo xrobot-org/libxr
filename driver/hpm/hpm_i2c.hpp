@@ -528,6 +528,7 @@ class HPMI2C final : public I2C
     RawData read_data = {nullptr, 0};
     ConstRawData write_data = {nullptr, 0};
     Callback completion{};
+    bool mem_addr_phase = false;
     std::atomic<hpm_stat_t> final_status{
         status_success};  ///< DMA/IRQ 共享最终状态 / Final status shared by DMA/IRQ.
     std::atomic<bool> should_recover{
@@ -570,6 +571,12 @@ class HPMI2C final : public I2C
    * supported by the current HPM backend.
    */
   static constexpr uint16_t kMax10BitAddress = 0x3FFU;
+
+  /**
+   * @brief ISR 异步 MemWrite 内置暂存载荷上限 / Max payload size for ISR async MemWrite
+   * staging.
+   */
+  static constexpr size_t kAsyncMemWriteMaxPayload = 256U;
 
   /**
    * @brief 将 HPM SDK I2C 状态码转换为 LibXR 错误码 /
@@ -674,13 +681,6 @@ class HPMI2C final : public I2C
   hpm_stat_t DoManualTransferWithFlags(uint16_t slave_addr, RawData data, uint16_t flags);
 
   /**
-   * @brief 为后台事务准备当前控制器的 phase / FIFO / CMPL 状态 /
-   * Prepare phase/FIFO/CMPL state before asynchronous transfer submission.
-   */
-  ErrorCode PrepareAsyncTransfer(uint16_t slave_addr, uint16_t flags, uint32_t size,
-                                 bool clear_fifo = true, bool require_bus_idle = true);
-
-  /**
    * @brief 将本地内存地址转换成 DMA 可访问的系统地址 /
    * Convert local-core address to DMA visible system address.
    */
@@ -703,12 +703,6 @@ class HPMI2C final : public I2C
    * Stop the current I2C DMA transaction.
    */
   void StopAsyncDma();
-
-  /**
-   * @brief 显式发出 STOP 并释放异步事务占用的总线相位 /
-   * Issue an explicit STOP and release the bus phase held by an async transaction.
-   */
-  void StopAndReleaseAsyncBus();
 
   /**
    * @brief Reset async bookkeeping after a start path aborts or completes.
@@ -746,7 +740,8 @@ class HPMI2C final : public I2C
    * Submit one asynchronous memory/register read transaction.
    */
   ErrorCode StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr, RawData read_data,
-                              Callback callback, MemAddrLength mem_addr_size);
+                              Callback callback, MemAddrLength mem_addr_size,
+                              bool in_isr);
 
   /**
    * @brief DMA manager 资源就绪检查 / Ensure DMA manager resource is ready.
@@ -914,6 +909,8 @@ class HPMI2C final : public I2C
       0U;  ///< 当前 I2C 对应的 DMAMUX source / DMAMUX source for this I2C.
   bool async_dma_ready_ =
       false;  ///< DMA 资源是否已经初始化 / Whether DMA resource has been initialized.
+  uint8_t async_mem_tx_buf_[kAsyncMemWriteMaxPayload + 2U] =
+      {};  ///< ISR 异步 MemWrite 暂存缓冲区 / Staging buffer for ISR async MemWrite.
 };
 
 }  // namespace LibXR

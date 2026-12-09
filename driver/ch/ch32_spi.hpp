@@ -85,7 +85,7 @@ class CH32SPI : public SPI
 
   void StartDmaDuplex(uint32_t count);
   void StopDma();
-  ErrorCode WaitTransferIdle();
+  ErrorCode WaitTransferIdle(bool in_isr = false);
 
   void PrepareTxBuffer(ConstRawData write_data, uint32_t need_len);
 

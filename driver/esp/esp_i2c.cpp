@@ -418,11 +418,15 @@ ErrorCode ESP32I2C::RecoverController()
   return ErrorCode::OK;
 }
 
-bool ESP32I2C::ShouldUseInterruptAsync(size_t total_size) const
+bool ESP32I2C::ShouldUseInterruptAsync(size_t total_size, bool in_isr) const
 {
   if (!intr_installed_)
   {
     return false;
+  }
+  if (in_isr)
+  {
+    return true;
   }
   return (isr_enable_min_size_ > 0U) &&
          (total_size >= static_cast<size_t>(isr_enable_min_size_));
@@ -1083,7 +1087,7 @@ ErrorCode ESP32I2C::Write(uint16_t slave_addr, ConstRawData write_data, Callback
   }
 
   const size_t total_size = write_data.size_;
-  if (ShouldUseInterruptAsync(total_size))
+  if (ShouldUseInterruptAsync(total_size, in_isr))
   {
     const ErrorCode ans = StartAsyncTransaction(
         slave_addr, nullptr, 0U, static_cast<const uint8_t*>(write_data.addr_),
@@ -1095,6 +1099,11 @@ ErrorCode ESP32I2C::Write(uint16_t slave_addr, ConstRawData write_data, Callback
     }
 
     return ErrorCode::OK;
+  }
+  if (in_isr)
+  {
+    Release();
+    return ErrorCode::NOT_SUPPORT;
   }
 
   const ErrorCode ans =
@@ -1129,7 +1138,7 @@ ErrorCode ESP32I2C::Read(uint16_t slave_addr, RawData read_data, Callback callba
   }
 
   const size_t total_size = read_data.size_;
-  if (ShouldUseInterruptAsync(total_size))
+  if (ShouldUseInterruptAsync(total_size, in_isr))
   {
     const ErrorCode ans = StartAsyncTransaction(slave_addr, nullptr, 0U, nullptr, 0U,
                                                 static_cast<uint8_t*>(read_data.addr_),
@@ -1141,6 +1150,11 @@ ErrorCode ESP32I2C::Read(uint16_t slave_addr, RawData read_data, Callback callba
     }
 
     return ErrorCode::OK;
+  }
+  if (in_isr)
+  {
+    Release();
+    return ErrorCode::NOT_SUPPORT;
   }
 
   const ErrorCode ans =
@@ -1190,7 +1204,7 @@ ErrorCode ESP32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
   EncodeMemAddr(mem_addr, mem_len, mem_raw.data());
 
   const size_t total_size = mem_len + write_data.size_;
-  if (ShouldUseInterruptAsync(total_size))
+  if (ShouldUseInterruptAsync(total_size, in_isr))
   {
     const ErrorCode ans =
         StartAsyncTransaction(slave_addr, mem_raw.data(), mem_len,
@@ -1203,6 +1217,11 @@ ErrorCode ESP32I2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
     }
 
     return ErrorCode::OK;
+  }
+  if (in_isr)
+  {
+    Release();
+    return ErrorCode::NOT_SUPPORT;
   }
 
   const ErrorCode ans =
@@ -1252,7 +1271,7 @@ ErrorCode ESP32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read
 
   auto* dst = static_cast<uint8_t*>(read_data.addr_);
   const size_t total_size = mem_len + read_data.size_;
-  if ((read_data.size_ > 0U) && ShouldUseInterruptAsync(total_size))
+  if ((read_data.size_ > 0U) && ShouldUseInterruptAsync(total_size, in_isr))
   {
     const ErrorCode ans =
         StartAsyncTransaction(slave_addr, mem_raw.data(), mem_len, nullptr, 0U, dst,
@@ -1264,6 +1283,11 @@ ErrorCode ESP32I2C::MemRead(uint16_t slave_addr, uint16_t mem_addr, RawData read
     }
 
     return ErrorCode::OK;
+  }
+  if ((read_data.size_ > 0U) && in_isr)
+  {
+    Release();
+    return ErrorCode::NOT_SUPPORT;
   }
 
   const ErrorCode ans = read_data.size_ == 0U

@@ -301,6 +301,11 @@ ErrorCode CH32SPI::SetConfig(SPI::Configuration config)
 
 ErrorCode CH32SPI::PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len)
 {
+  constexpr uint32_t POLLING_TIMEOUT_US = 20000U;
+  const auto begin = Timebase::GetMicroseconds();
+  auto timed_out = [&]() -> bool
+  { return (Timebase::GetMicroseconds() - begin).ToMicrosecond() >= POLLING_TIMEOUT_US; };
+
   // 逐字节直接读写 STATR / DATAR：短传输的耗时主要在每字节的开销上。
   // STATR / DATAR are accessed directly per byte: short transfers are dominated by the
   // per-byte overhead.
@@ -310,11 +315,19 @@ ErrorCode CH32SPI::PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len)
   {
     while ((statr & SPI_I2S_FLAG_TXE) == 0U)
     {
+      if (timed_out())
+      {
+        return ErrorCode::TIMEOUT;
+      }
     }
     datar = tx ? tx[i] : 0x00;
 
     while ((statr & SPI_I2S_FLAG_RXNE) == 0U)
     {
+      if (timed_out())
+      {
+        return ErrorCode::TIMEOUT;
+      }
     }
     const uint16_t d = datar;
     if (rx)
@@ -322,7 +335,7 @@ ErrorCode CH32SPI::PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len)
       rx[i] = static_cast<uint8_t>(d & 0xff);
     }
   }
-  return WaitTransferIdle();
+  return WaitTransferIdle(false);
 }
 
 ErrorCode CH32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
@@ -350,7 +363,7 @@ ErrorCode CH32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
   }
   transfer_second_ = false;
   PrepareTxBuffer(write_data, need);
-  if (need > dma_enable_min_size_)
+  if (in_isr || need > dma_enable_min_size_)
   {
     read_buff_ = read_data;
     completion_ = callback;
@@ -422,12 +435,13 @@ void CH32SPI::StopDma()
   DMA_ClearITPendingBit(CH32_SPI_TX_DMA_IT_MAP[id_]);
 }
 
-ErrorCode CH32SPI::WaitTransferIdle()
+ErrorCode CH32SPI::WaitTransferIdle(bool in_isr)
 {
+  const uint32_t BUSY_TIMEOUT_US = in_isr ? 500U : 20000U;
   const auto begin = Timebase::GetMicroseconds();
   while (SPI_I2S_GetFlagStatus(instance_, SPI_I2S_FLAG_BSY) != RESET)
   {
-    if ((Timebase::GetMicroseconds() - begin).ToMicrosecond() >= 20000U)
+    if ((Timebase::GetMicroseconds() - begin).ToMicrosecond() >= BUSY_TIMEOUT_US)
     {
       SPI_Cmd(instance_, DISABLE);
       SPI_Cmd(instance_, ENABLE);
@@ -449,7 +463,7 @@ void CH32SPI::RxDmaIRQHandler()
     return;
   }
   StopDma();
-  const auto result = WaitTransferIdle();
+  const auto result = WaitTransferIdle(true);
   const auto rx = GetRxBuffer(transfer_second_);
   if (result == ErrorCode::OK && read_buff_.size_ && read_buff_.addr_ != rx.addr_)
   {
@@ -493,7 +507,7 @@ ErrorCode CH32SPI::Transfer(bool second, size_t size, Callback callback, bool in
     return ErrorCode::OK;
   }
   transfer_second_ = second;
-  if (size > dma_enable_min_size_)
+  if (in_isr || size > dma_enable_min_size_)
   {
     completion_ = callback;
     read_buff_ = {};

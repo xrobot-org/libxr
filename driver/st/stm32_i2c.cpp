@@ -687,6 +687,10 @@ ErrorCode STM32I2C::StartTransfer(uint16_t slave_addr, uint16_t mem_addr, RawDat
   {
     return ErrorCode::ARG_ERR;
   }
+  if (recovering_ || transfer_active_)
+  {
+    return ErrorCode::BUSY;
+  }
   const size_t size = read ? rx.size_ : tx.size_;
   if (size > UINT16_MAX)
   {
@@ -701,11 +705,18 @@ ErrorCode STM32I2C::StartTransfer(uint16_t slave_addr, uint16_t mem_addr, RawDat
     callback.Run(in_isr, ErrorCode::OK);
     return ErrorCode::OK;
   }
-  const bool dma = size > dma_enable_min_size_;
-  if (dma && (!dma_buff_.addr_ || size > dma_buff_.size_))
+  if (size > dma_enable_min_size_ && (!dma_buff_.addr_ || size > dma_buff_.size_))
   {
     return ErrorCode::SIZE_ERR;
   }
+  const bool has_dma =
+      read ? (i2c_handle_->hdmarx != nullptr) : (i2c_handle_->hdmatx != nullptr);
+  // In ISR context, avoid blocking HAL polling (HAL_GetTick()-based) which stalls the
+  // ISR or deadlocks when interrupt priority >= SysTick.
+  const bool dma =
+      (size > dma_enable_min_size_) ||
+      (in_isr && has_dma && dma_buff_.addr_ != nullptr && size <= dma_buff_.size_);
+  const bool use_it = in_isr && !dma;
   const uint16_t address = EncodeHalDevAddress(i2c_handle_, slave_addr);
   const uint16_t address_size =
       length == MemAddrLength::BYTE_8 ? I2C_MEMADD_SIZE_8BIT : I2C_MEMADD_SIZE_16BIT;
@@ -732,19 +743,37 @@ ErrorCode STM32I2C::StartTransfer(uint16_t slave_addr, uint16_t mem_addr, RawDat
   completion_ = callback;
   transfer_active_ = true;
   HAL_StatusTypeDef status;
-  if (dma)
+  if (dma || use_it)
   {
     if (memory)
     {
-      status = read ? HAL_I2C_Mem_Read_DMA(i2c_handle_, address, mem_addr, address_size,
-                                           data, size)
-                    : HAL_I2C_Mem_Write_DMA(i2c_handle_, address, mem_addr, address_size,
-                                            data, size);
+      if (dma)
+      {
+        status = read ? HAL_I2C_Mem_Read_DMA(i2c_handle_, address, mem_addr, address_size,
+                                             data, size)
+                      : HAL_I2C_Mem_Write_DMA(i2c_handle_, address, mem_addr,
+                                              address_size, data, size);
+      }
+      else
+      {
+        status = read ? HAL_I2C_Mem_Read_IT(i2c_handle_, address, mem_addr, address_size,
+                                            data, size)
+                      : HAL_I2C_Mem_Write_IT(i2c_handle_, address, mem_addr, address_size,
+                                             data, size);
+      }
     }
     else
     {
-      status = read ? HAL_I2C_Master_Receive_DMA(i2c_handle_, address, data, size)
-                    : HAL_I2C_Master_Transmit_DMA(i2c_handle_, address, data, size);
+      if (dma)
+      {
+        status = read ? HAL_I2C_Master_Receive_DMA(i2c_handle_, address, data, size)
+                      : HAL_I2C_Master_Transmit_DMA(i2c_handle_, address, data, size);
+      }
+      else
+      {
+        status = read ? HAL_I2C_Master_Receive_IT(i2c_handle_, address, data, size)
+                      : HAL_I2C_Master_Transmit_IT(i2c_handle_, address, data, size);
+      }
     }
     if (status != HAL_OK)
     {

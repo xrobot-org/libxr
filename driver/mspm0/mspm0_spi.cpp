@@ -268,7 +268,7 @@ ErrorCode MSPM0SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
   completion_ = callback;
   read_buff_ = read_data;
   busy_ = true;
-  if (need > dma_enable_min_size_)
+  if (in_isr || need > dma_enable_min_size_)
   {
     DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
     NVIC_ClearPendingIRQ(res_.irqn);
@@ -316,7 +316,7 @@ ErrorCode MSPM0SPI::Transfer(bool second, size_t size, Callback callback, bool i
   read_buff_ = {};
   dma_mode_ = DmaMode::DUPLEX;
   busy_ = true;
-  if (size > dma_enable_min_size_)
+  if (in_isr || size > dma_enable_min_size_)
   {
     DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
     NVIC_ClearPendingIRQ(res_.irqn);
@@ -336,10 +336,11 @@ void MSPM0SPI::FinishTransfer(bool in_isr, ErrorCode result)
     return;
   }
   StopDma();
+  const uint32_t BUSY_TIMEOUT_US = in_isr ? 500U : 20000U;
   const auto start = Timebase::GetMicroseconds();
   while (result == ErrorCode::OK && DL_SPI_isBusy(res_.instance))
   {
-    if ((Timebase::GetMicroseconds() - start).ToMicrosecond() >= 20000U)
+    if ((Timebase::GetMicroseconds() - start).ToMicrosecond() >= BUSY_TIMEOUT_US)
     {
       result = ErrorCode::FAILED;
     }

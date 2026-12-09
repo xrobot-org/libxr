@@ -35,9 +35,14 @@ class MSPM0I2C : public I2C
    * @param stage_buffer DMA 暂存缓冲区 / DMA staging buffer.
    * @param dma_enable_min_size 启用 DMA 的最小传输字节数 / Minimum transfer size for DMA.
    * @param config 初始 I2C 总线配置 / Initial I2C configuration.
+   * @param irq_priority NVIC 中断优先级（默认 `1`，范围 `1..((1<<__NVIC_PRIO_BITS)-1)`）
+   * / NVIC interrupt priority (default `1`).
    */
   MSPM0I2C(Resources res, RawData stage_buffer, uint32_t dma_enable_min_size = 8,
-           I2C::Configuration config = {100000});
+           I2C::Configuration config = {100000}, uint32_t irq_priority = 1);
+
+  /// 外部 ISR 分发入口 / External ISR dispatch entry point.
+  static void OnInterrupt(uint8_t index);
 
   ErrorCode Read(uint16_t slave_addr, RawData read_data, Callback callback,
                  bool in_isr = false) override;
@@ -92,6 +97,23 @@ class MSPM0I2C : public I2C
   static constexpr uint8_t MAX_I2C_INSTANCES = 4;
   static constexpr uint8_t INVALID_INSTANCE_INDEX = 0xFF;
 
+  enum class AsyncState : uint8_t
+  {
+    IDLE = 0,
+    TX_DATA,
+    RX_DATA,
+    MEM_READ_ADDR,
+    MEM_READ_DATA
+  };
+
+  void HandleInterrupt();
+  void FinishAsync(bool in_isr, ErrorCode result);
+  ErrorCode StartAsyncWrite(uint16_t addr7, const uint8_t* data, size_t size,
+                            Callback callback);
+  ErrorCode StartAsyncRead(uint16_t addr7, uint8_t* data, size_t size, Callback callback);
+  ErrorCode StartAsyncMemRead(uint16_t addr7, const uint8_t* addr_bytes, size_t addr_size,
+                              uint8_t* rx_data, size_t rx_size, Callback callback);
+
   ErrorCode WaitControllerIdle() const;
 
   ErrorCode WaitTransactionDone() const;
@@ -110,10 +132,22 @@ class MSPM0I2C : public I2C
 
   ErrorCode WaitDmaTransferDone(uint8_t channel_id) const;
 
+  static MSPM0I2C* instance_map_[MAX_I2C_INSTANCES];
+
   Resources res_;
   RawData stage_buffer_;
   uint32_t dma_enable_min_size_;
   bool dma_enabled_ = false;
+  bool async_busy_ = false;
+  AsyncState async_state_ = AsyncState::IDLE;
+  Callback completion_{};
+  uint16_t async_slave_addr_ = 0U;
+  const uint8_t* async_tx_ptr_ = nullptr;
+  size_t async_tx_len_ = 0U;
+  size_t async_tx_sent_ = 0U;
+  uint8_t* async_rx_ptr_ = nullptr;
+  size_t async_rx_len_ = 0U;
+  size_t async_rx_received_ = 0U;
 };
 
 /**
