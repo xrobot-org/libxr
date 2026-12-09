@@ -65,14 +65,19 @@ class PowerManager
    *
    * 优先调用 `libxr_jump_to_bootloader()`（返回则 `Reset()`）；否则仅当
    * `HasPlatformBootloader()` 为真时调用 `EnterBootloader()`，不然回退 `Reset()`。
+   * Calls `libxr_jump_to_bootloader()` first (`Reset()` on return); otherwise calls
+   * `EnterBootloader()` only if `HasPlatformBootloader()` is true, falling back to
+   * `Reset()`.
    */
-  void JumpToBootloader();
+  virtual void JumpToBootloader() final;
 
   /**
    * @brief 跳转到指定地址的应用程序 / Jumps to an application at the given address
    * @param addr 目标应用地址，不可为 `0` / Target app address, must be non-zero
    * @return `0` 返回 `ARG_ERR`；有外部钩子则 `0->OK` / 非 `0->FAILED`；否则检查
-   *         `HasPlatformJumpToApp()` 后调用 `EnterApp(addr)` 或返回 `NOT_SUPPORT`
+   *         `HasPlatformJumpToApp()` 后调用 `EnterApp(addr)` 或返回 `NOT_SUPPORT` /
+   *         `ARG_ERR` on 0; `0->OK` / non-zero->`FAILED` via hook; otherwise
+   *         `EnterApp(addr)` if `HasPlatformJumpToApp()`, else `NOT_SUPPORT`.
    */
   ErrorCode JumpToApp(std::uintptr_t addr);
 
@@ -99,6 +104,10 @@ class PowerManager
 
   /**
    * @brief 在 RamFS 根目录注册 power 命令 / Registers the power command in RamFS root
+   *
+   * 按能力动态开放 `bootloader`/`app` 子命令；首次注册分配不释放，同一对象只应注册一次。
+   * Dynamically enables `bootloader`/`app` by capability; allocates once and never frees;
+   * register once per object.
    * @param ramfs 终端使用的文件系统 / The file system the terminal uses
    */
   void RegisterCommand(RamFS& ramfs);
@@ -108,6 +117,8 @@ class PowerManager
    *
    * 仅当 `HasBootloader()` 为真且 `pin` 电平匹配 `level` 时调用 `JumpToBootloader()`；
    * BSP 须自行处理跨复位防重入。
+   * Calls `JumpToBootloader()` only when `HasBootloader()` is true and `pin` reads
+   * `level`; BSP must prevent cross-reset re-entry.
    * @param pin 检测的引脚 / The pin to check
    * @param level 进入启动加载器的电平 / Active level for bootloader entry
    */
