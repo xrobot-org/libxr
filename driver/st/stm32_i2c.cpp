@@ -687,7 +687,8 @@ ErrorCode STM32I2C::StartTransfer(uint16_t slave_addr, uint16_t mem_addr, RawDat
   {
     return ErrorCode::ARG_ERR;
   }
-  if (recovering_ || transfer_active_)
+  if (recovering_ || transfer_active_ ||
+      (in_isr && __HAL_I2C_GET_FLAG(i2c_handle_, I2C_FLAG_BUSY) != RESET))
   {
     return ErrorCode::BUSY;
   }
@@ -705,18 +706,19 @@ ErrorCode STM32I2C::StartTransfer(uint16_t slave_addr, uint16_t mem_addr, RawDat
     callback.Run(in_isr, ErrorCode::OK);
     return ErrorCode::OK;
   }
-  if (size > dma_enable_min_size_ && (!dma_buff_.addr_ || size > dma_buff_.size_))
+  const bool has_dma =
+      read ? (i2c_handle_->hdmarx != nullptr) : (i2c_handle_->hdmatx != nullptr);
+  // On I2C v1 (HasClockSpeed: F1/F2/F4/L1), HAL_I2C_Mem_*_DMA synchronously calls
+  // I2C_RequestMemoryRead/Write using HAL_GetTick(), which can deadlock an ISR when
+  // priority >= SysTick. Route ISR memory transfers through HAL_I2C_Mem_*_IT instead.
+  const bool mem_dma_blocks_in_isr =
+      in_isr && memory && HasClockSpeed<decltype(i2c_handle_)>::value;
+  const bool dma = (size > dma_enable_min_size_) && has_dma && !mem_dma_blocks_in_isr;
+  const bool use_it = !dma && (in_isr || size > dma_enable_min_size_);
+  if (dma && (!dma_buff_.addr_ || size > dma_buff_.size_))
   {
     return ErrorCode::SIZE_ERR;
   }
-  const bool has_dma =
-      read ? (i2c_handle_->hdmarx != nullptr) : (i2c_handle_->hdmatx != nullptr);
-  // In ISR context, avoid blocking HAL polling (HAL_GetTick()-based) which stalls the
-  // ISR or deadlocks when interrupt priority >= SysTick.
-  const bool dma =
-      (size > dma_enable_min_size_) ||
-      (in_isr && has_dma && dma_buff_.addr_ != nullptr && size <= dma_buff_.size_);
-  const bool use_it = in_isr && !dma;
   const uint16_t address = EncodeHalDevAddress(i2c_handle_, slave_addr);
   const uint16_t address_size =
       length == MemAddrLength::BYTE_8 ? I2C_MEMADD_SIZE_8BIT : I2C_MEMADD_SIZE_16BIT;

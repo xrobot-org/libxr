@@ -615,6 +615,7 @@ HPMI2C::HPMI2C(I2C_Type* i2c, clock_name_t clock, I2C::Configuration config,
   REQUIRE(source_clock_hz_ != 0);
   const ErrorCode ans = SetConfig(config);
   REQUIRE(ans == ErrorCode::OK);
+  (void)EnsureAsyncDmaReady();
 }
 
 ErrorCode HPMI2C::SetAddressMode(AddressMode mode)
@@ -847,6 +848,23 @@ void HPMI2C::RecoverController()
     (void)ApplyConfig(current_config_);
   }
   (void)WaitForBusIdle(i2c_, wait_policy_.bus_idle_timeout_us);
+}
+
+void HPMI2C::RecoverControllerInIsr()
+{
+  if (i2c_ == nullptr)
+  {
+    return;
+  }
+
+  i2c_clear_status(i2c_, I2C_STATUS_CMPL_MASK | I2C_STATUS_ADDRHIT_MASK |
+                             I2C_STATUS_BYTETRANS_MASK | I2C_STATUS_ARBLOSE_MASK);
+  i2c_clear_fifo(i2c_);
+  i2c_reset(i2c_);
+  if (configured_)
+  {
+    (void)ApplyConfig(current_config_);
+  }
 }
 
 void HPMI2C::TryRecoverBusLines()
@@ -1192,7 +1210,14 @@ void HPMI2C::FinishPendingCompletion(PendingAsyncCompletion& pending, bool in_is
   }
   if (pending.should_recover)
   {
-    RecoverController();
+    if (in_isr)
+    {
+      RecoverControllerInIsr();
+    }
+    else
+    {
+      RecoverController();
+    }
     HPMI2CIrqGuard irq_guard;
     ResetAsyncState();
   }
@@ -1210,7 +1235,7 @@ void HPMI2C::CompleteAsyncTransfer(bool in_isr, ErrorCode ans)
 }
 
 ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
-                                  Callback callback)
+                                  Callback callback, bool in_isr)
 {
   if (AsyncTransferActive())
   {
@@ -1221,6 +1246,27 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
   if (ans != ErrorCode::OK)
   {
     return ans;
+  }
+
+  if ((i2c_get_status(i2c_) & I2C_STATUS_BUSBUSY_MASK) != 0U)
+  {
+    if (in_isr || !WaitForBusIdle(i2c_, wait_policy_.bus_idle_timeout_us))
+    {
+      return ErrorCode::BUSY;
+    }
+  }
+
+  if (!async_dma_ready_)
+  {
+    if (in_isr)
+    {
+      return ErrorCode::NOT_SUPPORT;
+    }
+    ans = EnsureAsyncDmaReady();
+    if (ans != ErrorCode::OK)
+    {
+      return ans;
+    }
   }
 
   uint32_t transfer_gen = 0U;
@@ -1237,6 +1283,19 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
   async_ctx_.flags = BuildTransferFlags(kI2CFlagWriteCheckAck);
   async_completion_claim_.store(0U, std::memory_order_release);
 
+  i2c_clear_status(
+      i2c_, I2C_STATUS_CMPL_MASK | I2C_STATUS_ADDRHIT_MASK | I2C_STATUS_ARBLOSE_MASK);
+  i2c_clear_fifo(i2c_);
+  i2c_enable_10bit_address_mode(i2c_, false);
+  i2c_master_set_slave_address(i2c_, slave_addr);
+  i2c_set_direction(i2c_, I2C_DIR_MASTER_WRITE);
+  i2c_master_enable_start_phase(i2c_);
+  i2c_master_enable_addr_phase(i2c_);
+  i2c_master_enable_stop_phase(i2c_);
+  i2c_master_enable_data_phase(i2c_);
+  i2c_set_data_count(i2c_, static_cast<uint32_t>(write_data.size_));
+  i2c_dma_disable(i2c_);
+
   ans = EnableAsyncI2cIrq();
   if (ans != ErrorCode::OK)
   {
@@ -1245,7 +1304,6 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
     return ErrorCode::NOT_SUPPORT;
   }
 
-  i2c_clear_fifo(i2c_);
   ans = StartAsyncWriteDma(write_data.addr_, static_cast<uint32_t>(write_data.size_));
   if (ans != ErrorCode::OK)
   {
@@ -1256,23 +1314,12 @@ ErrorCode HPMI2C::StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
     return ErrorCode::OK;
   }
 
-  hpm_stat_t start_status = i2c_master_start_dma_write(
-      i2c_, slave_addr, static_cast<uint32_t>(write_data.size_));
-  ans = ConvertStatus(start_status);
-  if (ans != ErrorCode::OK)
-  {
-    if (TryAbortAsyncStart(transfer_gen, true, true, ShouldRecover(start_status)))
-    {
-      return ans;
-    }
-    return ErrorCode::OK;
-  }
-
+  i2c_master_issue_data_transmission(i2c_);
   return ErrorCode::OK;
 }
 
 ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
-                                 Callback callback)
+                                 Callback callback, bool in_isr)
 {
   if (AsyncTransferActive())
   {
@@ -1283,6 +1330,27 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
   if (ans != ErrorCode::OK)
   {
     return ans;
+  }
+
+  if ((i2c_get_status(i2c_) & I2C_STATUS_BUSBUSY_MASK) != 0U)
+  {
+    if (in_isr || !WaitForBusIdle(i2c_, wait_policy_.bus_idle_timeout_us))
+    {
+      return ErrorCode::BUSY;
+    }
+  }
+
+  if (!async_dma_ready_)
+  {
+    if (in_isr)
+    {
+      return ErrorCode::NOT_SUPPORT;
+    }
+    ans = EnsureAsyncDmaReady();
+    if (ans != ErrorCode::OK)
+    {
+      return ans;
+    }
   }
 
   uint32_t transfer_gen = 0U;
@@ -1299,6 +1367,19 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
   async_ctx_.flags = kI2CFlagRead;
   async_completion_claim_.store(0U, std::memory_order_release);
 
+  i2c_clear_status(
+      i2c_, I2C_STATUS_CMPL_MASK | I2C_STATUS_ADDRHIT_MASK | I2C_STATUS_ARBLOSE_MASK);
+  i2c_clear_fifo(i2c_);
+  i2c_enable_10bit_address_mode(i2c_, false);
+  i2c_master_set_slave_address(i2c_, slave_addr);
+  i2c_set_direction(i2c_, I2C_DIR_MASTER_READ);
+  i2c_master_enable_start_phase(i2c_);
+  i2c_master_enable_addr_phase(i2c_);
+  i2c_master_enable_stop_phase(i2c_);
+  i2c_master_enable_data_phase(i2c_);
+  i2c_set_data_count(i2c_, static_cast<uint32_t>(read_data.size_));
+  i2c_dma_disable(i2c_);
+
   ans = EnableAsyncI2cIrq();
   if (ans != ErrorCode::OK)
   {
@@ -1307,7 +1388,6 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
     return ErrorCode::NOT_SUPPORT;
   }
 
-  i2c_clear_fifo(i2c_);
   ans = StartAsyncReadDma(read_data.addr_, static_cast<uint32_t>(read_data.size_));
   if (ans != ErrorCode::OK)
   {
@@ -1318,18 +1398,7 @@ ErrorCode HPMI2C::StartReadAsync(uint16_t slave_addr, RawData read_data,
     return ErrorCode::OK;
   }
 
-  hpm_stat_t start_status =
-      i2c_master_start_dma_read(i2c_, slave_addr, static_cast<uint32_t>(read_data.size_));
-  ans = ConvertStatus(start_status);
-  if (ans != ErrorCode::OK)
-  {
-    if (TryAbortAsyncStart(transfer_gen, true, true, ShouldRecover(start_status)))
-    {
-      return ans;
-    }
-    return ErrorCode::OK;
-  }
-
+  i2c_master_issue_data_transmission(i2c_);
   return ErrorCode::OK;
 }
 
@@ -1361,16 +1430,23 @@ ErrorCode HPMI2C::StartMemReadAsync(uint16_t slave_addr, uint16_t mem_addr,
 
   if ((i2c_get_status(i2c_) & I2C_STATUS_BUSBUSY_MASK) != 0U)
   {
-    if (!WaitForBusIdle(i2c_, in_isr ? 100ULL : wait_policy_.bus_idle_timeout_us))
+    if (in_isr || !WaitForBusIdle(i2c_, wait_policy_.bus_idle_timeout_us))
     {
       return ErrorCode::BUSY;
     }
   }
 
-  ans = EnsureAsyncDmaReady();
-  if (ans != ErrorCode::OK)
+  if (!async_dma_ready_)
   {
-    return ans;
+    if (in_isr)
+    {
+      return ErrorCode::NOT_SUPPORT;
+    }
+    ans = EnsureAsyncDmaReady();
+    if (ans != ErrorCode::OK)
+    {
+      return ans;
+    }
   }
 
   uint32_t transfer_gen = 0U;
@@ -1663,17 +1739,36 @@ void HPMI2C::HandleAsyncInterrupt(bool in_isr)
         else
         {
           i2c_clear_status(i2c_, I2C_STATUS_CMPL_MASK);
-          if (async_ctx_.kind == AsyncTransferKind::WRITE &&
-              (async_ctx_.flags & kI2CFlagWriteCheckAck) != 0U &&
-              !I2C_STATUS_ACK_GET(status))
+          if ((status & I2C_STATUS_ADDRHIT_MASK) == 0U)
           {
-            AsyncCompletionStateMachine::MarkI2cDone(async_ctx_, status_i2c_no_ack, true);
+            // Address phase NACK: no data/DMA TC will follow, so complete and abort DMA.
+            AsyncCompletionStateMachine::MarkI2cDone(async_ctx_, status_i2c_no_addr_hit,
+                                                     true);
+            pending = CompleteAsyncTransferLocked(ErrorCode::NO_RESPONSE);
+          }
+          else if (async_ctx_.kind == AsyncTransferKind::WRITE &&
+                   (async_ctx_.flags & kI2CFlagWriteCheckAck) != 0U &&
+                   (!I2C_STATUS_ACK_GET(status) || i2c_get_data_count(i2c_) != 0U))
+          {
+            const hpm_stat_t err_stat = !I2C_STATUS_ACK_GET(status)
+                                            ? status_i2c_no_ack
+                                            : status_i2c_transmit_not_completed;
+            AsyncCompletionStateMachine::MarkI2cDone(async_ctx_, err_stat, true);
+            pending = CompleteAsyncTransferLocked(ConvertStatus(err_stat));
+          }
+          else if ((async_ctx_.kind == AsyncTransferKind::READ ||
+                    async_ctx_.kind == AsyncTransferKind::MEM_READ) &&
+                   i2c_get_data_count(i2c_) != 0U)
+          {
+            AsyncCompletionStateMachine::MarkI2cDone(
+                async_ctx_, status_i2c_transmit_not_completed, true);
+            pending = CompleteAsyncTransferLocked(ErrorCode::FAILED);
           }
           else
           {
             AsyncCompletionStateMachine::MarkI2cDone(async_ctx_, status_success, false);
+            pending = MaybeCompleteAsyncTransferLocked();
           }
-          pending = MaybeCompleteAsyncTransferLocked();
         }
       }
       else
@@ -1887,7 +1982,7 @@ ErrorCode HPMI2C::Read(uint16_t slave_addr, RawData read_data, Callback callback
 
   if (address_mode_ == AddressMode::ADDR_7BIT)
   {
-    return StartReadAsync(slave_addr, read_data, callback);
+    return StartReadAsync(slave_addr, read_data, callback, in_isr);
   }
   if (in_isr)
   {
@@ -2133,7 +2228,7 @@ ErrorCode HPMI2C::Write(uint16_t slave_addr, ConstRawData write_data, Callback c
 
   if (address_mode_ == AddressMode::ADDR_7BIT)
   {
-    return StartWriteAsync(slave_addr, write_data, callback);
+    return StartWriteAsync(slave_addr, write_data, callback, in_isr);
   }
   if (in_isr)
   {
@@ -2256,7 +2351,7 @@ ErrorCode HPMI2C::MemWrite(uint16_t slave_addr, uint16_t mem_addr,
     }
     return StartWriteAsync(slave_addr,
                            ConstRawData(async_mem_tx_buf_, addr_size + write_data.size_),
-                           callback);
+                           callback, true);
   }
 
   ans = EnsureControllerReady();
@@ -2399,6 +2494,8 @@ bool HPMI2C::ShouldRecover(hpm_stat_t status)
 }
 
 void HPMI2C::RecoverController() {}
+
+void HPMI2C::RecoverControllerInIsr() {}
 
 void HPMI2C::TryRecoverBusLines() {}
 

@@ -317,6 +317,8 @@ ErrorCode CH32SPI::PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len)
     {
       if (timed_out())
       {
+        SPI_Cmd(instance_, DISABLE);
+        SPI_Cmd(instance_, ENABLE);
         return ErrorCode::TIMEOUT;
       }
     }
@@ -326,6 +328,8 @@ ErrorCode CH32SPI::PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len)
     {
       if (timed_out())
       {
+        SPI_Cmd(instance_, DISABLE);
+        SPI_Cmd(instance_, ENABLE);
         return ErrorCode::TIMEOUT;
       }
     }

@@ -632,6 +632,8 @@ ErrorCode CH32I2C::StartAsyncTransfer(uint16_t slave_addr, uint16_t mem_addr,
                                       RawData rx_data, bool read, Callback callback,
                                       bool in_isr)
 {
+  // StartAsyncTransfer settles residual STOP->BUSY briefly before arming START
+  // so fast callback reentry does not false-fail BUSY after async STOP.
   constexpr uint32_t BUSY_SETTLE_TASK_US = 2000U;
   constexpr uint32_t BUSY_SETTLE_ISR_US = 100U;
 
@@ -1067,8 +1069,8 @@ void CH32I2C::ServiceInterrupt(bool from_event)
           case AsyncState::START_TX:
             if ((sr1 & kFlagSb) != 0U)
             {
-              I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
-              I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
+              // Write DATAR (clearing SB) before re-enabling I2C_IT_EVT so a
+              // higher-priority EV ISR cannot preempt on stale SB and mask EVT again.
               if (ten_bit_addr_)
               {
                 const uint8_t header =
@@ -1082,16 +1084,28 @@ void CH32I2C::ServiceInterrupt(bool from_event)
                 I2C_Send7bitAddress(instance_, Addr7ToAddr8(async_slave_addr_),
                                     I2C_Direction_Transmitter);
               }
+              I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
+              I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
+            }
+            else
+            {
+              I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
+              I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
             }
             break;
 
           case AsyncState::ADDR10_WR:
             if ((sr1 & kFlagAdd10) != 0U)
             {
-              I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
-              I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
               async_state_ = AsyncState::ADDR_TX;
               I2C_SendData(instance_, static_cast<uint8_t>(async_slave_addr_ & 0xFFU));
+              I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
+              I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
+            }
+            else
+            {
+              I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
+              I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
             }
             break;
 
@@ -1114,9 +1128,9 @@ void CH32I2C::ServiceInterrupt(bool from_event)
               else if (read_)
               {
                 async_state_ = AsyncState::START_RX;
+                I2C_GenerateSTART(instance_, ENABLE);
                 I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
                 I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
-                I2C_GenerateSTART(instance_, ENABLE);
               }
               else
               {
@@ -1125,6 +1139,11 @@ void CH32I2C::ServiceInterrupt(bool from_event)
                 async_state_ = AsyncState::TX_DMA;
                 StartTxDma(async_data_len_);
               }
+            }
+            else
+            {
+              I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
+              I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
             }
             break;
 
@@ -1143,10 +1162,10 @@ void CH32I2C::ServiceInterrupt(bool from_event)
             {
               if (read_)
               {
-                I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
-                I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
                 async_state_ = AsyncState::START_RX;
                 I2C_GenerateSTART(instance_, ENABLE);
+                I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
+                I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
               }
               else
               {
@@ -1170,10 +1189,15 @@ void CH32I2C::ServiceInterrupt(bool from_event)
                   ten_bit_addr_
                       ? static_cast<uint8_t>(0xF0U | ((async_slave_addr_ >> 7) & 0x06U))
                       : Addr7ToAddr8(async_slave_addr_);
-              I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
-              I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
               async_state_ = AsyncState::ADDR_RX;
               I2C_Send7bitAddress(instance_, header, I2C_Direction_Receiver);
+              I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
+              I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
+            }
+            else
+            {
+              I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
+              I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
             }
             break;
 
@@ -1198,6 +1222,11 @@ void CH32I2C::ServiceInterrupt(bool from_event)
                 ClearAddrFlag();
               }
             }
+            else
+            {
+              I2C_ITConfig(instance_, I2C_IT_BUF, DISABLE);
+              I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
+            }
             break;
 
           case AsyncState::TX_DMA:
@@ -1219,6 +1248,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
               {
                 I2C_ITConfig(instance_, static_cast<uint16_t>(I2C_IT_EVT | I2C_IT_BUF),
                              DISABLE);
+                // Do not busy-wait on BUSY in ISR; StartAsyncTransfer settles STOP->BUSY.
                 I2C_GenerateSTOP(instance_, ENABLE);
                 notification = completion_;
                 finished = true;

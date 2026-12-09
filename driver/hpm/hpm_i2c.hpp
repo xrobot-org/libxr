@@ -727,13 +727,14 @@ class HPMI2C final : public I2C
    * Submit one asynchronous master write transaction.
    */
   ErrorCode StartWriteAsync(uint16_t slave_addr, ConstRawData write_data,
-                            Callback callback);
+                            Callback callback, bool in_isr);
 
   /**
    * @brief 后台主机读事务提交 /
    * Submit one asynchronous master read transaction.
    */
-  ErrorCode StartReadAsync(uint16_t slave_addr, RawData read_data, Callback callback);
+  ErrorCode StartReadAsync(uint16_t slave_addr, RawData read_data, Callback callback,
+                           bool in_isr);
 
   /**
    * @brief 后台寄存器读事务提交 /
@@ -868,6 +869,12 @@ class HPMI2C final : public I2C
    * Reset and reinitialize the I2C controller with cached configuration.
    */
   void RecoverController();
+
+  /**
+   * @brief 在中断上下文中无忙等复位并重建 I2C 控制器 /
+   * Reset and reinitialize the I2C controller in ISR context without busy waiting.
+   */
+  void RecoverControllerInIsr();
 
   /**
    * @brief 在 SDA 被拉低且硬件支持时尝试发出 I2C reset clocks /

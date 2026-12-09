@@ -440,12 +440,15 @@ ErrorCode STM32SPI::StartTransfer(RawData read_data, ConstRawData write_data, bo
                       size - write_data.size_);
     }
   }
-  const bool has_dma = (!write || spi_handle_->hdmatx != nullptr) &&
+  const bool need_tx_dma =
+      write || (read && spi_handle_->Init.Direction == SPI_DIRECTION_2LINES);
+  const bool has_dma = (!need_tx_dma || spi_handle_->hdmatx != nullptr) &&
                        (!read || spi_handle_->hdmarx != nullptr);
-  // In ISR context, avoid blocking HAL polling (HAL_GetTick()-based) which stalls the
-  // ISR or deadlocks when interrupt priority >= SysTick.
-  const bool use_dma = (size > dma_enable_min_size_) || (in_isr && has_dma);
-  const bool use_it = in_isr && !use_dma;
+  // In ISR context (or when DMA handles are absent above threshold), route to _IT so HAL
+  // polling (HAL_GetTick()-based) never runs in ISR and 2-line RX DMA never touches null
+  // hdmatx.
+  const bool use_dma = (size > dma_enable_min_size_) && has_dma;
+  const bool use_it = !use_dma && (in_isr || size > dma_enable_min_size_);
   if (use_dma && write)
   {
     STM32_CleanDCacheByAddr(tx.addr_, size);

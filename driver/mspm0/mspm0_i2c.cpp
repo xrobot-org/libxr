@@ -21,16 +21,17 @@ constexpr uint16_t MSPM0_I2C_MAX_TRANSFER_SIZE = 0x0FFF;
 
 constexpr uint32_t MSPM0_I2C_ASYNC_TX_IRQ_BASE =
     DL_I2C_INTERRUPT_CONTROLLER_TX_DONE | DL_I2C_INTERRUPT_CONTROLLER_STOP |
-    DL_I2C_INTERRUPT_CONTROLLER_NACK | DL_I2C_INTERRUPT_CONTROLLER_ARBITRATION_LOST;
+    DL_I2C_INTERRUPT_CONTROLLER_NACK | DL_I2C_INTERRUPT_CONTROLLER_ARBITRATION_LOST |
+    DL_I2C_INTERRUPT_TIMEOUT_A;
 
 constexpr uint32_t MSPM0_I2C_ASYNC_RX_IRQ_MASK =
     DL_I2C_INTERRUPT_CONTROLLER_RXFIFO_TRIGGER | DL_I2C_INTERRUPT_CONTROLLER_RX_DONE |
     DL_I2C_INTERRUPT_CONTROLLER_STOP | DL_I2C_INTERRUPT_CONTROLLER_NACK |
-    DL_I2C_INTERRUPT_CONTROLLER_ARBITRATION_LOST;
+    DL_I2C_INTERRUPT_CONTROLLER_ARBITRATION_LOST | DL_I2C_INTERRUPT_TIMEOUT_A;
 
 constexpr uint32_t MSPM0_I2C_ASYNC_MEM_ADDR_IRQ_MASK =
     DL_I2C_INTERRUPT_CONTROLLER_TX_DONE | DL_I2C_INTERRUPT_CONTROLLER_NACK |
-    DL_I2C_INTERRUPT_CONTROLLER_ARBITRATION_LOST;
+    DL_I2C_INTERRUPT_CONTROLLER_ARBITRATION_LOST | DL_I2C_INTERRUPT_TIMEOUT_A;
 
 // 两个 DMA 绑定都存在时才启用 DMA；未绑定时保留轮询 I2C。
 // Enable DMA only when both channels are bound; otherwise retain polling I2C.
@@ -123,6 +124,7 @@ constexpr bool mspm0_i2c_is_valid_addr7(uint16_t slave_addr)
 
 void mspm0_i2c_recover_controller(I2C_Regs* instance)
 {
+  DL_I2C_disableTimeoutA(instance);
   DL_I2C_disableInterrupt(instance, 0xFFFFFFFFU);
   DL_I2C_clearInterruptStatus(instance, 0xFFFFFFFFU);
   DL_I2C_disableControllerReadOnTXEmpty(instance);
@@ -994,6 +996,8 @@ ErrorCode MSPM0I2C::StartAsyncWrite(uint16_t addr7, const uint8_t* data, size_t 
   {
     irq_mask |= DL_I2C_INTERRUPT_CONTROLLER_TXFIFO_TRIGGER;
   }
+  DL_I2C_setTimeoutACount(res_.instance, 0xFFU);
+  DL_I2C_enableTimeoutA(res_.instance);
   NVIC_ClearPendingIRQ(res_.irqn);
   DL_I2C_enableInterrupt(res_.instance, irq_mask);
   DL_I2C_startControllerTransfer(res_.instance, addr7, DL_I2C_CONTROLLER_DIRECTION_TX,
@@ -1032,6 +1036,8 @@ ErrorCode MSPM0I2C::StartAsyncRead(uint16_t addr7, uint8_t* data, size_t size,
   async_state_ = AsyncState::RX_DATA;
   async_busy_ = true;
 
+  DL_I2C_setTimeoutACount(res_.instance, 0xFFU);
+  DL_I2C_enableTimeoutA(res_.instance);
   NVIC_ClearPendingIRQ(res_.irqn);
   DL_I2C_enableInterrupt(res_.instance, MSPM0_I2C_ASYNC_RX_IRQ_MASK);
   DL_I2C_startControllerTransfer(res_.instance, addr7, DL_I2C_CONTROLLER_DIRECTION_RX,
@@ -1071,6 +1077,8 @@ ErrorCode MSPM0I2C::StartAsyncMemRead(uint16_t addr7, const uint8_t* addr_bytes,
   async_state_ = AsyncState::MEM_READ_ADDR;
   async_busy_ = true;
 
+  DL_I2C_setTimeoutACount(res_.instance, 0xFFU);
+  DL_I2C_enableTimeoutA(res_.instance);
   NVIC_ClearPendingIRQ(res_.irqn);
   DL_I2C_enableInterrupt(res_.instance, MSPM0_I2C_ASYNC_MEM_ADDR_IRQ_MASK);
   DL_I2C_startControllerTransferAdvanced(
@@ -1082,6 +1090,7 @@ ErrorCode MSPM0I2C::StartAsyncMemRead(uint16_t addr7, const uint8_t* addr_bytes,
 
 void MSPM0I2C::FinishAsync(bool in_isr, ErrorCode result)
 {
+  DL_I2C_disableTimeoutA(res_.instance);
   auto callback = completion_;
   completion_ = {};
   async_state_ = AsyncState::IDLE;
@@ -1119,13 +1128,20 @@ void MSPM0I2C::HandleInterrupt()
     return;
   }
 
-  if ((status & (DL_I2C_INTERRUPT_CONTROLLER_NACK |
-                 DL_I2C_INTERRUPT_CONTROLLER_ARBITRATION_LOST)) != 0U ||
+  if ((status &
+       (DL_I2C_INTERRUPT_CONTROLLER_NACK | DL_I2C_INTERRUPT_CONTROLLER_ARBITRATION_LOST |
+        DL_I2C_INTERRUPT_TIMEOUT_A)) != 0U ||
       CheckControllerError() != ErrorCode::OK)
   {
-    const ErrorCode err = ((status & DL_I2C_INTERRUPT_CONTROLLER_NACK) != 0U)
-                              ? ErrorCode::NO_RESPONSE
-                              : ErrorCode::FAILED;
+    ErrorCode err = ErrorCode::FAILED;
+    if ((status & DL_I2C_INTERRUPT_TIMEOUT_A) != 0U)
+    {
+      err = ErrorCode::TIMEOUT;
+    }
+    else if ((status & DL_I2C_INTERRUPT_CONTROLLER_NACK) != 0U)
+    {
+      err = ErrorCode::NO_RESPONSE;
+    }
     mspm0_i2c_recover_controller(res_.instance);
     FinishAsync(true, err);
     return;
