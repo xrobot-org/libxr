@@ -4,10 +4,35 @@
 
 #include "stdio.hpp"
 
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+extern "C" __attribute__((weak)) void libxr_jump_to_bootloader(void);
+extern "C" __attribute__((weak)) int libxr_jump_to_app(std::uintptr_t addr);
+#endif
+
 using namespace LibXR;
 
 namespace
 {
+
+void PrintUsage(bool has_bootloader, bool has_app)
+{
+  if (has_bootloader && has_app)
+  {
+    STDIO::Print<"usage: power reset|shutdown|bootloader|app\r\n">();
+  }
+  else if (has_bootloader)
+  {
+    STDIO::Print<"usage: power reset|shutdown|bootloader\r\n">();
+  }
+  else if (has_app)
+  {
+    STDIO::Print<"usage: power reset|shutdown|app\r\n">();
+  }
+  else
+  {
+    STDIO::Print<"usage: power reset|shutdown\r\n">();
+  }
+}
 
 /**
  * @brief power 命令的执行函数 / Executes the power command
@@ -17,6 +42,9 @@ namespace
  */
 int PowerCommand(PowerManager* power, int argc, char** argv)
 {
+  const bool has_bootloader = power->HasBootloader();
+  const bool has_app = power->HasApp();
+
   if (argc == 2 && std::strcmp(argv[1], "reset") == 0)
   {
     power->Reset();
@@ -27,16 +55,84 @@ int PowerCommand(PowerManager* power, int argc, char** argv)
     power->Shutdown();
     return 0;
   }
-  if (argc == 2 && std::strcmp(argv[1], "bootloader") == 0)
+  if (has_bootloader && argc == 2 && std::strcmp(argv[1], "bootloader") == 0)
   {
     power->JumpToBootloader();
     return 0;
   }
-  STDIO::Print<"usage: power reset|shutdown|bootloader\r\n">();
+  if (has_app && argc == 2 && std::strcmp(argv[1], "app") == 0)
+  {
+    if (power->JumpToApp(power->GetAppAddress()) == ErrorCode::OK)
+    {
+      return 0;
+    }
+    STDIO::Print<"power app failed\r\n">();
+    return -1;
+  }
+  PrintUsage(has_bootloader, has_app);
   return -1;
 }
 
 }  // namespace
+
+bool PowerManager::HasExternalBootloader()
+{
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+  return libxr_jump_to_bootloader != nullptr;
+#else
+  return false;
+#endif
+}
+
+bool PowerManager::HasExternalApp()
+{
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+  return libxr_jump_to_app != nullptr;
+#else
+  return false;
+#endif
+}
+
+bool PowerManager::HasBootloader() const
+{
+  return HasExternalBootloader() || HasPlatformBootloader();
+}
+
+bool PowerManager::HasApp() const
+{
+  return app_addr_ != 0U && (HasExternalApp() || HasPlatformJumpToApp());
+}
+
+void PowerManager::JumpToBootloader()
+{
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+  if (libxr_jump_to_bootloader != nullptr)
+  {
+    libxr_jump_to_bootloader();
+    // 外部钩子返回视为未完成跳转，兜底执行一次复位，不再串联进入平台内置入口。
+    // If the external hook returns without transferring control, fall back to Reset()
+    // once rather than chaining into the platform bootloader entry.
+    Reset();
+    return;
+  }
+#endif
+  EnterBootloader();
+}
+
+ErrorCode PowerManager::JumpToApp(std::uintptr_t addr)
+{
+  if (addr == 0U)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+  if (libxr_jump_to_app != nullptr)
+  {
+    return (libxr_jump_to_app(addr) == 0) ? ErrorCode::OK : ErrorCode::FAILED;
+  }
+#endif
+  return EnterApp(addr);
+}
 
 void PowerManager::RegisterCommand(RamFS& ramfs)
 {
@@ -46,6 +142,10 @@ void PowerManager::RegisterCommand(RamFS& ramfs)
 
 void PowerManager::CheckBootloaderPin(GPIO& pin, bool level)
 {
+  if (!HasBootloader())
+  {
+    return;
+  }
   if (pin.Read() == level)
   {
     JumpToBootloader();

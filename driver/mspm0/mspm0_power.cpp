@@ -22,7 +22,14 @@ using namespace LibXR;
  * the pins, which meets that order. The check uses the SHDNIOLOCK bit of SYSSTATUS
  * rather than RSTCAUSE, which is cleared on read.
  */
-MSPM0PowerManager::MSPM0PowerManager()
+MSPM0PowerManager::MSPM0PowerManager() { ReleaseShutdownIo(); }
+
+MSPM0PowerManager::MSPM0PowerManager(std::uintptr_t app_addr) : PowerManager(app_addr)
+{
+  ReleaseShutdownIo();
+}
+
+void MSPM0PowerManager::ReleaseShutdownIo()
 {
   if (DL_SYSCTL_getStatus() & DL_SYSCTL_STATUS_SHUTDOWN_IO_LOCK_TRUE)
   {
@@ -89,7 +96,7 @@ void MSPM0PowerManager::Shutdown()
  * covers the stack, so interrupts are off and only registers are used; the operands are
  * low registers because the Thumb-1 str takes r0-r7 only.
  */
-void MSPM0PowerManager::JumpToBootloader()
+void MSPM0PowerManager::EnterBootloader()
 {
   __disable_irq();
   const uint32_t size = reinterpret_cast<uint32_t>(&__StackTop) - 0x20200000U;

@@ -8,7 +8,9 @@
 
 using namespace LibXR;
 
-HPMPowerManager::HPMPowerManager() {}
+HPMPowerManager::HPMPowerManager() = default;
+
+HPMPowerManager::HPMPowerManager(std::uintptr_t app_addr) : PowerManager(app_addr) {}
 
 void HPMPowerManager::Reset()
 {
@@ -35,7 +37,7 @@ void HPMPowerManager::Shutdown()
 #endif
 }
 
-void HPMPowerManager::JumpToBootloader()
+void HPMPowerManager::EnterBootloader()
 {
   disable_global_irq(CSR_MSTATUS_MIE_MASK);
   api_boot_arg_t arg;
