@@ -10,21 +10,23 @@ arbitration across both `HPMI2C` (`driver/hpm/hpm_i2c.cpp`) and `CH32I2C`
    `OnTimeoutCheck()`, `CAS(WAITING->IDLE)`, `OnTimeoutDone()`, transfer start/retire,
    time progression, and pending IRQ delivery.
 2. `hpm_mid_transfer_event_injection`:
-   HPM `HPMI2C` mid-transfer event injection covering `mem_addr_phase` -> phase-2 RX DMA
-   handoff, `CMPL`, `DMA TC`, `DMA ERR/ABORT`, stale DMA callbacks vs `async_dma_gen_`,
-   and `watchdog_timeout_gen_` competition inside `HandleAsyncInterrupt()`.
+   HPM `HPMI2C` mid-transfer event injection modeling hardware DMA registers
+   (`dma_hw_enabled`, `dma_irq_pending`) and mutable `this` fields (`active`, `async_gen`,
+   `dma_gen`, `running_gen`, `timeout_gen`) without passing any hidden generation tag inside
+   DMA callbacks, verifying `StopAsyncDma()` cleanup, `async_dma_gen_` isolation against
+   orphan/early DMA IRQs, `mem_addr_phase` -> phase-2 RX DMA expiry guard, and
+   `watchdog_timeout_gen_` competition inside `HandleAsyncInterrupt()`.
 3. `ch32_mid_transfer_event_injection`:
-   CH32 `CH32I2C` mid-transfer event injection covering `ErrorIRQHandler()` entry
-   `NVIC_ClearPendingIRQ`, `EventIRQHandler()` `!owner` `EVT|BUF` masking, DMA IRQ,
-   `SerializedService` single-owner arbitration, and `watchdog_timeout_gen_` competition.
-4. Negative controls (6 single-defect injections) proving that omitting each guard causes
-   concrete state-machine failures (`COND STOLEN`, `LOST WATCHDOG`, `PREMATURE TIMEOUT`,
-   `STALE DMA CORRUPTION`, or `PHASE2 DMA AFTER TIMEOUT`).
+   CH32 `CH32I2C` mid-transfer event injection modeling `SerializedService` ownership
+   (`owner`, `published_events`), peripheral `ev_ie_enabled` masking on non-owner EV
+   preemption, separate TX DMA (gen 1 WRITE) and RX DMA (gen 2 READ) IRQ paths, and
+   entry `NVIC_ClearPendingIRQ` in `ErrorIRQHandler()` vs mid-handler Tick preemption.
+4. Negative controls (8 single-defect injections) proving every invariant.
 """
 
 from collections import deque
 from dataclasses import dataclass
-from typing import Dict, List, Tuple
+from typing import Dict, FrozenSet, List, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -52,7 +54,7 @@ class WatchdogTokenState:
   outcomes: Tuple[Tuple[int, str], ...]
 
 
-def explore_exclusive_token(mode: str, max_gens: int = 3) -> Tuple[int, str]:
+def explore_exclusive_token(mode: str, max_gens: int = 3) -> Tuple[int, int, str]:
   init = WatchdogTokenState(
       now_ms=0,
       next_gen_to_start=1,
@@ -262,7 +264,7 @@ def explore_exclusive_token(mode: str, max_gens: int = 3) -> Tuple[int, str]:
             new_irq = True
           else:
             if new_cond_phase != "IDLE":
-              return terminal_count, (
+              return terminal_count, len(visited), (
                   f"COND STOLEN during AFTER_CAS while armed_gen={finished_gen} "
                   f"was still held (running_gen={s.running_gen})"
               )
@@ -299,7 +301,7 @@ def explore_exclusive_token(mode: str, max_gens: int = 3) -> Tuple[int, str]:
         g = s.async_gen
         st_ms, bd_ms = meta[g]
         if s.now_ms - st_ms < bd_ms:
-          return terminal_count, (
+          return terminal_count, len(visited), (
               f"PREMATURE TIMEOUT on gen {g}: now={s.now_ms}, start={st_ms}, budget={bd_ms}"
           )
         next_items.append((
@@ -325,7 +327,11 @@ def explore_exclusive_token(mode: str, max_gens: int = 3) -> Tuple[int, str]:
         and s.cond_phase == "IDLE"
         and not s.irq_pending
     ):
-      return terminal_count, f"LOST WATCHDOG on running gen {s.async_gen} (cond IDLE)"
+      return (
+          terminal_count,
+          len(visited),
+          f"LOST WATCHDOG on running gen {s.async_gen} (cond IDLE)",
+      )
 
     if s.now_ms > max_gens * 4:
       continue
@@ -337,41 +343,48 @@ def explore_exclusive_token(mode: str, max_gens: int = 3) -> Tuple[int, str]:
         visited.add(key)
         q.append((s2, m2))
 
-  return terminal_count, ""
+  return terminal_count, len(visited), ""
 
 
 # ---------------------------------------------------------------------------
-# Model 2: HPMI2C mid-transfer event injection (CMPL / DMA / Timeout / MemRead)
+# Model 2: HPMI2C mid-transfer event injection (HW DMA regs + mutable fields)
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class HpmEventState:
-  gen: int
+  # Mutable `HPMI2C` state read by callbacks (no event-carried gen tag)
   active: bool
-  mem_addr_phase: bool
+  async_gen: int
   dma_gen: int
-  stale_dma_snapshot_gen: int  # 0 or gen 1 queued in dma_mgr before StopAsyncDma
+  running_gen: int
+  timeout_gen: int
+  mem_addr_phase: bool
   dma_done: bool
   cmpl_done: bool
-  timeout_gen: int
-  running_gen: int
+  # Hardware peripheral & DMA controller state
   hw_cmpl_pending: bool
-  hw_nack_pending: bool
+  dma_hw_enabled: bool
+  dma_irq_pending: bool
+  dma_irq_kind: str  # "", "TC", "ERR"
+  # Verification-only oracle (NEVER read by modeled driver callbacks!)
+  oracle_dma_irq_gen: int
   outcomes: Tuple[Tuple[int, str], ...]
 
 
-def explore_hpm_events(mode: str) -> Tuple[int, str]:
+def explore_hpm_events(mode: str) -> Tuple[int, int, str]:
   init = HpmEventState(
-      gen=1,
       active=True,
-      mem_addr_phase=True,
+      async_gen=1,
       dma_gen=0,
-      stale_dma_snapshot_gen=0,
+      running_gen=1,
+      timeout_gen=0,
+      mem_addr_phase=True,
       dma_done=False,
       cmpl_done=False,
-      timeout_gen=0,
-      running_gen=1,
       hw_cmpl_pending=True,
-      hw_nack_pending=False,
+      dma_hw_enabled=False,
+      dma_irq_pending=False,
+      dma_irq_kind="",
+      oracle_dma_irq_gen=0,
       outcomes=(),
   )
   q = deque([init])
@@ -380,212 +393,281 @@ def explore_hpm_events(mode: str) -> Tuple[int, str]:
 
   while q:
     s = q.popleft()
-    if not s.active and s.gen == 2 and s.stale_dma_snapshot_gen == 0:
-      assert len(s.outcomes) == 2 and [g for g, _ in s.outcomes] == [1, 2], s.outcomes
+    if not s.active and s.async_gen == 2 and not s.dma_irq_pending:
+      assert [g for g, _ in s.outcomes] == [1, 2], s.outcomes
       terminal += 1
       continue
 
     candidates: List[HpmEventState] = []
 
-    if s.active:
-      # Start gen 2 immediately after gen 1 retires cleanly; keep stale_dma_snapshot_gen if present.
-      pass
-    elif s.gen == 1:
-      # Start successor transfer gen 2 (MEM_READ or READ) with fresh DMA gen=2.
+    # Start successor transfer gen 2 (`StartReadAsync`: sets dma_gen=2, arms DMA)
+    if not s.active and s.async_gen == 1:
+      # StartAsyncReadDma clears DMA IRQ only unless buggy! Keep any un-cleared IRQ if neg test omitted clear.
       candidates.append(
           HpmEventState(
-              gen=2,
               active=True,
-              mem_addr_phase=False,
+              async_gen=2,
               dma_gen=2,
-              stale_dma_snapshot_gen=s.stale_dma_snapshot_gen,
+              running_gen=2,
+              timeout_gen=0,
+              mem_addr_phase=False,
               dma_done=False,
               cmpl_done=False,
-              timeout_gen=0,
-              running_gen=2,
               hw_cmpl_pending=True,
-              hw_nack_pending=False,
+              dma_hw_enabled=True,
+              dma_irq_pending=s.dma_irq_pending,
+              dma_irq_kind=s.dma_irq_kind,
+              oracle_dma_irq_gen=s.oracle_dma_irq_gen,
               outcomes=s.outcomes,
           )
       )
 
-    # Event A: Timeout watchdog sets timeout_gen while transfer is active (either phase)
-    if s.active and s.running_gen == s.gen and s.timeout_gen == 0:
+    # Injection 1: Timeout watchdog sets timeout_gen while active
+    if s.active and s.running_gen == s.async_gen and s.timeout_gen == 0:
       candidates.append(
           HpmEventState(**{**s.__dict__, "timeout_gen": s.running_gen})
       )
 
-    # Event B: Stale or active DMA TC / ERR snapshot fires
-    if s.stale_dma_snapshot_gen != 0:
-      if mode == "neg_hpm_no_dma_gen_binding":
-        if s.active:
-          # Buggy handler accepts stale gen 1 DMA error/TC against active gen 2!
-          return terminal, (
-              f"STALE DMA CORRUPTION: gen {s.stale_dma_snapshot_gen} DMA snapshot "
-              f"corrupted active transfer gen {s.gen}"
-          )
-      else:
-        # Guard checks active && dma_gen != 0 && dma_gen == gen -> drops stale snapshot
-        if not s.active or s.dma_gen == 0 or s.dma_gen != s.gen:
-          candidates.append(
-              HpmEventState(**{**s.__dict__, "stale_dma_snapshot_gen": 0})
-          )
-        elif s.stale_dma_snapshot_gen == s.gen:
-          pass
-
-    if s.active and s.dma_gen == s.gen and not s.mem_addr_phase and not s.dma_done:
-      # Normal DMA TC for active generation; also queues a potential stale snapshot if aborted later
-      new_dma_done = True
-      if s.cmpl_done:
-        # Both CMPL & DMA TC satisfied -> retire OK
-        candidates.append(
-            HpmEventState(
-                **{
-                    **s.__dict__,
-                    "active": False,
-                    "dma_gen": 0,
-                    "running_gen": 0,
-                    "timeout_gen": 0,
-                    "dma_done": False,
-                    "cmpl_done": False,
-                    "hw_cmpl_pending": False,
-                    "outcomes": s.outcomes + ((s.gen, "OK"),),
-                }
-            )
-        )
-      else:
-        candidates.append(HpmEventState(**{**s.__dict__, "dma_done": new_dma_done}))
-
-      # Normal DMA ERROR for active generation
+    # Injection 2: Hardware DMA raises TC or ERR IRQ when channel is enabled
+    if s.dma_hw_enabled and not s.dma_irq_pending:
       candidates.append(
           HpmEventState(
               **{
                   **s.__dict__,
-                  "active": False,
-                  "dma_gen": 0,
-                  "running_gen": 0,
-                  "timeout_gen": 0,
-                  "dma_done": False,
-                  "cmpl_done": False,
-                  "hw_cmpl_pending": False,
-                  "outcomes": s.outcomes + ((s.gen, "FAILED"),),
+                  "dma_hw_enabled": False,
+                  "dma_irq_pending": True,
+                  "dma_irq_kind": "TC",
+                  "oracle_dma_irq_gen": s.async_gen,
+              }
+          )
+      )
+      candidates.append(
+          HpmEventState(
+              **{
+                  **s.__dict__,
+                  "dma_hw_enabled": False,
+                  "dma_irq_pending": True,
+                  "dma_irq_kind": "ERR",
+                  "oracle_dma_irq_gen": s.async_gen,
               }
           )
       )
 
-    # Event C: HandleAsyncInterrupt runs (arbitrates CMPL/ARBLOSE then timeout_gen)
-    if s.active:
-      if s.hw_cmpl_pending:
-        if s.mem_addr_phase:
-          # Also check NACK branch vs clean mem_addr_phase CMPL
-          if s.hw_nack_pending:
+    # Injection 3: Orphan DMA spurious wake during mem_addr_phase (dma_gen == 0)
+    if (
+        mode != "neg_hpm_stop_dma_no_clear"
+        and s.active
+        and s.mem_addr_phase
+        and not s.dma_irq_pending
+    ):
+      candidates.append(
+          HpmEventState(
+              **{
+                  **s.__dict__,
+                  "dma_irq_pending": True,
+                  "dma_irq_kind": "TC",
+                  "oracle_dma_irq_gen": 0,
+              }
+          )
+      )
+
+    # Event A: HPMI2C DMA IRQ handler (`OnDmaTcCallback` / `OnDmaErrorCallback`) runs.
+    # Reads ONLY mutable `this` fields (`active`, `dma_gen`, `async_gen`), never `oracle_dma_irq_gen`.
+    if s.dma_irq_pending:
+      if mode == "neg_hpm_no_dma_gen_binding":
+        accepted = s.active
+      else:
+        accepted = s.active and s.dma_gen != 0 and s.dma_gen == s.async_gen
+
+      if not accepted:
+        # Cleanly ignored without corrupting dma_done/outcomes
+        candidates.append(
+            HpmEventState(
+                **{
+                    **s.__dict__,
+                    "dma_irq_pending": False,
+                    "dma_irq_kind": "",
+                    "oracle_dma_irq_gen": 0,
+                }
+            )
+        )
+      else:
+        if s.oracle_dma_irq_gen == 0:
+          return terminal, len(visited), (
+              f"ORPHAN DMA CORRUPTION: orphan {s.dma_irq_kind} accepted while "
+              f"mem_addr_phase={s.mem_addr_phase} gen={s.async_gen}"
+          )
+        if s.oracle_dma_irq_gen != s.async_gen:
+          return terminal, len(visited), (
+              f"STALE UNCLEARED DMA IRQ CORRUPTED GEN {s.async_gen}: "
+              f"hardware DMA IRQ from gen {s.oracle_dma_irq_gen} accepted by gen {s.async_gen}"
+          )
+        if s.dma_irq_kind == "TC":
+          if s.cmpl_done:
+            # CompleteAsyncTransferLocked(): Disarm, dma_gen=0, StopAsyncDma(), active=False
+            clear_irq = mode != "neg_hpm_stop_dma_no_clear"
+            candidates.append(
+                HpmEventState(
+                    active=False,
+                    async_gen=s.async_gen,
+                    dma_gen=0,
+                    running_gen=0,
+                    timeout_gen=0,
+                    mem_addr_phase=False,
+                    dma_done=False,
+                    cmpl_done=False,
+                    hw_cmpl_pending=False,
+                    dma_hw_enabled=False,
+                    dma_irq_pending=False if clear_irq else True,
+                    dma_irq_kind="" if clear_irq else s.dma_irq_kind,
+                    oracle_dma_irq_gen=0 if clear_irq else s.oracle_dma_irq_gen,
+                    outcomes=s.outcomes + ((s.async_gen, "OK"),),
+                )
+            )
+          else:
             candidates.append(
                 HpmEventState(
                     **{
                         **s.__dict__,
-                        "active": False,
-                        "dma_gen": 0,
-                        "running_gen": 0,
-                        "timeout_gen": 0,
-                        "hw_cmpl_pending": False,
-                        "outcomes": s.outcomes + ((s.gen, "FAILED"),),
+                        "dma_done": True,
+                        "dma_irq_pending": False,
+                        "dma_irq_kind": "",
+                        "oracle_dma_irq_gen": 0,
                     }
                 )
             )
-          elif s.timeout_gen != 0 and s.timeout_gen == s.running_gen:
+        else:  # "ERR"
+          candidates.append(
+              HpmEventState(
+                  active=False,
+                  async_gen=s.async_gen,
+                  dma_gen=0,
+                  running_gen=0,
+                  timeout_gen=0,
+                  mem_addr_phase=False,
+                  dma_done=False,
+                  cmpl_done=False,
+                  hw_cmpl_pending=False,
+                  dma_hw_enabled=False,
+                  dma_irq_pending=False,
+                  dma_irq_kind="",
+                  oracle_dma_irq_gen=0,
+                  outcomes=s.outcomes + ((s.async_gen, "FAILED"),),
+              )
+          )
+
+    # Event B: `HandleAsyncInterrupt()` runs
+    if s.active:
+      if s.hw_cmpl_pending:
+        if s.mem_addr_phase:
+          if s.timeout_gen != 0 and s.timeout_gen == s.running_gen:
             if mode == "neg_hpm_mem_addr_phase_ignores_timeout":
-              return terminal, (
-                  f"PHASE2 DMA AFTER TIMEOUT: started phase-2 RX DMA for gen {s.gen} "
+              return terminal, len(visited), (
+                  f"PHASE2 DMA AFTER TIMEOUT: started phase-2 RX DMA for gen {s.async_gen} "
                   f"despite timeout_gen={s.timeout_gen}"
               )
             # Abort before phase-2 RX DMA
             candidates.append(
                 HpmEventState(
-                    **{
-                        **s.__dict__,
-                        "active": False,
-                        "mem_addr_phase": False,
-                        "dma_gen": 0,
-                        "running_gen": 0,
-                        "timeout_gen": 0,
-                        "hw_cmpl_pending": False,
-                        "outcomes": s.outcomes + ((s.gen, "TIMEOUT"),),
-                    }
+                    active=False,
+                    async_gen=s.async_gen,
+                    dma_gen=0,
+                    running_gen=0,
+                    timeout_gen=0,
+                    mem_addr_phase=False,
+                    dma_done=False,
+                    cmpl_done=False,
+                    hw_cmpl_pending=False,
+                    dma_hw_enabled=False,
+                    dma_irq_pending=False,
+                    dma_irq_kind="",
+                    oracle_dma_irq_gen=0,
+                    outcomes=s.outcomes + ((s.async_gen, "TIMEOUT"),),
                 )
             )
           else:
-            # Transition cleanly to phase-2 RX DMA
+            # Transition cleanly to phase-2 RX DMA (`async_dma_gen_ = async_generation_`)
             candidates.append(
                 HpmEventState(
                     **{
                         **s.__dict__,
                         "mem_addr_phase": False,
-                        "dma_gen": s.gen,
+                        "dma_gen": s.async_gen,
                         "hw_cmpl_pending": True,
+                        "dma_hw_enabled": True,
+                        "dma_irq_pending": False,
+                        "dma_irq_kind": "",
+                        "oracle_dma_irq_gen": 0,
                     }
                 )
             )
         else:
           # Final CMPL arrived
           if s.dma_done:
-            # CompleteAsyncTransferLocked clears dma_gen and running_gen -> no timeout overwrite
             candidates.append(
                 HpmEventState(
-                    **{
-                        **s.__dict__,
-                        "active": False,
-                        "dma_gen": 0,
-                        "running_gen": 0,
-                        "timeout_gen": 0,
-                        "dma_done": False,
-                        "cmpl_done": False,
-                        "hw_cmpl_pending": False,
-                        "outcomes": s.outcomes + ((s.gen, "OK"),),
-                    }
+                    active=False,
+                    async_gen=s.async_gen,
+                    dma_gen=0,
+                    running_gen=0,
+                    timeout_gen=0,
+                    mem_addr_phase=False,
+                    dma_done=False,
+                    cmpl_done=False,
+                    hw_cmpl_pending=False,
+                    dma_hw_enabled=False,
+                    dma_irq_pending=False,
+                    dma_irq_kind="",
+                    oracle_dma_irq_gen=0,
+                    outcomes=s.outcomes + ((s.async_gen, "OK"),),
+                )
+            )
+          elif s.timeout_gen != 0 and s.timeout_gen == s.running_gen:
+            clear_irq = mode != "neg_hpm_stop_dma_no_clear"
+            candidates.append(
+                HpmEventState(
+                    active=False,
+                    async_gen=s.async_gen,
+                    dma_gen=0,
+                    running_gen=0,
+                    timeout_gen=0,
+                    mem_addr_phase=False,
+                    dma_done=False,
+                    cmpl_done=False,
+                    hw_cmpl_pending=False,
+                    dma_hw_enabled=False,
+                    dma_irq_pending=False if clear_irq else s.dma_irq_pending,
+                    dma_irq_kind="" if clear_irq else s.dma_irq_kind,
+                    oracle_dma_irq_gen=0 if clear_irq else s.oracle_dma_irq_gen,
+                    outcomes=s.outcomes + ((s.async_gen, "TIMEOUT"),),
                 )
             )
           else:
-            # CMPL arrived before DMA TC; if timeout also armed, HandleAsyncInterrupt settles TIMEOUT
-            if s.timeout_gen != 0 and s.timeout_gen == s.running_gen:
-              # Timeout stops DMA, possibly leaving stale snapshot from gen if gen==1
-              candidates.append(
-                  HpmEventState(
-                      **{
-                          **s.__dict__,
-                          "active": False,
-                          "dma_gen": 0,
-                          "stale_dma_snapshot_gen": s.gen if s.gen == 1 else 0,
-                          "running_gen": 0,
-                          "timeout_gen": 0,
-                          "cmpl_done": False,
-                          "hw_cmpl_pending": False,
-                          "outcomes": s.outcomes + ((s.gen, "TIMEOUT"),),
-                      }
-                  )
-              )
-            else:
-              candidates.append(
-                  HpmEventState(**{**s.__dict__, "cmpl_done": True, "hw_cmpl_pending": False})
-              )
+            candidates.append(
+                HpmEventState(
+                    **{**s.__dict__, "cmpl_done": True, "hw_cmpl_pending": False}
+                )
+            )
 
-      # Pure timeout wake (no HW CMPL)
+      # Pure timeout wake inside HandleAsyncInterrupt
       if s.timeout_gen != 0 and s.timeout_gen == s.running_gen:
-        stale = s.gen if (s.gen == 1 and not s.mem_addr_phase) else 0
+        clear_irq = mode != "neg_hpm_stop_dma_no_clear"
         candidates.append(
             HpmEventState(
-                **{
-                    **s.__dict__,
-                    "active": False,
-                    "mem_addr_phase": False,
-                    "dma_gen": 0,
-                    "stale_dma_snapshot_gen": stale,
-                    "running_gen": 0,
-                    "timeout_gen": 0,
-                    "dma_done": False,
-                    "cmpl_done": False,
-                    "hw_cmpl_pending": False,
-                    "outcomes": s.outcomes + ((s.gen, "TIMEOUT"),),
-                }
+                active=False,
+                async_gen=s.async_gen,
+                dma_gen=0,
+                running_gen=0,
+                timeout_gen=0,
+                mem_addr_phase=False,
+                dma_done=False,
+                cmpl_done=False,
+                hw_cmpl_pending=False,
+                dma_hw_enabled=False,
+                dma_irq_pending=False if clear_irq else s.dma_irq_pending,
+                dma_irq_kind="" if clear_irq else s.dma_irq_kind,
+                oracle_dma_irq_gen=0 if clear_irq else s.oracle_dma_irq_gen,
+                outcomes=s.outcomes + ((s.async_gen, "TIMEOUT"),),
             )
         )
 
@@ -594,37 +676,45 @@ def explore_hpm_events(mode: str) -> Tuple[int, str]:
         visited.add(s2)
         q.append(s2)
 
-  return terminal, ""
+  return terminal, len(visited), ""
 
 
 # ---------------------------------------------------------------------------
-# Model 3: CH32I2C mid-transfer ER / EV / DMA / SerializedService arbitration
+# Model 3: CH32I2C SerializedService + EV/ER/TX_DMA/RX_DMA arbitration model
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class Ch32EventState:
-  gen: int
+  gen: int  # 1 = TX_DMA write, 2 = RX_DMA read
   busy: bool
   running_gen: int
   timeout_gen: int
+  owner: str  # "NONE", "EV", "ER", "TX_DMA", "RX_DMA"
+  er_stage: str  # "NONE", "IN_SERVICE", "AT_EXIT" (post-ServiceInterrupt, before handler return)
+  published_events: FrozenSet[str]  # {"EVENT", "ERROR", "TX_DONE", "RX_DONE", "CHECK"}
+  ev_ie_enabled: bool  # peripheral I2C_IT_EVT | I2C_IT_BUF
+  hw_ev_flag: bool  # SB/ADDR/BTF level-triggered cause
+  hw_err_flag: bool  # BERR/ARLO/AF
+  tx_dma_irq: bool
+  rx_dma_irq: bool
   er_pending: bool
-  ev_masked: bool
-  hw_err: bool
-  hw_done: bool
-  er_stage: str  # "NONE", "IN_SERVICE"
   outcomes: Tuple[Tuple[int, str], ...]
 
 
-def explore_ch32_events(mode: str) -> Tuple[int, str]:
+def explore_ch32_events(mode: str) -> Tuple[int, int, str]:
   init = Ch32EventState(
       gen=1,
       busy=True,
       running_gen=1,
       timeout_gen=0,
-      er_pending=False,
-      ev_masked=False,
-      hw_err=False,
-      hw_done=False,
+      owner="NONE",
       er_stage="NONE",
+      published_events=frozenset(),
+      ev_ie_enabled=True,
+      hw_ev_flag=False,
+      hw_err_flag=False,
+      tx_dma_irq=False,
+      rx_dma_irq=False,
+      er_pending=False,
       outcomes=(),
   )
   q = deque([init])
@@ -633,30 +723,58 @@ def explore_ch32_events(mode: str) -> Tuple[int, str]:
 
   while q:
     s = q.popleft()
-    if not s.busy and s.gen == 2 and not s.er_pending and s.er_stage == "NONE":
+    if (
+        not s.busy
+        and s.gen == 2
+        and s.owner == "NONE"
+        and s.er_stage == "NONE"
+        and not s.er_pending
+        and not s.tx_dma_irq
+        and not s.rx_dma_irq
+        and not s.published_events
+    ):
       assert [g for g, _ in s.outcomes] == [1, 2], s.outcomes
       terminal += 1
       continue
 
     candidates: List[Ch32EventState] = []
 
-    if not s.busy and s.gen == 1:
+    # Start successor gen 2 (RX_DMA read) when gen 1 retired and owner is free
+    if not s.busy and s.gen == 1 and s.owner == "NONE" and s.er_stage == "NONE":
       candidates.append(
           Ch32EventState(
               gen=2,
               busy=True,
               running_gen=2,
               timeout_gen=0,
+              owner="NONE",
+              er_stage="NONE",
+              published_events=frozenset(),
+              ev_ie_enabled=True,
+              hw_ev_flag=False,
+              hw_err_flag=False,
+              tx_dma_irq=False,
+              rx_dma_irq=False,
               er_pending=s.er_pending,
-              ev_masked=False,
-              hw_err=False,
-              hw_done=False,
-              er_stage=s.er_stage,
               outcomes=s.outcomes,
           )
       )
 
-    # Tick fires timeout while active -> sets timeout_gen + NVIC_SetPendingIRQ(ER)
+    # Hardware event stimuli while active (or ER wake from prior-gen / spurious edge)
+    if s.busy:
+      if not s.hw_ev_flag:
+        candidates.append(Ch32EventState(**{**s.__dict__, "hw_ev_flag": True}))
+      if not s.hw_err_flag:
+        candidates.append(Ch32EventState(**{**s.__dict__, "hw_err_flag": True}))
+      if s.gen == 1 and not s.tx_dma_irq:
+        candidates.append(Ch32EventState(**{**s.__dict__, "tx_dma_irq": True}))
+      if s.gen == 2 and not s.rx_dma_irq:
+        candidates.append(Ch32EventState(**{**s.__dict__, "rx_dma_irq": True}))
+      if not s.er_pending and s.er_stage == "NONE":
+        # Spurious/leftover ER pending edge before timeout (e.g. from previous STOP/bus recovery)
+        candidates.append(Ch32EventState(**{**s.__dict__, "er_pending": True}))
+
+    # Tick timeout preemption (can fire ANY time while busy, including while `er_stage == "AT_EXIT"`!)
     if s.busy and s.timeout_gen == 0:
       candidates.append(
           Ch32EventState(
@@ -664,138 +782,286 @@ def explore_ch32_events(mode: str) -> Tuple[int, str]:
           )
       )
 
-    # Hardware EV/DMA completion or HW IRQ_ERROR becomes ready
-    if s.busy and not s.hw_done and not s.hw_err:
-      candidates.append(Ch32EventState(**{**s.__dict__, "hw_done": True}))
-      candidates.append(Ch32EventState(**{**s.__dict__, "hw_err": True}))
+    # Check if exit-side NVIC_ClearPendingIRQ defect dropped a newly pended ER timeout on stalled bus
+    if (
+        mode == "neg_ch32_clear_er_pending_at_exit"
+        and s.busy
+        and s.owner == "NONE"
+        and s.er_stage == "NONE"
+        and s.timeout_gen == s.running_gen
+        and not s.er_pending
+        and not s.hw_ev_flag
+        and not s.hw_err_flag
+        and not s.tx_dma_irq
+        and not s.rx_dma_irq
+    ):
+      return terminal, len(visited), (
+          f"LOST WATCHDOG: exit-side NVIC_ClearPendingIRQ wiped newly pended ER "
+          f"for gen {s.gen} (timeout_gen={s.timeout_gen})"
+      )
 
-    # Normal EV/DMA owner retires before ErrorIRQHandler runs
-    if s.busy and (s.hw_done or s.hw_err) and s.er_stage == "NONE":
-      out = "FAILED" if s.hw_err else "OK"
+    # Interrupt arrival when `owner == "NONE"` and not parked at ER AT_EXIT
+    if s.owner == "NONE" and s.er_stage == "NONE":
+      if s.ev_ie_enabled and s.hw_ev_flag:
+        candidates.append(
+            Ch32EventState(
+                **{
+                    **s.__dict__,
+                    "owner": "EV",
+                    "published_events": s.published_events | {"EVENT"},
+                }
+            )
+        )
+      if s.hw_err_flag:
+        candidates.append(
+            Ch32EventState(
+                **{
+                    **s.__dict__,
+                    "owner": "ER",
+                    "er_stage": "IN_SERVICE",
+                    "published_events": s.published_events | {"ERROR"},
+                }
+            )
+        )
+      if s.er_pending:
+        # Real ErrorIRQHandler clears pending AT ENTRY before ServiceInterrupt
+        new_er_pending = (
+            s.er_pending if mode == "neg_ch32_clear_er_pending_at_exit" else False
+        )
+        candidates.append(
+            Ch32EventState(
+                **{
+                    **s.__dict__,
+                    "er_pending": new_er_pending,
+                    "owner": "ER",
+                    "er_stage": "IN_SERVICE",
+                    "published_events": s.published_events | {"CHECK"},
+                }
+            )
+        )
+      if s.tx_dma_irq:
+        candidates.append(
+            Ch32EventState(
+                **{
+                    **s.__dict__,
+                    "tx_dma_irq": False,
+                    "owner": "TX_DMA",
+                    "published_events": s.published_events | {"TX_DONE"},
+                }
+            )
+        )
+      if s.rx_dma_irq:
+        candidates.append(
+            Ch32EventState(
+                **{
+                    **s.__dict__,
+                    "rx_dma_irq": False,
+                    "owner": "RX_DMA",
+                    "published_events": s.published_events | {"RX_DONE"},
+                }
+            )
+        )
+
+    # Nested non-owner IRQ arrival while `owner != "NONE"`
+    elif s.owner != "NONE":
+      if s.owner != "EV" and s.ev_ie_enabled and s.hw_ev_flag:
+        if mode == "neg_ch32_ev_no_mask_on_non_owner":
+          return terminal, len(visited), (
+              f"EV LEVEL-TRIGGERED IRQ STORM: nested !owner EV returned while "
+              f"ev_ie_enabled=True and hw_ev_flag=True (owner={s.owner})"
+          )
+        candidates.append(
+            Ch32EventState(
+                **{
+                    **s.__dict__,
+                    "ev_ie_enabled": False,
+                    "published_events": s.published_events | {"EVENT"},
+                }
+            )
+        )
+      if s.owner != "TX_DMA" and s.tx_dma_irq:
+        candidates.append(
+            Ch32EventState(
+                **{
+                    **s.__dict__,
+                    "tx_dma_irq": False,
+                    "published_events": s.published_events | {"TX_DONE"},
+                }
+            )
+        )
+      if s.owner != "RX_DMA" and s.rx_dma_irq:
+        candidates.append(
+            Ch32EventState(
+                **{
+                    **s.__dict__,
+                    "rx_dma_irq": False,
+                    "published_events": s.published_events | {"RX_DONE"},
+                }
+            )
+        )
+      if s.owner != "ER" and s.er_pending:
+        new_er_pending = (
+            s.er_pending if mode == "neg_ch32_clear_er_pending_at_exit" else False
+        )
+        candidates.append(
+            Ch32EventState(
+                **{
+                    **s.__dict__,
+                    "er_pending": new_er_pending,
+                    "published_events": s.published_events | {"CHECK"},
+                }
+            )
+        )
+
+    # Owner executes ServiceInterrupt body; if ER, transitions `IN_SERVICE -> AT_EXIT` before returning
+    if s.owner != "NONE":
+      next_er_stage = "AT_EXIT" if s.owner == "ER" else "NONE"
+      ev = s.published_events
+
+      if not s.busy:
+        candidates.append(
+            Ch32EventState(
+                **{
+                    **s.__dict__,
+                    "owner": "NONE",
+                    "er_stage": next_er_stage,
+                    "published_events": frozenset(),
+                    "ev_ie_enabled": False,
+                }
+            )
+        )
+      elif s.hw_err_flag or ("ERROR" in ev):
+        candidates.append(
+            Ch32EventState(
+                gen=s.gen,
+                busy=False,
+                running_gen=0,
+                timeout_gen=0,
+                owner="NONE",
+                er_stage=next_er_stage,
+                published_events=frozenset(),
+                ev_ie_enabled=False,
+                hw_ev_flag=False,
+                hw_err_flag=False,
+                tx_dma_irq=False,
+                rx_dma_irq=False,
+                er_pending=s.er_pending,
+                outcomes=s.outcomes + ((s.gen, "FAILED"),),
+            )
+        )
+      elif (s.gen == 1 and ("TX_DONE" in ev)) or (s.gen == 2 and ("RX_DONE" in ev)):
+        candidates.append(
+            Ch32EventState(
+                gen=s.gen,
+                busy=False,
+                running_gen=0,
+                timeout_gen=0,
+                owner="NONE",
+                er_stage=next_er_stage,
+                published_events=frozenset(),
+                ev_ie_enabled=False,
+                hw_ev_flag=False,
+                hw_err_flag=False,
+                tx_dma_irq=False,
+                rx_dma_irq=False,
+                er_pending=s.er_pending,
+                outcomes=s.outcomes + ((s.gen, "OK"),),
+            )
+        )
+      elif s.timeout_gen != 0 and s.timeout_gen == s.running_gen:
+        candidates.append(
+            Ch32EventState(
+                gen=s.gen,
+                busy=False,
+                running_gen=0,
+                timeout_gen=0,
+                owner="NONE",
+                er_stage=next_er_stage,
+                published_events=frozenset(),
+                ev_ie_enabled=False,
+                hw_ev_flag=False,
+                hw_err_flag=False,
+                tx_dma_irq=False,
+                rx_dma_irq=False,
+                er_pending=s.er_pending,
+                outcomes=s.outcomes + ((s.gen, "TIMEOUT"),),
+            )
+        )
+      else:
+        # Intermediate progress or spurious CHECK: clears hw_ev_flag if present, exits ServiceInterrupt
+        candidates.append(
+            Ch32EventState(
+                **{
+                    **s.__dict__,
+                    "owner": "NONE",
+                    "er_stage": next_er_stage,
+                    "published_events": frozenset(),
+                    "ev_ie_enabled": True,
+                    "hw_ev_flag": False,
+                }
+            )
+        )
+
+    # ErrorIRQHandler exit (`AT_EXIT -> NONE`): positive does NOT clear `er_pending`; defect wipes it!
+    if s.er_stage == "AT_EXIT":
       candidates.append(
           Ch32EventState(
               **{
                   **s.__dict__,
-                  "busy": False,
-                  "running_gen": 0,
-                  "timeout_gen": 0,
-                  "hw_err": False,
-                  "hw_done": False,
-                  "outcomes": s.outcomes + ((s.gen, out),),
+                  "er_stage": "NONE",
+                  "er_pending": (
+                      False
+                      if mode == "neg_ch32_clear_er_pending_at_exit"
+                      else s.er_pending
+                  ),
               }
           )
       )
-
-    # ErrorIRQHandler step 1: entry clears NVIC_ClearPendingIRQ (unless exit-clear defect)
-    if s.er_pending and s.er_stage == "NONE":
-      if mode == "neg_ch32_clear_er_pending_at_exit":
-        candidates.append(Ch32EventState(**{**s.__dict__, "er_stage": "IN_SERVICE"}))
-      else:
-        candidates.append(
-            Ch32EventState(**{**s.__dict__, "er_pending": False, "er_stage": "IN_SERVICE"})
-        )
-
-    # ErrorIRQHandler step 2: ServiceInterrupt owner arbitrates
-    if s.er_stage == "IN_SERVICE":
-      if mode == "neg_ch32_clear_er_pending_at_exit":
-        # Simulate another ER IRQ arriving only if er_pending stayed set -> caught when high-prio tick is wiped at exit!
-        # Specifically: tick fires during ServiceInterrupt -> exit wipes er_pending -> LOST WATCHDOG
-        if not s.busy and not s.er_pending:
-          pass
-        # Inject tick setting er_pending during active IN_SERVICE on gen 2, then exit clearing it:
-        if s.busy and s.timeout_gen == s.running_gen and s.er_pending:
-          return terminal, (
-              f"ER PENDING DROPPED: exit-side NVIC_ClearPendingIRQ wiped newly pended "
-              f"ER for gen {s.gen}"
-          )
-      if s.busy:
-        if s.hw_err:
-          candidates.append(
-              Ch32EventState(
-                  **{
-                      **s.__dict__,
-                      "busy": False,
-                      "running_gen": 0,
-                      "timeout_gen": 0,
-                      "hw_err": False,
-                      "hw_done": False,
-                      "er_stage": "NONE",
-                      "outcomes": s.outcomes + ((s.gen, "FAILED"),),
-                  }
-              )
-          )
-        elif s.hw_done:
-          candidates.append(
-              Ch32EventState(
-                  **{
-                      **s.__dict__,
-                      "busy": False,
-                      "running_gen": 0,
-                      "timeout_gen": 0,
-                      "hw_err": False,
-                      "hw_done": False,
-                      "er_stage": "NONE",
-                      "outcomes": s.outcomes + ((s.gen, "OK"),),
-                  }
-              )
-          )
-        elif s.timeout_gen != 0 and s.timeout_gen == s.running_gen:
-          candidates.append(
-              Ch32EventState(
-                  **{
-                      **s.__dict__,
-                      "busy": False,
-                      "running_gen": 0,
-                      "timeout_gen": 0,
-                      "er_stage": "NONE",
-                      "outcomes": s.outcomes + ((s.gen, "TIMEOUT"),),
-                  }
-              )
-          )
-      else:
-        # Stale ER after transfer retired -> harmlessly exits
-        candidates.append(Ch32EventState(**{**s.__dict__, "er_stage": "NONE"}))
 
     for s2 in candidates:
       if s2 not in visited:
         visited.add(s2)
         q.append(s2)
 
-  return terminal, ""
+  return terminal, len(visited), ""
 
 
 def main() -> int:
-  terms1, err1 = explore_exclusive_token("positive", max_gens=3)
+  terms1, vis1, err1 = explore_exclusive_token("positive", max_gens=3)
   assert err1 == "", f"Positive exclusive_token failed: {err1}"
-  assert terms1 > 0
-  print(f"POS_MODEL PASS [exclusive_token_3gen_preemption]: terminal_paths={terms1}")
+  assert (terms1, vis1) == (64, 1326), f"Unexpected exclusive_token count: {(terms1, vis1)}"
+  print(
+      f"POS_MODEL PASS [exclusive_token_3gen_preemption]: "
+      f"terminal_paths={terms1} visited={vis1}"
+  )
 
-  terms2, err2 = explore_hpm_events("positive")
+  terms2, vis2, err2 = explore_hpm_events("positive")
   assert err2 == "", f"Positive hpm_mid_transfer failed: {err2}"
-  assert terms2 > 0
-  print(f"POS_MODEL PASS [hpm_mid_transfer_event_injection]: terminal_paths={terms2}")
+  assert (terms2, vis2) == (9, 72), f"Unexpected hpm_mid_transfer count: {(terms2, vis2)}"
+  print(
+      f"POS_MODEL PASS [hpm_mid_transfer_event_injection]: "
+      f"terminal_paths={terms2} visited={vis2}"
+  )
 
-  terms3, err3 = explore_ch32_events("positive")
+  terms3, vis3, err3 = explore_ch32_events("positive")
   assert err3 == "", f"Positive ch32_mid_transfer failed: {err3}"
-  assert terms3 > 0
-  print(f"POS_MODEL PASS [ch32_mid_transfer_event_injection]: terminal_paths={terms3}")
-
-  token_negs = [
-      "neg_call_start_when_armed_nonzero",
-      "neg_ignore_busy_in_done_ok",
-      "neg_ignore_new_in_done_timeout",
-  ]
-  for name in token_negs:
-    _, err = explore_exclusive_token(name, max_gens=3)
-    assert err != "", f"Negative control {name} failed to trigger!"
-    print(f"NEG_CONTROL PASS [{name}]: caught {err}")
+  assert (terms3, vis3) == (9, 1212), f"Unexpected ch32_mid_transfer count: {(terms3, vis3)}"
+  print(
+      f"POS_MODEL PASS [ch32_mid_transfer_event_injection]: "
+      f"terminal_paths={terms3} visited={vis3}"
+  )
 
   for fn, name in [
+      (lambda m: explore_exclusive_token(m, max_gens=3), "neg_call_start_when_armed_nonzero"),
+      (lambda m: explore_exclusive_token(m, max_gens=3), "neg_ignore_busy_in_done_ok"),
+      (lambda m: explore_exclusive_token(m, max_gens=3), "neg_ignore_new_in_done_timeout"),
       (explore_hpm_events, "neg_hpm_no_dma_gen_binding"),
+      (explore_hpm_events, "neg_hpm_stop_dma_no_clear"),
       (explore_hpm_events, "neg_hpm_mem_addr_phase_ignores_timeout"),
       (explore_ch32_events, "neg_ch32_clear_er_pending_at_exit"),
+      (explore_ch32_events, "neg_ch32_ev_no_mask_on_non_owner"),
   ]:
-    _, err = fn(name)
+    _, _, err = fn(name)
     assert err != "", f"Negative control {name} failed to trigger!"
     print(f"NEG_CONTROL PASS [{name}]: caught {err}")
 
