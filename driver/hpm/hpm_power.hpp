@@ -17,6 +17,13 @@ class HPMPowerManager : public PowerManager
   explicit HPMPowerManager();
 
   /**
+   * @brief 构造并配置应用入口地址 / Construct with an application entry address.
+   * @param app_addr 应用入口地址；为 `0` 表示未配置 /
+   *                 Application entry address; `0` leaves it unset.
+   */
+  explicit HPMPowerManager(std::uintptr_t app_addr);
+
+  /**
    * @brief PPOR 软件复位整机 / Reset the device via PPOR.
    *
    * 做法与 SDK 的 DFU 触发例程一致：使能软件复位源后按 24 个计数（约 1 微秒）触发复位。
@@ -40,13 +47,24 @@ class HPMPowerManager : public PowerManager
   void Shutdown() override;
 
   /**
-   * @brief 进入 ROM ISP / Enter the ROM ISP bootloader.
+   * @brief 显式进入 ROM ISP / Explicitly enter the ROM ISP bootloader.
    *
-   * 关中断后调用 ROM API 进入 ISP，外设由 ROM 自动探测；正常不返回，返回时复位整机。
-   * Disables interrupts and calls the ROM API to enter ISP with auto-detected
-   * peripherals; does not normally return, and resets the device if it does.
+   * HPM5301/5361 ROM USB ISP 未枚举、UART0 ISP 待实板验收，`HasPlatformBootloader()`
+   * 暂为 `false`（无外部钩子时 `power bootloader` 返回 `-1`、`CheckBootloaderPin()`
+   * 直接返回、直调 `JumpToBootloader()` 回退 `Reset()`）。
+   * ROM USB ISP did not enumerate and UART0 ISP awaits hardware check, so
+   * `HasPlatformBootloader()` stays `false` (`power bootloader` returns `-1`,
+   * `CheckBootloaderPin()` returns early, and direct `JumpToBootloader()` falls back to
+   * `Reset()`).
    */
-  void JumpToBootloader() override;
+  void EnterRomBootloader() { EnterBootloader(); }
+
+ protected:
+  /**
+   * @brief 调用 ROM API 进入 ISP，正常不返回，返回时复位整机 /
+   *        Enter the ROM ISP bootloader; resets the device if it returns.
+   */
+  void EnterBootloader() override;
 };
 
 }  // namespace LibXR

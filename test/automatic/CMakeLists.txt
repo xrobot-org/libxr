@@ -260,6 +260,21 @@ if(_xr_driver STREQUAL "linux")
   set_tests_properties(test_linux_can_error PROPERTIES TIMEOUT 10)
 endif()
 
+# Standalone strong-hook test for PowerManager weak ELF overrides + GC resistance.
+add_executable(test_power_hooks driver/power/test_power_hooks.cpp)
+target_include_directories(
+  test_power_hooks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/.."
+)
+target_link_libraries(test_power_hooks PRIVATE xr)
+if(LIBXR_SHARED_BUILD)
+  set_target_properties(test_power_hooks PROPERTIES ENABLE_EXPORTS ON)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+  target_compile_options(test_power_hooks PRIVATE -ffunction-sections -fdata-sections)
+  target_link_options(test_power_hooks PRIVATE -Wl,--gc-sections)
+endif()
+add_test(NAME test_power_hooks COMMAND test_power_hooks)
+set_tests_properties(test_power_hooks PROPERTIES TIMEOUT 10)
+
 # USB 仿真后端和 DAP 仿真（driver/usb/sim/usb_sim.cmake）。
 # The USB simulation backend and the DAP simulation (driver/usb/sim/usb_sim.cmake).
 include(driver/usb/sim/usb_sim.cmake)

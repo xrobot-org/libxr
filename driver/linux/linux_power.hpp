@@ -22,6 +22,13 @@ class LinuxPowerManager : public PowerManager
   LinuxPowerManager() = default;
 
   /**
+   * @brief 构造并配置应用入口地址 / Construct with an application entry address
+   * @param app_addr 应用入口或向量表地址；为 `0` 表示未配置 /
+   *                 Application entry or vector table address; `0` leaves it unset
+   */
+  explicit LinuxPowerManager(std::uintptr_t app_addr) : PowerManager(app_addr) {}
+
+  /**
    * @brief 重启系统 / Reboot system
    */
   void Reset() override
