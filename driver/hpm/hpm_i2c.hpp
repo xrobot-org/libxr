@@ -101,6 +101,38 @@ namespace LibXR
  * `should_recover` are updated through the internal AsyncCompletionStateMachine
  * helper, leaving IRQ and DMA callbacks to report events only.
  *
+ * 在途看门狗状态迁移（`STARTING -> RUNNING -> RETIRING`）：
+ * `StartWriteAsync()` / `StartReadAsync()` / `StartMemReadAsync()` 在 `HPMI2CIrqGuard`
+ * 内随传输下发同步设置 `watchdog_running_gen_`（若 `watchdog_armed_gen_ == 0U` 则占用
+ * 独占令牌并调用 `async_timeout_cond_.Start()`），跳过 `0U` 与未退防/待消费代际；
+ * PLIC 路由与 M-mode 中断源由 `EnsureAsyncI2cIrqRegistered()` 保持常开，单笔仅开关外设
+ * `INTEN`。若在途超时，`OnTimeoutDone()` 在 `HPMI2CIrqGuard` 下写入
+ * `watchdog_timeout_gen_`， 执行 `fence iorw, iorw` 后调用 `__plic_set_irq_pending()`
+ * 挂起 `async_irq_`（若已被 新传输覆盖则按 `Timebase`
+ * 剩余预算重挂）。`HandleAsyncInterrupt()` 作为唯一仲裁出口， 优先结算硬件
+ * `ARBLOSE`/`CMPL`（`mem_addr_phase` 在进二阶段 RX DMA 前复核是否已到期）， 未结算且命中
+ * `watchdog_timeout_gen_` 时进入 `CompleteAsyncTransferLocked(TIMEOUT)`：
+ * `DisarmAsyncWatchdogLocked()`、清零 `async_dma_gen_`（隔离过期 DMA 快照）、关外设 IE、
+ * 停 DMA、释放总线相位、调用 `RecoverControllerInIsr()` + `ResetAsyncState()`
+ * 并仅回调一次。
+ *
+ * Watchdog state-transition contract (`STARTING -> RUNNING -> RETIRING`):
+ * `StartWriteAsync()`, `StartReadAsync()`, and `StartMemReadAsync()` arm
+ * `watchdog_running_gen_` inside `HPMI2CIrqGuard` atomically when issuing the transfer
+ * (claiming the exclusive `watchdog_armed_gen_` token and calling
+ * `async_timeout_cond_.Start()` only when `watchdog_armed_gen_ == 0U`, while skipping
+ * `0U` and still-referenced generations). `EnsureAsyncI2cIrqRegistered()` keeps the PLIC
+ * route and M-mode source enabled across transactions while `EnableAsyncI2cIrq()` /
+ * `DisableAsyncI2cIrq()` toggle only peripheral `INTEN`. On expiry, `OnTimeoutDone()`
+ * latches `watchdog_timeout_gen_` under `HPMI2CIrqGuard`, executes `fence iorw, iorw`,
+ * and software-pends `async_irq_` via PLIC (or re-arms using remaining `Timebase` budget
+ * when a newer generation is active). `HandleAsyncInterrupt()` prioritizes hardware
+ * `ARBLOSE`/`CMPL` (re-checking expiry in `mem_addr_phase` before starting phase-2 RX
+ * DMA), and otherwise claims single retirement via `CompleteAsyncTransferLocked()`:
+ * `DisarmAsyncWatchdogLocked()`, `async_dma_gen_ = 0U` (rejecting stale DMA snapshots),
+ * peripheral IE disable, DMA stop, bus release, `RecoverControllerInIsr()`,
+ * `ResetAsyncState()`, and one completion callback.
+ *
  * 当 DMA 后台事务正在进行时，同步 Read / Write / MemRead / MemWrite、顺序
  * SequenceRead / SequenceWrite 以及扩展 flags 手动 phase 入口会返回 `BUSY`；
  * 低层手动 helper 在清 FIFO、改 CTRL/INTEN 或发 START 前返回 HPM SDK 的

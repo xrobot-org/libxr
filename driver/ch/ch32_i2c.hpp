@@ -34,6 +34,35 @@ namespace LibXR
  * and ThreadX provide the tick automatically, while bare-metal builds must call
  *       `DriverAsyncCondition::RegisterTickSource()` and `OnTick()` periodically before
  *       the first async transfer to enable the watchdog.
+ *
+ * @note 在途看门狗状态迁移（`STARTING -> RUNNING -> RETIRING`）：
+ *       `StartAsyncTransfer()` 在 `Ch32IrqGuard` 内生成非零代际（跳过 `0U` 与
+ *       `watchdog_armed_gen_` / `watchdog_timeout_gen_`），同域发出 `START`、开启
+ *       `I2C_IT_EVT | I2C_IT_ERR` 并调用 `ArmAsyncWatchdogLocked()`（仅在
+ *       `watchdog_armed_gen_ == 0U` 时占有 `async_timeout_cond_`）。超时触发时
+ *       `OnTimeoutDone()` 在 `Ch32IrqGuard` 下发布 `watchdog_timeout_gen_`（若已被新代
+ *       覆盖则按 `Timebase` 剩余毫秒重挂），执行 `fence iorw, iorw` 后挂起
+ *       `CH32_I2C_ER_IRQ_MAP[id_]`。`ErrorIRQHandler()` 入口先清 `NVIC_ClearPendingIRQ`
+ *       再进入 `ServiceInterrupt(false)`；嵌套失主时由 `irq_service_` 记录事件并仅在 EV
+ *       分支屏蔽 `EVT | BUF`，唯一 owner 优先处理硬件 `IRQ_ERROR` 或正常终态，否则仲裁
+ *       `watchdog_timeout_gen_ == watchdog_running_gen_`：调用
+ * `DisarmAsyncWatchdogLocked()` 与 `RecoverAfterImmediateFailure(true)`（停
+ * DMA、必要时重建外设、清零 `busy_`）后仅回调一次。 Watchdog state-transition contract
+ * (`STARTING -> RUNNING -> RETIRING`): `StartAsyncTransfer()` allocates a non-zero
+ * generation (skipping `0U`, `watchdog_armed_gen_`, and `watchdog_timeout_gen_`) and
+ * commits `START`, `I2C_IT_EVT | I2C_IT_ERR`, and `ArmAsyncWatchdogLocked()` together
+ * inside `Ch32IrqGuard` (calling `async_timeout_cond_.Start()` only when
+ *       `watchdog_armed_gen_ == 0U`). On tick expiry, `OnTimeoutDone()` publishes
+ *       `watchdog_timeout_gen_` under `Ch32IrqGuard` (or re-arms using remaining
+ *       `Timebase` budget if superseded by a newer generation), executes `fence iorw,
+ * iorw`, and pends `CH32_I2C_ER_IRQ_MAP[id_]`. `ErrorIRQHandler()` clears PFIC pending
+ *       via `NVIC_ClearPendingIRQ` at entry before calling `ServiceInterrupt(false)`.
+ *       Nested non-owners publish events to `irq_service_` (masking `EVT | BUF` on EV
+ *       entry), while the single `irq_service_` owner prioritizes hardware `IRQ_ERROR` or
+ *       normal completion and otherwise arbitrates `watchdog_timeout_gen_`: disarming via
+ *       `DisarmAsyncWatchdogLocked()`, recovering via
+ * `RecoverAfterImmediateFailure(true)` (DMA disable, controller reset when BUSY, clearing
+ * `busy_`), and running one callback.
  */
 class CH32I2C : public I2C
 {
