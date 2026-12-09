@@ -49,12 +49,16 @@ class HPMPowerManager : public PowerManager
   /**
    * @brief 显式进入 ROM ISP / Explicitly enter the ROM ISP bootloader.
    *
-   * HPM5301/5361 ROM USB ISP 实测尚未稳定枚举，因此默认不通过 `HasBootloader()`
-   * 对外声明内置 bootloader 能力；需要 UART0 ROM ISP 的 BSP 可直接调用此接口或通过
-   * `libxr_jump_to_bootloader` 显式接管。
-   * Because HPM5301/5361 ROM USB ISP has not been verified reliably, HPM leaves
-   * `HasPlatformBootloader()` disabled by default; BSPs using UART0 ROM ISP can call
-   * this helper directly or bind `libxr_jump_to_bootloader`.
+   * HPM5301/5361 ROM USB ISP 实测未枚举、UART0 ISP 待实板验收，因此
+   * `HasPlatformBootloader()` 暂返回 `false`（默认不开放 `power bootloader` 与
+   * `CheckBootloaderPin()`）。无外部钩子时直接调用继承来的 `JumpToBootloader()` 或
+   * 此显式入口仍会执行 `EnterBootloader()` 进入 ROM ISP；使用 TinyUF2 等方案的 BSP
+   * 可通过 `libxr_jump_to_bootloader` 显式接管并开启能力。
+   * HPM5301/5361 ROM USB ISP did not enumerate and UART0 ISP awaits hardware checks, so
+   * `HasPlatformBootloader()` defaults to `false` (disabling `power bootloader` and
+   * `CheckBootloaderPin()` unless an external hook is linked). Calling
+   * `JumpToBootloader()` directly without a hook or calling this method still runs
+   * `EnterBootloader()`.
    */
   void EnterRomBootloader() { EnterBootloader(); }
 

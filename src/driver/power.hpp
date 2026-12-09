@@ -6,6 +6,35 @@
 #include "libxr_def.hpp"
 #include "ramfs.hpp"
 
+extern "C"
+{
+  /**
+   * @brief 可选的 BSP bootloader 跳转钩子（强定义放在最终可执行目标中） /
+   *        Optional BSP bootloader jump hook (define strongly in the final target)
+   *
+   * 存在外部定义时优先于平台内置入口；须同步完成跳转或复位，禁止抛出异常穿过 C ABI。
+   * 若意外返回，基类 `JumpToBootloader()` 会兜底调用一次 `Reset()`。
+   * When defined by the BSP, overrides the platform bootloader entry; must transfer
+   * control or reset synchronously without throwing exceptions across the C ABI. If it
+   * returns, `PowerManager::JumpToBootloader()` calls `Reset()` once.
+   */
+  void libxr_jump_to_bootloader(void);
+
+  /**
+   * @brief 可选的 BSP 应用跳转钩子（强定义放在最终可执行目标中） /
+   *        Optional BSP application jump hook (define strongly in the final target)
+   *
+   * @param addr 构造时传入的非零目标应用地址 / Non-zero target application address
+   * @return 实际交接控制权后不会返回；`0` 表示成功（`ErrorCode::OK`），非 `0` 表示拒绝
+   *         （`ErrorCode::FAILED`），返回非 `0` 前须保持或恢复调用方所需运行状态，且
+   *         禁止抛出异常穿过 C ABI。
+   *         Does not return once control transfers; returning `0` reports `OK`, whereas
+   *         returning non-zero rejects the jump (`FAILED`), must leave caller runtime
+   * state intact, and must not throw exceptions across the C ABI.
+   */
+  int libxr_jump_to_app(std::uintptr_t addr);
+}
+
 namespace LibXR
 {
 
@@ -20,26 +49,34 @@ namespace LibXR
  * `extern "C"` hooks.
  *
  * 外部钩子契约（仅 ELF 链接目标，GCC/Clang）：
- * - `extern "C" void libxr_jump_to_bootloader(void)`：优先于平台内置 bootloader
- * 入口；必须定义在最终可执行目标直链的源文件中（若放入静态 `.a` 归档，须通过 `-Wl,-u`
- * 或 `--whole-archive` 强制提取），禁止抛出异常；若返回，基类会执行一次 `Reset()`。
- * - `extern "C" int libxr_jump_to_app(uintptr_t addr)`：由 BSP 自行完成外设反初始化、
- * 镜像校验、架构清场及跳转（如关闭 USB/DMA、设置栈与中断向量）；返回 `0` 表示成功，
- * 返回非 `0` 表示拒绝跳转（不复位）。
+ * - 包含本头文件即可让编译器核对上述 `extern "C"` 函数签名；弱引用属性只放在
+ * `src/driver/power.cpp` 消费端，BSP 实现应保持普通强符号定义。
+ * - 定义必须落在最终可执行目标直链的源文件中（若放入静态 `.a` 归档，须通过
+ * `-Wl,-u,libxr_jump_to_bootloader` / `-Wl,-u,libxr_jump_to_app` 或 `--whole-archive`
+ * 强制提取）。
+ * - 若针对 `LIBXR_SHARED_BUILD` 共享库链接 `libxr`，最终可执行目标须保留默认符号可见性并
+ * 导出这些钩子（例如 CMake `ENABLE_EXPORTS ON` / `-rdynamic`），否则共享库内的弱引用
+ * 可能解析为空。
  * External hook contract (ELF GCC/Clang targets only):
- * - `extern "C" void libxr_jump_to_bootloader(void)`: takes priority over the platform
- * bootloader entry; must be defined in a source linked directly into the final firmware
- * target (if archived in `.a`, force extraction with `-Wl,-u` or `--whole-archive`),
- * must not throw exceptions, and triggers a single `Reset()` if it returns.
- * - `extern "C" int libxr_jump_to_app(uintptr_t addr)`: implemented by the BSP to stop
- * peripherals, verify the image, prepare CPU state, and jump; returns `0` on success
- * or non-zero to reject without resetting.
+ * - Including this header gives compile-time signature checking for the plain `extern
+ * "C"` prototypes above; weak-symbol attributes stay solely inside `src/driver/power.cpp`
+ * so BSP definitions remain strong.
+ * - Definitions must live in sources linked directly into the final firmware executable
+ * (if placed in a static `.a` archive, force extraction with `-Wl,-u,<symbol>` or
+ * `--whole-archive`).
+ * - When linking against shared `libxr` (`LIBXR_SHARED_BUILD`), the final executable must
+ * keep default symbol visibility and export the hooks (e.g. CMake `ENABLE_EXPORTS ON` /
+ * `-rdynamic`) so the shared library resolves them.
  *
- * 子类迁移说明：若需扩展平台自带的 bootloader / app 跳转实现，请覆写受保护虚函数
+ * 升级与子类迁移说明：新增成员、改用非虚 `JumpToBootloader()` 与扩展虚表会改变基类
+ * 布局，升级库时派生类与预编译库须全量重编；扩展平台内置能力请覆写受保护虚函数
  * `EnterBootloader()` / `HasPlatformBootloader()` 与 `EnterApp()` /
  * `HasPlatformJumpToApp()`，而非 `JumpToBootloader()` / `JumpToApp()`。
- * Subclass migration: override protected `EnterBootloader()` / `HasPlatformBootloader()`
- * and `EnterApp()` / `HasPlatformJumpToApp()` rather than the public template methods.
+ * Upgrade & subclass migration: adding members and changing `JumpToBootloader()` to
+ * non-virtual changes the base layout and vtable, so derived classes and prebuilt
+ * archives must be rebuilt; override protected `EnterBootloader()` /
+ * `HasPlatformBootloader()` and `EnterApp()` / `HasPlatformJumpToApp()` instead of the
+ * public methods.
  */
 class PowerManager
 {
@@ -150,11 +187,15 @@ class PowerManager
    * @brief 启动时按引脚电平进入启动加载器 / Pin-level bootloader entry at startup
    *
    * 当 `HasBootloader()` 为真且 `pin` 电平等于 `level` 时调用 `JumpToBootloader()`，
-   * 否则直接返回，避免无 bootloader 的板子在按键保持时反复复位。在初始化早期调用一次，
+   * 否则直接返回，避免无 bootloader 的板子在按键保持时反复复位。若配置了外部
+   * `libxr_jump_to_bootloader` 钩子且该钩子可能返回触发兜底 `Reset()`，在按键保持
+   * 期间重入启动仍会重复触发，相关 BSP 须自行做跨复位防重入。在初始化早期调用一次，
    * 引脚的输入方向和上下拉由工程配置决定，这里不修改；悬空的引脚可能误触发。
    * Reads `pin` once and calls `JumpToBootloader()` when `HasBootloader()` is `true` and
-   * `pin` reads `level`, otherwise returns immediately without resetting. Called once
-   * early during initialization; pin direction and pull come from project configuration.
+   * `pin` reads `level`, otherwise returns immediately without resetting. If a BSP hook
+   * may return and trigger fallback `Reset()` while the pin stays asserted, that BSP must
+   * prevent cross-reset retry loops itself. Called once early during initialization; pin
+   * direction and pull come from project configuration.
    *
    * @param pin 检测的引脚 / The pin to check
    * @param level 进入启动加载器的电平 / The level that enters the bootloader
@@ -170,10 +211,11 @@ class PowerManager
   virtual void EnterBootloader() { Reset(); }
 
   /**
-   * @brief 平台是否内置 bootloader 入口（不含外部钩子） /
-   *        Whether the platform provides a built-in bootloader entry
-   * @return 具备平台内置入口时返回 `true` /
-   *         `true` when the platform has a built-in bootloader entry
+   * @brief 平台是否向终端命令与启动引脚开放内置 bootloader 能力（不含外部钩子） /
+   *        Whether the platform advertises built-in bootloader capability to `power` and
+   *        `CheckBootloaderPin` (excluding external hooks)
+   * @return 开放平台内置能力时返回 `true` /
+   *         `true` when the platform advertises built-in bootloader capability
    */
   virtual bool HasPlatformBootloader() const { return false; }
 

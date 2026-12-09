@@ -148,8 +148,6 @@ extern "C" int libxr_jump_to_app(std::uintptr_t addr)
 
 int main()
 {
-  LibXR::PlatformInit();
-
   // 1. 无平台实现的子类：凭借强符号钩子开启 HasBootloader / HasApp。
   {
     HookedPower power_no_addr(false, false, 0U);
