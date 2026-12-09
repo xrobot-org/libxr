@@ -305,7 +305,6 @@ layout are described in [test/README.md](https://github.com/xrobot-org/libxr/blo
 - [文档 / Documentation](https://xrobot.work/docs/basic_coding)
 - [API 文档 / API Reference](https://xrobot.work/libxr/)
 - [平台外设支持列表 / Platform Peripheral Support](doc/support.md)
-- [SPI / I2C 共享总线与迁移 / Shared SPI/I2C Buses and Migration](doc/shared_bus.md)
 - [XRUSB](src/driver/usb/README.md)
 - [LibXR_CppCodeGenerator](https://github.com/xrobot-org/LibXR_CppCodeGenerator)
 - [XRobot](https://github.com/xrobot-org/XRobot)
