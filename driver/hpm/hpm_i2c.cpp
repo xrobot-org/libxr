@@ -1121,7 +1121,6 @@ void HPMI2C::ClearAsyncContext()
   async_ctx_.tx_seg_idx = 0U;
   async_ctx_.tx_seg_off = 0U;
   async_ctx_.tx_total = 0U;
-  async_ctx_.flags = 0U;
   async_ctx_.read_data = {nullptr, 0};
   async_ctx_.rx_received = 0U;
   async_ctx_.completion = {};
@@ -1355,7 +1354,6 @@ ErrorCode HPMI2C::StartAsyncTransfer(uint16_t slave_addr, ConstRawData prefix,
   async_ctx_.read_data = has_rx ? read_data : RawData{nullptr, 0U};
   async_ctx_.rx_received = 0U;
   async_ctx_.completion = callback;
-  async_ctx_.flags = has_rx ? kI2CFlagRead : BuildTransferFlags(kI2CFlagWriteCheckAck);
   async_ctx_.write_phase = has_tx && has_rx;
   async_completion_claim_.store(0U, std::memory_order_release);
 

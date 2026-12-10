@@ -717,7 +717,8 @@ void CH32SPI::SpiIRQHandler()
     ++it_rx_idx_;
     if (it_rx_idx_ >= it_total_)
     {
-      finish_it(ErrorCode::OK);
+      const auto idle_ec = WaitTransferIdle(true);
+      finish_it(idle_ec);
       return;
     }
     if (mode_ == SPI_Mode_Master && it_tx_idx_ < it_total_)
@@ -737,7 +738,7 @@ void CH32SPI::SpiIRQHandler()
   {
     if (mode_ == SPI_Mode_Master)
     {
-      if (it_tx_idx_ == 0U && it_tx_idx_ < it_total_)
+      if (it_tx_idx_ == it_rx_idx_ && it_tx_idx_ < it_total_)
       {
         instance_->DATAR = NextItTxByte();
       }

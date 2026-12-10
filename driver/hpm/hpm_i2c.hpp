@@ -497,7 +497,6 @@ class HPMI2C final : public I2C
     uint8_t tx_seg_idx = 0U;
     size_t tx_seg_off = 0U;
     size_t tx_total = 0U;
-    uint16_t flags = 0U;
     RawData read_data = {nullptr, 0};
     size_t rx_received = 0U;
     Callback completion{};
