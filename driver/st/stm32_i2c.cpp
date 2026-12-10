@@ -3,6 +3,7 @@
 #include "libxr_mem.hpp"
 #include "stm32_dcache.hpp"
 #include "stm32_i2c_timing.hpp"
+#include "timebase.hpp"
 #if defined(STM32F7)
 #include "stm32f7xx_ll_rcc.h"
 #endif
@@ -646,11 +647,42 @@ STM32I2C::STM32I2C(I2C_HandleTypeDef* hi2c, RawData buff)
   map[id_] = this;
 }
 
-bool STM32I2C::IsControllerBusy(bool in_isr) const
+bool STM32I2C::IsControllerBusy() const
 {
-  return recovering_ || transfer_active_ || seq_phase_ != SeqPhase::NONE ||
-         i2c_handle_->State != HAL_I2C_STATE_READY || i2c_handle_->Lock == HAL_LOCKED ||
-         (in_isr && __HAL_I2C_GET_FLAG(i2c_handle_, I2C_FLAG_BUSY) != RESET);
+  if (recovering_ || transfer_active_ || seq_phase_ != SeqPhase::NONE ||
+      i2c_handle_->State != HAL_I2C_STATE_READY || i2c_handle_->Lock == HAL_LOCKED)
+  {
+    return true;
+  }
+  if (__HAL_I2C_GET_FLAG(i2c_handle_, I2C_FLAG_BUSY) == RESET)
+  {
+    return false;
+  }
+  if constexpr (HasClockSpeed<decltype(i2c_handle_)>::value)
+  {
+    // I2C v1 HAL invokes completion callbacks immediately after setting CR1.STOP
+    // while SR2.BUSY still takes ~2-11 us to clear on the wire; wait briefly here so
+    // back-to-back callers succeed without falling into HAL's 25 ms BUSY spin.
+    constexpr uint32_t STOP_TAIL_TIMEOUT_US = 50U;
+    constexpr uint32_t MAX_FALLBACK_SPINS = 20000U;
+    const bool has_timebase = Timebase::IsReady();
+    const auto begin =
+        has_timebase ? Timebase::GetMicroseconds() : MicrosecondTimestamp{};
+    for (uint32_t spins = 0U; spins < MAX_FALLBACK_SPINS; ++spins)
+    {
+      if (__HAL_I2C_GET_FLAG(i2c_handle_, I2C_FLAG_BUSY) == RESET)
+      {
+        return false;
+      }
+      if (has_timebase &&
+          (Timebase::GetMicroseconds() - begin).ToMicrosecond() >= STOP_TAIL_TIMEOUT_US)
+      {
+        return true;
+      }
+    }
+    return __HAL_I2C_GET_FLAG(i2c_handle_, I2C_FLAG_BUSY) != RESET;
+  }
+  return true;
 }
 
 ErrorCode STM32I2C::Read(uint16_t slave_addr, RawData read_data, Callback callback,
@@ -671,7 +703,7 @@ ErrorCode STM32I2C::Read(uint16_t slave_addr, RawData read_data, Callback callba
   {
     return ErrorCode::SIZE_ERR;
   }
-  if (IsControllerBusy(in_isr))
+  if (IsControllerBusy())
   {
     return ErrorCode::BUSY;
   }
@@ -733,7 +765,7 @@ ErrorCode STM32I2C::Write(uint16_t slave_addr, ConstRawData prefix,
   {
     return ErrorCode::SIZE_ERR;
   }
-  if (IsControllerBusy(in_isr))
+  if (IsControllerBusy())
   {
     return ErrorCode::BUSY;
   }
@@ -804,7 +836,7 @@ ErrorCode STM32I2C::WriteRead(uint16_t slave_addr, ConstRawData write_data,
   }
   if (write_data.size_ == 0U && read_data.size_ == 0U)
   {
-    if (IsControllerBusy(in_isr))
+    if (IsControllerBusy())
     {
       return ErrorCode::BUSY;
     }
@@ -824,7 +856,7 @@ ErrorCode STM32I2C::WriteRead(uint16_t slave_addr, ConstRawData write_data,
   {
     return ErrorCode::SIZE_ERR;
   }
-  if (IsControllerBusy(in_isr))
+  if (IsControllerBusy())
   {
     return ErrorCode::BUSY;
   }
@@ -971,7 +1003,7 @@ ErrorCode STM32I2C::SetConfig(Configuration config)
 
   // Report intrinsic configuration errors before transient controller state.
   // Calculation can be preempted, so re-check immediately before reset.
-  if (IsControllerBusy(true))
+  if (IsControllerBusy())
   {
     return ErrorCode::BUSY;
   }

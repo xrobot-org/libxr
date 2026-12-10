@@ -176,10 +176,9 @@ class STM32I2C : public I2C
   /**
    * @brief 检查控制器当前是否处于忙或恢复状态 / Check whether the I2C controller is
    *        currently busy or recovering.
-   * @param in_isr 是否处于中断上下文 / Whether running in ISR context.
    * @return 若忙或正在恢复则返回 true / True if busy or recovering.
    */
-  bool IsControllerBusy(bool in_isr) const;
+  bool IsControllerBusy() const;
 
   /**
    * @brief 完成并结算当前 I2C 传输 / Finish and settle the active I2C transfer.
