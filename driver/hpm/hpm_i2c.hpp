@@ -80,14 +80,16 @@ namespace LibXR
  * recent successful configuration.
  *
  * 通用 I2C 接口与 HPM 扩展接口均采用异步/同步回调模型；仅当返回 `ErrorCode::OK` 时
- * 触发完成回调。7-bit 主机 `Write` / `Read` / `MemRead` 走 DMA 后台路径（由 HPM
- * SDK `dma_mgr` 管理，`CONFIG_DMA_MGR=1`，见 `hpm_dma.hpp`）；`MemWrite` 与 10-bit /
- * 扩展 flags 路径执行硬件同步阶段传输并在返回前触发回调。
- * Common and HPM extension transfer APIs use a callback-only contract; completion
- * callbacks run only when the call returns `ErrorCode::OK`. 7-bit master `Write` /
- * `Read` / `MemRead` run asynchronously via `dma_mgr` (`CONFIG_DMA_MGR=1`, see
- * `hpm_dma.hpp`), while `MemWrite` and 10-bit / extended-flag paths execute
- * synchronous phase transfers and invoke the callback before returning.
+ * 触发完成回调。通用主机 `Read` / `Write` / `WriteRead`（含 7-bit 与 10-bit）在开启 DMA
+ * 时优先走 DMA 后台路径（由 HPM SDK `dma_mgr` 管理，`CONFIG_DMA_MGR=1`，见
+ * `hpm_dma.hpp`）， 无 DMA 或多段写回退到 FIFO 中断全异步路径；HPM 扩展序列与自定义 flags
+ * 路径执行硬件同步 阶段传输并在返回前触发回调。 Common and HPM extension transfer APIs
+ * use a callback-only contract; completion callbacks run only when the call returns
+ * `ErrorCode::OK`. Master `Read` / `Write` / `WriteRead` (both 7-bit and 10-bit) run
+ * asynchronously via `dma_mgr`
+ * (`CONFIG_DMA_MGR=1`, see `hpm_dma.hpp`) when enabled or fall back to FIFO IRQ async
+ * transfers without DMA or on multi-segment writes, while HPM sequence/extended-flag
+ * APIs execute synchronous phase transfers and invoke the callback before returning.
  *
  * 后台 DMA 完成并不直接代表事务成功，驱动会在 DMA 结束后继续确认 I2C `CMPL`
  * 和后置状态，再在硬件/DMA 清理完成后触发回调。

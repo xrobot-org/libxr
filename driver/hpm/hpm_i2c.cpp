@@ -1384,7 +1384,14 @@ ErrorCode HPMI2C::StartAsyncTransfer(uint16_t slave_addr, ConstRawData prefix,
     }
   }
 
-  i2c_enable_10bit_address_mode(i2c_, false);
+  if (address_mode_ == AddressMode::ADDR_10BIT)
+  {
+    i2c_->SETUP |= I2C_SETUP_ADDRESSING_MASK;
+  }
+  else
+  {
+    i2c_->SETUP &= ~I2C_SETUP_ADDRESSING_MASK;
+  }
   i2c_master_set_slave_address(i2c_, slave_addr);
   i2c_master_enable_start_phase(i2c_);
   i2c_master_enable_addr_phase(i2c_);
@@ -1833,7 +1840,14 @@ void HPMI2C::HandleAsyncInterrupt(bool in_isr)
             async_ctx_.use_dma = dma_enabled_ && async_dma_ready_;
             AsyncCompletionStateMachine::Reset(async_ctx_);
 
-            i2c_enable_10bit_address_mode(i2c_, false);
+            if (address_mode_ == AddressMode::ADDR_10BIT)
+            {
+              i2c_->SETUP |= I2C_SETUP_ADDRESSING_MASK;
+            }
+            else
+            {
+              i2c_->SETUP &= ~I2C_SETUP_ADDRESSING_MASK;
+            }
             i2c_master_set_slave_address(i2c_, async_ctx_.slave_addr);
             i2c_set_direction(i2c_, I2C_DIR_MASTER_READ);
             i2c_master_enable_start_phase(i2c_);
@@ -2119,10 +2133,6 @@ ErrorCode HPMI2C::Read(uint16_t slave_addr, RawData read_data, Callback callback
   {
     return FinishOperation(callback, in_isr, ErrorCode::OK);
   }
-  if (address_mode_ != AddressMode::ADDR_7BIT)
-  {
-    return ErrorCode::NOT_SUPPORT;
-  }
   return StartAsyncTransfer(slave_addr, {}, {}, read_data, true, callback, in_isr);
 }
 
@@ -2353,10 +2363,6 @@ ErrorCode HPMI2C::Write(uint16_t slave_addr, ConstRawData prefix, ConstRawData w
   {
     return FinishOperation(callback, in_isr, ErrorCode::OK);
   }
-  if (address_mode_ != AddressMode::ADDR_7BIT)
-  {
-    return ErrorCode::NOT_SUPPORT;
-  }
   return StartAsyncTransfer(slave_addr, prefix, write_data, {}, false, callback, in_isr);
 }
 
@@ -2381,10 +2387,6 @@ ErrorCode HPMI2C::WriteRead(uint16_t slave_addr, ConstRawData write_data,
   if (write_data.size_ == 0U && read_data.size_ == 0U)
   {
     return FinishOperation(callback, in_isr, ErrorCode::OK);
-  }
-  if (address_mode_ != AddressMode::ADDR_7BIT)
-  {
-    return ErrorCode::NOT_SUPPORT;
   }
   return StartAsyncTransfer(slave_addr, write_data, {}, read_data, true, callback,
                             in_isr);
