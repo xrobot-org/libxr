@@ -62,8 +62,13 @@ class DatabaseRaw : public Database
 #include "layout.hpp"
 
   /**
-   * @brief 查找时触发回收的失效键阈值 / Tombstone threshold that triggers recycle
-   *        during lookup
+   * @brief 失效键回收阈值；运行期查找仅忽略失效键不立刻擦除，达到阈值后留待下次 `Init()`
+   *        回收（单 Bank 大扇区板卡需保证 `DatabaseRaw` 构造前的初始看门狗窗口足够覆盖
+   *        启动期回收），只有块写满时才在运行期立刻回收
+   *        Tombstone threshold for recycling; runtime lookups defer threshold
+   *        compaction until the next `Init()` (single-bank large-sector targets must
+   *        keep the pre-construction watchdog window wider than startup recycle), while
+   *        a full block still recycles immediately at runtime
    */
   size_t recycle_threshold_ = 0;
 
