@@ -1,5 +1,6 @@
 #include "mspm0_spi.hpp"
 
+#include <atomic>
 #include <cstring>
 
 #include "libxr_mem.hpp"
@@ -14,6 +15,36 @@ constexpr uint32_t MSPM0_SPI_DMA_INTERRUPT_MASK =
     DL_SPI_INTERRUPT_DMA_DONE_RX | DL_SPI_INTERRUPT_DMA_DONE_TX |
     DL_SPI_INTERRUPT_TX_UNDERFLOW | DL_SPI_INTERRUPT_PARITY_ERROR |
     DL_SPI_INTERRUPT_RX_OVERFLOW | DL_SPI_INTERRUPT_RX_TIMEOUT;
+
+constexpr uint32_t MSPM0_SPI_ERROR_INTERRUPT_MASK =
+    DL_SPI_INTERRUPT_TX_UNDERFLOW | DL_SPI_INTERRUPT_PARITY_ERROR |
+    DL_SPI_INTERRUPT_RX_OVERFLOW | DL_SPI_INTERRUPT_RX_TIMEOUT;
+
+constexpr uint32_t MSPM0_SPI_IT_ALL_MASK = DL_SPI_INTERRUPT_TX | DL_SPI_INTERRUPT_RX |
+                                           DL_SPI_INTERRUPT_IDLE |
+                                           MSPM0_SPI_ERROR_INTERRUPT_MASK;
+
+class PrimaskGuard
+{
+ public:
+  PrimaskGuard() : primask_(__get_PRIMASK())
+  {
+    __disable_irq();
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+  }
+
+  ~PrimaskGuard()
+  {
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    __set_PRIMASK(primask_);
+  }
+
+  PrimaskGuard(const PrimaskGuard&) = delete;
+  PrimaskGuard& operator=(const PrimaskGuard&) = delete;
+
+ private:
+  uint32_t primask_;
+};
 }  // namespace
 
 MSPM0SPI* MSPM0SPI::instance_map_[MAX_SPI_INSTANCES] = {nullptr};
@@ -30,13 +61,22 @@ MSPM0SPI::MSPM0SPI(Resources res, RawData dma_rx_buffer, RawData dma_tx_buffer,
   ASSERT(res_.clock_freq > 0);
   ASSERT(res_.index < MAX_SPI_INSTANCES);
   ASSERT(instance_map_[res_.index] == nullptr);
-  ASSERT(dma_rx_buffer.addr_ != nullptr);
-  ASSERT(dma_tx_buffer.addr_ != nullptr);
-  ASSERT(dma_rx_buffer.size_ > 0);
-  ASSERT(dma_tx_buffer.size_ > 0);
 
-  MSPM0DmaShared::ClaimChannel(res_.dma_rx_channel);
-  MSPM0DmaShared::ClaimChannel(res_.dma_tx_channel);
+  const bool rx_valid = (res_.dma_rx_channel != INVALID_DMA_CHANNEL);
+  const bool tx_valid = (res_.dma_tx_channel != INVALID_DMA_CHANNEL);
+  REQUIRE(rx_valid == tx_valid);
+  dma_enabled_ = rx_valid && tx_valid;
+
+  if (dma_enabled_)
+  {
+    REQUIRE(res_.dma_rx_channel != res_.dma_tx_channel);
+    REQUIRE(dma_rx_buffer.addr_ != nullptr);
+    REQUIRE(dma_tx_buffer.addr_ != nullptr);
+    REQUIRE(dma_rx_buffer.size_ > 0);
+    REQUIRE(dma_tx_buffer.size_ > 0);
+    MSPM0DmaShared::ClaimChannel(res_.dma_rx_channel);
+    MSPM0DmaShared::ClaimChannel(res_.dma_tx_channel);
+  }
 
   instance_map_[res_.index] = this;
 
@@ -45,8 +85,6 @@ MSPM0SPI::MSPM0SPI(Resources res, RawData dma_rx_buffer, RawData dma_tx_buffer,
   // SysConfig interrupt settings; the priority stays below the SysTick timebase.
   DL_SPI_disableInterrupt(res_.instance, 0xFFFFFFFFU);
   DL_SPI_clearInterruptStatus(res_.instance, 0xFFFFFFFFU);
-  DL_SPI_enableInterrupt(res_.instance,
-                         DL_SPI_INTERRUPT_DMA_DONE_RX | DL_SPI_INTERRUPT_DMA_DONE_TX);
   NVIC_SetPriority(res_.irqn, irq_priority);
   NVIC_ClearPendingIRQ(res_.irqn);
   NVIC_EnableIRQ(res_.irqn);
@@ -57,6 +95,11 @@ MSPM0SPI::MSPM0SPI(Resources res, RawData dma_rx_buffer, RawData dma_tx_buffer,
 
 ErrorCode MSPM0SPI::SetConfig(SPI::Configuration config)
 {
+  if (auto ec = ValidateConfig(config); ec != ErrorCode::OK)
+  {
+    return ec;
+  }
+
   DL_SPI_FRAME_FORMAT frame_format = DL_SPI_FRAME_FORMAT_MOTO4_POL0_PHA0;
   if (config.clock_polarity == ClockPolarity::LOW)
   {
@@ -79,12 +122,20 @@ ErrorCode MSPM0SPI::SetConfig(SPI::Configuration config)
 
   const uint32_t SCR = (DIV >> 1) - 1;
 
-  DL_SPI_disable(res_.instance);
-  DL_SPI_setFrameFormat(res_.instance, frame_format);
-  DL_SPI_setBitRateSerialClockDivider(res_.instance, SCR);
-  DL_SPI_enable(res_.instance);
+  {
+    PrimaskGuard guard;
+    if (Busy())
+    {
+      return ErrorCode::BUSY;
+    }
 
-  GetConfig() = config;
+    DL_SPI_disable(res_.instance);
+    DL_SPI_setFrameFormat(res_.instance, frame_format);
+    DL_SPI_setBitRateSerialClockDivider(res_.instance, SCR);
+    DL_SPI_enable(res_.instance);
+
+    GetConfig() = config;
+  }
   return ErrorCode::OK;
 }
 
@@ -92,31 +143,33 @@ uint32_t MSPM0SPI::GetMaxBusSpeed() const { return res_.clock_freq; }
 
 SPI::Prescaler MSPM0SPI::GetMaxPrescaler() const { return SPI::Prescaler::DIV_512; }
 
-ErrorCode MSPM0SPI::PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len)
+ErrorCode MSPM0SPI::PollingTransfer(uint8_t* rx, uint32_t rx_len, const uint8_t* tx,
+                                    uint32_t tx_len, uint32_t len, bool in_isr)
 {
-  constexpr uint32_t POLLING_TIMEOUT_US = 20000U;
-  constexpr uint32_t POLLING_FALLBACK_SPIN_BUDGET = 1000000U;
+  const uint32_t POLLING_TIMEOUT_US = in_isr ? 100U : 20000U;
 
   if (len == 0)
   {
     return ErrorCode::OK;
   }
 
-  const uint64_t START_US = static_cast<uint64_t>(Timebase::GetMicroseconds());
+  constexpr uint32_t MAX_FIFO_DRAIN = 16U;
+  for (uint32_t i = 0U; i < MAX_FIFO_DRAIN && !DL_SPI_isRXFIFOEmpty(res_.instance); ++i)
+  {
+    (void)DL_SPI_receiveData8(res_.instance);
+  }
 
-  uint32_t spin_budget = POLLING_FALLBACK_SPIN_BUDGET;
+  const auto BEGIN = Timebase::GetMicroseconds();
+  uint32_t fallback_spins = 0U;
+  const uint32_t MAX_FALLBACK_SPINS = in_isr ? 20000U : 2000000U;
+
   auto polling_timed_out = [&]() -> bool
   {
-    const uint64_t NOW_US = static_cast<uint64_t>(Timebase::GetMicroseconds());
-    if ((NOW_US - START_US) >= POLLING_TIMEOUT_US)
+    if ((Timebase::GetMicroseconds() - BEGIN).ToMicrosecond() >= POLLING_TIMEOUT_US)
     {
       return true;
     }
-    if (spin_budget > 0U)
-    {
-      --spin_budget;
-    }
-    return false;
+    return (++fallback_spins >= MAX_FALLBACK_SPINS);
   };
 
   for (uint32_t i = 0; i < len; ++i)
@@ -128,7 +181,7 @@ ErrorCode MSPM0SPI::PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len
         return ErrorCode::TIMEOUT;
       }
     }
-    const uint8_t TX_BYTE = (tx == nullptr) ? 0 : tx[i];
+    const uint8_t TX_BYTE = (tx != nullptr && i < tx_len) ? tx[i] : 0U;
     DL_SPI_transmitData8(res_.instance, TX_BYTE);
 
     uint8_t rx_byte = 0;
@@ -140,7 +193,7 @@ ErrorCode MSPM0SPI::PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len
       }
     }
 
-    if (rx != nullptr)
+    if (rx != nullptr && i < rx_len)
     {
       rx[i] = rx_byte;
     }
@@ -157,23 +210,25 @@ ErrorCode MSPM0SPI::PollingTransfer(uint8_t* rx, const uint8_t* tx, uint32_t len
   return ErrorCode::OK;
 }
 
-bool MSPM0SPI::DmaBusy() const
+bool MSPM0SPI::Busy() const
 {
-  if (busy_)
+  if (busy_ || DL_SPI_isBusy(res_.instance))
   {
     return true;
   }
 
-  return DL_DMA_isChannelEnabled(DMA, res_.dma_rx_channel) ||
-         DL_DMA_isChannelEnabled(DMA, res_.dma_tx_channel);
+  if (dma_enabled_)
+  {
+    return DL_DMA_isChannelEnabled(DMA, res_.dma_rx_channel) ||
+           DL_DMA_isChannelEnabled(DMA, res_.dma_tx_channel);
+  }
+  return false;
 }
 
 void MSPM0SPI::StartDmaDuplex(uint32_t count)
 {
-  masked_interrupts_for_tx_only_ = 0;
-
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
+  RawData rx = GetRxBuffer(transfer_second_);
+  RawData tx = GetTxBuffer(transfer_second_);
 
   DL_DMA_setSrcAddr(DMA, res_.dma_rx_channel,
                     reinterpret_cast<uint32_t>(&res_.instance->RXDATA));
@@ -185,20 +240,20 @@ void MSPM0SPI::StartDmaDuplex(uint32_t count)
                      reinterpret_cast<uint32_t>(&res_.instance->TXDATA));
   DL_DMA_setTransferSize(DMA, res_.dma_tx_channel, count);
 
+  DL_SPI_enableInterrupt(res_.instance,
+                         DL_SPI_INTERRUPT_DMA_DONE_RX | MSPM0_SPI_ERROR_INTERRUPT_MASK);
   DL_DMA_enableChannel(DMA, res_.dma_rx_channel);
   DL_DMA_enableChannel(DMA, res_.dma_tx_channel);
 }
 
 void MSPM0SPI::StartDmaRxOnly(uint32_t offset, uint32_t count)
 {
-  RawData rx = GetRxBuffer();
+  RawData rx = GetRxBuffer(transfer_second_);
 
   DEV_ASSERT(offset < rx.size_);
   DEV_ASSERT(count > 0U);
   DEV_ASSERT(count <= RX_ONLY_REPEAT_TX_MAX_FRAMES);
   DEV_ASSERT((offset + count) <= rx.size_);
-
-  masked_interrupts_for_tx_only_ = 0;
 
   auto* rx_bytes = static_cast<uint8_t*>(rx.addr_);
 
@@ -209,6 +264,8 @@ void MSPM0SPI::StartDmaRxOnly(uint32_t offset, uint32_t count)
   DL_DMA_setDestAddr(DMA, res_.dma_rx_channel,
                      reinterpret_cast<uint32_t>(rx_bytes + offset));
   DL_DMA_setTransferSize(DMA, res_.dma_rx_channel, count);
+  DL_SPI_enableInterrupt(res_.instance,
+                         DL_SPI_INTERRUPT_DMA_DONE_RX | MSPM0_SPI_ERROR_INTERRUPT_MASK);
   DL_DMA_enableChannel(DMA, res_.dma_rx_channel);
 
   // RX-only DMA 仍需要主机时钟，使用硬件重复 dummy TX 提供时钟 / RX-only DMA
@@ -218,355 +275,304 @@ void MSPM0SPI::StartDmaRxOnly(uint32_t offset, uint32_t count)
   DL_SPI_transmitData8(res_.instance, 0U);
 }
 
-void MSPM0SPI::StartDmaTxOnly(uint32_t count)
-{
-  constexpr uint32_t TX_ONLY_MASKED_INTERRUPTS = DL_SPI_INTERRUPT_DMA_DONE_RX |
-                                                 DL_SPI_INTERRUPT_RX_OVERFLOW |
-                                                 DL_SPI_INTERRUPT_RX_TIMEOUT;
-
-  masked_interrupts_for_tx_only_ =
-      DL_SPI_getEnabledInterrupts(res_.instance, TX_ONLY_MASKED_INTERRUPTS);
-  if (masked_interrupts_for_tx_only_ != 0U)
-  {
-    DL_SPI_disableInterrupt(res_.instance, masked_interrupts_for_tx_only_);
-  }
-
-  RawData tx = GetTxBuffer();
-
-  DL_DMA_disableChannel(DMA, res_.dma_rx_channel);
-  DL_DMA_setSrcAddr(DMA, res_.dma_tx_channel, reinterpret_cast<uint32_t>(tx.addr_));
-  DL_DMA_setDestAddr(DMA, res_.dma_tx_channel,
-                     reinterpret_cast<uint32_t>(&res_.instance->TXDATA));
-  DL_DMA_setTransferSize(DMA, res_.dma_tx_channel, count);
-  DL_DMA_enableChannel(DMA, res_.dma_tx_channel);
-}
-
 void MSPM0SPI::StopDma()
 {
-  DL_DMA_disableChannel(DMA, res_.dma_tx_channel);
-  DL_DMA_disableChannel(DMA, res_.dma_rx_channel);
-
-  if (dma_mode_ == DmaMode::RX_ONLY)
+  if (dma_enabled_)
   {
-    DL_SPI_setRepeatTransmit(res_.instance, 0U);
+    DL_DMA_disableChannel(DMA, res_.dma_tx_channel);
+    DL_DMA_disableChannel(DMA, res_.dma_rx_channel);
+
+    if (dma_mode_ == DmaMode::RX_ONLY)
+    {
+      DL_SPI_setRepeatTransmit(res_.instance, 0U);
+    }
   }
 
   rx_only_offset_ = 0U;
   rx_only_remaining_ = 0U;
+}
 
-  if (masked_interrupts_for_tx_only_ != 0U)
+void MSPM0SPI::PumpItFifos()
+{
+  while (!DL_SPI_isRXFIFOEmpty(res_.instance) && it_rx_idx_ < it_total_)
   {
-    DL_SPI_enableInterrupt(res_.instance, masked_interrupts_for_tx_only_);
-    masked_interrupts_for_tx_only_ = 0U;
+    const uint8_t b = DL_SPI_receiveData8(res_.instance);
+    if (it_rx_ptr_ != nullptr && it_rx_idx_ < it_rx_len_)
+    {
+      it_rx_ptr_[it_rx_idx_] = b;
+    }
+    ++it_rx_idx_;
+  }
+
+  // Keep unpaid TX frames bounded so TX never overflows the 4-entry RX FIFO under IRQ
+  // latency.
+  constexpr uint32_t MAX_IN_FLIGHT_FRAMES = 4U;
+  while (it_tx_idx_ < it_total_ && (it_tx_idx_ - it_rx_idx_) < MAX_IN_FLIGHT_FRAMES &&
+         !DL_SPI_isTXFIFOFull(res_.instance))
+  {
+    const uint8_t b =
+        (it_tx_ptr_ != nullptr && it_tx_idx_ < it_tx_len_) ? it_tx_ptr_[it_tx_idx_] : 0U;
+    DL_SPI_transmitData8(res_.instance, b);
+    ++it_tx_idx_;
   }
 }
 
-ErrorCode MSPM0SPI::CompleteDmaOperation(OperationRW& op, bool in_isr)
+void MSPM0SPI::StartItTransfer(uint8_t* rx, uint32_t rx_len, const uint8_t* tx,
+                               uint32_t tx_len, uint32_t total, Callback callback)
 {
-  op.MarkAsRunning();
-  if (op.type != OperationRW::OperationType::BLOCK)
+  constexpr uint32_t MAX_IN_FLIGHT_FRAMES = 4U;
+  PrimaskGuard guard;
+  constexpr uint32_t MAX_FIFO_DRAIN = 16U;
+  for (uint32_t i = 0U; i < MAX_FIFO_DRAIN && !DL_SPI_isRXFIFOEmpty(res_.instance); ++i)
   {
-    return ErrorCode::OK;
+    (void)DL_SPI_receiveData8(res_.instance);
   }
+  DL_SPI_disableInterrupt(res_.instance, MSPM0_SPI_IT_ALL_MASK);
+  DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_IT_ALL_MASK);
+  NVIC_ClearPendingIRQ(res_.irqn);
 
-  ASSERT_FROM_CALLBACK(!in_isr, in_isr);
-  const ErrorCode WAIT_ANS = op.data.sem_info.sem->Wait(op.data.sem_info.timeout);
-  if (WAIT_ANS == ErrorCode::TIMEOUT)
+  completion_ = callback;
+  it_rx_ptr_ = rx;
+  it_rx_len_ = rx_len;
+  it_tx_ptr_ = tx;
+  it_tx_len_ = tx_len;
+  it_rx_idx_ = 0U;
+  it_tx_idx_ = 0U;
+  it_total_ = total;
+  it_active_ = true;
+
+  PumpItFifos();
+
+  uint32_t irq_mask = DL_SPI_INTERRUPT_RX | MSPM0_SPI_ERROR_INTERRUPT_MASK;
+  if (it_tx_idx_ < it_total_ && (it_tx_idx_ - it_rx_idx_) < MAX_IN_FLIGHT_FRAMES)
   {
-    const bool IRQ_WAS_ENABLED = (NVIC_GetEnableIRQ(res_.irqn) != 0U);
-    if (IRQ_WAS_ENABLED)
-    {
-      NVIC_DisableIRQ(res_.irqn);
-    }
-
-    StopDma();
-    DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
-    NVIC_ClearPendingIRQ(res_.irqn);
-
-    busy_ = false;
-    dma_mode_ = DmaMode::DUPLEX;
-    dma_result_ = ErrorCode::TIMEOUT;
-    rw_op_ = OperationRW();
-    // Drain any timeout-race semaphore credits posted right before IRQ disable,
-    // so the next BLOCK transfer cannot consume a stale completion signal.
-    while (op.data.sem_info.sem->Wait(0U) == ErrorCode::OK)
-    {
-    }
-
-    if (IRQ_WAS_ENABLED)
-    {
-      NVIC_EnableIRQ(res_.irqn);
-    }
-    return ErrorCode::TIMEOUT;
+    irq_mask |= DL_SPI_INTERRUPT_TX;
   }
-
-  if (WAIT_ANS != ErrorCode::OK)
-  {
-    return WAIT_ANS;
-  }
-
-  return dma_result_;
+  DL_SPI_enableInterrupt(res_.instance, irq_mask);
 }
 
 ErrorCode MSPM0SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
-                                 OperationRW& op, bool in_isr)
+                                 Callback callback, bool in_isr)
 {
-  const uint32_t NEED = static_cast<uint32_t>(max(read_data.size_, write_data.size_));
-  const bool IS_READ_ONLY = (write_data.size_ == 0U) && (read_data.size_ > 0U);
-
-  if (NEED == 0)
+  if ((read_data.size_ && !read_data.addr_) || (write_data.size_ && !write_data.addr_))
   {
-    if (op.type != OperationRW::OperationType::BLOCK)
+    return ErrorCode::ARG_ERR;
+  }
+  const size_t need = max(read_data.size_, write_data.size_);
+  if (need > UINT16_MAX)
+  {
+    return ErrorCode::SIZE_ERR;
+  }
+  if (need == 0U)
+  {
+    callback.Run(in_isr, ErrorCode::OK);
+    return ErrorCode::OK;
+  }
+  const bool read_only = write_data.size_ == 0U && read_data.size_ != 0U;
+  RawData rx = {};
+  RawData tx = {};
+  if (dma_enabled_)
+  {
+    rx = GetRxBuffer();
+    tx = GetTxBuffer();
+    if (rx.size_ < need || (!read_only && tx.size_ < need))
     {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
+      return ErrorCode::SIZE_ERR;
     }
+  }
+  {
+    PrimaskGuard guard;
+    if (Busy())
+    {
+      return ErrorCode::BUSY;
+    }
+    busy_ = true;
+    it_active_ = false;
+    dma_wait_idle_ = false;
+    completion_ = {};
+    DL_SPI_disableInterrupt(res_.instance, MSPM0_SPI_IT_ALL_MASK);
+    DL_SPI_clearInterruptStatus(res_.instance,
+                                MSPM0_SPI_DMA_INTERRUPT_MASK | MSPM0_SPI_IT_ALL_MASK);
+    NVIC_ClearPendingIRQ(res_.irqn);
+  }
+
+  transfer_second_ = false;
+  if (dma_enabled_)
+  {
+    auto* tx_bytes = read_only ? nullptr : static_cast<uint8_t*>(tx.addr_);
+    if (!read_only)
+    {
+      if (write_data.size_ && tx.addr_ != write_data.addr_)
+      {
+        Memory::FastCopy(tx_bytes, write_data.addr_, write_data.size_);
+      }
+      if (write_data.size_ < need)
+      {
+        Memory::FastSet(tx_bytes + write_data.size_, 0, need - write_data.size_);
+      }
+    }
+    if (need > dma_enable_min_size_)
+    {
+      PrimaskGuard guard;
+      completion_ = callback;
+      read_buff_ = read_data;
+      DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
+      NVIC_ClearPendingIRQ(res_.irqn);
+
+      if (read_only)
+      {
+        dma_mode_ = DmaMode::RX_ONLY;
+        const uint32_t first =
+            min(static_cast<uint32_t>(need), RX_ONLY_REPEAT_TX_MAX_FRAMES);
+        rx_only_offset_ = first;
+        rx_only_remaining_ = need - first;
+        StartDmaRxOnly(0U, first);
+      }
+      else
+      {
+        dma_mode_ = DmaMode::DUPLEX;
+        StartDmaDuplex(static_cast<uint32_t>(need));
+      }
+      return ErrorCode::OK;
+    }
+    completion_ = callback;
+    read_buff_ = read_data;
+    const auto result =
+        PollingTransfer(static_cast<uint8_t*>(rx.addr_), static_cast<uint32_t>(need),
+                        tx_bytes, read_only ? 0U : static_cast<uint32_t>(need),
+                        static_cast<uint32_t>(need), in_isr);
+    FinishTransfer(in_isr, result);
     return ErrorCode::OK;
   }
 
-  if (DmaBusy())
+  read_buff_ = {};
+  if (need > dma_enable_min_size_)
   {
-    return ErrorCode::BUSY;
+    StartItTransfer(
+        static_cast<uint8_t*>(read_data.addr_), static_cast<uint32_t>(read_data.size_),
+        static_cast<const uint8_t*>(write_data.addr_),
+        static_cast<uint32_t>(write_data.size_), static_cast<uint32_t>(need), callback);
+    return ErrorCode::OK;
   }
+  const auto result = PollingTransfer(
+      static_cast<uint8_t*>(read_data.addr_), static_cast<uint32_t>(read_data.size_),
+      static_cast<const uint8_t*>(write_data.addr_),
+      static_cast<uint32_t>(write_data.size_), static_cast<uint32_t>(need), in_isr);
+  completion_ = callback;
+  FinishTransfer(in_isr, result);
+  return ErrorCode::OK;
+}
 
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
-
-  if (rx.size_ < NEED)
+ErrorCode MSPM0SPI::Transfer(bool second, size_t size, Callback callback, bool in_isr)
+{
+  auto rx = GetRxBuffer(second);
+  auto tx = GetTxBuffer(second);
+  if (size > UINT16_MAX || size > rx.size_ || size > tx.size_)
   {
     return ErrorCode::SIZE_ERR;
   }
-  if (!IS_READ_ONLY && tx.size_ < NEED)
+  if (size == 0U)
   {
-    return ErrorCode::SIZE_ERR;
+    callback.Run(in_isr, ErrorCode::OK);
+    return ErrorCode::OK;
   }
-
-  uint8_t* tx_bytes = nullptr;
-  if (!IS_READ_ONLY)
   {
-    tx_bytes = static_cast<uint8_t*>(tx.addr_);
-    if (write_data.size_ > 0)
+    PrimaskGuard guard;
+    if (Busy())
     {
-      Memory::FastCopy(tx_bytes, write_data.addr_, write_data.size_);
+      return ErrorCode::BUSY;
     }
-    if (write_data.size_ < NEED)
-    {
-      Memory::FastSet(tx_bytes + write_data.size_, 0, NEED - write_data.size_);
-    }
-  }
-
-  if (NEED > dma_enable_min_size_)
-  {
-    DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
-    NVIC_ClearPendingIRQ(res_.irqn);
-
-    mem_read_ = false;
-    read_buff_ = read_data;
-    rw_op_ = op;
-    dma_result_ = ErrorCode::PENDING;
     busy_ = true;
-
-    if (IS_READ_ONLY)
+    it_active_ = false;
+    dma_wait_idle_ = false;
+    completion_ = {};
+    DL_SPI_disableInterrupt(res_.instance, MSPM0_SPI_IT_ALL_MASK);
+    DL_SPI_clearInterruptStatus(res_.instance,
+                                MSPM0_SPI_DMA_INTERRUPT_MASK | MSPM0_SPI_IT_ALL_MASK);
+    NVIC_ClearPendingIRQ(res_.irqn);
+  }
+  transfer_second_ = second;
+  read_buff_ = {};
+  dma_mode_ = DmaMode::DUPLEX;
+  if (size > dma_enable_min_size_)
+  {
+    if (dma_enabled_)
     {
-      dma_mode_ = DmaMode::RX_ONLY;
-      const uint32_t FIRST_CHUNK = min(NEED, RX_ONLY_REPEAT_TX_MAX_FRAMES);
-      rx_only_offset_ = FIRST_CHUNK;
-      rx_only_remaining_ = NEED - FIRST_CHUNK;
-      StartDmaRxOnly(0U, FIRST_CHUNK);
+      PrimaskGuard guard;
+      completion_ = callback;
+      DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
+      NVIC_ClearPendingIRQ(res_.irqn);
+      StartDmaDuplex(static_cast<uint32_t>(size));
     }
     else
     {
-      dma_mode_ = DmaMode::DUPLEX;
-      StartDmaDuplex(NEED);
-    }
-    return CompleteDmaOperation(op, in_isr);
-  }
-
-  ErrorCode ans = PollingTransfer(static_cast<uint8_t*>(rx.addr_), tx_bytes, NEED);
-
-  if (ans == ErrorCode::OK && read_data.size_ > 0)
-  {
-    Memory::FastCopy(read_data.addr_, rx.addr_, read_data.size_);
-  }
-
-  SwitchBuffer();
-
-  if (op.type != OperationRW::OperationType::BLOCK)
-  {
-    op.UpdateStatus(in_isr, ans);
-  }
-
-  return ans;
-}
-
-ErrorCode MSPM0SPI::Transfer(size_t size, OperationRW& op, bool in_isr)
-{
-  if (size == 0)
-  {
-    if (op.type != OperationRW::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
+      StartItTransfer(static_cast<uint8_t*>(rx.addr_), static_cast<uint32_t>(size),
+                      static_cast<const uint8_t*>(tx.addr_), static_cast<uint32_t>(size),
+                      static_cast<uint32_t>(size), callback);
     }
     return ErrorCode::OK;
   }
+  const auto result =
+      PollingTransfer(static_cast<uint8_t*>(rx.addr_), static_cast<uint32_t>(size),
+                      static_cast<const uint8_t*>(tx.addr_), static_cast<uint32_t>(size),
+                      static_cast<uint32_t>(size), in_isr);
+  completion_ = callback;
+  FinishTransfer(in_isr, result);
+  return ErrorCode::OK;
+}
 
-  if (DmaBusy())
+void MSPM0SPI::FinishTransfer(bool in_isr, ErrorCode result)
+{
+  Callback callback;
+  bool active = false;
   {
-    return ErrorCode::BUSY;
-  }
-
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
-
-  ASSERT_FROM_CALLBACK(rx.size_ >= size, in_isr);
-  ASSERT_FROM_CALLBACK(tx.size_ >= size, in_isr);
-
-  if (size > dma_enable_min_size_)
-  {
-    DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
+    PrimaskGuard guard;
+    if (!busy_)
+    {
+      return;
+    }
+    StopDma();
+    DL_SPI_disableInterrupt(res_.instance, MSPM0_SPI_IT_ALL_MASK);
+    if (result == ErrorCode::OK && it_active_)
+    {
+      DEV_ASSERT(it_rx_idx_ >= it_total_);
+    }
+    if (result != ErrorCode::OK)
+    {
+      DL_SPI_disable(res_.instance);
+      DL_SPI_enable(res_.instance);
+    }
+    DL_SPI_clearInterruptStatus(res_.instance,
+                                MSPM0_SPI_DMA_INTERRUPT_MASK | MSPM0_SPI_IT_ALL_MASK);
     NVIC_ClearPendingIRQ(res_.irqn);
-
-    mem_read_ = false;
+    if (dma_enabled_ && result == ErrorCode::OK && read_buff_.size_)
+    {
+      const auto rx = GetRxBuffer(transfer_second_);
+      if (read_buff_.addr_ != rx.addr_)
+      {
+        Memory::FastCopy(read_buff_.addr_, rx.addr_, read_buff_.size_);
+      }
+    }
+    callback = completion_;
+    completion_ = {};
+    read_buff_ = {};
     dma_mode_ = DmaMode::DUPLEX;
-    read_buff_ = {nullptr, 0};
-    rw_op_ = op;
-    dma_result_ = ErrorCode::PENDING;
-    busy_ = true;
-
-    StartDmaDuplex(static_cast<uint32_t>(size));
-    return CompleteDmaOperation(op, in_isr);
+    it_rx_ptr_ = nullptr;
+    it_tx_ptr_ = nullptr;
+    it_rx_len_ = 0U;
+    it_tx_len_ = 0U;
+    it_rx_idx_ = 0U;
+    it_tx_idx_ = 0U;
+    it_total_ = 0U;
+    it_active_ = false;
+    dma_wait_idle_ = false;
+    busy_ = false;
+    active = true;
   }
-
-  ErrorCode ans =
-      PollingTransfer(static_cast<uint8_t*>(rx.addr_),
-                      static_cast<const uint8_t*>(tx.addr_), static_cast<uint32_t>(size));
-
-  SwitchBuffer();
-
-  if (op.type != OperationRW::OperationType::BLOCK)
+  if (active)
   {
-    op.UpdateStatus(in_isr, ans);
+    callback.Run(in_isr, result);
   }
-
-  return ans;
-}
-
-ErrorCode MSPM0SPI::MemRead(uint16_t reg, RawData read_data, OperationRW& op, bool in_isr)
-{
-  const uint32_t NEED_READ = static_cast<uint32_t>(read_data.size_);
-  if (NEED_READ == 0)
-  {
-    if (op.type != OperationRW::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
-    return ErrorCode::OK;
-  }
-
-  if (DmaBusy())
-  {
-    return ErrorCode::BUSY;
-  }
-
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
-
-  ASSERT_FROM_CALLBACK(rx.size_ >= (NEED_READ + 1), in_isr);
-  ASSERT_FROM_CALLBACK(tx.size_ >= (NEED_READ + 1), in_isr);
-
-  auto* tx_bytes = static_cast<uint8_t*>(tx.addr_);
-  tx_bytes[0] = static_cast<uint8_t>(reg | 0x80);
-  Memory::FastSet(tx_bytes + 1, 0, NEED_READ);
-
-  const uint32_t TOTAL = NEED_READ + 1;
-
-  if (TOTAL > dma_enable_min_size_)
-  {
-    DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
-    NVIC_ClearPendingIRQ(res_.irqn);
-
-    mem_read_ = true;
-    dma_mode_ = DmaMode::DUPLEX;
-    read_buff_ = read_data;
-    rw_op_ = op;
-    dma_result_ = ErrorCode::PENDING;
-    busy_ = true;
-
-    StartDmaDuplex(TOTAL);
-    return CompleteDmaOperation(op, in_isr);
-  }
-
-  ErrorCode ans = PollingTransfer(static_cast<uint8_t*>(rx.addr_), tx_bytes, TOTAL);
-
-  if (ans == ErrorCode::OK)
-  {
-    auto* rx_bytes = static_cast<uint8_t*>(rx.addr_);
-    Memory::FastCopy(read_data.addr_, rx_bytes + 1, NEED_READ);
-  }
-
-  SwitchBuffer();
-
-  if (op.type != OperationRW::OperationType::BLOCK)
-  {
-    op.UpdateStatus(in_isr, ans);
-  }
-
-  return ans;
-}
-
-ErrorCode MSPM0SPI::MemWrite(uint16_t reg, ConstRawData write_data, OperationRW& op,
-                             bool in_isr)
-{
-  const uint32_t NEED_WRITE = static_cast<uint32_t>(write_data.size_);
-  if (NEED_WRITE == 0)
-  {
-    if (op.type != OperationRW::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
-    return ErrorCode::OK;
-  }
-
-  if (DmaBusy())
-  {
-    return ErrorCode::BUSY;
-  }
-
-  RawData tx = GetTxBuffer();
-  ASSERT_FROM_CALLBACK(tx.size_ >= (NEED_WRITE + 1), in_isr);
-
-  auto* tx_bytes = static_cast<uint8_t*>(tx.addr_);
-  tx_bytes[0] = static_cast<uint8_t>(reg & 0x7F);
-  Memory::FastCopy(tx_bytes + 1, write_data.addr_, NEED_WRITE);
-
-  const uint32_t TOTAL = NEED_WRITE + 1;
-
-  if (TOTAL > dma_enable_min_size_)
-  {
-    DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
-    NVIC_ClearPendingIRQ(res_.irqn);
-
-    mem_read_ = false;
-    dma_mode_ = DmaMode::TX_ONLY;
-    read_buff_ = {nullptr, 0};
-    rw_op_ = op;
-    dma_result_ = ErrorCode::PENDING;
-    busy_ = true;
-
-    StartDmaTxOnly(TOTAL);
-    return CompleteDmaOperation(op, in_isr);
-  }
-
-  RawData rx = GetRxBuffer();
-  ErrorCode ans = PollingTransfer(static_cast<uint8_t*>(rx.addr_), tx_bytes, TOTAL);
-
-  SwitchBuffer();
-
-  if (op.type != OperationRW::OperationType::BLOCK)
-  {
-    op.UpdateStatus(in_isr, ans);
-  }
-
-  return ans;
 }
 
 void MSPM0SPI::OnInterrupt(uint8_t index)
@@ -587,134 +593,88 @@ void MSPM0SPI::OnInterrupt(uint8_t index)
 
 void MSPM0SPI::HandleInterrupt()
 {
-  if (!busy_)
+  const uint32_t mis = DL_SPI_getEnabledInterruptStatus(
+      res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK | MSPM0_SPI_IT_ALL_MASK);
+  if (mis == 0U)
   {
-    DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
     return;
   }
 
-  auto drain_rx_fifo = [this]() -> bool
+  if (!busy_)
   {
-    constexpr uint32_t RX_FIFO_DRAIN_MAX_ITERATIONS = 1024U;
-    uint32_t remaining = RX_FIFO_DRAIN_MAX_ITERATIONS;
-    uint8_t discard = 0U;
-    while (remaining > 0U && DL_SPI_receiveDataCheck8(res_.instance, &discard))
-    {
-      --remaining;
-    }
+    DL_SPI_disableInterrupt(res_.instance,
+                            MSPM0_SPI_DMA_INTERRUPT_MASK | MSPM0_SPI_IT_ALL_MASK);
+    DL_SPI_clearInterruptStatus(res_.instance,
+                                MSPM0_SPI_DMA_INTERRUPT_MASK | MSPM0_SPI_IT_ALL_MASK);
+    return;
+  }
 
-    return (remaining > 0U);
-  };
+  DL_SPI_clearInterruptStatus(res_.instance, mis);
 
-  auto complete_dma_ok = [this]()
+  if ((mis & (DL_SPI_INTERRUPT_TX_UNDERFLOW | DL_SPI_INTERRUPT_PARITY_ERROR |
+              DL_SPI_INTERRUPT_RX_OVERFLOW)) != 0U)
   {
-    if (read_buff_.size_ > 0)
-    {
-      RawData rx = GetRxBuffer();
-      auto* rx_bytes = static_cast<uint8_t*>(rx.addr_);
-      if (mem_read_)
-      {
-        Memory::FastCopy(read_buff_.addr_, rx_bytes + 1, read_buff_.size_);
-      }
-      else
-      {
-        Memory::FastCopy(read_buff_.addr_, rx_bytes, read_buff_.size_);
-      }
-      read_buff_.size_ = 0;
-    }
+    FinishTransfer(true, ErrorCode::FAILED);
+    return;
+  }
 
-    SwitchBuffer();
-    busy_ = false;
-    dma_mode_ = DmaMode::DUPLEX;
-    dma_result_ = ErrorCode::OK;
-    rw_op_.UpdateStatus(true, dma_result_);
-  };
-
-  switch (DL_SPI_getPendingInterrupt(res_.instance))
+  if ((mis & DL_SPI_INTERRUPT_RX_TIMEOUT) != 0U)
   {
-    case DL_SPI_IIDX_DMA_DONE_RX:
+    FinishTransfer(true, ErrorCode::TIMEOUT);
+    return;
+  }
+
+  if (dma_enabled_ && (mis & DL_SPI_INTERRUPT_DMA_DONE_RX) != 0U)
+  {
+    if (dma_mode_ == DmaMode::RX_ONLY && rx_only_remaining_ > 0U)
     {
-      if (dma_mode_ == DmaMode::TX_ONLY)
-      {
-        break;
-      }
-
-      if (dma_mode_ == DmaMode::RX_ONLY && rx_only_remaining_ > 0U)
-      {
-        const uint32_t NEXT_CHUNK = min(rx_only_remaining_, RX_ONLY_REPEAT_TX_MAX_FRAMES);
-        const uint32_t NEXT_OFFSET = rx_only_offset_;
-        rx_only_offset_ += NEXT_CHUNK;
-        rx_only_remaining_ -= NEXT_CHUNK;
-        StartDmaRxOnly(NEXT_OFFSET, NEXT_CHUNK);
-        break;
-      }
-
-      StopDma();
-      complete_dma_ok();
-      break;
+      const uint32_t count = min(rx_only_remaining_, RX_ONLY_REPEAT_TX_MAX_FRAMES);
+      const uint32_t offset = rx_only_offset_;
+      rx_only_offset_ += count;
+      rx_only_remaining_ -= count;
+      StartDmaRxOnly(offset, count);
+      return;
     }
+    StopDma();
+    DL_SPI_disableInterrupt(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
+    dma_wait_idle_ = true;
+    DL_SPI_enableInterrupt(res_.instance, DL_SPI_INTERRUPT_IDLE);
+    if (!DL_SPI_isBusy(res_.instance))
+    {
+      FinishTransfer(true, ErrorCode::OK);
+      return;
+    }
+  }
 
-    case DL_SPI_IIDX_DMA_DONE_TX:
-      if (dma_mode_ == DmaMode::TX_ONLY)
+  constexpr uint32_t MAX_IN_FLIGHT_FRAMES = 4U;
+  if (it_active_ && (mis & (DL_SPI_INTERRUPT_TX | DL_SPI_INTERRUPT_RX)) != 0U)
+  {
+    PumpItFifos();
+    if (it_rx_idx_ >= it_total_)
+    {
+      DL_SPI_disableInterrupt(res_.instance, DL_SPI_INTERRUPT_TX | DL_SPI_INTERRUPT_RX);
+      DL_SPI_enableInterrupt(res_.instance, DL_SPI_INTERRUPT_IDLE);
+      if (!DL_SPI_isBusy(res_.instance))
       {
-        StopDma();
-        const bool DRAIN_DONE = drain_rx_fifo();
-        DL_SPI_clearInterruptStatus(
-            res_.instance, DL_SPI_INTERRUPT_RX_OVERFLOW | DL_SPI_INTERRUPT_RX_TIMEOUT);
-
-        if (!DRAIN_DONE)
-        {
-          busy_ = false;
-          dma_mode_ = DmaMode::DUPLEX;
-          dma_result_ = ErrorCode::FAILED;
-          rw_op_.UpdateStatus(true, dma_result_);
-          break;
-        }
-
-        complete_dma_ok();
+        FinishTransfer(true, ErrorCode::OK);
+        return;
       }
-      break;
+    }
+    else if (it_tx_idx_ < it_total_ && (it_tx_idx_ - it_rx_idx_) < MAX_IN_FLIGHT_FRAMES)
+    {
+      DL_SPI_enableInterrupt(res_.instance, DL_SPI_INTERRUPT_TX);
+    }
+    else
+    {
+      DL_SPI_disableInterrupt(res_.instance, DL_SPI_INTERRUPT_TX);
+    }
+  }
 
-    case DL_SPI_IIDX_TX_UNDERFLOW:
-    case DL_SPI_IIDX_PARITY_ERROR:
-      StopDma();
-      busy_ = false;
-      dma_mode_ = DmaMode::DUPLEX;
-      dma_result_ = ErrorCode::FAILED;
-      rw_op_.UpdateStatus(true, dma_result_);
-      break;
-
-    case DL_SPI_IIDX_RX_OVERFLOW:
-      if (dma_mode_ == DmaMode::TX_ONLY)
-      {
-        (void)drain_rx_fifo();
-        DL_SPI_clearInterruptStatus(res_.instance, DL_SPI_INTERRUPT_RX_OVERFLOW);
-        break;
-      }
-
-      StopDma();
-      busy_ = false;
-      dma_mode_ = DmaMode::DUPLEX;
-      dma_result_ = ErrorCode::FAILED;
-      rw_op_.UpdateStatus(true, dma_result_);
-      break;
-
-    case DL_SPI_IIDX_RX_TIMEOUT:
-      if (dma_mode_ == DmaMode::TX_ONLY)
-      {
-        DL_SPI_clearInterruptStatus(res_.instance, DL_SPI_INTERRUPT_RX_TIMEOUT);
-        break;
-      }
-
-      StopDma();
-      busy_ = false;
-      dma_mode_ = DmaMode::DUPLEX;
-      dma_result_ = ErrorCode::TIMEOUT;
-      rw_op_.UpdateStatus(true, dma_result_);
-      break;
-
-    default:
-      break;
+  if ((mis & DL_SPI_INTERRUPT_IDLE) != 0U &&
+      (dma_wait_idle_ || (it_active_ && it_rx_idx_ >= it_total_)) &&
+      !DL_SPI_isBusy(res_.instance))
+  {
+    FinishTransfer(true, ErrorCode::OK);
   }
 }
 

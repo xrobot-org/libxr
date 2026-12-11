@@ -34,9 +34,9 @@ class ESP32SPI : public SPI
    * @param dma_tx TX DMA 缓冲区 / TX DMA buffer.
    * @param config 初始 SPI 总线配置 / Initial SPI bus configuration.
    * @param dma_enable_min_size 轮询路径传输上限字节数（`size > dma_enable_min_size`
-   *        时允许启用 DMA；非中断 `BLOCK` 短传输在单次 FIFO 且线长 <= 50 us 时
+   *        时允许启用 DMA；非中断短传输在单次 FIFO 且线长 <= 50 us 时
    *        优先走轮询）/ Polling upper bound in bytes (`size > dma_enable_min_size`
-   *        permits DMA; task `BLOCK` transfers within one hardware FIFO and <= 50 us
+   *        permits DMA; task-context transfers within one hardware FIFO and <= 50 us
    *        wire time prefer polling).
    * @param enable_dma 是否允许使用 DMA / Whether DMA mode is enabled.
    */
@@ -51,39 +51,21 @@ class ESP32SPI : public SPI
                },
            uint32_t dma_enable_min_size = 3U, bool enable_dma = true);
 
-  ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data, OperationRW& op,
+  ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data, Callback callback,
                          bool in_isr = false) override;
 
   ErrorCode SetConfig(SPI::Configuration config) override;
 
-  ErrorCode MemRead(uint16_t reg, RawData read_data, OperationRW& op,
-                    bool in_isr = false) override;
-
-  ErrorCode MemWrite(uint16_t reg, ConstRawData write_data, OperationRW& op,
+  ErrorCode Transfer(bool second, size_t size, Callback callback,
                      bool in_isr = false) override;
-
-  ErrorCode Transfer(size_t size, OperationRW& op, bool in_isr = false) override;
 
   uint32_t GetMaxBusSpeed() const override;
 
   Prescaler GetMaxPrescaler() const override;
 
-  /**
-   * @brief 获取 RX DMA 缓冲区视图 / Get the RX DMA buffer view.
-   * @return RX DMA 缓冲区 / RX DMA buffer.
-   */
-  RawData GetRxBuffer();
-
-  /**
-   * @brief 获取 TX DMA 缓冲区视图 / Get the TX DMA buffer view.
-   * @return TX DMA 缓冲区 / TX DMA buffer.
-   */
-  RawData GetTxBuffer();
-
  private:
   static constexpr size_t MAX_POLLING_TRANSFER_BYTES = SOC_SPI_MAXIMUM_BUFFER_SIZE;
   static constexpr size_t MAX_DMA_TRANSFER_BYTES = SPI_LL_DMA_MAX_BIT_LEN / 8U;
-  static constexpr uint64_t BLOCKING_POLLING_MAX_WIRE_US = 50ULL;
 
   bool Acquire();
 
@@ -91,13 +73,15 @@ class ESP32SPI : public SPI
 
   ErrorCode InitializeHardware();
 
+  void RecoverTransfer();
+
   ErrorCode ConfigurePins();
 
   ErrorCode ResolveClockSource(uint32_t& source_hz);
 
   ErrorCode InstallInterrupt();
 
-  ErrorCode InitDmaBackend();
+  ErrorCode InitDmaBackend(size_t rx_size, size_t tx_size);
 
   static void SpiIsrEntry(void* arg);
 
@@ -107,29 +91,28 @@ class ESP32SPI : public SPI
 
   bool CanUseDma(size_t size) const;
 
-  bool ShouldUseDma(size_t size, const OperationRW& op, bool in_isr) const;
+  ErrorCode EnsureReadyAndAcquire(bool in_isr);
 
-  ErrorCode EnsureReadyAndAcquire();
-
-  static ErrorCode FinalizeSyncResult(OperationRW& op, bool in_isr, ErrorCode ec);
-
-  static ErrorCode CompleteZeroSize(OperationRW& op, bool in_isr);
+  static ErrorCode FinalizeSyncResult(Callback callback, bool in_isr, ErrorCode ec);
 
   ErrorCode ReturnAsyncStartResult(ErrorCode ec, bool started);
 
   ErrorCode StartAsyncTransfer(const uint8_t* tx, uint8_t* rx, size_t size,
-                               bool enable_rx, RawData read_back, bool mem_read,
-                               OperationRW& op, bool& started);
+                               bool enable_rx, RawData read_back, Callback callback,
+                               bool& started);
+
+  void StartItTransfer(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx,
+                       RawData read_back, Callback callback);
+
+  void StartNextItChunk();
 
   void ConfigureTransferRegisters(size_t size);
 
-  ErrorCode ExecuteChunk(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx);
+  ErrorCode ExecuteChunk(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx,
+                         bool in_isr);
 
-  ErrorCode ExecuteTransfer(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx);
-
-  bool UseLocalDoubleBuffer() const;
-
-  void SwitchBufferLocal();
+  ErrorCode ExecuteTransfer(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx,
+                            bool in_isr);
 
   spi_host_device_t host_;
   spi_dev_t* hw_ = nullptr;
@@ -159,26 +142,25 @@ class ESP32SPI : public SPI
 
   AtomicFlag busy_{};
   bool initialized_ = false;
+  bool needs_recovery_ = false;
   uint32_t dma_enable_min_size_ = 3U;
   bool dma_requested_ = true;
-  RawData dma_rx_raw_ = {nullptr, 0};
-  RawData dma_tx_raw_ = {nullptr, 0};
-  size_t dbuf_rx_block_size_ = 0;
-  size_t dbuf_tx_block_size_ = 0;
-  uint8_t dbuf_active_block_ = 0;
-  AsyncBlockWait block_wait_{};
-  bool dbuf_enabled_ = false;
   intr_handle_t intr_handle_ = nullptr;
   bool intr_installed_ = false;
   bool dma_enabled_ = false;
   void* dma_ctx_ = nullptr;
   size_t dma_max_transfer_bytes_ = 0;
   bool async_running_ = false;
-  size_t async_dma_size_ = 0;
-  bool async_dma_rx_enabled_ = false;
-  bool mem_read_ = false;
+  bool it_active_ = false;
+  const uint8_t* it_tx_ptr_ = nullptr;
+  uint8_t* it_rx_ptr_ = nullptr;
+  size_t it_total_ = 0U;
+  size_t it_offset_ = 0U;
+  size_t it_chunk_ = 0U;
+  bool it_enable_rx_ = false;
   RawData read_back_ = {nullptr, 0};
-  OperationRW rw_op_;
+  Callback completion_;
+  RawData async_rx_;
 };
 
 }  // namespace LibXR

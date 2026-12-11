@@ -76,6 +76,15 @@ static constexpr uint32_t CH32_I2C_RX_DMA_IT_MAP[] = {
 #endif
 };
 
+static constexpr IRQn_Type CH32_I2C_EV_IRQ_MAP[] = {
+#if defined(I2C1)
+    I2C1_EV_IRQn,
+#endif
+#if defined(I2C2)
+    I2C2_EV_IRQn,
+#endif
+};
+
 static constexpr IRQn_Type CH32_I2C_ER_IRQ_MAP[] = {
 #if defined(I2C1)
     I2C1_ER_IRQn,

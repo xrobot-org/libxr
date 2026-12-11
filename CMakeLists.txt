@@ -83,10 +83,13 @@ set(${PROJECT_NAME}_CORE_SOURCES
 set(${PROJECT_NAME}_SYSTEM_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/system/timer.cpp")
 
 set(${PROJECT_NAME}_DRIVER_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/bus.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/can.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/driver_async_condition.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/flash.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/i2c.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/power.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/spi.cpp"
 )
 
 set(${PROJECT_NAME}_UTILS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/utils/crc_o3.cpp")

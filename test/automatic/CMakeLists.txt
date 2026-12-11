@@ -302,6 +302,7 @@ add_executable(
   core/rw/stdio/test_linux_stdio_print.cpp
   core/rw/write_port/test_write_port.cpp
   core/rw/write_stream/test_write_stream.cpp
+  driver/bus/test_bus.cpp
   driver/debug/jtag_general_gpio/test_jtag_general_gpio.cpp
   driver/debug/jtag_protocol/test_jtag_protocol.cpp
   driver/debug/swd_general_gpio/test_swd_general_gpio.cpp
@@ -449,6 +450,20 @@ add_test(
           "${CMAKE_CURRENT_SOURCE_DIR}/driver/shared_resource/check_shared_irq_model.py"
 )
 set_tests_properties(shared_resource_model PROPERTIES TIMEOUT 30)
+
+add_test(
+  NAME bus_model
+  COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus/check_bus_model.py"
+)
+set_tests_properties(bus_model PROPERTIES TIMEOUT 30)
+
+add_test(
+  NAME i2c_watchdog_model
+  COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus/check_i2c_watchdog_model.py"
+)
+set_tests_properties(i2c_watchdog_model PROPERTIES TIMEOUT 30)
 
 add_test(NAME architecture_check
          COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B

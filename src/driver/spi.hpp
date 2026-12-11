@@ -1,17 +1,20 @@
 #pragma once
 
-#include "double_buffer.hpp"
-#include "libxr.hpp"
+#include "bus.hpp"
+#include "gpio.hpp"
 
 namespace LibXR
 {
 
+class SPIDevice;
+
 /**
- * @class SPI
- * @brief 串行外设接口（SPI）抽象类。
- *        Abstract class for Serial Peripheral Interface (SPI).
+ * @brief SPI 物理传输与设备注册 / SPI physical transfers and device registration.
+ * @note 原始 API 要求调用方独占空闲总线。普通设备请求通过 SPIDevice 调度。
+ *       Raw APIs require caller-owned, idle hardware. Schedule ordinary requests
+ *       through SPIDevice. Shared slot addresses never rotate automatically.
  */
-class SPI
+class SPI : public Bus
 {
  public:
   /**
@@ -34,10 +37,7 @@ class SPI
     EDGE_2 = 1   ///< 在第二个时钟边沿采样数据 / Data sampled on the second clock edge.
   };
 
-  /**
-   * @enum Prescaler
-   * @brief 定义 SPI 时钟分频系数 / Defines the SPI clock prescaler.
-   */
+  /** @brief SPI 时钟预分频系数 / SPI clock prescaler factor. */
   enum class Prescaler : uint8_t
   {
     DIV_1 = 0,       ///< 分频系数为 1 / Division factor is 1.
@@ -95,70 +95,51 @@ class SPI
     bool double_buffer = false;  ///< 是否使用双缓冲区 / Whether to use double buffer.
   };
 
-  /**
-   * @struct ReadWriteInfo
-   * @brief 存储 SPI 读写操作信息的结构体。
-   * Structure for storing SPI read/write operation information.
+  /** @brief 物理 SPI 传输完成回调类型 / Completion callback type for raw SPI transfers.
    */
-  struct ReadWriteInfo
-  {
-    RawData read_data;        ///< 读取的数据缓冲区 / Buffer for storing read data.
-    ConstRawData write_data;  ///< 待写入的数据缓冲区 / Buffer for data to be written.
-    OperationRW op;           ///< 读写操作类型 / Type of read/write operation.
-  };
+  using Callback = LibXR::Callback<ErrorCode>;
 
-  /**
-   * @brief 构造函数 / Constructor.
-   * @param rx_buffer 存储接收数据的缓冲区 / Buffer to store received data.
-   * @param tx_buffer 存储发送数据的缓冲区 / Buffer to store data to be sent.
-   */
-  SPI(RawData rx_buffer, RawData tx_buffer)
-      : rx_buffer_(rx_buffer),
-        tx_buffer_(tx_buffer),
-        double_buffer_rx_(rx_buffer),
-        double_buffer_tx_(tx_buffer)
+  /** @brief 借用物理 RX/TX 存储 / Borrow physical RX/TX storage. */
+  SPI(RawData rx_buffer, RawData tx_buffer) : rx_buffer_(rx_buffer), tx_buffer_(tx_buffer)
   {
   }
 
   /**
-   * @brief 进行 SPI 读写操作 / Performs SPI read and write operations.
-   * @param read_data 存储读取数据的缓冲区 / Buffer to store the read data.
-   * @param write_data 需要写入的数据缓冲区 / Buffer containing the data to be written.
-   * @param op 读写操作类型 / Type of read/write operation.
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 操作结果的错误码 / Error code indicating the result of the operation.
+   * @brief 初始化期注册设备 / Register a device at initialization.
+   * @param select 可选片选 GPIO / Optional select GPIO.
+   * @param select_level 有效电平，默认低 / Active level, low by default.
+   */
+  SPIDevice RegisterDevice(GPIO* select = nullptr, bool select_level = false);
+
+  /**
+   * @brief 原始物理传输 / Raw physical transfer.
+   * @pre 调用者独占且无其它物理事务；借用 buffer 到回调，不自动控制 CS。
+   *      Caller owns an idle bus. Borrow buffers through completion; no automatic CS.
+   * @return 非 OK 不接纳且无回调；OK 恰好一次回调，可先于返回。
+   *         Non-OK rejects without callback; OK completes exactly once, possibly inline.
    */
   virtual ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data,
-                                 OperationRW& op, bool in_isr = false) = 0;
-
-  /**
-   * @brief 进行 SPI 读取操作 / Performs SPI read operation.
-   * @param read_data 存储读取数据的缓冲区 / Buffer to store the read data.
-   * @param op 读写操作类型 / Type of read/write operation.
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 操作结果的错误码 / Error code indicating the result of the operation.
-   */
-  virtual ErrorCode Read(RawData read_data, OperationRW& op, bool in_isr = false)
+                                 Callback callback, bool in_isr = false) = 0;
+  /** @brief 原始只读传输 / Raw read-only SPI transfer. */
+  virtual ErrorCode Read(RawData data, Callback callback, bool in_isr = false)
   {
-    return ReadAndWrite(read_data, ConstRawData(nullptr, 0), op, in_isr);
+    return ReadAndWrite(data, {}, callback, in_isr);
   }
-
-  /**
-   * @brief 进行 SPI 写入操作 / Performs SPI write operation.
-   * @param write_data 需要写入的数据缓冲区 / Buffer containing the data to be written.
-   * @param op 读写操作类型 / Type of read/write operation.
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 操作结果的错误码 / Error code indicating the result of the operation.
-   */
-  virtual ErrorCode Write(ConstRawData write_data, OperationRW& op, bool in_isr = false)
+  /** @brief 原始只写传输 / Raw write-only SPI transfer. */
+  virtual ErrorCode Write(ConstRawData data, Callback callback, bool in_isr = false)
   {
-    return ReadAndWrite(RawData(nullptr, 0), write_data, op, in_isr);
+    return ReadAndWrite({}, data, callback, in_isr);
   }
 
   /**
    * @brief 设置 SPI 配置参数 / Sets SPI configuration parameters.
    * @param config 需要应用的 SPI 配置 / The SPI configuration to apply.
    * @return 操作结果的错误码 / Error code indicating the result of the operation.
+   * @note 配置作用于整条物理 SPI 总线。异构从设备需持 `BusLock`、确认物理空闲、
+   *       在后端允许的上下文调用 `SetConfig()` 并在释放锁前按需恢复。
+   *       Applies to the whole physical SPI bus; heterogeneous slaves must hold
+   *       `BusLock`, ensure an idle bus, call `SetConfig()` in a backend-permitted
+   *       context, and restore before unlocking.
    */
   virtual ErrorCode SetConfig(Configuration config) = 0;
 
@@ -305,98 +286,27 @@ class SPI
   }
 
   /**
-   * @brief 获取接收数据的缓冲区 / Gets the buffer for storing received data.
-   * @return 接收数据的缓冲区 / The buffer for storing received data.
+   * @brief 取得显式 RX 槽 / Get an explicit RX slot.
+   * @pre 已独占 Bus；second 仅在双缓冲有效，不得访问硬件正在写的槽。
+   *      Hold ownership; second requires double buffering. Do not access a slot
+   *      while hardware writes it. Addresses never rotate automatically.
    */
-  RawData GetRxBuffer()
-  {
-    if (IsDoubleBuffer())
-    {
-      return {double_buffer_rx_.ActiveBuffer(), double_buffer_rx_.Size()};
-    }
-    else
-    {
-      return rx_buffer_;
-    }
-  }
+  RawData GetRxBuffer(bool second = false) { return BufferSlot(rx_buffer_, second); }
+  /** @brief 取得显式 TX 槽；不可修改在用槽 / Get a TX slot; never modify an active slot.
+   */
+  RawData GetTxBuffer(bool second = false) { return BufferSlot(tx_buffer_, second); }
 
   /**
-   * @brief 获取发送数据的缓冲区 / Gets the buffer for storing data to be sent.
-   * @return 发送数据的缓冲区 / The buffer for storing data to be sent.
+   * @brief 使用显式共享槽传输 / Transfer using an explicit shared slot.
+   * @pre 已持有 Bus；保持权限和数据直到回调，调用方负责 CS。
+   *      Hold bus ownership and storage through callback; caller manages CS.
    */
-  RawData GetTxBuffer()
-  {
-    if (IsDoubleBuffer())
-    {
-      return {double_buffer_tx_.ActiveBuffer(), double_buffer_tx_.Size()};
-    }
-    else
-    {
-      return tx_buffer_;
-    }
-  }
-
-  /**
-   * @brief 切换缓冲区 / Switches the buffer.
-   */
-  void SwitchBuffer()
-  {
-    if (IsDoubleBuffer())
-    {
-      double_buffer_rx_.Switch();
-      double_buffer_tx_.Switch();
-    }
-  }
-
-  /**
-   * @brief 设置缓冲区的有效数据长度 / Sets the length of valid data in the buffer.
-   */
-  void SetActiveLength(size_t len) { double_buffer_tx_.SetActiveLength(len); }
-
-  /**
-   * @brief 获取缓冲区的有效数据长度 / Gets the length of valid data in the buffer.
-   */
-  size_t GetActiveLength() const { return double_buffer_tx_.GetActiveLength(); }
-
-  /**
-   * @brief 进行一次SPI传输（使用当前缓冲区数据，零拷贝，支持双缓冲）。
-   *        Performs a SPI transfer (zero-copy, supports double buffering).
-   * @param size 需要传输的数据大小 / The size of the data to be transferred.
-   * @param op 读写操作类型 / Type of read/write operation.
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 操作结果的错误码 / Error code indicating the result of the operation.
-   */
-  virtual ErrorCode Transfer(size_t size, OperationRW& op, bool in_isr = false) = 0;
-
-  /**
-   * @brief 向 SPI 设备的寄存器写入数据。
-   *        Writes data to a specific register of the SPI device.
-   *
-   * @param reg 寄存器地址 / Register address.
-   * @param write_data 写入的数据缓冲区 / Buffer containing data to write.
-   * @param op 操作类型（同步/异步） / Operation mode (sync/async).
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 操作结果的错误码 / Error code indicating success or failure.
-   */
-  virtual ErrorCode MemWrite(uint16_t reg, ConstRawData write_data, OperationRW& op,
+  virtual ErrorCode Transfer(bool second, size_t size, Callback callback,
                              bool in_isr = false) = 0;
 
   /**
-   * @brief 从 SPI 设备的寄存器读取数据。
-   *        Reads data from a specific register of the SPI device.
-   *
-   * @param reg 寄存器地址 / Register address.
-   * @param read_data 读取的数据缓冲区 / Buffer to store read data.
-   * @param op 操作类型（同步/异步） / Operation mode (sync/async).
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 操作结果的错误码 / Error code indicating success or failure.
-   */
-  virtual ErrorCode MemRead(uint16_t reg, RawData read_data, OperationRW& op,
-                            bool in_isr = false) = 0;
-
-  /**
-   * @brief 获取 SPI 配置参数 / Gets the SPI configuration parameters.
-   * @return SPI 配置参数 / The SPI configuration parameters.
+   * @brief 获取 SPI 配置参数。Gets the SPI configuration parameters.
+   * @return SPI 配置参数。The SPI configuration parameters.
    */
   inline Configuration& GetConfig() { return config_; }
 
@@ -408,10 +318,113 @@ class SPI
    */
   inline bool IsDoubleBuffer() const { return config_.double_buffer; }
 
+ protected:
+  /**
+   * @brief 校验 SPI 配置是否与缓冲区布局兼容
+   *        Validate SPI configuration against buffer layout.
+   * @param config 待校验配置 / Configuration to validate.
+   * @return 兼容返回 OK，双缓冲下存在奇数长度缓冲区返回 SIZE_ERR
+   *         ErrorCode::OK if valid, ErrorCode::SIZE_ERR if double buffering is
+   *         requested with an odd-sized buffer.
+   */
+  ErrorCode ValidateConfig(const Configuration& config) const
+  {
+    if (config.double_buffer &&
+        (((rx_buffer_.size_ % 2U) != 0U) || ((tx_buffer_.size_ % 2U) != 0U)))
+    {
+      return ErrorCode::SIZE_ERR;
+    }
+    return ErrorCode::OK;
+  }
+
  private:
   Configuration config_;
   RawData rx_buffer_, tx_buffer_;
-  DoubleBuffer double_buffer_rx_, double_buffer_tx_;
+  RawData BufferSlot(RawData storage, bool second) const
+  {
+    if ((second && !IsDoubleBuffer()) || (IsDoubleBuffer() && (storage.size_ % 2U)))
+    {
+      ASSERT(false);
+      return {};
+    }
+    const size_t size = storage.size_ / (IsDoubleBuffer() ? 2U : 1U);
+    return {storage.addr_ == nullptr
+                ? nullptr
+                : static_cast<uint8_t*>(storage.addr_) + (second ? size : 0U),
+            size};
+  }
+};
+
+/**
+ * @brief 共享 SPI 的设备句柄 / Device handle on a shared SPI bus.
+ * @note 设备层直接借用事务中由调用方提供的缓冲区（`Transfer()` 使用总线共享槽），并
+ *       在事务结束前保持借用；若使用 `OperationType::NONE`，返回 `OK` 仅代表已接纳请
+ *       求，调用方须确保 TX 缓冲（如静态只读存储）不被修改、RX 缓冲可写且在物理传输
+ *       结束前保持存活（不同于内部队列拷贝型通道如 `WritePort`）。BLOCK timeout 只
+ *       限排队，开始后等实际终结；跨设备配置切换须持 `BusLock` 手动调
+ *       `GetBus().SetConfig()` 并恢复。
+ *       Caller-provided buffers passed to transfers are borrowed directly zero-copy
+ *       through completion (`Transfer()` uses the shared bus slots). Under
+ *       `OperationType::NONE`, `OK` only means admitted; callers must keep TX buffers
+ *       (e.g., static read-only storage) unmodified and RX buffers writable and alive
+ *       through physical end (unlike queue-copying channels such as `WritePort`). BLOCK
+ *       timeout bounds pending admission only. Heterogeneous per-device `Configuration`
+ *       changes must be performed and restored manually under `BusLock`.
+ */
+class SPIDevice : public BusDevice
+{
+ public:
+  /** @brief SPI 设备读写操作类型 / Read/write operation type for SPI devices. */
+  using OperationRW = SPI::OperationRW;
+  /** @brief 调度全双工传输，自动 CS / Schedule full-duplex transfer with automatic CS. */
+  ErrorCode ReadAndWrite(RawData rx, ConstRawData tx, OperationRW& op,
+                         BusLock* lock = nullptr, bool in_isr = false);
+  /** @brief 调度只读传输，自动 CS / Schedule read-only transfer with automatic CS. */
+  ErrorCode Read(RawData rx, OperationRW& op, BusLock* lock = nullptr,
+                 bool in_isr = false)
+  {
+    return ReadAndWrite(rx, {}, op, lock, in_isr);
+  }
+  /** @brief 调度只写传输，自动 CS / Schedule write-only transfer with automatic CS. */
+  ErrorCode Write(ConstRawData tx, OperationRW& op, BusLock* lock = nullptr,
+                  bool in_isr = false)
+  {
+    return ReadAndWrite({}, tx, op, lock, in_isr);
+  }
+  /** @brief 持锁使用共享槽，自动 CS / Use a shared slot under lock, with automatic CS. */
+  ErrorCode Transfer(bool second, size_t size, OperationRW& op, BusLock* lock,
+                     bool in_isr = false);
+  /**
+   * @brief 持锁按注册有效电平断言并保持片选；无 GPIO 返回 NOT_SUPPORT
+   *        Assert and hold CS at registered active level under lock; returns NOT_SUPPORT
+   *        without GPIO.
+   * @note `Select` 与 `Deselect` 具有相同校验边界：无权限返回 `ARG_ERR`；总线存在
+   *       Bus 管理的在途事务、或本节点处于 `PREPARING`/带 `PERMISSION` 排队中返回
+   *       `BUSY`（同节点挂起普通无锁请求不阻塞）。直接调用底层 `SPI::Transfer` 会绕过
+   *       Bus 状态跟踪，调用方须等裸传输完成后再 `Deselect` 或 `Unlock`。
+   *       `Select` and `Deselect` share the same validation: returns `ARG_ERR` if
+   *       unowned, and `BUSY` for Bus-managed active transfers or pending `PERMISSION`
+   *       requests on this node (ordinary unpermitted queued requests do not block). Raw
+   *       `SPI::Transfer` bypasses Bus state and must finish before `Deselect`/`Unlock`.
+   */
+  ErrorCode Select(BusLock* lock);
+  /**
+   * @brief 持锁撤销手动片选并恢复自动片选；无 GPIO 返回 NOT_SUPPORT
+   *        Deassert manual CS and restore automatic CS toggling under lock; returns
+   *        NOT_SUPPORT without GPIO.
+   * @note 若未调用 `Deselect(lock)` 直接 `lock->Unlock()`，解锁流程会在所有 Bus 管理
+   *       的在途传输结束后、总线置为 `FREE` 并调度下一设备前自动撤销片选。
+   *       If `lock->Unlock()` is called while asserted, CS is automatically deasserted
+   *       after any managed in-flight transfer completes and before the bus becomes
+   * `FREE` or schedules other devices.
+   */
+  ErrorCode Deselect(BusLock* lock);
+  /** @brief 获取底层 SPI 总线引用 / Get the underlying SPI bus reference. */
+  SPI& GetBus() const { return static_cast<SPI&>(node_->bus_); }
+
+ private:
+  friend class SPI;
+  explicit SPIDevice(Detail::BusNode& node) : BusDevice(node) {}
 };
 
 }  // namespace LibXR

@@ -2,9 +2,9 @@
  * @file test_i2c.hpp
  * @brief I2C 寄存器读写测试 / I2C register read and write tests.
  *
- * 用阻塞、轮询和回调方式检查固定寄存器，以及两组调用方数据的写入回读。
+ * 用阻塞（BLOCK）、状态轮询和回调方式检查固定寄存器，以及两组调用方数据的写入回读。
  * Check fixed registers and write/readback of two caller-supplied patterns in
- * blocking, polling and callback modes. Device-specific values belong to the caller.
+ * BLOCK, status polling and callback modes. Device-specific values belong to the caller.
  * 配置测试另检查固定寄存器读数及传输耗时。
  * A separate configuration test checks fixed-register data and transfer time.
  */
@@ -22,10 +22,8 @@ namespace LibXR::Test
 {
 namespace Detail
 {
-inline void CheckI2CRegister(uint16_t slave_addr, uint16_t mem_addr,
-                             I2C::MemAddrLength addr_length)
+inline void CheckI2CRegister(uint16_t mem_addr, I2C::MemAddrLength addr_length)
 {
-  TEST_ASSERT(slave_addr <= 0x3FFU);
   TEST_ASSERT(addr_length == I2C::MemAddrLength::BYTE_8 ||
               addr_length == I2C::MemAddrLength::BYTE_16);
   TEST_ASSERT(addr_length != I2C::MemAddrLength::BYTE_8 || mem_addr <= 0xFFU);
@@ -69,10 +67,9 @@ inline void CheckI2CData(ConstRawData expected, RawData buffer)
  * @pre 总线和设备已初始化并由测试独占，寄存器允许重复读取且内容固定。
  *      Initialize and reserve the bus/device; registers must support stable repeated
  * reads.
- * @param i2c 已初始化的 I2C / Initialized I2C controller.
+ * @param i2c 已注册的 I2C 设备 / Registered I2C device.
  * @param semaphore 调用方保留的 BLOCK 完成信号量 / Caller-retained semaphore for BLOCK
  * completion.
- * @param slave_addr 不带 R/W 位的从机地址 / Slave address without the R/W bit.
  * @param mem_addr 起始寄存器地址 / Starting register address.
  * @param addr_length 寄存器地址长度 / Register address width.
  * @param expected 预期字节，决定读取长度，不能与接收区重叠 / Expected bytes defining the
@@ -83,14 +80,16 @@ inline void CheckI2CData(ConstRawData expected, RawData buffer)
  * limit.
  * @param iterations 轮数，每轮三次读取 / Rounds, with three reads per round.
  */
-inline void TestI2CMemRead(I2C& i2c, Semaphore& semaphore, uint16_t slave_addr,
-                           uint16_t mem_addr, I2C::MemAddrLength addr_length,
-                           ConstRawData expected, RawData buffer,
-                           uint32_t timeout_ms = 1000, uint32_t iterations = 1000)
+inline void TestI2CMemRead(I2CDevice& i2c, Semaphore& semaphore, uint16_t mem_addr,
+                           I2C::MemAddrLength addr_length, ConstRawData expected,
+                           RawData buffer, uint32_t timeout_ms = 1000,
+                           uint32_t iterations = 1000)
 {
-  Detail::CheckI2CRegister(slave_addr, mem_addr, addr_length);
+  Detail::CheckI2CRegister(mem_addr, addr_length);
   Detail::CheckI2CBuffers(expected, buffer);
   TEST_ASSERT(iterations > 0);
+  auto guard = i2c.Lock(timeout_ms);
+  TEST_ASSERT(guard.Error() == ErrorCode::OK);
   Detail::TransferTestCompletion completion(semaphore, timeout_ms);
   const RawData read_buffer{buffer.addr_, expected.size_};
   for (uint32_t round = 0; round < iterations; ++round)
@@ -101,8 +100,8 @@ inline void TestI2CMemRead(I2C& i2c, Semaphore& semaphore, uint16_t slave_addr,
       completion.Run(mode,
                      [&](ReadOperation& operation)
                      {
-                       return i2c.MemRead(slave_addr, mem_addr, read_buffer, operation,
-                                          addr_length, false);
+                       return i2c.MemRead(mem_addr, read_buffer, operation, addr_length,
+                                          guard.GetLock(), false);
                      });
       Detail::CheckI2CData(expected, read_buffer);
       completion.Check();
@@ -118,10 +117,9 @@ inline void TestI2CMemRead(I2C& i2c, Semaphore& semaphore, uint16_t slave_addr,
  * @pre 调用方负责分页、写入寿命、保存与恢复原值；成功后保留第二组数据。
  *      The caller handles paging, endurance and saving/restoring old values. Leaves the
  * second pattern.
- * @param i2c 已初始化并独占的总线 / Initialized, exclusively reserved bus.
+ * @param i2c 已注册的 I2C 设备 / Registered I2C device.
  * @param semaphore 调用方保留的 BLOCK 完成信号量 / Caller-retained semaphore for BLOCK
  * completion.
- * @param slave_addr 不带 R/W 位的从机地址 / Slave address without the R/W bit.
  * @param mem_addr 可读写区域起始地址 / Start of the read/write region.
  * @param addr_length 寄存器地址长度 / Register address width.
  * @param first 第一组合法写入数据 / First legal write pattern.
@@ -135,19 +133,21 @@ inline void TestI2CMemRead(I2C& i2c, Semaphore& semaphore, uint16_t slave_addr,
  * @param iterations 轮数，每轮各六次写入和读取 / Rounds, each with six writes and six
  * reads.
  */
-inline void TestI2CMemWriteRead(I2C& i2c, Semaphore& semaphore, uint16_t slave_addr,
-                                uint16_t mem_addr, I2C::MemAddrLength addr_length,
-                                ConstRawData first, ConstRawData second, RawData buffer,
+inline void TestI2CMemWriteRead(I2CDevice& i2c, Semaphore& semaphore, uint16_t mem_addr,
+                                I2C::MemAddrLength addr_length, ConstRawData first,
+                                ConstRawData second, RawData buffer,
                                 uint32_t settle_ms = 0, uint32_t timeout_ms = 1000,
                                 uint32_t iterations = 100)
 {
-  Detail::CheckI2CRegister(slave_addr, mem_addr, addr_length);
+  Detail::CheckI2CRegister(mem_addr, addr_length);
   Detail::CheckI2CBuffers(first, buffer);
   Detail::CheckI2CBuffers(second, buffer);
   TEST_ASSERT(first.size_ == second.size_);
   TEST_ASSERT(std::memcmp(first.addr_, second.addr_, first.size_) != 0);
   TEST_ASSERT(settle_ms < UINT32_MAX / 2U && iterations > 0 &&
               iterations <= UINT32_MAX / 4U);
+  auto guard = i2c.Lock(timeout_ms);
+  TEST_ASSERT(guard.Error() == ErrorCode::OK);
   Detail::TransferTestCompletion completion(semaphore, timeout_ms);
   const ConstRawData patterns[] = {first, second};
   const RawData read_buffer{buffer.addr_, first.size_};
@@ -160,16 +160,16 @@ inline void TestI2CMemWriteRead(I2C& i2c, Semaphore& semaphore, uint16_t slave_a
         completion.Run(mode,
                        [&](WriteOperation& operation)
                        {
-                         return i2c.MemWrite(slave_addr, mem_addr, pattern, operation,
-                                             addr_length, false);
+                         return i2c.MemWrite(mem_addr, pattern, operation, addr_length,
+                                             guard.GetLock(), false);
                        });
         Thread::Sleep(settle_ms);
         Detail::PoisonI2CBuffer(pattern, read_buffer);
         completion.Run(mode,
                        [&](ReadOperation& operation)
                        {
-                         return i2c.MemRead(slave_addr, mem_addr, read_buffer, operation,
-                                            addr_length, false);
+                         return i2c.MemRead(mem_addr, read_buffer, operation, addr_length,
+                                            guard.GetLock(), false);
                        });
         Detail::CheckI2CData(pattern, read_buffer);
         completion.Check();
@@ -185,12 +185,11 @@ inline void TestI2CMemWriteRead(I2C& i2c, Semaphore& semaphore, uint16_t slave_a
  *      Use the same device, buffer and address requirements as the fixed-read test.
  *      Call from a normal task with an idle bus, a ready microsecond timebase and a
  *      configuration supported by the backend.
- * @param i2c 已初始化并独占的总线 / Initialized, exclusively reserved bus.
+ * @param i2c 已注册的 I2C 设备 / Registered I2C device.
  * @param semaphore 调用方保留的 BLOCK 完成信号量 / Caller-retained semaphore for BLOCK
  * completion.
  * @param config 后端和从机均支持的时钟配置 / Clock configuration supported by backend and
  * slave.
- * @param slave_addr 不带 R/W 位的从机地址 / Slave address without the R/W bit.
  * @param mem_addr 起始寄存器地址 / Starting register address.
  * @param addr_length 寄存器地址长度 / Register address width.
  * @param expected 固定预期字节，决定单次读取长度 / Fixed expected bytes defining each
@@ -210,21 +209,23 @@ inline void TestI2CMemWriteRead(I2C& i2c, Semaphore& semaphore, uint16_t slave_a
  *       Retains the new configuration. Repeat calls for same-config setup and A-B-A
  *       switching. Clock stretching and software gaps are part of the measured time.
  */
-inline uint64_t TestI2CConfig(I2C& i2c, Semaphore& semaphore, I2C::Configuration config,
-                              uint16_t slave_addr, uint16_t mem_addr,
+inline uint64_t TestI2CConfig(I2CDevice& i2c, Semaphore& semaphore,
+                              I2C::Configuration config, uint16_t mem_addr,
                               I2C::MemAddrLength addr_length, ConstRawData expected,
                               RawData buffer, uint64_t min_elapsed_us,
                               uint64_t max_elapsed_us, uint32_t iterations = 100,
                               uint32_t timeout_ms = 1000)
 {
-  Detail::CheckI2CRegister(slave_addr, mem_addr, addr_length);
+  Detail::CheckI2CRegister(mem_addr, addr_length);
   Detail::CheckI2CBuffers(expected, buffer);
   TEST_ASSERT(Timebase::IsReady() && iterations > 0);
   TEST_ASSERT(min_elapsed_us > 0 && max_elapsed_us >= min_elapsed_us);
   TEST_ASSERT(timeout_ms > 0 && timeout_ms < UINT32_MAX / 2U);
   ReadOperation operation(semaphore, timeout_ms);
   const RawData read_buffer{buffer.addr_, expected.size_};
-  TEST_ASSERT(i2c.SetConfig(config) == ErrorCode::OK);
+  auto guard = i2c.Lock(timeout_ms);
+  TEST_ASSERT(guard.Error() == ErrorCode::OK);
+  TEST_ASSERT(i2c.GetBus().SetConfig(config) == ErrorCode::OK);
   uint64_t elapsed_us = 0;
   for (uint32_t round = 0; round < iterations; ++round)
   {
@@ -232,8 +233,8 @@ inline uint64_t TestI2CConfig(I2C& i2c, Semaphore& semaphore, I2C::Configuration
     // 地址阶段、数据传输和完成等待都计时；预填和核对放在区间外。
     // Include addressing, data transfer and completion wait; prepare and check outside.
     const auto start = Timebase::GetMicroseconds();
-    TEST_ASSERT(i2c.MemRead(slave_addr, mem_addr, read_buffer, operation, addr_length,
-                            false) == ErrorCode::OK);
+    TEST_ASSERT(i2c.MemRead(mem_addr, read_buffer, operation, addr_length,
+                            guard.GetLock(), false) == ErrorCode::OK);
     elapsed_us += (Timebase::GetMicroseconds() - start).ToMicrosecond();
     TEST_ASSERT(elapsed_us <= max_elapsed_us);
     Detail::CheckI2CData(expected, read_buffer);
