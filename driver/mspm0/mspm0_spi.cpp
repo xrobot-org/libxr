@@ -85,11 +85,6 @@ MSPM0SPI::MSPM0SPI(Resources res, RawData dma_rx_buffer, RawData dma_tx_buffer,
   // SysConfig interrupt settings; the priority stays below the SysTick timebase.
   DL_SPI_disableInterrupt(res_.instance, 0xFFFFFFFFU);
   DL_SPI_clearInterruptStatus(res_.instance, 0xFFFFFFFFU);
-  if (dma_enabled_)
-  {
-    DL_SPI_enableInterrupt(res_.instance,
-                           DL_SPI_INTERRUPT_DMA_DONE_RX | DL_SPI_INTERRUPT_DMA_DONE_TX);
-  }
   NVIC_SetPriority(res_.irqn, irq_priority);
   NVIC_ClearPendingIRQ(res_.irqn);
   NVIC_EnableIRQ(res_.irqn);
@@ -245,6 +240,8 @@ void MSPM0SPI::StartDmaDuplex(uint32_t count)
                      reinterpret_cast<uint32_t>(&res_.instance->TXDATA));
   DL_DMA_setTransferSize(DMA, res_.dma_tx_channel, count);
 
+  DL_SPI_enableInterrupt(res_.instance,
+                         DL_SPI_INTERRUPT_DMA_DONE_RX | MSPM0_SPI_ERROR_INTERRUPT_MASK);
   DL_DMA_enableChannel(DMA, res_.dma_rx_channel);
   DL_DMA_enableChannel(DMA, res_.dma_tx_channel);
 }
@@ -267,6 +264,8 @@ void MSPM0SPI::StartDmaRxOnly(uint32_t offset, uint32_t count)
   DL_DMA_setDestAddr(DMA, res_.dma_rx_channel,
                      reinterpret_cast<uint32_t>(rx_bytes + offset));
   DL_DMA_setTransferSize(DMA, res_.dma_rx_channel, count);
+  DL_SPI_enableInterrupt(res_.instance,
+                         DL_SPI_INTERRUPT_DMA_DONE_RX | MSPM0_SPI_ERROR_INTERRUPT_MASK);
   DL_DMA_enableChannel(DMA, res_.dma_rx_channel);
 
   // RX-only DMA 仍需要主机时钟，使用硬件重复 dummy TX 提供时钟 / RX-only DMA

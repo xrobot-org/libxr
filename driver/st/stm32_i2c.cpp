@@ -79,6 +79,18 @@ namespace
 // 统一输入：
 // - 7-bit 模式：传 0x00~0x7F（不带 R/W 位），内部左移 1 给 HAL
 // - 10-bit 模式：传 0x000~0x3FF（不带 R/W 位），内部直接给 HAL
+static inline bool IsValidSlaveAddress(const I2C_HandleTypeDef* hi2c, uint16_t slave_addr)
+{
+  DEV_ASSERT(hi2c != nullptr);
+#if defined(I2C_ADDRESSINGMODE_10BIT)
+  if (hi2c->Init.AddressingMode == I2C_ADDRESSINGMODE_10BIT)
+  {
+    return slave_addr <= 0x03FFU;
+  }
+#endif
+  return slave_addr <= 0x007FU;
+}
+
 static inline uint16_t EncodeHalDevAddress(const I2C_HandleTypeDef* hi2c,
                                            uint16_t slave_addr)
 {
@@ -87,14 +99,14 @@ static inline uint16_t EncodeHalDevAddress(const I2C_HandleTypeDef* hi2c,
 #if defined(I2C_ADDRESSINGMODE_10BIT)
   if (hi2c->Init.AddressingMode == I2C_ADDRESSINGMODE_10BIT)
   {
-    ASSERT(slave_addr <= 0x03FF);
-    return static_cast<uint16_t>(slave_addr & 0x03FF);
+    DEV_ASSERT(slave_addr <= 0x03FFU);
+    return static_cast<uint16_t>(slave_addr & 0x03FFU);
   }
 #endif
 
   // 默认按 7-bit
-  ASSERT(slave_addr <= 0x007F);
-  return static_cast<uint16_t>((slave_addr & 0x007F) << 1);
+  DEV_ASSERT(slave_addr <= 0x007FU);
+  return static_cast<uint16_t>((slave_addr & 0x007FU) << 1);
 }
 
 static inline ErrorCode MapHalStartFailure(const I2C_HandleTypeDef* hi2c,
@@ -688,13 +700,14 @@ bool STM32I2C::IsControllerBusy() const
 ErrorCode STM32I2C::Read(uint16_t slave_addr, RawData read_data, Callback callback,
                          bool in_isr)
 {
+  if ((read_data.size_ > 0U && read_data.addr_ == nullptr) ||
+      !IsValidSlaveAddress(i2c_handle_, slave_addr))
+  {
+    return ErrorCode::ARG_ERR;
+  }
   if (read_data.size_ > UINT16_MAX)
   {
     return ErrorCode::SIZE_ERR;
-  }
-  if (read_data.size_ > 0U && read_data.addr_ == nullptr)
-  {
-    return ErrorCode::ARG_ERR;
   }
   // Force single-byte RX through IT: I2C v1 HAL DMA paths do not guarantee single-byte
   // ACK/STOP sequencing.
@@ -750,7 +763,8 @@ ErrorCode STM32I2C::Write(uint16_t slave_addr, ConstRawData prefix,
                           ConstRawData write_data, Callback callback, bool in_isr)
 {
   if ((prefix.size_ > 0U && prefix.addr_ == nullptr) ||
-      (write_data.size_ > 0U && write_data.addr_ == nullptr))
+      (write_data.size_ > 0U && write_data.addr_ == nullptr) ||
+      !IsValidSlaveAddress(i2c_handle_, slave_addr))
   {
     return ErrorCode::ARG_ERR;
   }
@@ -826,7 +840,8 @@ ErrorCode STM32I2C::WriteRead(uint16_t slave_addr, ConstRawData write_data,
                               RawData read_data, Callback callback, bool in_isr)
 {
   if ((write_data.size_ > 0U && write_data.addr_ == nullptr) ||
-      (read_data.size_ > 0U && read_data.addr_ == nullptr))
+      (read_data.size_ > 0U && read_data.addr_ == nullptr) ||
+      !IsValidSlaveAddress(i2c_handle_, slave_addr))
   {
     return ErrorCode::ARG_ERR;
   }

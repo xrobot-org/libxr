@@ -608,7 +608,8 @@ ErrorCode CH32I2C::Write(uint16_t slave_addr, ConstRawData prefix,
                          ConstRawData write_data, Callback callback, bool in_isr)
 {
   if ((prefix.size_ > 0U && prefix.addr_ == nullptr) ||
-      (write_data.size_ > 0U && write_data.addr_ == nullptr))
+      (write_data.size_ > 0U && write_data.addr_ == nullptr) ||
+      !IsValidSlaveAddress(slave_addr))
   {
     return ErrorCode::ARG_ERR;
   }
@@ -638,13 +639,14 @@ ErrorCode CH32I2C::Write(uint16_t slave_addr, ConstRawData prefix,
 ErrorCode CH32I2C::Read(uint16_t slave_addr, RawData read_data, Callback callback,
                         bool in_isr)
 {
+  if ((read_data.size_ > 0U && read_data.addr_ == nullptr) ||
+      !IsValidSlaveAddress(slave_addr))
+  {
+    return ErrorCode::ARG_ERR;
+  }
   if (read_data.size_ > UINT16_MAX)
   {
     return ErrorCode::SIZE_ERR;
-  }
-  if (read_data.size_ > 0U && read_data.addr_ == nullptr)
-  {
-    return ErrorCode::ARG_ERR;
   }
   if (enable_dma_ && read_data.size_ >= 2U &&
       (dma_buff_.addr_ == nullptr || read_data.size_ > dma_buff_.size_))
@@ -667,7 +669,8 @@ ErrorCode CH32I2C::WriteRead(uint16_t slave_addr, ConstRawData write_data,
                              RawData read_data, Callback callback, bool in_isr)
 {
   if ((write_data.size_ > 0U && write_data.addr_ == nullptr) ||
-      (read_data.size_ > 0U && read_data.addr_ == nullptr))
+      (read_data.size_ > 0U && read_data.addr_ == nullptr) ||
+      !IsValidSlaveAddress(slave_addr))
   {
     return ErrorCode::ARG_ERR;
   }

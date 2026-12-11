@@ -131,17 +131,22 @@ class CH32I2C : public I2C
                      ((dma_rx_channel_->CNTR != 0) || (dma_tx_channel_->CNTR != 0)));
   }
 
+  inline bool IsValidSlaveAddress(uint16_t slave_addr) const
+  {
+    return slave_addr <= (ten_bit_addr_ ? 0x3FFU : 0x7FU);
+  }
+
   static inline uint8_t Addr7ToAddr8(uint16_t addr7)
   {
     // WCH SPL 在 I2C_Send7bitAddress 中仅更新 bit0(R/W)。
     // WCH SPL updates only bit0 (R/W) in I2C_Send7bitAddress.
-    ASSERT(addr7 <= 0x7F);
+    DEV_ASSERT(addr7 <= 0x7F);
     return static_cast<uint8_t>(((addr7 & 0x7F) << 1) & 0xFE);
   }
 
   static inline uint16_t Addr10Clamp(uint16_t addr10)
   {
-    ASSERT(addr10 <= 0x3FF);
+    DEV_ASSERT(addr10 <= 0x3FF);
     return static_cast<uint16_t>(addr10 & 0x3FF);
   }
 

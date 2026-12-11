@@ -6,7 +6,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <semaphore>
@@ -360,7 +359,7 @@ void TestLockMigrationAndSlots()
   auto a = bus.RegisterDevice(&gpio), b = bus.RegisterDevice(), c = bus.RegisterDevice();
   auto cfg = bus.GetConfig();
   cfg.double_buffer = true;
-  bus.SetConfig(cfg);
+  TEST_ASSERT(bus.SetConfig(cfg) == ErrorCode::OK);
   BusLock* permission = nullptr;
   auto acquired = Callback<BusLock&>::Create(
       [](bool, BusLock** out, BusLock& lock) { *out = &lock; }, &permission);
