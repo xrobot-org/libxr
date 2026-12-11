@@ -272,7 +272,7 @@ void TestRoundRobinAndReentry()
   bus.Finish();
   bus.Finish();
   bus.Finish();
-  TEST_ASSERT((bus.order == std::vector<uint8_t>{1, 2, 3, 1}));
+  TEST_ASSERT((bus.order == std::vector<uint8_t>{1, 3, 2, 1}));
   TEST_ASSERT(ctx.calls == 2 && rx == 1 && bs.load() == Status::DONE &&
               cs.load() == Status::DONE);
 }
@@ -365,9 +365,13 @@ void TestLockMigrationAndSlots()
       [](bool, BusLock** out, BusLock& lock) { *out = &lock; }, &permission);
   TEST_ASSERT(a.Lock(acquired) == ErrorCode::OK && permission);
   TEST_ASSERT(a.Lock(acquired) == ErrorCode::BUSY);
-  TEST_ASSERT(a.Select() == ErrorCode::OK && !gpio.value);
-  TEST_ASSERT(a.Deselect() == ErrorCode::OK && gpio.value);
-  TEST_ASSERT(b.Select() == ErrorCode::NOT_SUPPORT);
+  TEST_ASSERT(a.Select(nullptr) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(a.Deselect(nullptr) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(a.Select(permission) == ErrorCode::OK && !gpio.value);
+  TEST_ASSERT(permission->Migrate(b) == ErrorCode::BUSY);
+  TEST_ASSERT(a.Deselect(permission) == ErrorCode::OK && gpio.value);
+  TEST_ASSERT(b.Select(permission) == ErrorCode::NOT_SUPPORT);
+  TEST_ASSERT(b.Deselect(permission) == ErrorCode::NOT_SUPPORT);
   uint8_t value = 3;
   WriteOperation none;
   TEST_ASSERT(c.Write(value, none) == ErrorCode::OK);
@@ -645,9 +649,13 @@ void TestRawBufferAndManualSelect()
 {
   FakeSPI bus;
   FakeGPIO cs;
+  FakeGPIO other_cs;
   auto dev = bus.RegisterDevice(&cs);
+  auto other = bus.RegisterDevice(&other_cs);
   auto guard = dev.Lock(10);
   TEST_ASSERT(guard.Error() == ErrorCode::OK);
+  auto* lock = guard.GetLock();
+  TEST_ASSERT(lock != nullptr);
   auto cfg = bus.GetConfig();
   cfg.double_buffer = true;
   TEST_ASSERT(bus.SetConfig(cfg) == ErrorCode::OK);
@@ -662,12 +670,72 @@ void TestRawBufferAndManualSelect()
         ++*calls;
       },
       &calls);
-  TEST_ASSERT(dev.Select() == ErrorCode::OK);
+  TEST_ASSERT(dev.Select(nullptr) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(dev.Deselect(nullptr) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(dev.Select(lock) == ErrorCode::OK && !cs.value);
   TEST_ASSERT(bus.Transfer(true, 1, cb, false) == ErrorCode::OK);
   bus.Finish();
   TEST_ASSERT(calls == 1 && !cs.value);  // Raw transfer never changes device CS.
   TEST_ASSERT(*static_cast<uint8_t*>(rx.addr_) == 0xa7);
-  TEST_ASSERT(dev.Deselect() == ErrorCode::OK && cs.value);
+  TEST_ASSERT(dev.Deselect(lock) == ErrorCode::OK && cs.value);
+
+  // Managed multi-transfer manual CS: Write + Read keep CS continuously low.
+  cs.edges.clear();
+  uint8_t w = 0x55;
+  uint8_t r = 0x00;
+  std::atomic<Status> w_status{Status::READY};
+  std::atomic<Status> r_status{Status::READY};
+  WriteOperation w_op(w_status);
+  ReadOperation r_op(r_status);
+  TEST_ASSERT(dev.Select(lock) == ErrorCode::OK && cs.edges.size() == 1 && !cs.value);
+  TEST_ASSERT(dev.Write(w, w_op, lock) == ErrorCode::OK && cs.edges.size() == 1);
+  TEST_ASSERT(dev.Select(lock) == ErrorCode::BUSY);
+  TEST_ASSERT(dev.Deselect(lock) == ErrorCode::BUSY);
+  TEST_ASSERT(lock->Migrate(other) == ErrorCode::BUSY);
+  bus.Finish();
+  TEST_ASSERT(w_status.load() == Status::DONE && cs.edges.size() == 1 && !cs.value);
+  TEST_ASSERT(lock->Migrate(other) == ErrorCode::BUSY);
+  TEST_ASSERT(dev.Read(r, r_op, lock) == ErrorCode::OK && cs.edges.size() == 1);
+  bus.Finish();
+  TEST_ASSERT(r_status.load() == Status::DONE && r == 0x5a && cs.edges.size() == 1 &&
+              !cs.value);
+  TEST_ASSERT(dev.Deselect(lock) == ErrorCode::OK && cs.edges.size() == 2 && cs.value);
+  TEST_ASSERT((cs.edges == std::vector<bool>{false, true}));
+  TEST_ASSERT(lock->Migrate(other) == ErrorCode::OK);
+  guard.Unlock();
+
+  // Auto-release CS on Unlock() while idle or with an active transfer in flight.
+  auto g1 = dev.Lock(10);
+  TEST_ASSERT(g1.Error() == ErrorCode::OK);
+  TEST_ASSERT(dev.Select(g1.GetLock()) == ErrorCode::OK && !cs.value);
+  g1.Unlock();
+  TEST_ASSERT(cs.value);
+
+  auto g2 = dev.Lock(10);
+  TEST_ASSERT(g2.Error() == ErrorCode::OK);
+  std::atomic<Status> active_status{Status::READY};
+  std::atomic<Status> other_status{Status::READY};
+  WriteOperation active_op(active_status);
+  WriteOperation other_op(other_status);
+  uint8_t other_byte = 0x7e;
+  other_cs.edges.clear();
+  const unsigned base_starts = bus.starts.load(std::memory_order_acquire);
+  TEST_ASSERT(dev.Select(g2.GetLock()) == ErrorCode::OK && !cs.value);
+  TEST_ASSERT(dev.Write(w, active_op, g2.GetLock()) == ErrorCode::OK);
+  g2.Unlock();
+  // Concurrent submission after Unlock() forces Service() while active transfer is
+  // still in flight; CS must stay asserted until physical completion.
+  TEST_ASSERT(other.Write(other_byte, other_op) == ErrorCode::OK);
+  TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == base_starts + 1U &&
+              !cs.value && other_cs.value);
+  bus.Finish();  // Active dev finishes -> Unlock releases CS -> queued other runs.
+  TEST_ASSERT(active_status.load() == Status::DONE && cs.value);
+  TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == base_starts + 2U &&
+              !other_cs.value);
+  bus.Finish();
+  TEST_ASSERT(other_status.load() == Status::DONE && other_cs.value);
+  // Out-of-contract negative check: verify stale BusLock* rejection once bus is free.
+  TEST_ASSERT(dev.Select(lock) == ErrorCode::ARG_ERR);
 }
 
 void TestRepeatedCancelAndSlotReuse()
@@ -829,6 +897,77 @@ void TestDoubleBufferConfigValidation()
   TEST_ASSERT(even_spi.IsDoubleBuffer());
 }
 
+void TestSameNodePendingAndConcurrentRegister()
+{
+  // 1. An ordinary unpermitted request queued on the same locked node must not block
+  //    Deselect(lock) or Migrate(other); it executes only after Unlock().
+  {
+    FakeSPI bus;
+    FakeGPIO cs_a, cs_b;
+    auto a = bus.RegisterDevice(&cs_a);
+    auto b = bus.RegisterDevice(&cs_b);
+    auto guard = a.Lock(10);
+    TEST_ASSERT(guard.Error() == ErrorCode::OK);
+    auto* lock = guard.GetLock();
+    TEST_ASSERT(a.Select(lock) == ErrorCode::OK && !cs_a.value);
+
+    uint8_t ord_tx = 0x11;
+    std::atomic<Status> ord_status{Status::READY};
+    WriteOperation ord_op(ord_status);
+    TEST_ASSERT(a.Write(ord_tx, ord_op) == ErrorCode::OK);
+    TEST_ASSERT(ord_status.load() == Status::RUNNING && !cs_a.value);
+    TEST_ASSERT(a.Deselect(lock) == ErrorCode::OK && cs_a.value);
+    TEST_ASSERT(lock->Migrate(b) == ErrorCode::OK);
+    TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == 0U);
+
+    guard.Unlock();
+    TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == 1U && !cs_a.value);
+    bus.Finish();
+    TEST_ASSERT(ord_status.load() == Status::DONE && cs_a.value);
+  }
+
+  // 2. Sequential/concurrent RegisterDevice() while another device actively runs
+  //    Service() must immediately make new handles submittable without list corruption.
+  {
+    FakeSPI bus;
+    bus.deferred = false;
+    auto a = bus.RegisterDevice();
+    std::atomic<bool> stop{false};
+    std::thread runner(
+        [&]
+        {
+          uint8_t tx = 0x22;
+          uint8_t rx = 0;
+          while (!stop.load(std::memory_order_acquire))
+          {
+            ReadOperation op;
+            a.ReadAndWrite(rx, tx, op);
+          }
+        });
+
+    std::vector<SPIDevice> created;
+    created.reserve(64);
+    for (int i = 0; i < 64; ++i)
+    {
+      created.push_back(bus.RegisterDevice());
+      uint8_t tx = static_cast<uint8_t>(i + 1);
+      uint8_t rx = 0;
+      std::atomic<Status> st{Status::READY};
+      ReadOperation op(st);
+      TEST_ASSERT(created.back().ReadAndWrite(rx, tx, op) == ErrorCode::OK);
+      while (st.load(std::memory_order_acquire) == Status::RUNNING)
+      {
+        std::this_thread::yield();
+      }
+      TEST_ASSERT(st.load(std::memory_order_acquire) == Status::DONE && rx == tx);
+    }
+
+    stop.store(true, std::memory_order_release);
+    runner.join();
+    TEST_ASSERT(bus.max_depth == 1U);
+  }
+}
+
 }  // namespace
 
 void test_bus()
@@ -849,4 +988,5 @@ void test_bus()
   TestMigrateLeavesOrdinarySourceRequestPending();
   TestOperationModeValidationAndNone();
   TestDoubleBufferConfigValidation();
+  TestSameNodePendingAndConcurrentRegister();
 }

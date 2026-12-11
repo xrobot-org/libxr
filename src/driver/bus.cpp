@@ -4,19 +4,7 @@ namespace LibXR
 {
 Bus::Bus() : completion_(Callback<ErrorCode>::Create(BackendComplete, this)) {}
 
-void Bus::Register(Detail::BusNode& node)
-{
-  if (tail_ == nullptr)
-  {
-    node.next_ = &node;
-  }
-  else
-  {
-    node.next_ = tail_->next_;
-    tail_->next_ = &node;
-  }
-  tail_ = &node;
-}
+void Bus::Register(Detail::BusNode& node) { nodes_.Add(node); }
 
 bool Bus::Claim(Detail::BusNode& node)
 {
@@ -30,6 +18,21 @@ bool Bus::Owns(const Detail::BusNode& node, const BusLock* lock) const
   return lock == &lock_ &&
          lock_state_.load(std::memory_order_acquire) == LockState::HELD &&
          anchor_.load(std::memory_order_acquire) == &node;
+}
+
+ErrorCode Bus::CheckOwnedIdle(const Detail::BusNode& node, const BusLock* lock) const
+{
+  if (lock == nullptr || !Owns(node, lock))
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  const uintptr_t state = node.state_.load(std::memory_order_acquire);
+  if (active_.load(std::memory_order_acquire) != nullptr || state == PREPARING ||
+      state == ACTIVE || (state > ACTIVE && (state & PERMISSION) != 0U))
+  {
+    return ErrorCode::BUSY;
+  }
+  return ErrorCode::OK;
 }
 
 ErrorCode Bus::Acquire(Detail::BusNode& node, Callback<BusLock&> callback,
@@ -144,42 +147,74 @@ void Bus::Service(bool in_isr)
     auto lock_state = lock_state_.load(std::memory_order_acquire);
     if (lock_state == LockState::RELEASING)
     {
-      cursor_ = anchor_.load(std::memory_order_acquire);
+      auto* held = anchor_.load(std::memory_order_acquire);
+      if (held != nullptr && held->manual_hold_ && held->release_lock_ != nullptr)
+      {
+        held->release_lock_(*held);
+      }
+      cursor_ = held;
       anchor_.store(nullptr, std::memory_order_relaxed);
       lock_state_.store(LockState::FREE, std::memory_order_release);
       lock_state = LockState::FREE;
     }
-    if (tail_ == nullptr)
-    {
-      return;
-    }
-
     const bool locked = lock_state == LockState::HELD;
-    auto* first = locked ? anchor_.load(std::memory_order_acquire)
-                         : (cursor_ != nullptr ? cursor_->next_ : tail_->next_);
-    auto* node = first;
-    bool claimed = false;
-    do
+    Detail::BusNode* node = nullptr;
+    auto try_claim = [&](Detail::BusNode& candidate, bool require_permission) -> bool
     {
-      uintptr_t ticket = node->state_.load(std::memory_order_acquire);
-      if (ticket > ACTIVE && (!locked || (ticket & PERMISSION) != 0U))
+      uintptr_t ticket = candidate.state_.load(std::memory_order_acquire);
+      if (ticket > ACTIVE && (!require_permission || (ticket & PERMISSION) != 0U) &&
+          candidate.state_.compare_exchange_strong(
+              ticket, ACTIVE, std::memory_order_acq_rel, std::memory_order_acquire))
       {
-        // Only inspect request metadata after claiming. Cancellation may concurrently
-        // release/reuse the node while its ticket is merely being observed.
-        if (node->state_.compare_exchange_strong(
-                ticket, ACTIVE, std::memory_order_acq_rel, std::memory_order_acquire))
-        {
-          claimed = true;
-          break;
-        }
+        node = &candidate;
+        return true;
       }
-      if (locked)
+      return false;
+    };
+
+    if (locked)
+    {
+      if (auto* anchor = anchor_.load(std::memory_order_acquire))
       {
-        break;
+        try_claim(*anchor, true);
       }
-      node = node->next_;
-    } while (node != first);
-    if (!claimed)
+    }
+    else
+    {
+      auto* cursor = cursor_;
+      if (cursor != nullptr)
+      {
+        bool passed_cursor = false;
+        nodes_.ForeachNode(
+            [&](LockFreeList::BaseNode& raw)
+            {
+              auto& candidate = static_cast<Detail::BusNode&>(raw);
+              if (!passed_cursor)
+              {
+                if (&candidate == cursor)
+                {
+                  passed_cursor = true;
+                }
+                return ErrorCode::OK;
+              }
+              return try_claim(candidate, false) ? ErrorCode::BUSY : ErrorCode::OK;
+            });
+      }
+      if (node == nullptr)
+      {
+        nodes_.ForeachNode(
+            [&](LockFreeList::BaseNode& raw)
+            {
+              auto& candidate = static_cast<Detail::BusNode&>(raw);
+              if (try_claim(candidate, false))
+              {
+                return ErrorCode::BUSY;
+              }
+              return (&candidate == cursor) ? ErrorCode::BUSY : ErrorCode::OK;
+            });
+      }
+    }
+    if (node == nullptr)
     {
       return;
     }
@@ -234,9 +269,9 @@ ErrorCode BusLock::Migrate(const BusDevice& target)
   {
     return ErrorCode::ARG_ERR;
   }
-  const uintptr_t source_state = bus_.anchor_.load(std::memory_order_acquire)
-                                     ->state_.load(std::memory_order_acquire);
-  if (bus_.active_.load(std::memory_order_acquire) != nullptr ||
+  auto* source = bus_.anchor_.load(std::memory_order_acquire);
+  const uintptr_t source_state = source->state_.load(std::memory_order_acquire);
+  if (bus_.active_.load(std::memory_order_acquire) != nullptr || source->manual_hold_ ||
       source_state == Bus::ACTIVE ||
       (source_state > Bus::ACTIVE && (source_state & Bus::PERMISSION) != 0U) ||
       target.node_->state_.load(std::memory_order_acquire) != 0U)

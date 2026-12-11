@@ -7,7 +7,9 @@ namespace
 struct SPINode : Detail::BusNode
 {
   SPINode(SPI& bus, GPIO* select, bool level)
-      : BusNode(bus, StartTransfer, FinishTransfer), select_(select), select_level_(level)
+      : BusNode(bus, StartTransfer, FinishTransfer, ReleaseLock),
+        select_(select),
+        select_level_(level)
   {
   }
   GPIO* select_;
@@ -22,7 +24,7 @@ struct SPINode : Detail::BusNode
   {
     auto& n = static_cast<SPINode&>(base);
     auto& spi = static_cast<SPI&>(n.bus_);
-    if (n.select_)
+    if (n.select_ && !n.manual_hold_)
     {
       n.select_->Write(n.select_level_);
     }
@@ -32,10 +34,19 @@ struct SPINode : Detail::BusNode
   static void FinishTransfer(BusNode& base)
   {
     auto& n = static_cast<SPINode&>(base);
-    if (n.select_)
+    if (n.select_ && !n.manual_hold_)
     {
       n.select_->Write(!n.select_level_);
     }
+  }
+  static void ReleaseLock(BusNode& base)
+  {
+    auto& n = static_cast<SPINode&>(base);
+    if (n.select_ && n.manual_hold_)
+    {
+      n.select_->Write(!n.select_level_);
+    }
+    n.manual_hold_ = false;
   }
 };
 }  // namespace
@@ -91,25 +102,37 @@ ErrorCode SPIDevice::Transfer(bool second, size_t size, OperationRW& op, BusLock
                 });
 }
 
-ErrorCode SPIDevice::Select()
+ErrorCode SPIDevice::Select(BusLock* lock)
 {
   auto& n = static_cast<SPINode&>(*node_);
   if (!n.select_)
   {
     return ErrorCode::NOT_SUPPORT;
   }
+  const auto ec = CheckOwnedIdle(lock);
+  if (ec != ErrorCode::OK)
+  {
+    return ec;
+  }
+  n.manual_hold_ = true;
   n.select_->Write(n.select_level_);
   return ErrorCode::OK;
 }
 
-ErrorCode SPIDevice::Deselect()
+ErrorCode SPIDevice::Deselect(BusLock* lock)
 {
   auto& n = static_cast<SPINode&>(*node_);
   if (!n.select_)
   {
     return ErrorCode::NOT_SUPPORT;
   }
+  const auto ec = CheckOwnedIdle(lock);
+  if (ec != ErrorCode::OK)
+  {
+    return ec;
+  }
   n.select_->Write(!n.select_level_);
+  n.manual_hold_ = false;
   return ErrorCode::OK;
 }
 }  // namespace LibXR

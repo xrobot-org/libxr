@@ -135,6 +135,11 @@ class SPI : public Bus
    * @brief 设置 SPI 配置参数 / Sets SPI configuration parameters.
    * @param config 需要应用的 SPI 配置 / The SPI configuration to apply.
    * @return 操作结果的错误码 / Error code indicating the result of the operation.
+   * @note 配置作用于整条物理 SPI 总线。异构从设备需持 `BusLock`、确认物理空闲、
+   *       在后端允许的上下文调用 `SetConfig()` 并在释放锁前按需恢复。
+   *       Applies to the whole physical SPI bus; heterogeneous slaves must hold
+   *       `BusLock`, ensure an idle bus, call `SetConfig()` in a backend-permitted
+   *       context, and restore before unlocking.
    */
   virtual ErrorCode SetConfig(Configuration config) = 0;
 
@@ -352,9 +357,19 @@ class SPI : public Bus
 
 /**
  * @brief 共享 SPI 的设备句柄 / Device handle on a shared SPI bus.
- * @note 普通缓冲区借用至完成；BLOCK timeout 只限排队，开始后等实际终结。
- *       Ordinary buffers are borrowed through completion. BLOCK timeout bounds
- *       pending admission only; an active transfer is awaited through physical end.
+ * @note 设备层直接借用事务中由调用方提供的缓冲区（`Transfer()` 使用总线共享槽），并
+ *       在事务结束前保持借用；若使用 `OperationType::NONE`，返回 `OK` 仅代表已接纳请
+ *       求，调用方须确保 TX 缓冲（如静态只读存储）不被修改、RX 缓冲可写且在物理传输
+ *       结束前保持存活（不同于内部队列拷贝型通道如 `WritePort`）。BLOCK timeout 只
+ *       限排队，开始后等实际终结；跨设备配置切换须持 `BusLock` 手动调
+ *       `GetBus().SetConfig()` 并恢复。
+ *       Caller-provided buffers passed to transfers are borrowed directly zero-copy
+ *       through completion (`Transfer()` uses the shared bus slots). Under
+ *       `OperationType::NONE`, `OK` only means admitted; callers must keep TX buffers
+ *       (e.g., static read-only storage) unmodified and RX buffers writable and alive
+ *       through physical end (unlike queue-copying channels such as `WritePort`). BLOCK
+ *       timeout bounds pending admission only. Heterogeneous per-device `Configuration`
+ *       changes must be performed and restored manually under `BusLock`.
  */
 class SPIDevice : public BusDevice
 {
@@ -380,12 +395,30 @@ class SPIDevice : public BusDevice
   ErrorCode Transfer(bool second, size_t size, OperationRW& op, BusLock* lock,
                      bool in_isr = false);
   /**
-   * @brief 持锁手动片选；无 GPIO 返回 NOT_SUPPORT / Select under lock; NOT_SUPPORT
-   * without GPIO.
+   * @brief 持锁按注册有效电平断言并保持片选；无 GPIO 返回 NOT_SUPPORT
+   *        Assert and hold CS at registered active level under lock; returns NOT_SUPPORT
+   *        without GPIO.
+   * @note `Select` 与 `Deselect` 具有相同校验边界：无权限返回 `ARG_ERR`；总线存在
+   *       Bus 管理的在途事务、或本节点处于 `PREPARING`/带 `PERMISSION` 排队中返回
+   *       `BUSY`（同节点挂起普通无锁请求不阻塞）。直接调用底层 `SPI::Transfer` 会绕过
+   *       Bus 状态跟踪，调用方须等裸传输完成后再 `Deselect` 或 `Unlock`。
+   *       `Select` and `Deselect` share the same validation: returns `ARG_ERR` if
+   *       unowned, and `BUSY` for Bus-managed active transfers or pending `PERMISSION`
+   *       requests on this node (ordinary unpermitted queued requests do not block). Raw
+   *       `SPI::Transfer` bypasses Bus state and must finish before `Deselect`/`Unlock`.
    */
-  ErrorCode Select();
-  /** @brief 持锁取消片选 / Deselect under lock. */
-  ErrorCode Deselect();
+  ErrorCode Select(BusLock* lock);
+  /**
+   * @brief 持锁撤销手动片选并恢复自动片选；无 GPIO 返回 NOT_SUPPORT
+   *        Deassert manual CS and restore automatic CS toggling under lock; returns
+   *        NOT_SUPPORT without GPIO.
+   * @note 若未调用 `Deselect(lock)` 直接 `lock->Unlock()`，解锁流程会在所有 Bus 管理
+   *       的在途传输结束后、总线置为 `FREE` 并调度下一设备前自动撤销片选。
+   *       If `lock->Unlock()` is called while asserted, CS is automatically deasserted
+   *       after any managed in-flight transfer completes and before the bus becomes
+   * `FREE` or schedules other devices.
+   */
+  ErrorCode Deselect(BusLock* lock);
   /** @brief 获取底层 SPI 总线引用 / Get the underlying SPI bus reference. */
   SPI& GetBus() const { return static_cast<SPI&>(node_->bus_); }
 

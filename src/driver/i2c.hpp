@@ -95,9 +95,15 @@ class I2C : public Bus
 
 /**
  * @brief 共享 I2C 上的单槽设备句柄 / Single-request device handle on a shared I2C bus.
- * @note 异步 buffer 借用至完成；BLOCK timeout 仅限 PENDING，开始后等真实终结。
- *       Borrow async buffers through completion. BLOCK timeout is pending-only;
- *       once active, wait through physical completion. Same-device overlap is BUSY.
+ * @note 通过本设备提交的事务均零拷贝借用调用方缓冲区直至完成；若使用
+ *       `OperationType::NONE`，返回 `OK` 仅代表已接纳请求，调用方须确保缓冲区在物理事
+ *       务结束前保持有效且不被修改（不同于内部队列拷贝型通道如 `WritePort`）。BLOCK
+ *       timeout 仅限排队，开始后等真实终结；同节点槽位未空时返回 `BUSY`。
+ *       Transactions submitted through this device borrow caller buffers zero-copy
+ * through completion; under `OperationType::NONE`, `OK` only means admitted and the
+ * caller must keep buffers alive and unmodified through physical end (unlike
+ * queue-copying channels such as `WritePort`). BLOCK timeout is pending-only; once
+ * active, wait through physical completion. Same-node slot overlap returns `BUSY`.
  */
 class I2CDevice : public BusDevice
 {

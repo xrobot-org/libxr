@@ -5,6 +5,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "lockfree_list.hpp"
 #include "operation.hpp"
 #include "serialized_service.hpp"
 #include "timebase.hpp"
@@ -22,10 +23,11 @@ struct BusNode;
 /**
  * @brief 总线独占权限，可跨回调传递 / Bus ownership permission, transferable between
  * callbacks.
- * @note 权限由 Bus 保存；Unlock
- * 后不得再使用旧权限。并发调用同一权限的方法需由持有者串行化。 Bus owns this permission.
- * Do not use it after Unlock; the holder serializes its own permission operations. Raw
- * transfers must finish before Unlock.
+ * @note 权限由 Bus 保存；仅在本次持锁期间有效，Unlock 后不得再使用旧指针。
+ *       持有者须串行调用权限及手动片选操作。Bus owns this permission; a BusLock* is
+ *       valid only for its active lock acquisition and must not be reused after Unlock.
+ *       The holder serializes its permission and manual-select operations, and must
+ *       complete any raw bus transfers before Unlock or Migrate.
  */
 class BusLock
 {
@@ -139,19 +141,21 @@ static_assert(std::is_trivially_copy_constructible_v<Operation<ErrorCode>> &&
 
 // Permanent registration and one request slot; protocol nodes append their metadata.
 /** @brief 总线调度中的永久设备节点 / Permanent device node in bus scheduling. */
-struct BusNode
+struct BusNode : public LockFreeList::BaseNode
 {
   /** @brief 启动物理事务回调类型 / Callback type to start a physical transfer. */
   using StartFun = ErrorCode (*)(BusNode&, Callback<ErrorCode>, bool);
   /** @brief 结束物理事务回调类型 / Callback type to finish a physical transfer. */
   using FinishFun = void (*)(BusNode&);
+  /** @brief 释放独占锁收尾回调类型 / Callback type to release held state on unlock. */
+  using ReleaseLockFun = void (*)(BusNode&);
   /** @brief 构造永久总线节点 / Construct a permanent bus node. */
-  BusNode(Bus& bus, StartFun start, FinishFun finish = nullptr)
-      : bus_(bus), start_(start), finish_(finish)
+  BusNode(Bus& bus, StartFun start, FinishFun finish = nullptr,
+          ReleaseLockFun release_lock = nullptr)
+      : bus_(bus), start_(start), finish_(finish), release_lock_(release_lock)
   {
   }
   Bus& bus_;                          ///< 所属物理总线 / Owning physical bus.
-  BusNode* next_ = nullptr;           ///< 注册链表下一节点 / Next registered node.
   std::atomic<uintptr_t> state_{0U};  ///< 节点调度状态 / Node scheduling state.
   BusRequest request_;                ///< 单槽请求载荷 / Single-slot request payload.
   // Synchronous Lock reuses one permanent waiter per registered node. Some embedded
@@ -160,6 +164,8 @@ struct BusNode
   Semaphore lock_wait_sem_{0U};  ///< 同步加锁等待信号量 / Sync-lock wait semaphore.
   StartFun start_;               ///< 协议启动函数指针 / Protocol start function.
   FinishFun finish_;             ///< 协议收尾函数指针 / Protocol finish function.
+  ReleaseLockFun release_lock_;  ///< 解锁收尾函数指针 / Unlock release function.
+  bool manual_hold_ = false;     ///< 手动片选保持标志 / Manual hold active flag.
 };
 }  // namespace Detail
 
@@ -255,6 +261,7 @@ class Bus
 
   bool Claim(Detail::BusNode& node);
   bool Owns(const Detail::BusNode& node, const BusLock* lock) const;
+  ErrorCode CheckOwnedIdle(const Detail::BusNode& node, const BusLock* lock) const;
   ErrorCode Acquire(Detail::BusNode& node, Callback<BusLock&> callback,
                     Detail::BusWait* waiter, bool in_isr);
   ErrorCode Wait(Detail::BusNode& node, Detail::BusWait& waiter, uint32_t timeout,
@@ -264,7 +271,7 @@ class Bus
   void Complete(Detail::BusNode& node, ErrorCode result, bool in_isr);
   static void BackendComplete(bool in_isr, Bus* bus, ErrorCode result);
 
-  Detail::BusNode* tail_ = nullptr;
+  LockFreeList nodes_;
   Detail::BusNode* cursor_ = nullptr;
   std::atomic<Detail::BusNode*> active_{nullptr};
   std::atomic<Detail::BusNode*> anchor_{nullptr};
@@ -309,6 +316,11 @@ class BusDevice
                    Prepare&& prepare)
   {
     return node_->bus_.Submit(*node_, op, lock, in_isr, std::forward<Prepare>(prepare));
+  }
+  /** @brief 校验调用者持锁且当前节点/总线空闲 / Verify lock ownership and idle state. */
+  ErrorCode CheckOwnedIdle(const BusLock* lock) const
+  {
+    return node_->bus_.CheckOwnedIdle(*node_, lock);
   }
   Detail::BusNode* node_;  ///< 关联总线节点 / Bound bus node.
 };

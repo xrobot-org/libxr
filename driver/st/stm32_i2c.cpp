@@ -134,10 +134,39 @@ static inline ErrorCode MapHalStartFailure(const I2C_HandleTypeDef* hi2c,
   return (st == HAL_BUSY) ? ErrorCode::BUSY : ErrorCode::FAILED;
 }
 
+static inline ErrorCode MapHalErrorCode(uint32_t err)
+{
+  uint32_t known_mask = 0U;
+#ifdef HAL_I2C_ERROR_AF
+  known_mask |= HAL_I2C_ERROR_AF;
+#endif
+#ifdef HAL_I2C_ERROR_TIMEOUT
+  known_mask |= HAL_I2C_ERROR_TIMEOUT;
+#endif
+  if (err == 0U || (err & ~known_mask) != 0U)
+  {
+    return ErrorCode::FAILED;
+  }
+#ifdef HAL_I2C_ERROR_TIMEOUT
+  if ((err & HAL_I2C_ERROR_TIMEOUT) != 0U)
+  {
+    return ErrorCode::TIMEOUT;
+  }
+#endif
+#ifdef HAL_I2C_ERROR_AF
+  if ((err & HAL_I2C_ERROR_AF) != 0U)
+  {
+    return ErrorCode::NO_RESPONSE;
+  }
+#endif
+  return ErrorCode::FAILED;
+}
+
 static inline ErrorCode MapHalCallbackStatus(const I2C_HandleTypeDef* hi2c)
 {
 #ifdef HAL_I2C_ERROR_NONE
-  return (hi2c->ErrorCode == HAL_I2C_ERROR_NONE) ? ErrorCode::OK : ErrorCode::FAILED;
+  return (hi2c->ErrorCode == HAL_I2C_ERROR_NONE) ? ErrorCode::OK
+                                                 : MapHalErrorCode(hi2c->ErrorCode);
 #else
   UNUSED(hi2c);
   return ErrorCode::OK;
@@ -1071,7 +1100,8 @@ extern "C" void HAL_I2C_ErrorCallback(I2C_HandleTypeDef* hi2c)
   auto* i2c = FindI2C(hi2c);
   if (i2c)
   {
-    i2c->FinishTransfer(true, ErrorCode::FAILED);
+    const uint32_t err = HAL_I2C_GetError(hi2c);
+    i2c->FinishTransfer(true, MapHalErrorCode(err));
   }
 }
 
