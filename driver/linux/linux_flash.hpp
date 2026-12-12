@@ -68,6 +68,8 @@ class LinuxBinaryFileFlash : public Flash
         write_order_check_(write_order_check),
         write_as_one_check_(write_as_one_check)
   {
+    ASSERT(min_erase_size > 0U);
+    ASSERT(min_write_size > 0U);
     ResolveAndPinTarget(file_path);
     if (parent_dir_fd_ >= 0 && !target_base_.empty())
     {
@@ -88,6 +90,23 @@ class LinuxBinaryFileFlash : public Flash
   LinuxBinaryFileFlash(LinuxBinaryFileFlash&&) = delete;
   /// 禁止移动赋值（基类持有内部缓冲区地址） / Move assignment disabled.
   LinuxBinaryFileFlash& operator=(LinuxBinaryFileFlash&&) = delete;
+
+  /**
+   * @brief 从内存缓存读取闪存数据 / Read flash data from in-memory buffer
+   *
+   * @param offset 相对闪存起始地址的偏移 / Offset from flash base
+   * @param data 接收读取数据的缓冲区 / Buffer receiving read data
+   * @return ErrorCode 初始化/加载成功时返回 `Flash::Read()` 结果，否则返回 `FAILED` /
+   *         `Flash::Read()` result when initialized, or `FAILED` if init/load failed
+   */
+  ErrorCode Read(size_t offset, RawData data) override
+  {
+    if (parent_dir_fd_ < 0 || target_base_.empty())
+    {
+      return ErrorCode::FAILED;
+    }
+    return Flash::Read(offset, data);
+  }
 
   /**
    * @brief 擦除闪存区域 / Erase flash area
@@ -174,6 +193,12 @@ class LinuxBinaryFileFlash : public Flash
   }
 
  private:
+#ifdef O_PATH
+  static constexpr int kDirPinFlags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#else
+  static constexpr int kDirPinFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+
   int parent_dir_fd_ = -1;
   std::string target_base_;
   std::array<uint8_t, FLASH_SIZE> flash_area_ = {};
@@ -245,13 +270,14 @@ class LinuxBinaryFileFlash : public Flash
       return;
     }
 
-    const int dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    target_base_ = base;
+    const int dir_fd = ::open(dir_path.c_str(), kDirPinFlags);
     if (dir_fd < 0)
     {
+      target_base_.clear();
       return;
     }
     parent_dir_fd_ = dir_fd;
-    target_base_ = base;
   }
 
   void LoadExistingImage()
@@ -454,8 +480,14 @@ class LinuxBinaryFileFlash : public Flash
     // 不回滚或误报失败以保持 flash_area_ 与磁盘镜像一致。
     // After renameat succeeds the new image is committed; parent directory fsync is
     // best-effort for directory-entry durability so flash_area_ stays consistent.
-    while (::fsync(parent_dir_fd_) < 0 && errno == EINTR)
+    const int sync_dir_fd =
+        ::openat(parent_dir_fd_, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (sync_dir_fd >= 0)
     {
+      while (::fsync(sync_dir_fd) < 0 && errno == EINTR)
+      {
+      }
+      (void)::close(sync_dir_fd);
     }
 
     return ErrorCode::OK;

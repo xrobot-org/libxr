@@ -183,6 +183,9 @@ void TestFailuresBoundsAndReadOnlyTarget()
 
     LibXR::LinuxBinaryFileFlash<kFlashSize> bad_flash("/dev/null/flash_bad.bin",
                                                       kEraseSize, kWriteSize);
+    std::array<uint8_t, kWriteSize> rbuf{};
+    TEST_ASSERT(bad_flash.Read(0U, LibXR::RawData{rbuf.data(), rbuf.size()}) ==
+                LibXR::ErrorCode::FAILED);
     TEST_ASSERT(bad_flash.Write(0U, LibXR::ConstRawData{buf.data(), buf.size()}) ==
                 LibXR::ErrorCode::FAILED);
     TEST_ASSERT(bad_flash.Erase(0U, kEraseSize) == LibXR::ErrorCode::FAILED);
@@ -404,7 +407,8 @@ void TestPathsSymlinksAndModes()
     RemoveTempDir(dir_b);
   }
 
-  // 6) setgid 目录内保留原属组，不因冗余 fchown 误报错。
+  // 6) setgid 目录内保留原属组，不因冗余 fchown
+  // 误报错；仅执行+写(0300)父目录可读/写既有镜像。
   {
     const std::string sgid_dir = MakeTempDir("sgid");
     gid_t dir_gid = 0U;
@@ -424,6 +428,61 @@ void TestPathsSymlinksAndModes()
     struct stat f_st{};
     TEST_ASSERT(::stat(sgid_file.c_str(), &f_st) == 0);
     TEST_ASSERT(f_st.st_gid == dir_gid);
+
+    const std::string xw_dir = MakeTempDir("xw0300");
+    const std::string xw_file = xw_dir + "/xw.bin";
+    {
+      LibXR::LinuxBinaryFileFlash<kFlashSize> seed(xw_file, kEraseSize, kWriteSize);
+      TEST_ASSERT(seed.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+    }
+    TEST_ASSERT(::chmod(xw_dir.c_str(), 0755) == 0);
+    if (::geteuid() == 0)
+    {
+      (void)::chown(xw_dir.c_str(), 65534, 65534);
+      (void)::chown(xw_file.c_str(), 65534, 65534);
+    }
+    TEST_ASSERT(::chmod(xw_file.c_str(), 0600) == 0);
+    TEST_ASSERT(::chmod(xw_dir.c_str(), 0300) == 0);
+
+    const pid_t child = ::fork();
+    TEST_ASSERT(child >= 0);
+    if (child == 0)
+    {
+      if (::geteuid() == 0)
+      {
+        (void)::setgroups(0U, nullptr);
+        if (::setgid(65534) != 0 || ::setuid(65534) != 0)
+        {
+          _exit(2);
+        }
+      }
+      LibXR::LinuxBinaryFileFlash<kFlashSize> xw_flash(xw_file, kEraseSize, kWriteSize);
+      std::array<uint8_t, kWriteSize> xw_buf{};
+      if (xw_flash.Read(0U, LibXR::RawData{xw_buf.data(), xw_buf.size()}) !=
+          LibXR::ErrorCode::OK)
+      {
+        _exit(3);
+      }
+      for (uint8_t b : xw_buf)
+      {
+        if (b != 0xFFU)
+        {
+          _exit(4);
+        }
+      }
+      xw_buf.fill(0x6AU);
+      if (xw_flash.Write(0U, LibXR::ConstRawData{xw_buf.data(), xw_buf.size()}) !=
+          LibXR::ErrorCode::OK)
+      {
+        _exit(5);
+      }
+      _exit(0);
+    }
+    int status = 0;
+    TEST_ASSERT(::waitpid(child, &status, 0) == child);
+    TEST_ASSERT(::chmod(xw_dir.c_str(), 0755) == 0);
+    TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    RemoveTempDir(xw_dir);
     RemoveTempDir(sgid_dir);
   }
 
