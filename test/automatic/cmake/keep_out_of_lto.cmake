@@ -175,16 +175,27 @@ _run_cfg("${_s2f}" "${WORK}/case2f_bin" _rc2f _diag2f)
 if(NOT _rc2f EQUAL 0 OR NOT _diag2f MATCHES "missing_tasks")
   message(FATAL_ERROR "case2f failed to detect INTERFACE_COMPILE_OPTIONS -flto:\n${_diag2f}")
 endif()
-# Case 2g: 目录级 add_compile_options(-flto) 与无内置规则时延迟生效的 LIBXR_EXTRA_NO_LTO_SOURCES
+# Case 2g: 目录级 add_compile_options(-flto) 应触发 REQUIRED 告警
 set(_s2g "${WORK}/case2g_src")
 file(MAKE_DIRECTORY "${_s2g}")
 file(WRITE "${_s2g}/app.c" "int main(void) { return 0; }\n")
-file(WRITE "${_s2g}/post_extra.c" "int post_extra(void) { return 0; }\n")
 file(WRITE "${_s2g}/CMakeLists.txt"
-     "cmake_minimum_required(VERSION 3.19)\nproject(dir_lto LANGUAGES C)\nadd_compile_options(-flto)\ninclude(\"${CHECK}\")\n_xr_ensure_no_lto_deferred()\nxr_keep_sources_out_of_lto(\"(^|/)missing_dir_lto\\\\.c$\" REQUIRED)\nadd_executable(app app.c post_extra.c)\nset(LIBXR_EXTRA_NO_LTO_SOURCES post_extra.c)\n")
+     "cmake_minimum_required(VERSION 3.19)\nproject(dir_lto LANGUAGES C)\nadd_compile_options(-flto)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_dir_lto\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\n")
 _run_cfg("${_s2g}" "${WORK}/case2g_bin" _rc2g _diag2g)
 if(NOT _rc2g EQUAL 0 OR NOT _diag2g MATCHES "missing_dir_lto")
   message(FATAL_ERROR "case2g failed:\n${_diag2g}")
+endif()
+
+# Case 2h: 零 xr_keep_sources_out_of_lto 调用时，末尾设置 LIBXR_EXTRA_NO_LTO_SOURCES 仍须生效
+set(_s2h "${WORK}/case2h_src")
+file(MAKE_DIRECTORY "${_s2h}")
+file(WRITE "${_s2h}/app.c" "int main(void) { return 0; }\n")
+file(WRITE "${_s2h}/post_extra.c" "int post_extra(void) { return 0; }\n")
+file(WRITE "${_s2h}/CMakeLists.txt"
+     "cmake_minimum_required(VERSION 3.19)\nproject(post_extra_only LANGUAGES C)\ninclude(\"${CHECK}\")\n_xr_ensure_no_lto_deferred()\nadd_executable(app app.c post_extra.c)\nset(LIBXR_EXTRA_NO_LTO_SOURCES post_extra.c)\nfunction(_v2h)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/post_extra.c\" COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2h missing -fno-lto on post_extra.c: \${_o}\")\n  endif()\n  message(STATUS \"CASE2H_POST_EXTRA_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2h)\n")
+_run_cfg("${_s2h}" "${WORK}/case2h_bin" _rc2h _diag2h)
+if(NOT _rc2h EQUAL 0 OR NOT _diag2h MATCHES "CASE2H_POST_EXTRA_OK")
+  message(FATAL_ERROR "case2h failed:\n${_diag2h}")
 endif()
 
 _run_cfg(
