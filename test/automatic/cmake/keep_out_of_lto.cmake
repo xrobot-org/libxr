@@ -68,6 +68,8 @@ if(_repo_is_work_prefix EQUAL 0 AND NOT "${_work_cmp}" STREQUAL "${_repo_cmp}")
 endif()
 if("${_work_cmp}" STREQUAL ""
    OR _work_cmp MATCHES "^([A-Za-z]:)?$"
+   OR EXISTS "${_work_abs}/CMakeCache.txt"
+   OR EXISTS "${_work_abs}/.git"
    OR _work_is_repo_prefix EQUAL 0
    OR (_repo_is_work_prefix EQUAL 0 AND NOT _in_repo_build_tree)
 )
@@ -390,7 +392,7 @@ file(WRITE "${_s2l}/co_dir_tasks.c" "int co_dir_src(void) { return 0; }\n")
 file(WRITE "${_s2l}/co_tmpl.c" "int co_gen(void) { return 0; }\n")
 file(
   WRITE "${_s2l}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(coexist_gen_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_custom_command(OUTPUT co_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/co_tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/co_tasks.c)\nadd_custom_command(OUTPUT co_dir_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/co_tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/co_dir_tasks.c)\nadd_library(co_lib STATIC co_tasks.c co_dir_tasks.c)\ntarget_compile_options(co_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)co_tasks\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"\${CMAKE_CURRENT_BINARY_DIR}/co_dir_tasks\\\\.c$\" REQUIRED)\nfunction(_v2l)\n  foreach(_fn IN ITEMS co_tasks.c co_dir_tasks.c)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/\${_fn}\" TARGET_DIRECTORY co_lib COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2l missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2L_COEXIST_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2l)\n"
+  "cmake_minimum_required(VERSION 3.19)\nproject(coexist_gen_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_custom_command(OUTPUT co_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/co_tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/co_tasks.c)\nadd_custom_command(OUTPUT co_dir_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/co_tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/co_dir_tasks.c)\nadd_library(co_lib STATIC co_tasks.c co_dir_tasks.c)\ntarget_compile_options(co_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)co_tasks\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)case2l_bin/co_dir_tasks\\\\.c$\" REQUIRED)\nfunction(_v2l)\n  foreach(_fn IN ITEMS co_tasks.c co_dir_tasks.c)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/\${_fn}\" TARGET_DIRECTORY co_lib COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2l missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2L_COEXIST_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2l)\n"
 )
 _run_cfg("${_s2l}" "${WORK}/case2l_bin" _rc2l _diag2l)
 if(NOT _rc2l EQUAL 0
@@ -449,36 +451,73 @@ if(NOT _rc2n_build EQUAL 0)
   )
 endif()
 
-# Case 2o: CMP0115=NEW（CMake >= 3.20）下 configure_file(shim.c.in shim.c) 不被源码目录 .c.in 抢占
+# Case 2o: CMP0115=NEW（VERSION 3.20 / VERSION 3.19...3.20 / cmake_policy(SET CMP0115 NEW) 前置与后置 / add_subdirectory 子工程及子目录继承）
 if(NOT CMAKE_VERSION VERSION_LESS 3.20)
-  set(_s2o "${WORK}/case2o_src")
-  file(MAKE_DIRECTORY "${_s2o}")
-  file(WRITE "${_s2o}/shim.c.in" "int shim_fn(void) { return 9; }\n")
-  file(WRITE "${_s2o}/dup.c.cpp" "int dup_cpp(void) { return 1; }\n")
-  file(WRITE "${_s2o}/dup_tmpl.in" "int dup_c(void) { return 2; }\n")
-  file(
-    WRITE "${_s2o}/CMakeLists.txt"
-    "cmake_minimum_required(VERSION 3.20)\nproject(cmp0115_new_tpl LANGUAGES C CXX)\ninclude(\"${CHECK}\")\nconfigure_file(shim.c.in shim.c COPYONLY)\nconfigure_file(dup_tmpl.in dup.c COPYONLY)\nadd_library(shim STATIC shim.c dup.c)\ntarget_compile_options(shim PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)(shim|dup)\\\\.c$\" REQUIRED)\nfunction(_v2o)\n  foreach(_fn IN ITEMS shim.c dup.c)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/\${_fn}\" TARGET_DIRECTORY shim COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2o missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2O_CMP0115_NEW_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2o)\n"
-  )
-  _run_cfg("${_s2o}" "${WORK}/case2o_bin" _rc2o _diag2o)
-  if(NOT _rc2o EQUAL 0
-     OR NOT _diag2o MATCHES "CASE2O_CMP0115_NEW_OK"
-     OR _diag2o MATCHES "matched no target sources"
-  )
-    message(FATAL_ERROR "case2o failed under CMP0115=NEW:\n${_diag2o}")
-  endif()
-  execute_process(
-    COMMAND "${CMAKE_COMMAND}" --build "${WORK}/case2o_bin" --target shim
-    RESULT_VARIABLE _rc2o_build
-    OUTPUT_VARIABLE _out2o_build
-    ERROR_VARIABLE _err2o_build
-  )
-  if(NOT _rc2o_build EQUAL 0)
-    message(
-      FATAL_ERROR
-        "case2o build failed under CMP0115=NEW:\n${_out2o_build}\n${_err2o_build}"
+  foreach(_m2o IN ITEMS ver320 range319_320 pol_before pol_after_and_sub add_subdir_range)
+    set(_s2o "${WORK}/case2o_${_m2o}_src")
+    set(_b2o "${WORK}/case2o_${_m2o}_bin")
+    file(MAKE_DIRECTORY "${_s2o}/sub")
+    file(WRITE "${_s2o}/shim.c.in" "int shim_fn(void) { return 9; }\n")
+    file(WRITE "${_s2o}/dup.c.cpp" "int dup_cpp(void) { return 1; }\n")
+    file(WRITE "${_s2o}/dup_tmpl.in" "int dup_c(void) { return 2; }\n")
+    file(WRITE "${_s2o}/sub/sub_dup.c.cpp" "int sub_dup_cpp(void) { return 3; }\n")
+    file(WRITE "${_s2o}/sub/sub_tmpl.in" "int sub_dup_c(void) { return 4; }\n")
+    file(
+      WRITE "${_s2o}/sub/CMakeLists.txt"
+      "configure_file(sub_tmpl.in sub_dup.c COPYONLY)\nadd_library(sub_shim STATIC sub_dup.c)\ntarget_compile_options(sub_shim PRIVATE -flto)\n"
     )
-  endif()
+    set(_reg2o "xr_keep_sources_out_of_lto(\"(^|/)(shim|dup|sub_dup)\\\\.c$\" REQUIRED)")
+    if(_m2o STREQUAL "ver320")
+      set(_hdr2o
+          "cmake_minimum_required(VERSION 3.20)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\ninclude(\"${CHECK}\")"
+      )
+    elseif(_m2o STREQUAL "range319_320")
+      set(_hdr2o
+          "cmake_minimum_required(VERSION 3.19...3.20)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\ninclude(\"${CHECK}\")"
+      )
+    elseif(_m2o STREQUAL "pol_before")
+      set(_hdr2o
+          "cmake_minimum_required(VERSION 3.19)\ncmake_policy(SET CMP0115 NEW)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\ninclude(\"${CHECK}\")"
+      )
+    elseif(_m2o STREQUAL "pol_after_and_sub")
+      set(_hdr2o
+          "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\ninclude(\"${CHECK}\")\ncmake_policy(SET CMP0115 NEW)"
+      )
+    else()
+      file(MAKE_DIRECTORY "${_s2o}/mock_xr")
+      file(
+        WRITE "${_s2o}/mock_xr/CMakeLists.txt"
+        "if(POLICY CMP0115 AND NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)\n  cmake_policy(GET CMP0115 _p)\n  get_directory_property(_pd PARENT_DIRECTORY)\n  if(_pd)\n    set_property(DIRECTORY \"\${_pd}\" PROPERTY XR_DIR_CMP0115 \"\${_p}\")\n  endif()\nendif()\ncmake_minimum_required(VERSION 3.19)\ninclude(\"${CHECK}\")\n${_reg2o}\n"
+      )
+      set(_hdr2o
+          "cmake_minimum_required(VERSION 3.19...3.20)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\nadd_subdirectory(mock_xr)"
+      )
+      set(_reg2o "")
+    endif()
+    file(
+      WRITE "${_s2o}/CMakeLists.txt"
+      "${_hdr2o}\nconfigure_file(shim.c.in shim.c COPYONLY)\nconfigure_file(dup_tmpl.in dup.c COPYONLY)\nadd_library(shim STATIC shim.c dup.c)\ntarget_compile_options(shim PRIVATE -flto)\nadd_subdirectory(sub)\n${_reg2o}\nfunction(_v2o)\n  foreach(_fn IN ITEMS shim.c dup.c)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/\${_fn}\" TARGET_DIRECTORY shim COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2o(${_m2o}) missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  get_source_file_property(_os \"\${CMAKE_CURRENT_BINARY_DIR}/sub/sub_dup.c\" TARGET_DIRECTORY sub_shim COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _os)\n    message(FATAL_ERROR \"case2o(${_m2o}) missing -fno-lto on sub/sub_dup.c: \${_os}\")\n  endif()\n  message(STATUS \"CASE2O_CMP0115_NEW_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2o)\n"
+    )
+    _run_cfg("${_s2o}" "${_b2o}" _rc2o _diag2o)
+    if(NOT _rc2o EQUAL 0
+       OR NOT _diag2o MATCHES "CASE2O_CMP0115_NEW_OK"
+       OR _diag2o MATCHES "matched no target sources"
+    )
+      message(FATAL_ERROR "case2o (${_m2o}) failed under CMP0115=NEW:\n${_diag2o}")
+    endif()
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" --build "${_b2o}" --target shim sub_shim
+      RESULT_VARIABLE _rc2o_build
+      OUTPUT_VARIABLE _out2o_build
+      ERROR_VARIABLE _err2o_build
+    )
+    if(NOT _rc2o_build EQUAL 0)
+      message(
+        FATAL_ERROR
+          "case2o (${_m2o}) build failed under CMP0115=NEW:\n${_out2o_build}\n${_err2o_build}"
+      )
+    endif()
+  endforeach()
 endif()
 
 _run_cfg(

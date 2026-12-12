@@ -68,6 +68,8 @@ if(_repo_is_work_prefix EQUAL 0 AND NOT "${_work_cmp}" STREQUAL "${_repo_cmp}")
 endif()
 if("${_work_cmp}" STREQUAL ""
    OR _work_cmp MATCHES "^([A-Za-z]:)?$"
+   OR EXISTS "${_work_abs}/CMakeCache.txt"
+   OR EXISTS "${_work_abs}/.git"
    OR _work_is_repo_prefix EQUAL 0
    OR (_repo_is_work_prefix EQUAL 0 AND NOT _in_repo_build_tree)
 )

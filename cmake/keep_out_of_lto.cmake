@@ -2,6 +2,144 @@
 # Supported genex: $<0:...>, $<1:...>, $<BUILD_INTERFACE:...>, $<$<...>:...>;
 # $<IF:...> and $<TARGET_OBJECTS:...> are skipped.
 option(LIBXR_NO_LTO_IGNORE_MISSING "Ignore missing REQUIRED no-LTO warnings" OFF)
+if(POLICY CMP0115)
+  cmake_policy(GET CMP0115 _xr_inc_cmp0115)
+  set_property(
+    DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" PROPERTY XR_DIR_CMP0115 "${_xr_inc_cmp0115}"
+  )
+  unset(_xr_inc_cmp0115)
+endif()
+
+function(_xr_dir_probes_cmp0115_ext dir out_var)
+  if(NOT POLICY CMP0115)
+    set(${out_var}
+        TRUE
+        PARENT_SCOPE
+    )
+    return()
+  endif()
+  set(_chain "")
+  set(_cur "${dir}")
+  while(NOT "${_cur}" STREQUAL "")
+    list(PREPEND _chain "${_cur}")
+    if("${_cur}" STREQUAL "${CMAKE_SOURCE_DIR}")
+      break()
+    endif()
+    get_directory_property(_cur DIRECTORY "${_cur}" PARENT_DIRECTORY)
+  endwhile()
+  set(_pol "")
+  set(_prev_mrv "")
+  foreach(_anc IN LISTS _chain)
+    get_directory_property(
+      _dpol DIRECTORY "${_anc}" DEFINITION CMAKE_POLICY_DEFAULT_CMP0115
+    )
+    get_directory_property(
+      _dmrv DIRECTORY "${_anc}" DEFINITION CMAKE_MINIMUM_REQUIRED_VERSION
+    )
+    if("${_pol}" STREQUAL "" AND _dpol MATCHES "^(NEW|OLD)$")
+      set(_pol "${_dpol}")
+    endif()
+    get_property(
+      _has_latch
+      DIRECTORY "${_anc}"
+      PROPERTY XR_DIR_CMP0115
+      SET
+    )
+    if(_has_latch)
+      get_property(
+        _pol
+        DIRECTORY "${_anc}"
+        PROPERTY XR_DIR_CMP0115
+      )
+    elseif(
+      NOT "${_dmrv}" STREQUAL ""
+      AND NOT "${_dmrv}" STREQUAL "${_prev_mrv}"
+      AND _dmrv VERSION_GREATER_EQUAL "3.20"
+    )
+      set(_pol "NEW")
+    endif()
+    set(_prev_mrv "${_dmrv}")
+    if(EXISTS "${_anc}/CMakeLists.txt")
+      file(READ "${_anc}/CMakeLists.txt" _cml)
+      string(REPLACE ";" " " _cml "${_cml}")
+      string(REGEX REPLACE "#\\[=*\\[[^]]*\\]=*\\]" "" _cml "${_cml}")
+      string(REGEX REPLACE "#[^\r\n]*" "" _cml "${_cml}")
+      string(
+        REGEX
+          MATCHALL
+          "(cmake_minimum_required|CMAKE_MINIMUM_REQUIRED|cmake_policy|CMAKE_POLICY)[ \t\r\n]*\\([^()]*\\)"
+          _cmds
+          "${_cml}"
+      )
+      set(_pstack "")
+      foreach(_cmd IN LISTS _cmds)
+        string(TOUPPER "${_cmd}" _ucmd)
+        if(_ucmd MATCHES "^CMAKE_MINIMUM_REQUIRED[ \t\r\n]*\\((.*)\\)$")
+          if(NOT _has_latch)
+            set(_uargs "${CMAKE_MATCH_1}")
+            if(_uargs
+               MATCHES
+               "(^|[ \t\r\n])VERSION[ \t\r\n]+([0-9]+(\\.[0-9]+)*)(\\.\\.\\.([0-9]+(\\.[0-9]+)*))?([ \t\r\n]|$)"
+            )
+              set(_eff_v "${CMAKE_MATCH_2}")
+              if(NOT "${CMAKE_MATCH_5}" STREQUAL "")
+                set(_eff_v "${CMAKE_MATCH_5}")
+              endif()
+              if(_eff_v VERSION_GREATER_EQUAL "3.20")
+                set(_pol "NEW")
+              elseif(_dpol MATCHES "^(NEW|OLD)$")
+                set(_pol "${_dpol}")
+              else()
+                set(_pol "")
+              endif()
+            endif()
+          endif()
+        elseif(_ucmd MATCHES "^CMAKE_POLICY[ \t\r\n]*\\((.*)\\)$")
+          set(_uargs "${CMAKE_MATCH_1}")
+          if(_uargs MATCHES "^[ \t\r\n]*PUSH[ \t\r\n]*$")
+            list(APPEND _pstack "P:${_pol}")
+          elseif(_uargs MATCHES "^[ \t\r\n]*POP[ \t\r\n]*$")
+            if(NOT "${_pstack}" STREQUAL "")
+              list(POP_BACK _pstack _top)
+              string(SUBSTRING "${_top}" 2 -1 _pol)
+            endif()
+          elseif(
+            _uargs
+            MATCHES
+            "(^|[ \t\r\n])VERSION[ \t\r\n]+([0-9]+(\\.[0-9]+)*)(\\.\\.\\.([0-9]+(\\.[0-9]+)*))?([ \t\r\n]|$)"
+          )
+            set(_eff_v "${CMAKE_MATCH_2}")
+            if(NOT "${CMAKE_MATCH_5}" STREQUAL "")
+              set(_eff_v "${CMAKE_MATCH_5}")
+            endif()
+            if(_eff_v VERSION_GREATER_EQUAL "3.20")
+              set(_pol "NEW")
+            elseif(_dpol MATCHES "^(NEW|OLD)$")
+              set(_pol "${_dpol}")
+            else()
+              set(_pol "")
+            endif()
+          elseif(_uargs MATCHES
+                 "(^|[ \t\r\n])SET[ \t\r\n]+CMP0115[ \t\r\n]+(NEW|OLD)([ \t\r\n]|$)"
+          )
+            set(_pol "${CMAKE_MATCH_2}")
+          endif()
+        endif()
+      endforeach()
+    endif()
+  endforeach()
+  if(_pol STREQUAL "NEW")
+    set(${out_var}
+        FALSE
+        PARENT_SCOPE
+    )
+  else()
+    set(${out_var}
+        TRUE
+        PARENT_SCOPE
+    )
+  endif()
+endfunction()
 
 function(_xr_unwrap_source_genex raw out_var)
   set(_cur "${raw}")
@@ -225,20 +363,7 @@ function(_xr_apply_no_lto)
     if(_di)
       set(_ign TRUE)
     endif()
-    set(_probe_ext TRUE)
-    get_directory_property(
-      _dpol DIRECTORY "${_d}" DEFINITION CMAKE_POLICY_DEFAULT_CMP0115
-    )
-    if(_dpol STREQUAL "NEW")
-      set(_probe_ext FALSE)
-    elseif(NOT _dpol STREQUAL "OLD")
-      get_directory_property(
-        _dmrv DIRECTORY "${_d}" DEFINITION CMAKE_MINIMUM_REQUIRED_VERSION
-      )
-      if(NOT "${_dmrv}" STREQUAL "" AND _dmrv VERSION_GREATER_EQUAL "3.20")
-        set(_probe_ext FALSE)
-      endif()
-    endif()
+    _xr_dir_probes_cmp0115_ext("${_d}" _probe_ext)
     get_directory_property(_bd DIRECTORY "${_d}" BINARY_DIR)
     get_directory_property(_bt DIRECTORY "${_d}" BUILDSYSTEM_TARGETS)
     foreach(_t IN LISTS _bt)

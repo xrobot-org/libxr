@@ -1,3 +1,14 @@
+if(POLICY CMP0115 AND NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  cmake_policy(GET CMP0115 _xr_parent_cmp0115)
+  get_directory_property(_xr_parent_dir PARENT_DIRECTORY)
+  if(_xr_parent_dir)
+    set_property(
+      DIRECTORY "${_xr_parent_dir}" PROPERTY XR_DIR_CMP0115 "${_xr_parent_cmp0115}"
+    )
+  endif()
+  unset(_xr_parent_cmp0115)
+  unset(_xr_parent_dir)
+endif()
 cmake_minimum_required(VERSION 3.19)
 
 project(xr LANGUAGES C CXX ASM)
@@ -79,9 +90,8 @@ target_compile_definitions(
   ${PROJECT_NAME} PUBLIC LIBXR_SINGLE_CORE=$<BOOL:${LIBXR_SINGLE_CORE}>
 )
 
-set(${PROJECT_NAME}_CORE_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/libxr_mem_cmp.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/libxr_mem_o3.cpp"
+set(${PROJECT_NAME}_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/core/libxr_mem_cmp.cpp"
+                                 "${CMAKE_CURRENT_SOURCE_DIR}/src/core/libxr_mem_o3.cpp"
 )
 
 set(${PROJECT_NAME}_SYSTEM_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/system/timer.cpp")
@@ -139,9 +149,8 @@ target_sources(
   PRIVATE ${${PROJECT_NAME}_MIDDLEWARE_NESTED_SUBDIR_SOURCES}
 )
 
-set(_xr_force_o3_sources
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/core/libxr_mem_o3.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/utils/crc_o3.cpp"
+set(_xr_force_o3_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/core/libxr_mem_o3.cpp"
+                         "${CMAKE_CURRENT_SOURCE_DIR}/src/utils/crc_o3.cpp"
 )
 
 if(_xr_force_o3_sources)
