@@ -1695,13 +1695,21 @@ class LinuxSharedTopic : public Topic
 
       wait_ms = MonotonicTime::WaitSliceMilliseconds(wait_ms);
 
-      const int futex_ans = FutexWait(&control.ready_signal, 0, wait_ms);
-      if (futex_ans == 0 || errno == EAGAIN || errno == EINTR)
+      int futex_ans = 0;
+      int futex_errno = 0;
+      {
+        MonotonicTime::BlockingWaitGuard wait_guard;
+        (void)wait_guard;
+        futex_ans = FutexWait(&control.ready_signal, 0, wait_ms);
+        futex_errno = errno;
+      }
+
+      if (futex_ans == 0 || futex_errno == EAGAIN || futex_errno == EINTR)
       {
         continue;
       }
 
-      if (errno == ETIMEDOUT)
+      if (futex_errno == ETIMEDOUT)
       {
         if (infinite_wait)
         {

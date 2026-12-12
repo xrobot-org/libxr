@@ -54,12 +54,17 @@ class Thread
    *
    * @details
    * 该方法基于 FreeRTOS `xTaskCreate()` 创建新线程，执行 `function` 并传递 `arg`
-   * 作为参数。 线程优先级 `priority` 必须符合 FreeRTOS 配置的 `configMAX_PRIORITIES`
-   * 约束。
+   * 作为参数。线程优先级 `priority` 必须符合 FreeRTOS 配置的 `configMAX_PRIORITIES`
+   * 约束。当 `INCLUDE_vTaskDelete == 1` 时，`function` 返回后将自动调用
+   * `vTaskDelete(nullptr)` 清理任务；当 `INCLUDE_vTaskDelete == 0` 时，线程入口函数
+   * 绝不能返回（否则触发 `REQUIRE(false)`）。
    *
    * This method creates a new thread using FreeRTOS `xTaskCreate()`, executing `function`
    * with `arg` as the argument. The thread priority `priority` must adhere to FreeRTOS
-   * configuration constraints defined by `configMAX_PRIORITIES`.
+   * configuration constraints defined by `configMAX_PRIORITIES`. When
+   * `INCLUDE_vTaskDelete == 1`, returning from `function` deletes the task cleanly via
+   * `vTaskDelete(nullptr)`. When `INCLUDE_vTaskDelete == 0`, task entry functions must
+   * not return (otherwise `REQUIRE(false)` triggers).
    */
   template <typename ArgType>
   void Create(ArgType arg, void (*function)(ArgType arg), const char* name,
@@ -77,6 +82,11 @@ class Thread
         ThreadBlock* block = static_cast<ThreadBlock*>(arg);
         block->fun_(block->arg_);
         delete block;
+#if defined(INCLUDE_vTaskDelete) && (INCLUDE_vTaskDelete == 1)
+        vTaskDelete(nullptr);
+#else
+        REQUIRE(false);
+#endif
       }
 
       decltype(function) fun_;

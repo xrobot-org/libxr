@@ -465,6 +465,13 @@ add_test(
 )
 set_tests_properties(i2c_watchdog_model PROPERTIES TIMEOUT 30)
 
+add_test(
+  NAME webots_barrier_model
+  COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/system/webots/check_webots_barrier_model.py"
+)
+set_tests_properties(webots_barrier_model PROPERTIES TIMEOUT 30)
+
 add_test(NAME architecture_check
          COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B
                  "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/check_architecture.py"
