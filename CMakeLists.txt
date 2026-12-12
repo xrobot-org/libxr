@@ -249,10 +249,8 @@ target_compile_definitions(${PROJECT_NAME} PUBLIC EIGEN_NO_IO)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/XRobot.cmake)
 
 # Register any user-supplied LIBXR_EXTRA_NO_LTO_SOURCES even on drivers without built-in
-# xr_keep_sources_out_of_lto calls.
-if(LIBXR_EXTRA_NO_LTO_SOURCES)
-  _xr_ensure_no_lto_deferred()
-endif()
+# xr_keep_sources_out_of_lto calls or when set after add_subdirectory(libxr).
+_xr_ensure_no_lto_deferred()
 
 if(LIBXR_TEST_BUILD)
   if(NOT LIBXR_SHARED_BUILD AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
