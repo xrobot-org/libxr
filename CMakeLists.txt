@@ -1,14 +1,3 @@
-if(POLICY CMP0115 AND NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-  cmake_policy(GET CMP0115 _xr_parent_cmp0115)
-  get_directory_property(_xr_parent_dir PARENT_DIRECTORY)
-  if(_xr_parent_dir)
-    set_property(
-      DIRECTORY "${_xr_parent_dir}" PROPERTY XR_DIR_CMP0115 "${_xr_parent_cmp0115}"
-    )
-  endif()
-  unset(_xr_parent_cmp0115)
-  unset(_xr_parent_dir)
-endif()
 cmake_minimum_required(VERSION 3.19)
 
 project(xr LANGUAGES C CXX ASM)

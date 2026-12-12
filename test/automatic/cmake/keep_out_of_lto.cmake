@@ -192,7 +192,7 @@ cmake_language(DEFER CALL _verify_opts)"
 _run_cfg("${_s1}" "${WORK}/case1_bin" _rc1 _diag1)
 if(NOT _rc1 EQUAL 0
    OR NOT _diag1 MATCHES "CASE1_VERIFIED"
-   OR _diag1 MATCHES "matched no target sources"
+   OR _diag1 MATCHES "\\[LibXR\\] Potential LTO flags detected"
 )
   message(FATAL_ERROR "case1 failed (rc=${_rc1}):\n${_diag1}")
 endif()
@@ -233,8 +233,9 @@ _run_cfg(
   -DLIBXR_EXTRA_NO_LTO_SOURCES=extra_uart.c
 )
 if(NOT _rc2a EQUAL 0
-   OR NOT _diag2a MATCHES "missing_tasks"
-   OR _diag2a MATCHES "extra_uart"
+   OR NOT _diag2a MATCHES
+      "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_tasks"
+   OR _diag2a MATCHES "\\[LibXR\\] Potential LTO flags detected, but '[^']*extra_uart"
 )
   message(FATAL_ERROR "case2a failed:\n${_diag2a}")
 endif()
@@ -248,7 +249,7 @@ _run_cfg(
   -DTARGET_LTO=ON
   -DLIBXR_NO_LTO_IGNORE_MISSING=ON
 )
-if(NOT _rc2b EQUAL 0 OR _diag2b MATCHES "matched no target sources")
+if(NOT _rc2b EQUAL 0 OR _diag2b MATCHES "\\[LibXR\\] Potential LTO flags detected")
   message(FATAL_ERROR "case2b: IGNORE_MISSING did not silence warning:\n${_diag2b}")
 endif()
 
@@ -261,12 +262,12 @@ _run_cfg(
   -DENABLE_OPT=ON
   -DTARGET_LTO=ON
 )
-if(NOT _rc2c EQUAL 0 OR _diag2c MATCHES "matched no target sources")
+if(NOT _rc2c EQUAL 0 OR _diag2c MATCHES "\\[LibXR\\] Potential LTO flags detected")
   message(FATAL_ERROR "case2c: unexpected warning for non-REQUIRED:\n${_diag2c}")
 endif()
 
 _run_cfg("${_s2}" "${WORK}/case2d_bin" _rc2d _diag2d -DENABLE_REQ=ON -DTARGET_LTO=OFF)
-if(NOT _rc2d EQUAL 0 OR _diag2d MATCHES "matched no target sources")
+if(NOT _rc2d EQUAL 0 OR _diag2d MATCHES "\\[LibXR\\] Potential LTO flags detected")
   message(FATAL_ERROR "case2d: unexpected warning without LTO:\n${_diag2d}")
 endif()
 
@@ -285,7 +286,8 @@ file(
 )
 _run_cfg("${_s2e}" "${WORK}/case2e_bin" _rc2e _diag2e)
 if(NOT _rc2e EQUAL 0
-   OR NOT _diag2e MATCHES "missing_tasks"
+   OR NOT _diag2e MATCHES
+      "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_tasks"
    OR NOT _diag2e MATCHES "CASE2E_EXTRA_OK"
 )
   message(FATAL_ERROR "case2e failed under LANGUAGES NONE superbuild:\n${_diag2e}")
@@ -300,7 +302,10 @@ file(
   "cmake_minimum_required(VERSION 3.19)\nproject(iface_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_library(iface_opts INTERFACE)\ntarget_compile_options(iface_opts INTERFACE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)missing_tasks\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_link_libraries(app PRIVATE iface_opts)\n"
 )
 _run_cfg("${_s2f}" "${WORK}/case2f_bin" _rc2f _diag2f)
-if(NOT _rc2f EQUAL 0 OR NOT _diag2f MATCHES "missing_tasks")
+if(NOT _rc2f EQUAL 0
+   OR NOT _diag2f MATCHES
+      "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_tasks"
+)
   message(
     FATAL_ERROR "case2f failed to detect INTERFACE_COMPILE_OPTIONS -flto:\n${_diag2f}"
   )
@@ -314,7 +319,10 @@ file(
   "cmake_minimum_required(VERSION 3.19)\nproject(dir_lto LANGUAGES C)\nadd_compile_options(-flto)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_dir_lto\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\n"
 )
 _run_cfg("${_s2g}" "${WORK}/case2g_bin" _rc2g _diag2g)
-if(NOT _rc2g EQUAL 0 OR NOT _diag2g MATCHES "missing_dir_lto")
+if(NOT _rc2g EQUAL 0
+   OR NOT _diag2g MATCHES
+      "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_dir_lto"
+)
   message(FATAL_ERROR "case2g failed:\n${_diag2g}")
 endif()
 
@@ -349,7 +357,7 @@ file(
   "set(LIBXR_NO_LTO_IGNORE_MISSING ON)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_nested\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_compile_options(app PRIVATE -flto)\n"
 )
 _run_cfg("${_s2i}" "${WORK}/case2i_bin" _rc2i _diag2i)
-if(NOT _rc2i EQUAL 0 OR _diag2i MATCHES "missing_nested")
+if(NOT _rc2i EQUAL 0 OR _diag2i MATCHES "\\[LibXR\\] Potential LTO flags detected")
   message(
     FATAL_ERROR "case2i failed to honor nested LIBXR_NO_LTO_IGNORE_MISSING:\n${_diag2i}"
   )
@@ -364,7 +372,10 @@ file(
   "cmake_minimum_required(VERSION 3.19)\nproject(shell_quoted_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_shell_lto\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_compile_options(app PRIVATE [=[SHELL:\"-flto\"]=])\n"
 )
 _run_cfg("${_s2j}" "${WORK}/case2j_bin" _rc2j _diag2j)
-if(NOT _rc2j EQUAL 0 OR NOT _diag2j MATCHES "missing_shell_lto")
+if(NOT _rc2j EQUAL 0
+   OR NOT _diag2j MATCHES
+      "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_shell_lto"
+)
   message(FATAL_ERROR "case2j failed to detect SHELL:\"-flto\":\n${_diag2j}")
 endif()
 
@@ -379,7 +390,7 @@ file(
 _run_cfg("${_s2k}" "${WORK}/case2k_bin" _rc2k _diag2k)
 if(NOT _rc2k EQUAL 0
    OR NOT _diag2k MATCHES "CASE2K_GENERATED_OK"
-   OR _diag2k MATCHES "matched no target sources"
+   OR _diag2k MATCHES "\\[LibXR\\] Potential LTO flags detected"
 )
   message(FATAL_ERROR "case2k failed on generated source:\n${_diag2k}")
 endif()
@@ -397,7 +408,7 @@ file(
 _run_cfg("${_s2l}" "${WORK}/case2l_bin" _rc2l _diag2l)
 if(NOT _rc2l EQUAL 0
    OR NOT _diag2l MATCHES "CASE2L_COEXIST_OK"
-   OR _diag2l MATCHES "matched no target sources"
+   OR _diag2l MATCHES "\\[LibXR\\] Potential LTO flags detected"
 )
   message(FATAL_ERROR "case2l failed on coexisting generated source:\n${_diag2l}")
 endif()
@@ -419,7 +430,7 @@ file(
 _run_cfg("${_s2m}" "${WORK}/case2m_bin" _rc2m _diag2m)
 if(NOT _rc2m EQUAL 0
    OR NOT _diag2m MATCHES "CASE2M_EXTENSIONLESS_OK"
-   OR _diag2m MATCHES "matched no target sources"
+   OR _diag2m MATCHES "\\[LibXR\\] Potential LTO flags detected"
 )
   message(FATAL_ERROR "case2m failed on extensionless source:\n${_diag2m}")
 endif()
@@ -451,9 +462,11 @@ if(NOT _rc2n_build EQUAL 0)
   )
 endif()
 
-# Case 2o: CMP0115=NEW（VERSION 3.20 / VERSION 3.19...3.20 / cmake_policy(SET CMP0115 NEW) 前置与后置 / add_subdirectory 子工程及子目录继承）
+# Case 2o: CMP0115=NEW（VERSION 3.20 / VERSION 3.19...3.20 / SET CMP0115 NEW 前后置 / PUSH-add_subdirectory-POP / if(FALSE) 死分支 / add_subdirectory 子工程）
 if(NOT CMAKE_VERSION VERSION_LESS 3.20)
-  foreach(_m2o IN ITEMS ver320 range319_320 pol_before pol_after_and_sub add_subdir_range)
+  foreach(_m2o IN ITEMS ver320 range319_320 pol_before pol_after_and_sub add_subdir_range
+                        push_sub_pop
+  )
     set(_s2o "${WORK}/case2o_${_m2o}_src")
     set(_b2o "${WORK}/case2o_${_m2o}_bin")
     file(MAKE_DIRECTORY "${_s2o}/sub")
@@ -464,8 +477,35 @@ if(NOT CMAKE_VERSION VERSION_LESS 3.20)
     file(WRITE "${_s2o}/sub/sub_tmpl.in" "int sub_dup_c(void) { return 4; }\n")
     file(
       WRITE "${_s2o}/sub/CMakeLists.txt"
-      "configure_file(sub_tmpl.in sub_dup.c COPYONLY)\nadd_library(sub_shim STATIC sub_dup.c)\ntarget_compile_options(sub_shim PRIVATE -flto)\n"
+      "if(FALSE)\n  cmake_policy(SET CMP0115 OLD)\nendif()\nconfigure_file(sub_tmpl.in sub_dup.c COPYONLY)\nadd_library(sub_shim STATIC sub_dup.c)\ntarget_compile_options(sub_shim PRIVATE -flto)\n"
     )
+    if(_m2o STREQUAL "push_sub_pop")
+      file(WRITE "${_s2o}/after_pop.c" "int after_pop(void) { return 5; }\n")
+      file(
+        WRITE "${_s2o}/CMakeLists.txt"
+        "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\ninclude(\"${CHECK}\")\nif(FALSE)\n  cmake_policy(SET CMP0115 NEW)\nendif()\ncmake_policy(PUSH)\ncmake_policy(SET CMP0115 NEW)\nadd_subdirectory(sub)\ncmake_policy(POP)\nadd_library(parent_old STATIC after_pop)\ntarget_compile_options(parent_old PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)sub_dup\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)after_pop\\\\.c$\" REQUIRED)\nfunction(_v2o_push)\n  get_source_file_property(_os \"\${CMAKE_CURRENT_BINARY_DIR}/sub/sub_dup.c\" TARGET_DIRECTORY sub_shim COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _os)\n    message(FATAL_ERROR \"case2o(push_sub_pop) missing -fno-lto on sub/sub_dup.c: \${_os}\")\n  endif()\n  get_source_file_property(_op \"\${CMAKE_CURRENT_SOURCE_DIR}/after_pop.c\" TARGET_DIRECTORY parent_old COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _op)\n    message(FATAL_ERROR \"case2o(push_sub_pop) missing -fno-lto on after_pop.c: \${_op}\")\n  endif()\n  message(STATUS \"CASE2O_CMP0115_NEW_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2o_push)\n"
+      )
+      _run_cfg("${_s2o}" "${_b2o}" _rc2o _diag2o)
+      if(NOT _rc2o EQUAL 0
+         OR NOT _diag2o MATCHES "CASE2O_CMP0115_NEW_OK"
+         OR _diag2o MATCHES "\\[LibXR\\] Potential LTO flags detected"
+      )
+        message(FATAL_ERROR "case2o (push_sub_pop) failed:\n${_diag2o}")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" --build "${_b2o}" --target sub_shim parent_old
+        RESULT_VARIABLE _rc2o_build
+        OUTPUT_VARIABLE _out2o_build
+        ERROR_VARIABLE _err2o_build
+      )
+      if(NOT _rc2o_build EQUAL 0)
+        message(
+          FATAL_ERROR
+            "case2o (push_sub_pop) build failed:\n${_out2o_build}\n${_err2o_build}"
+        )
+      endif()
+      continue()
+    endif()
     set(_reg2o "xr_keep_sources_out_of_lto(\"(^|/)(shim|dup|sub_dup)\\\\.c$\" REQUIRED)")
     if(_m2o STREQUAL "ver320")
       set(_hdr2o
@@ -485,9 +525,8 @@ if(NOT CMAKE_VERSION VERSION_LESS 3.20)
       )
     else()
       file(MAKE_DIRECTORY "${_s2o}/mock_xr")
-      file(
-        WRITE "${_s2o}/mock_xr/CMakeLists.txt"
-        "if(POLICY CMP0115 AND NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)\n  cmake_policy(GET CMP0115 _p)\n  get_directory_property(_pd PARENT_DIRECTORY)\n  if(_pd)\n    set_property(DIRECTORY \"\${_pd}\" PROPERTY XR_DIR_CMP0115 \"\${_p}\")\n  endif()\nendif()\ncmake_minimum_required(VERSION 3.19)\ninclude(\"${CHECK}\")\n${_reg2o}\n"
+      file(WRITE "${_s2o}/mock_xr/CMakeLists.txt"
+           "cmake_minimum_required(VERSION 3.19)\ninclude(\"${CHECK}\")\n${_reg2o}\n"
       )
       set(_hdr2o
           "cmake_minimum_required(VERSION 3.19...3.20)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\nadd_subdirectory(mock_xr)"
@@ -501,7 +540,7 @@ if(NOT CMAKE_VERSION VERSION_LESS 3.20)
     _run_cfg("${_s2o}" "${_b2o}" _rc2o _diag2o)
     if(NOT _rc2o EQUAL 0
        OR NOT _diag2o MATCHES "CASE2O_CMP0115_NEW_OK"
-       OR _diag2o MATCHES "matched no target sources"
+       OR _diag2o MATCHES "\\[LibXR\\] Potential LTO flags detected"
     )
       message(FATAL_ERROR "case2o (${_m2o}) failed under CMP0115=NEW:\n${_diag2o}")
     endif()
@@ -529,7 +568,9 @@ _run_cfg(
   -DENABLE_OPT=ON
   -DLIBXR_EXTRA_NO_LTO_SOURCES=no_such_file.c
 )
-if(_rc3 EQUAL 0 OR NOT _diag3 MATCHES "does not exist")
+if(_rc3 EQUAL 0 OR NOT _diag3 MATCHES
+                   "\\[LibXR\\] LIBXR_EXTRA_NO_LTO_SOURCES does not exist:"
+)
   message(
     FATAL_ERROR "case3: expected FATAL_ERROR for nonexistent extra source:\n${_diag3}"
   )
