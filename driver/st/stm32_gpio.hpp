@@ -95,6 +95,18 @@ class STM32GPIO final : public GPIO
 
   ErrorCode DisableInterrupt();
 
+  /**
+   * @brief 配置 GPIO 工作模式与上下拉 / Configure GPIO direction and pull mode.
+   *
+   * @param config 目标 GPIO 配置 / Target GPIO configuration.
+   * @return ErrorCode 操作结果 / Operation result.
+   * @note 非中断方向走无锁寄存器快路径；中断模式需在 STM32PrimaskGuard 内调用
+   *       HAL_GPIO_Init()，在低主频 MCU（如 64 MHz
+   * Cortex-M0+）高位引脚上可能屏蔽中断数微秒， 建议在初始化或低优先级上下文调用 /
+   * Non-interrupt directions use the register fast path; interrupt modes call
+   * HAL_GPIO_Init() under STM32PrimaskGuard, which may mask IRQs for several microseconds
+   * on slower MCUs (call during init or low-priority contexts).
+   */
   inline ErrorCode SetConfig(Configuration config)
   {
     const bool IS_NON_IRQ_DIRECTION =

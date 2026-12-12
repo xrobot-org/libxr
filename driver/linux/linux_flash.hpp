@@ -187,6 +187,9 @@ class LinuxBinaryFileFlash : public Flash
     {
       return {};
     }
+    const bool trailing_dir =
+        (p.back() == '/') || (p == ".") ||
+        (p.size() >= 2U && p[p.size() - 2U] == '/' && p.back() == '.');
     const bool is_abs = (p[0] == '/');
     std::string out;
     out.reserve(p.size());
@@ -220,6 +223,10 @@ class LinuxBinaryFileFlash : public Flash
     if (out.empty())
     {
       return ".";
+    }
+    if (trailing_dir && out != "/" && out != ".")
+    {
+      out.push_back('/');
     }
     return out;
   }
@@ -327,39 +334,57 @@ class LinuxBinaryFileFlash : public Flash
       return ErrorCode::FAILED;
     }
 
-    // 保留既有文件可写检查、属组与权限；新建文件沿用 0666 & ~umask（与 std::ofstream
-    // 一致）。 Enforce write permission on existing target and preserve its group/mode
-    // across rename; newly created files use 0666 & ~umask.
+    const size_t target_slash = target_path_.find_last_of('/');
+    const std::string target_base = (target_slash == std::string::npos)
+                                        ? target_path_
+                                        : target_path_.substr(target_slash + 1U);
+    if (target_base.empty() || target_base == "." || target_base == "..")
+    {
+      return ErrorCode::FAILED;
+    }
+
+#ifdef O_PATH
+    constexpr int kDirLookupFlags = O_PATH | O_DIRECTORY;
+#else
+    constexpr int kDirLookupFlags = O_RDONLY | O_DIRECTORY;
+#endif
+    const int dir_fd = ::open(parent_dir_.c_str(), kDirLookupFlags);
+    if (dir_fd < 0)
+    {
+      return ErrorCode::FAILED;
+    }
+
+    // 保留既有文件可写检查、属主/属组与权限；新建文件沿用 0666 & ~umask（与 std::ofstream
+    // 一致）。 Enforce write permission on existing target and preserve its uid/gid/mode
+    // across renameat; newly created files use 0666 & ~umask.
     mode_t target_mode = 0666;
+    uid_t target_uid = 0;
     gid_t target_gid = 0;
     bool preserve_attrs = false;
     struct stat target_st{};
-    if (::stat(target_path_.c_str(), &target_st) == 0)
+    if (::fstatat(dir_fd, target_base.c_str(), &target_st, 0) == 0)
     {
-      if (::faccessat(AT_FDCWD, target_path_.c_str(), W_OK, AT_EACCESS) != 0)
+      if (S_ISDIR(target_st.st_mode) ||
+          ::faccessat(dir_fd, target_base.c_str(), W_OK, AT_EACCESS) != 0)
       {
+        (void)::close(dir_fd);
         return ErrorCode::FAILED;
       }
       target_mode = target_st.st_mode & 07777;
+      target_uid = target_st.st_uid;
       target_gid = target_st.st_gid;
       preserve_attrs = true;
     }
     else if (errno != ENOENT)
     {
+      (void)::close(dir_fd);
       return ErrorCode::FAILED;
     }
 
     int fd = -1;
-    std::string tmp_path;
     static std::atomic<uint32_t> tmp_seq{0U};
     const unsigned long pid = static_cast<unsigned long>(::getpid());
-    const size_t target_slash = target_path_.find_last_of('/');
-    const std::string target_base = (target_slash == std::string::npos)
-                                        ? target_path_
-                                        : target_path_.substr(target_slash + 1U);
-    const char* tmp_fmt = (parent_dir_ == "/") ? "/%s" : "%s/%s";
     char base_buf[64];
-    char name_buf[PATH_MAX];
     for (int attempt = 0; attempt < 128; ++attempt)
     {
       const uint32_t seq = tmp_seq.fetch_add(1U, std::memory_order_relaxed);
@@ -367,22 +392,14 @@ class LinuxBinaryFileFlash : public Flash
                                    pid, static_cast<unsigned>(seq));
       if (bn <= 0 || static_cast<size_t>(bn) >= sizeof(base_buf))
       {
+        (void)::close(dir_fd);
         return ErrorCode::FAILED;
       }
       if (target_base == base_buf)
       {
         continue;
       }
-      const int n = (parent_dir_ == "/")
-                        ? std::snprintf(name_buf, sizeof(name_buf), tmp_fmt, base_buf)
-                        : std::snprintf(name_buf, sizeof(name_buf), tmp_fmt,
-                                        parent_dir_.c_str(), base_buf);
-      if (n <= 0 || static_cast<size_t>(n) >= sizeof(name_buf))
-      {
-        return ErrorCode::FAILED;
-      }
-      tmp_path.assign(name_buf, static_cast<size_t>(n));
-      fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, target_mode);
+      fd = ::openat(dir_fd, base_buf, O_WRONLY | O_CREAT | O_EXCL, target_mode);
       if (fd >= 0 || errno != EEXIST)
       {
         break;
@@ -390,6 +407,7 @@ class LinuxBinaryFileFlash : public Flash
     }
     if (fd < 0)
     {
+      (void)::close(dir_fd);
       return ErrorCode::FAILED;
     }
 
@@ -400,6 +418,21 @@ class LinuxBinaryFileFlash : public Flash
       if (::fstat(fd, &tmp_st) != 0)
       {
         ok = false;
+      }
+      else if (tmp_st.st_uid != target_uid)
+      {
+        if (::fchown(fd, target_uid, target_gid) != 0)
+        {
+          if ((target_mode & (S_IRUSR | S_IWUSR)) != (S_IRUSR | S_IWUSR))
+          {
+            ok = false;
+          }
+          else if (tmp_st.st_gid != target_gid &&
+                   ::fchown(fd, static_cast<uid_t>(-1), target_gid) != 0)
+          {
+            ok = false;
+          }
+        }
       }
       else if (tmp_st.st_gid != target_gid &&
                ::fchown(fd, static_cast<uid_t>(-1), target_gid) != 0)
@@ -438,23 +471,26 @@ class LinuxBinaryFileFlash : public Flash
 
     const int close_rc = ::close(fd);
     fd = -1;
-    if (!ok || close_rc < 0 || ::rename(tmp_path.c_str(), target_path_.c_str()) != 0)
+    if (!ok || close_rc < 0 ||
+        ::renameat(dir_fd, base_buf, dir_fd, target_base.c_str()) != 0)
     {
-      (void)::unlink(tmp_path.c_str());
+      (void)::unlinkat(dir_fd, base_buf, 0);
+      (void)::close(dir_fd);
       return ErrorCode::FAILED;
     }
+    (void)::close(dir_fd);
 
-    // rename 成功后新镜像已原子生效；父目录 fsync 为尽力而为以增强目录项掉电持久性，
+    // renameat 成功后新镜像已原子生效；父目录 fsync 为尽力而为以增强目录项掉电持久性，
     // 不回滚或误报失败以保持 flash_area_ 与磁盘镜像一致。
-    // After rename succeeds the new image is committed; parent directory fsync is
+    // After renameat succeeds the new image is committed; parent directory fsync is
     // best-effort for directory-entry durability so flash_area_ stays consistent.
-    const int dir_fd = ::open(parent_dir_.c_str(), O_RDONLY | O_DIRECTORY);
-    if (dir_fd >= 0)
+    const int sync_dir_fd = ::open(parent_dir_.c_str(), O_RDONLY | O_DIRECTORY);
+    if (sync_dir_fd >= 0)
     {
-      while (::fsync(dir_fd) < 0 && errno == EINTR)
+      while (::fsync(sync_dir_fd) < 0 && errno == EINTR)
       {
       }
-      (void)::close(dir_fd);
+      (void)::close(sync_dir_fd);
     }
 
     return ErrorCode::OK;

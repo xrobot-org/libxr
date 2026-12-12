@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -402,6 +403,141 @@ void TestSymlinkAndPermissionsPreserved()
         long_flash.Write(0U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
         LibXR::ErrorCode::OK);
     TEST_ASSERT(CountTempArtifacts(dir, long_name) == 0U);
+  }
+
+  // 5) 尾随 `/` 与 `/.` 目录语义不得被折叠掉，也不能覆盖同名普通文件。
+  // 5) Trailing `/` and `/.` directory semantics must be preserved and must not overwrite
+  // a file.
+  {
+    const std::string trail_file = dir + "/trail.bin";
+    {
+      LibXR::LinuxBinaryFileFlash<kFlashSize> seed(trail_file, kEraseSize, kWriteSize);
+      TEST_ASSERT(seed.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+      std::array<uint8_t, 16U> init{};
+      init.fill(0x5AU);
+      TEST_ASSERT(seed.Write(0U, LibXR::ConstRawData{init.data(), init.size()}) ==
+                  LibXR::ErrorCode::OK);
+    }
+    std::array<uint8_t, 16U> bad{};
+    bad.fill(0xE1U);
+    LibXR::LinuxBinaryFileFlash<kFlashSize> slash_flash(trail_file + "/", kEraseSize,
+                                                        kWriteSize);
+    TEST_ASSERT(slash_flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::FAILED);
+    TEST_ASSERT(slash_flash.Write(0U, LibXR::ConstRawData{bad.data(), bad.size()}) ==
+                LibXR::ErrorCode::FAILED);
+
+    LibXR::LinuxBinaryFileFlash<kFlashSize> dot_flash(trail_file + "/.", kEraseSize,
+                                                      kWriteSize);
+    TEST_ASSERT(dot_flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::FAILED);
+    TEST_ASSERT(dot_flash.Write(0U, LibXR::ConstRawData{bad.data(), bad.size()}) ==
+                LibXR::ErrorCode::FAILED);
+
+    const std::vector<uint8_t> disk = ReadRawDiskFile(trail_file);
+    TEST_ASSERT(disk.size() == kFlashSize);
+    for (size_t i = 0; i < 16U; ++i)
+    {
+      TEST_ASSERT(disk[i] == 0x5AU);
+    }
+  }
+
+  // 6) 多跳符号链接各跳包含大量 `./` 段（每跳 800 个）时仍可正确解析并持久化。
+  // 6) Multi-hop symlinks with 800 `./` segments per hop still resolve and persist
+  // cleanly.
+  {
+    std::string dot_prefix;
+    dot_prefix.reserve(1600U);
+    for (int i = 0; i < 800; ++i)
+    {
+      dot_prefix += "./";
+    }
+    const std::string real_hop = dir + "/real_hop.bin";
+    const std::string hop1 = dir + "/hop1.bin";
+    const std::string hop2 = dir + "/hop2.bin";
+    const std::string hop3 = dir + "/hop3.bin";
+    TEST_ASSERT(::symlink((dot_prefix + "real_hop.bin").c_str(), hop1.c_str()) == 0);
+    TEST_ASSERT(::symlink((dot_prefix + "hop1.bin").c_str(), hop2.c_str()) == 0);
+    TEST_ASSERT(::symlink((dot_prefix + "hop2.bin").c_str(), hop3.c_str()) == 0);
+
+    LibXR::LinuxBinaryFileFlash<kFlashSize> hop_flash(hop3, kEraseSize, kWriteSize);
+    TEST_ASSERT(hop_flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+    std::array<uint8_t, 16U> payload{};
+    payload.fill(0x3CU);
+    TEST_ASSERT(
+        hop_flash.Write(32U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
+        LibXR::ErrorCode::OK);
+
+    struct stat hop_st{};
+    TEST_ASSERT(::lstat(hop3.c_str(), &hop_st) == 0);
+    TEST_ASSERT(S_ISLNK(hop_st.st_mode));
+    const std::vector<uint8_t> disk = ReadRawDiskFile(real_hop);
+    TEST_ASSERT(disk.size() == kFlashSize);
+    TEST_ASSERT(std::memcmp(disk.data() + 32U, payload.data(), payload.size()) == 0);
+  }
+
+  // 7) 超长父目录（~4080 字节，拼接临时后缀后会超出 PATH_MAX=4096）：通过 dirfd+renameat
+  // 落盘。 7) Deep parent directory (~4080 bytes where full temp path > PATH_MAX=4096)
+  // works via dirfd+renameat.
+  {
+    std::string deep_parent = dir;
+    std::vector<std::string> deep_dirs;
+    const std::string seg(200U, 'd');
+    while (deep_parent.size() + 1U + seg.size() < 4082U)
+    {
+      deep_parent += "/" + seg;
+      TEST_ASSERT(::mkdir(deep_parent.c_str(), 0755) == 0);
+      deep_dirs.push_back(deep_parent);
+    }
+    const size_t tail_len = 4080U - deep_parent.size() - 1U;
+    if (tail_len > 0U && tail_len <= 200U)
+    {
+      deep_parent += "/" + std::string(tail_len, 'e');
+      TEST_ASSERT(::mkdir(deep_parent.c_str(), 0755) == 0);
+      deep_dirs.push_back(deep_parent);
+    }
+    TEST_ASSERT(deep_parent.size() >= 4070U && deep_parent.size() <= 4085U);
+    TEST_ASSERT(deep_parent.size() + 30U > PATH_MAX);
+
+    const std::string deep_file = deep_parent + "/f";
+    LibXR::LinuxBinaryFileFlash<kFlashSize> deep_flash(deep_file, kEraseSize, kWriteSize);
+    TEST_ASSERT(deep_flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+    std::array<uint8_t, 16U> payload{};
+    payload.fill(0x6BU);
+    TEST_ASSERT(
+        deep_flash.Write(0U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
+        LibXR::ErrorCode::OK);
+    TEST_ASSERT(CountTempArtifacts(deep_parent, "f") == 0U);
+    TEST_ASSERT(::unlink(deep_file.c_str()) == 0);
+    for (auto it = deep_dirs.rbegin(); it != deep_dirs.rend(); ++it)
+    {
+      TEST_ASSERT(::rmdir(it->c_str()) == 0);
+    }
+  }
+
+  // 8) root 权限下：异主/异组 0260 既有文件替换后保持原 UID/GID/mode。
+  // 8) Under root: existing 0260 target with alien UID/GID keeps uid/gid/mode after
+  // replace.
+  if (::geteuid() == 0)
+  {
+    const std::string uid_file = dir + "/uid_0260.bin";
+    {
+      LibXR::LinuxBinaryFileFlash<kFlashSize> seed(uid_file, kEraseSize, kWriteSize);
+      TEST_ASSERT(seed.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+    }
+    if (::chown(uid_file.c_str(), 65534, 65534) == 0 &&
+        ::chmod(uid_file.c_str(), 0260) == 0)
+    {
+      LibXR::LinuxBinaryFileFlash<kFlashSize> uid_flash(uid_file, kEraseSize, kWriteSize);
+      std::array<uint8_t, 16U> payload{};
+      payload.fill(0x9AU);
+      TEST_ASSERT(
+          uid_flash.Write(0U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
+          LibXR::ErrorCode::OK);
+      struct stat uid_st{};
+      TEST_ASSERT(::stat(uid_file.c_str(), &uid_st) == 0);
+      TEST_ASSERT(uid_st.st_uid == 65534);
+      TEST_ASSERT(uid_st.st_gid == 65534);
+      TEST_ASSERT((uid_st.st_mode & 07777) == 0260);
+    }
   }
 
   RemoveTempDir(dir);
