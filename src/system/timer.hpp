@@ -213,18 +213,19 @@ class Timer
    * @details
    * 在 WebAsm 平台（`system/webasm/libxr_system.cpp`）上，单次调用最多执行 `50` 次
    * 逐 tick `Timer::Refresh()`；当流逝时间超过 `50` ms 时，超出的 `elapsed - 50` ms 会
-   * 累加进各已启用任务的 `count_` 并饱和到 `cycle_ - 1`（防止浏览器标签页挂起恢复后发生
-   * 回调风暴，同时保证长周期任务在后续首个 tick 触发一次、在 `1 Hz` 后台节流下不丢拍，
-   * 且未到期任务保留准确进度，短周期 `cycle_ <= 50` 任务可在尾部 `50` tick 内触发）；
-   * 在 `none` 平台（`system/none/libxr_system.cpp`）上，每次调用仅推进 `1` 个欠下的 tick
+   * 累加进各已启用任务的 `count_` 并饱和到 `cycle_ - 1`（未跨越到期点的任务准确保留
+   * 已流逝进度；已超期任务在尾部首个 tick 仅补发一次并丢弃跨过到期点后的多余余量，
+   * 不保证保留原始相位或历史多次逾期回调，以避免挂起恢复后回调风暴；`cycle_ <= 50`
+   * 的任务可在尾部 `50` tick 内按周期继续触发）；在 `none` 平台
+   * （`system/none/libxr_system.cpp`）上，每次调用仅推进 `1` 个欠下的 tick
    * 并保留其余积压由后续调用逐步追赶。
    * On WebAsm (`system/webasm/libxr_system.cpp`), each call executes up to `50`
    * trailing per-tick `Timer::Refresh()` calls; when `elapsed > 50` ms, the skipped
-   * `elapsed - 50` ms is folded into each enabled task's `count_` saturated at
-   * `cycle_ - 1` (preventing callback storms after tab suspension while letting overdue
-   * long-period timers fire once on the first trailing tick without losing elapsed time
-   * under 1 Hz throttling, keeping exact progress for non-due timers, and running
-   * `cycle_ <= 50` timers during the trailing `50` ticks); on `none`
+   * `elapsed - 50` ms is added to each enabled task's `count_` saturated at `cycle_ - 1`
+   * (preserving exact progress for tasks that have not yet reached expiry, while overdue
+   * tasks fire once on the first trailing tick without preserving post-expiry remainder
+   * phase or replaying multiple missed cycles to prevent callback storms; `cycle_ <= 50`
+   * tasks run during the trailing `50` ticks); on `none`
    * (`system/none/libxr_system.cpp`), each call advances `1` overdue tick and retains
    * remaining backlog across subsequent calls.
    */

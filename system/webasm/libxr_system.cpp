@@ -123,11 +123,12 @@ void LibXR::Timer::RefreshTimerInIdle()
   }
 
   // 限制单次空闲调用的追赶 tick 数，避免浏览器标签页挂起恢复后回调风暴阻塞事件循环；
-  // 超出部分直接折算进各启用任务的 count_（饱和到 cycle_ - 1），确保 1 Hz 后台节流下
-  // 长周期任务不丢拍且挂起恢复后最多补发一次。
+  // 超出部分累加进各启用任务的 count_ 并饱和到 cycle_ - 1：未到期任务保留准确进度，
+  // 已到期任务在尾部首个 tick 补发一次并丢弃多余跨周期余量（不保持原始相位）。
   // Cap catch-up ticks per idle call to avoid callback storms after tab suspension;
   // fold skipped elapsed ms into each enabled task's count_ saturated at cycle_ - 1 so
-  // throttled long-period timers do not lose phase and overdue timers fire once cleanly.
+  // non-due tasks keep exact progress and overdue tasks fire once without keeping excess
+  // remainder phase.
   in_timer = true;
   const uint32_t ticks_to_process = std::min(elapsed, MAX_CATCHUP_TICKS);
   if (elapsed > MAX_CATCHUP_TICKS)
