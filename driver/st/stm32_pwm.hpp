@@ -20,6 +20,19 @@ class STM32PWM : public PWM
    */
   STM32PWM(TIM_HandleTypeDef* htim, uint32_t channel, bool complementary = false);
 
+  /**
+   * @brief 设置 PWM 占空比 / Set PWM duty cycle.
+   * @param value 目标占空比（钳位至 `[0.0f, 1.0f]`，NaN 按 `0.0f` 处理） /
+   *              Target duty cycle (clamped to `[0.0f, 1.0f]`, NaN treated as `0.0f`).
+   * @note 在 16 位定时器上精确输出 `1.0f`（100%）需先通过 `SetConfig()` 将 `ARR <=
+   * 65534`； 若外设由外部（如 CubeMX）预先配置为 `ARR == 65535`，`SetDutyCycle(1.0f)`
+   * 会将 `CCR` 钳位至 `65535`（输出 `65535/65536` 而非回绕为 `0`），不擅自修改 `ARR` 或
+   * `OCxM`。 Exact `1.0f` (100%) duty on 16-bit timers requires `ARR <= 65534` (as set by
+   *       `SetConfig()`); if initialized externally with `ARR == 65535`,
+   *       `SetDutyCycle(1.0f)` clamps `CCR` to `65535` (`65535/65536` rather than
+   *       wrapping to `0`) without mutating `ARR` or `OCxM`.
+   * @return ErrorCode 操作结果 / Operation result.
+   */
   ErrorCode SetDutyCycle(float value) override;
 
   ErrorCode SetConfig(Configuration config) override;

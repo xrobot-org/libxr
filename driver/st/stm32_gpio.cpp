@@ -1,12 +1,135 @@
 #include "stm32_gpio.hpp"
 
-#if defined(HAL_GPIO_MODULE_ENABLED) && XR_STM32_GPIO_PORT_EXTI
-#include <type_traits>
-#endif
-
 #ifdef HAL_GPIO_MODULE_ENABLED
 
+#include <type_traits>
+
+#include "stm32_primask_guard.hpp"
+
 using namespace LibXR;
+
+#if defined(EXTI) || defined(EXTI_D1) || defined(EXTI_D2)
+namespace
+{
+
+template <typename, typename = void>
+struct HasExtiImr1 : std::false_type
+{
+};
+
+template <typename T>
+struct HasExtiImr1<T, std::void_t<decltype(std::declval<T*>()->IMR1)>> : std::true_type
+{
+};
+
+template <typename, typename = void>
+struct HasExtiC2Imr1 : std::false_type
+{
+};
+
+template <typename T>
+struct HasExtiC2Imr1<T, std::void_t<decltype(std::declval<T*>()->C2IMR1)>>
+    : std::true_type
+{
+};
+
+template <typename T>
+static inline volatile uint32_t& SelectExtiImr(T* exti)
+{
+#if defined(CORE_CM0PLUS)
+  if constexpr (HasExtiC2Imr1<T>::value)
+  {
+    return exti->C2IMR1;
+  }
+  else
+#endif
+      if constexpr (HasExtiImr1<T>::value)
+  {
+    return exti->IMR1;
+  }
+  else
+  {
+    return exti->IMR;
+  }
+}
+
+static inline volatile uint32_t& GetExtiImr()
+{
+#if defined(DUAL_CORE) && defined(CORE_CM4) && defined(EXTI_D2)
+  return EXTI_D2->IMR1;
+#elif defined(EXTI_D1)
+  return EXTI_D1->IMR1;
+#else
+  return SelectExtiImr(EXTI);
+#endif
+}
+
+}  // namespace
+#elif defined(SYSCFG)
+namespace
+{
+
+template <typename, typename = void>
+struct HasSyscfgIoIer : std::false_type
+{
+};
+
+template <typename T>
+struct HasSyscfgIoIer<T, std::void_t<decltype(std::declval<T*>()->IO_IER)>>
+    : std::true_type
+{
+};
+
+static inline uint32_t PortExtiPinMask(GPIO_TypeDef* port, uint16_t pin)
+{
+  const uint32_t PIN_MASK = static_cast<uint32_t>(pin);
+#ifdef GPIOA
+  if (port == GPIOA)
+  {
+    return PIN_MASK;
+  }
+#endif
+#ifdef GPIOB
+  if (port == GPIOB)
+  {
+    return PIN_MASK << 16U;
+  }
+#endif
+  static_cast<void>(port);
+  return 0U;
+}
+
+template <typename T>
+static inline uint32_t ReadPortSyscfgIoIerMask(T* syscfg, GPIO_TypeDef* port)
+{
+  if constexpr (HasSyscfgIoIer<T>::value)
+  {
+    const uint32_t IO_IER = syscfg->IO_IER;
+#ifdef GPIOA
+    if (port == GPIOA)
+    {
+      return IO_IER & 0xFFFFU;
+    }
+#endif
+#ifdef GPIOB
+    if (port == GPIOB)
+    {
+      return IO_IER >> 16U;
+    }
+#endif
+    static_cast<void>(port);
+    return 0U;
+  }
+  else
+  {
+    static_cast<void>(syscfg);
+    static_cast<void>(port);
+    return 0xFFFFU;
+  }
+}
+
+}  // namespace
+#endif
 
 #if XR_STM32_GPIO_PORT_EXTI
 STM32GPIO* STM32GPIO::map[STM32GPIO::kPortCount][16] = {{nullptr}};
@@ -70,6 +193,22 @@ STM32GPIO::STM32GPIO(GPIO_TypeDef* port, uint16_t pin, IRQn_Type irq)
 ErrorCode STM32GPIO::EnableInterrupt()
 {
   ASSERT(irq_ != NonMaskableInt_IRQn);
+#if defined(EXTI) || defined(EXTI_D1) || defined(EXTI_D2)
+  const uint32_t PIN_MASK = static_cast<uint32_t>(pin_);
+  {
+    STM32PrimaskGuard guard;
+    volatile uint32_t& imr = GetExtiImr();
+    imr = imr | PIN_MASK;
+  }
+#elif defined(SYSCFG)
+  if constexpr (HasSyscfgIoIer<std::remove_reference_t<decltype(*SYSCFG)>>::value)
+  {
+    const uint32_t IO_MASK = PortExtiPinMask(port_, pin_);
+    STM32PrimaskGuard guard;
+    volatile uint32_t& ier = SYSCFG->IO_IER;
+    ier = ier | IO_MASK;
+  }
+#endif
   HAL_NVIC_EnableIRQ(irq_);
   return ErrorCode::OK;
 }
@@ -77,7 +216,32 @@ ErrorCode STM32GPIO::EnableInterrupt()
 ErrorCode STM32GPIO::DisableInterrupt()
 {
   ASSERT(irq_ != NonMaskableInt_IRQn);
+#if defined(EXTI) || defined(EXTI_D1) || defined(EXTI_D2)
+  // 仅屏蔽当前引脚对应的 EXTI IMR 位，避免关闭共享 EXTI IRQ 影响同组其他引脚。
+  // Mask only this pin's EXTI IMR bit so shared EXTI IRQs remain active for sibling pins.
+  const uint32_t PIN_MASK = static_cast<uint32_t>(pin_);
+  {
+    STM32PrimaskGuard guard;
+    volatile uint32_t& imr = GetExtiImr();
+    imr = imr & ~PIN_MASK;
+  }
+#elif defined(SYSCFG)
+  if constexpr (HasSyscfgIoIer<std::remove_reference_t<decltype(*SYSCFG)>>::value)
+  {
+    // STM32WB0/WL3 通过 SYSCFG->IO_IER 按引脚屏蔽，避免电平触发下产生中断风暴。
+    // Mask per-pin via SYSCFG->IO_IER on STM32WB0/WL3 so shared NVIC stays safe.
+    const uint32_t IO_MASK = PortExtiPinMask(port_, pin_);
+    STM32PrimaskGuard guard;
+    volatile uint32_t& ier = SYSCFG->IO_IER;
+    ier = ier & ~IO_MASK;
+  }
+  else
+  {
+    HAL_NVIC_DisableIRQ(irq_);
+  }
+#else
   HAL_NVIC_DisableIRQ(irq_);
+#endif
   return ErrorCode::OK;
 }
 
@@ -95,11 +259,24 @@ static void STM32_GPIO_EXTI_Dispatch(GPIO_TypeDef* port, uint16_t pin)
   {
     const uint8_t LINE =
         static_cast<uint8_t>(__builtin_ctz(static_cast<unsigned>(remaining)));
+    remaining = static_cast<uint16_t>(remaining & (remaining - 1U));
+#if defined(EXTI) || defined(EXTI_D1) || defined(EXTI_D2)
+    const uint32_t LINE_MASK = 1UL << LINE;
+    if ((GetExtiImr() & LINE_MASK) == 0U)
+    {
+      continue;
+    }
+#elif defined(SYSCFG)
+    const uint16_t LINE_MASK = static_cast<uint16_t>(1U << LINE);
+    if ((ReadPortSyscfgIoIerMask(SYSCFG, port) & LINE_MASK) == 0U)
+    {
+      continue;
+    }
+#endif
     if (auto* gpio = STM32GPIO::map[PORT_IDX][LINE])
     {
       gpio->callback_.Run(true);
     }
-    remaining = static_cast<uint16_t>(remaining & (remaining - 1U));
   }
 }
 
@@ -114,6 +291,16 @@ extern "C" void HAL_GPIO_EXTI_Callback(GPIO_TypeDef* GPIOx, uint16_t GPIO_Pin)
 #else
 static void STM32_GPIO_EXTI_Dispatch(uint16_t pin)
 {
+#if defined(EXTI) || defined(EXTI_D1) || defined(EXTI_D2)
+  // 共享 EXTI IRQ 逐引脚调用 HAL_GPIO_EXTI_IRQHandler 时，HAL 仅检查挂起位，
+  // 因此派发前须复核 IMR，避免已屏蔽引脚的挂起标志触发回调。
+  // Shared EXTI IRQ handlers invoke HAL_GPIO_EXTI_IRQHandler per pin and HAL only
+  // checks pending flags; re-check IMR here so a masked pin never runs its callback.
+  if ((GetExtiImr() & static_cast<uint32_t>(pin)) == 0U)
+  {
+    return;
+  }
+#endif
   const uint8_t LINE = STM32_GPIO_PinToLine(pin);
   if (auto* gpio = STM32GPIO::map[LINE])
   {

@@ -4,6 +4,19 @@
 
 using namespace LibXR;
 
+namespace
+{
+bool Is32BitTimer(TIM_TypeDef* instance)
+{
+  UNUSED(instance);
+#ifdef IS_TIM_32B_COUNTER_INSTANCE
+  return IS_TIM_32B_COUNTER_INSTANCE(instance) != 0U;
+#else
+  return false;
+#endif
+}
+}  // namespace
+
 #if defined(STM32H5)
 namespace
 {
@@ -45,7 +58,7 @@ STM32PWM::STM32PWM(TIM_HandleTypeDef* htim, uint32_t channel, bool complementary
 
 ErrorCode STM32PWM::SetDutyCycle(float value)
 {
-  if (value < 0.0f)
+  if (!(value > 0.0f))
   {
     value = 0.0f;
   }
@@ -54,8 +67,17 @@ ErrorCode STM32PWM::SetDutyCycle(float value)
     value = 1.0f;
   }
 
-  uint32_t pulse =
-      static_cast<uint32_t>(static_cast<float>(htim_->Init.Period + 1) * value);
+  // 16 位定时器 ARR=65535 时 Period+1=65536 会截断回 0，需钳位到最大 CCR。
+  // When a 16-bit timer has ARR=65535, Period+1=65536 would wrap to 0 in CCR; clamp to
+  // max CCR.
+  const uint64_t max_ccr = Is32BitTimer(htim_->Instance) ? 0xFFFFFFFFULL : 0xFFFFULL;
+  const uint64_t period_plus_one = static_cast<uint64_t>(htim_->Init.Period) + 1ULL;
+  uint64_t raw_pulse = static_cast<uint64_t>(static_cast<float>(period_plus_one) * value);
+  if (raw_pulse > max_ccr)
+  {
+    raw_pulse = max_ccr;
+  }
+  const uint32_t pulse = static_cast<uint32_t>(raw_pulse);
 
   // 按通道直接写比较寄存器，映射与 __HAL_TIM_SET_COMPARE 相同（未列出的通道值写最后一个
   // 寄存器）。HAL 宏用条件表达式取用 volatile 赋值的结果，C++20 下会产生弃用警告。
@@ -96,18 +118,42 @@ ErrorCode STM32PWM::SetDutyCycle(float value)
 
 ErrorCode STM32PWM::SetConfig(Configuration config)
 {
-  uint32_t clock_freq = 0;  // NOLINT
-
-#if defined(STM32F0) || defined(STM32G0)
-  // STM32F0 and STM32 G0 do not have PCLK1/PCLK2，use HCLK as reference clock
-  clock_freq = HAL_RCC_GetHCLKFreq();
-#else
-  uint32_t& target_freq = config.frequency;
-  if (target_freq == 0)
+  if (config.frequency == 0)
   {
     return ErrorCode::ARG_ERR;
   }
-  else if (
+
+  uint32_t clock_freq = 0;  // NOLINT
+
+#if defined(STM32F0) || defined(STM32G0)
+  // STM32F0 与 STM32G0 单一 APB1 定时器时钟在 PPRE != 1 时为 2 * PCLK1；
+  // STM32G0B1 等器件上 TIM1/TIM15 还可通过 RCC->CCIPR 选择 PLLQ。
+  // STM32F0/G0 APB1 timers run at 2 * PCLK1 when PPRE != 1; G0 TIM1/TIM15 may also
+  // select PLLQ via RCC->CCIPR.
+#if defined(STM32G0) && defined(RCC_CCIPR_TIM1SEL)
+  if (htim_->Instance == TIM1 && __HAL_RCC_GET_TIM1_SOURCE() == RCC_TIM1CLKSOURCE_PLL)
+  {
+    clock_freq = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_TIM1);
+  }
+  else
+#endif
+#if defined(STM32G0) && defined(RCC_CCIPR_TIM15SEL)
+      if (htim_->Instance == TIM15 &&
+          __HAL_RCC_GET_TIM15_SOURCE() == RCC_TIM15CLKSOURCE_PLL)
+  {
+    clock_freq = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_TIM15);
+  }
+  else
+#endif
+  {
+    clock_freq = HAL_RCC_GetPCLK1Freq();
+    if ((RCC->CFGR & RCC_CFGR_PPRE_2) != 0U)
+    {
+      clock_freq *= 2U;
+    }
+  }
+#else
+  if (
 #if defined(TIM1)
       htim_->Instance == TIM1 ||
 #endif
@@ -204,6 +250,12 @@ ErrorCode STM32PWM::SetConfig(Configuration config)
     return ErrorCode::INIT_ERR;
   }
 
+  // 16 位定时器将周期上限设为 0xFFFF（ARR<=65534），保证 100% 占空比所需 CCR=ARR+1
+  // 不溢出； 32 位定时器允许周期上限为 0x10000（ARR<=65535）。 Cap 16-bit timer period to
+  // 0xFFFF (ARR<=65534) so CCR=ARR+1 for 100% duty fits in 16 bits; allow 0x10000 on
+  // 32-bit counters.
+  const uint32_t max_period = Is32BitTimer(htim_->Instance) ? 0x10000U : 0xFFFFU;
+
   bool found = false;
 
   uint32_t prescaler = 1;
@@ -211,16 +263,17 @@ ErrorCode STM32PWM::SetConfig(Configuration config)
 
   for (prescaler = 1; prescaler <= 0xFFFF; ++prescaler)
   {
-    uint32_t temp_period = clock_freq / (prescaler * config.frequency);
-    if (temp_period <= 0x10000)
+    const uint64_t denom = static_cast<uint64_t>(prescaler) * config.frequency;
+    const uint64_t temp_period = static_cast<uint64_t>(clock_freq) / denom;
+    if (temp_period <= max_period)
     {
-      period = temp_period;
+      period = static_cast<uint32_t>(temp_period);
       found = true;
       break;
     }
   }
 
-  if (!found || period == 0)
+  if (!found || period < 2U)
   {
     return ErrorCode::INIT_ERR;
   }

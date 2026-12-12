@@ -79,6 +79,86 @@ namespace LibXR
  */
 class STM32CANFD : public FDCAN
 {
+ private:
+  template <typename, typename = void>
+  struct HasTxElmtSize : std::false_type
+  {
+  };
+
+  template <typename T>
+  struct HasTxElmtSize<T, std::void_t<decltype(std::declval<T>()->Init.TxElmtSize)>>
+      : std::true_type
+  {
+  };
+
+  /**
+   * @brief 将 HAL TX/RX 元素大小编码转换为数据载荷最大字节数 / Convert HAL element size
+   *        encoding to maximum payload data bytes.
+   * @param sz HAL 元素大小常量 (`FDCAN_DATA_BYTES_*`) / HAL element size constant.
+   * @return uint8_t 最大数据载荷字节数 / Maximum payload data bytes.
+   */
+  static constexpr uint8_t FDCAN_ElmtDataBytes(uint32_t sz)
+  {
+#if defined(FDCAN_DATA_BYTES_8)
+    switch (sz)
+    {
+      case FDCAN_DATA_BYTES_8:
+        return 8U;
+      case FDCAN_DATA_BYTES_12:
+        return 12U;
+      case FDCAN_DATA_BYTES_16:
+        return 16U;
+      case FDCAN_DATA_BYTES_20:
+        return 20U;
+      case FDCAN_DATA_BYTES_24:
+        return 24U;
+      case FDCAN_DATA_BYTES_32:
+        return 32U;
+      case FDCAN_DATA_BYTES_48:
+        return 48U;
+      case FDCAN_DATA_BYTES_64:
+        return 64U;
+      default:
+        return 8U;
+    }
+#else
+    UNUSED(sz);
+    return 64U;
+#endif
+  }
+
+  /**
+   * @brief 将 HAL 元素大小编码转换为 Message RAM 占用字数（2 字帧头 + 数据字） /
+   *        Convert HAL element size encoding to Message RAM words (2-word header + data).
+   * @param sz HAL 元素大小常量 (`FDCAN_DATA_BYTES_*`) / HAL element size constant.
+   * @return uint32_t Message RAM 字数 / Number of Message RAM words.
+   */
+  static constexpr uint32_t FDCAN_ElmtWords(uint32_t sz)
+  {
+    return 2U + static_cast<uint32_t>(FDCAN_ElmtDataBytes(sz)) / 4U;
+  }
+
+  /**
+   * @brief 解析 FDCAN 发送缓冲区单元素的最大数据字节数 /
+   *        Resolve the maximum payload bytes per FDCAN TX Message RAM element.
+   * @tparam T FDCAN 句柄指针类型 / FDCAN handle pointer type.
+   * @param hcan FDCAN 句柄 / FDCAN handle.
+   * @return uint8_t 单元素最大载荷字节数 / Maximum payload bytes per TX element.
+   */
+  template <typename T>
+  static uint8_t ResolveTxElmtMaxBytes(const T& hcan)
+  {
+    if constexpr (HasTxElmtSize<T>::value)
+    {
+      return FDCAN_ElmtDataBytes(hcan->Init.TxElmtSize);
+    }
+    else
+    {
+      UNUSED(hcan);
+      return 64U;
+    }
+  }
+
  public:
   template <typename, typename = void>
   struct HasMessageRAMOffset : std::false_type
@@ -116,36 +196,9 @@ class STM32CANFD : public FDCAN
     using HandleT = std::remove_reference_t<decltype(*fdcan_handle)>;
     using InitT = decltype(HandleT{}.Init);
 
-    // NOLINTNEXTLINE
-    static const auto FDCAN_ElmtWords = [](uint32_t sz) -> uint32_t
-    {
-#if defined(FDCAN_DATA_BYTES_8)
-      switch (sz)
-      {
-        case FDCAN_DATA_BYTES_8:
-          return 4;  // 2 words header + 2 words data(0..8B)
-        case FDCAN_DATA_BYTES_12:
-          return 5;
-        case FDCAN_DATA_BYTES_16:
-          return 6;
-        case FDCAN_DATA_BYTES_20:
-          return 7;
-        case FDCAN_DATA_BYTES_24:
-          return 8;
-        case FDCAN_DATA_BYTES_32:
-          return 10;
-        case FDCAN_DATA_BYTES_48:
-          return 14;
-        case FDCAN_DATA_BYTES_64:
-          return 18;
-        default:
-          return 4;
-      }
-#else
-      static_assert(sizeof(T) == 0, "FDCAN_DATA_BYTES_8 is not defined by the HAL");
-      return 4;
+#if !defined(FDCAN_DATA_BYTES_8)
+    static_assert(sizeof(T) == 0, "FDCAN_DATA_BYTES_8 is not defined by the HAL");
 #endif
-    };
 
     const uint32_t TX_FIFO_ELEMS =
         HasTxFifoQueueElmtsNbr<T>::value ? fdcan_handle->Init.TxFifoQueueElmtsNbr : 0u;
@@ -352,6 +405,8 @@ class STM32CANFD : public FDCAN
 
   uint32_t
       txMailbox;  ///< 最近提交的发送 FIFO 请求句柄 / Last submitted HAL TX buffer index.
+  uint8_t tx_elmt_max_bytes_{64U};  ///< 发送 Message RAM 元素最大数据字节数 / Max TX
+                                    ///< Message RAM element data bytes.
 };
 }  // namespace LibXR
 
