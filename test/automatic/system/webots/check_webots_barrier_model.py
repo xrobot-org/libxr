@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Faithful bounded state-space verifier (with genuine single-defect negative controls)
-for Webots step-barrier & startup ordering fixes:
+for Webots step-barrier fixes:
 
   1) LinuxSharedTopic::WaitReady() vs Webots step barrier + step-driven publisher:
      - Positive (with WebotsRealtimeParkGuard around FutexWait):
