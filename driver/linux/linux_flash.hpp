@@ -28,12 +28,15 @@ namespace LibXR
  *
  * @tparam FLASH_SIZE 闪存容量（字节） / Flash size in bytes
  * @note 指向同一底层镜像文件的写/擦操作须由单一所有者串行发起；`Write()`/`Erase()`
- *       使用同目录临时文件配合 `rename()` 原子替换目标目录项的 inode（以保证掉电与写入
- *       安全性），因此同一镜像上的其他独立硬链接不会被同步更新。
- *       Concurrent write/erase calls against the same backing image must be serialized by
- *       a single owner. `Write()`/`Erase()` use atomic temp-file + `rename()` replacement
- * for crash safety, which replaces the target directory entry's inode and therefore does
- * not update independent hard links to the previous inode.
+ *       使用同目录临时文件配合 `renameat()` 原子替换目标目录项的
+ * inode（以保证写入安全）， 同一底层文件上的其他独立硬链接不会被同步更新；`fsync(fd)`
+ * 确保文件内容落盘， 父目录 `fsync(sync_dir_fd)` 仅尽力执行，返回 `OK`
+ * 不保证目录项在断电后已持久化。 Concurrent write/erase calls against the same backing
+ * image must be serialized by a single owner. `Write()`/`Erase()` use atomic temp-file +
+ * `renameat()` replacement, which replaces the target directory entry's inode and
+ * therefore does not update independent hard links. File data is flushed via `fsync(fd)`,
+ * whereas parent-directory `fsync(sync_dir_fd)` is best-effort and `OK` does not
+ * guarantee directory-entry durability across power loss.
  */
 template <size_t FLASH_SIZE>
 class LinuxBinaryFileFlash : public Flash
