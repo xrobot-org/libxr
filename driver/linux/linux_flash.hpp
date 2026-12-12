@@ -391,7 +391,7 @@ class LinuxBinaryFileFlash : public Flash
     {
       return true;
     }
-    return !required;
+    return !required && (errno == EPERM || errno == EACCES);
   }
 
   static bool CopySingleXattr(int src_fd, int dst_fd, const char* name, bool required)
@@ -417,7 +417,7 @@ class LinuxBinaryFileFlash : public Flash
       {
         return true;
       }
-      return !required;
+      return !required && (errno == EPERM || errno == EACCES);
     }
     const ssize_t needed = ::fgetxattr(src_fd, name, nullptr, 0U);
     if (needed < 0)
@@ -430,7 +430,7 @@ class LinuxBinaryFileFlash : public Flash
       {
         return true;
       }
-      return !required;
+      return !required && (errno == EPERM || errno == EACCES);
     }
     std::vector<char> buf(static_cast<size_t>(needed) + 1U);
     const ssize_t got = ::fgetxattr(src_fd, name, buf.data(), buf.size());
@@ -444,7 +444,7 @@ class LinuxBinaryFileFlash : public Flash
       {
         return true;
       }
-      return !required;
+      return !required && (errno == EPERM || errno == EACCES);
     }
     if (::fsetxattr(dst_fd, name, buf.data(), static_cast<size_t>(got), 0) == 0)
     {
@@ -656,7 +656,7 @@ class LinuxBinaryFileFlash : public Flash
       {
         if (::fchown(fd, target_uid, target_gid) != 0)
         {
-          if (has_access_acl ||
+          if (errno != EPERM || has_access_acl ||
               (target_mode & (S_IRUSR | S_IWUSR)) != (S_IRUSR | S_IWUSR))
           {
             ok = false;

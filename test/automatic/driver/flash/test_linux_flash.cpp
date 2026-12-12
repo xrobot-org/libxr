@@ -983,13 +983,15 @@ void TestSymlinkAndPermissionsPreserved()
           }
           std::array<uint8_t, 16U> bad_payload{};
           bad_payload.fill(0x11U);
+          std::array<uint8_t, 16U> expected_b{};
+          expected_b.fill(0xB4U);
           const LibXR::ErrorCode rc = fail_flash.Write(
               0U, LibXR::ConstRawData{bad_payload.data(), bad_payload.size()});
           std::array<uint8_t, 16U> mem_head{};
           if (rc != LibXR::ErrorCode::FAILED ||
               fail_flash.Read(0U, LibXR::RawData{mem_head.data(), mem_head.size()}) !=
                   LibXR::ErrorCode::OK ||
-              mem_head[0] != 0xB4U)
+              std::memcmp(mem_head.data(), expected_b.data(), expected_b.size()) != 0)
           {
             _exit(3);
           }
@@ -1004,7 +1006,96 @@ void TestSymlinkAndPermissionsPreserved()
             ::getxattr(plain_file.c_str(), "system.posix_acl_access", nullptr, 0U) < 0 &&
             errno == ENODATA);
         const std::vector<uint8_t> disk_after = ReadRawDiskFile(plain_file);
-        TEST_ASSERT(disk_after.size() == kFlashSize && disk_after[0] == 0xB4U);
+        std::array<uint8_t, 16U> expected_b{};
+        expected_b.fill(0xB4U);
+        TEST_ASSERT(
+            disk_after.size() == kFlashSize &&
+            std::memcmp(disk_after.data(), expected_b.data(), expected_b.size()) == 0);
+      }
+#endif
+
+#if defined(__linux__) && defined(__NR_fchown) && defined(PR_SET_NO_NEW_PRIVS) && \
+    defined(SECCOMP_MODE_FILTER) &&                                               \
+    ((defined(__x86_64__) && !defined(__ILP32__)) || defined(__aarch64__))
+      // 11d) fchown() 返回 EIO（非 EPERM）时严禁进入异主降级提交，必须回滚并保留原属主。
+      // 11d) fchown() failing with EIO (not EPERM) must roll back instead of falling
+      //      back to caller-UID replacement.
+      if (::geteuid() == 0)
+      {
+        const std::string chown_file = def_acl_dir + "/chown_eio.bin";
+        {
+          LibXR::LinuxBinaryFileFlash<kFlashSize> seed(chown_file, kEraseSize,
+                                                       kWriteSize);
+          TEST_ASSERT(seed.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+        }
+        TEST_ASSERT(::removexattr(chown_file.c_str(), "system.posix_acl_access") == 0);
+        TEST_ASSERT(::chmod(chown_file.c_str(), 0640) == 0);
+        TEST_ASSERT(::chown(chown_file.c_str(), 65534U, ::getegid()) == 0);
+
+        const pid_t child = ::fork();
+        TEST_ASSERT(child >= 0);
+        if (child == 0)
+        {
+          LibXR::LinuxBinaryFileFlash<kFlashSize> fail_flash(chown_file, kEraseSize,
+                                                             kWriteSize);
+#if defined(__x86_64__) && !defined(__ILP32__)
+          constexpr uint32_t kSeccompArch = AUDIT_ARCH_X86_64;
+#else
+          constexpr uint32_t kSeccompArch = AUDIT_ARCH_AARCH64;
+#endif
+          struct sock_filter filter[] = {
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                       static_cast<uint32_t>(offsetof(struct seccomp_data, arch))),
+              BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, kSeccompArch, 0, 4),
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                       static_cast<uint32_t>(offsetof(struct seccomp_data, nr))),
+              BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(__NR_fchown), 1,
+                       0),
+              BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<uint32_t>(__NR_fchownat), 0,
+                       1),
+              BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EIO & SECCOMP_RET_DATA)),
+              BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+          };
+          struct sock_fprog prog = {
+              static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])),
+              filter,
+          };
+          if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+              ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+          {
+            _exit((errno == ENOSYS || errno == EINVAL || errno == EACCES) ? 77 : 2);
+          }
+          std::array<uint8_t, 16U> bad_payload{};
+          bad_payload.fill(0x22U);
+          std::array<uint8_t, 16U> expected_ff{};
+          expected_ff.fill(0xFFU);
+          const LibXR::ErrorCode rc = fail_flash.Write(
+              0U, LibXR::ConstRawData{bad_payload.data(), bad_payload.size()});
+          std::array<uint8_t, 16U> mem_head{};
+          if (rc != LibXR::ErrorCode::FAILED ||
+              fail_flash.Read(0U, LibXR::RawData{mem_head.data(), mem_head.size()}) !=
+                  LibXR::ErrorCode::OK ||
+              std::memcmp(mem_head.data(), expected_ff.data(), expected_ff.size()) != 0)
+          {
+            _exit(3);
+          }
+          _exit(0);
+        }
+        int status = 0;
+        TEST_ASSERT(::waitpid(child, &status, 0) == child);
+        TEST_ASSERT(WIFEXITED(status) &&
+                    (WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 77));
+        TEST_ASSERT(CountTempArtifacts(def_acl_dir, "chown_eio.bin") == 0U);
+        struct stat chown_st{};
+        TEST_ASSERT(::lstat(chown_file.c_str(), &chown_st) == 0);
+        TEST_ASSERT(chown_st.st_uid == 65534U);
+        TEST_ASSERT((chown_st.st_mode & 07777) == 0640);
+        const std::vector<uint8_t> chown_disk = ReadRawDiskFile(chown_file);
+        std::array<uint8_t, 16U> expected_ff{};
+        expected_ff.fill(0xFFU);
+        TEST_ASSERT(
+            chown_disk.size() == kFlashSize &&
+            std::memcmp(chown_disk.data(), expected_ff.data(), expected_ff.size()) == 0);
       }
 #endif
       RemoveTempDir(def_acl_dir);
