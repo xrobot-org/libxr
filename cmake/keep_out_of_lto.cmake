@@ -217,10 +217,38 @@ function(_xr_apply_no_lto)
               get_filename_component(_f "${_s}" ABSOLUTE)
             else()
               get_filename_component(_fs "${_s}" ABSOLUTE BASE_DIR "${_d}")
-              if(EXISTS "${_fs}")
-                set(_f "${_fs}")
+              get_filename_component(_fb "${_s}" ABSOLUTE BASE_DIR "${_bd}")
+              get_source_file_property(_gs "${_s}" DIRECTORY "${_d}" GENERATED)
+              if(NOT _gs AND NOT EXISTS "${_fs}")
+                foreach(
+                  _ext IN
+                  ITEMS .c
+                        .cc
+                        .cpp
+                        .cxx
+                        .C
+                        .c++
+                        .M
+                        .mm
+                        .s
+                        .S
+                )
+                  if(EXISTS "${_fs}${_ext}")
+                    set(_fs "${_fs}${_ext}")
+                    set(_fb "${_fb}${_ext}")
+                    break()
+                  elseif(EXISTS "${_fb}${_ext}")
+                    set(_fb "${_fb}${_ext}")
+                    break()
+                  endif()
+                endforeach()
+              endif()
+              if(_gs OR NOT EXISTS "${_fs}")
+                set(_f "${_fb}")
               else()
-                get_filename_component(_f "${_s}" ABSOLUTE BASE_DIR "${_bd}")
+                set(_f "${_fs}")
+                string(MD5 _hk "${_f}")
+                set(_twin_${_hk} "${_fb}")
               endif()
             endif()
             list(APPEND _cands "${_f}")
@@ -256,6 +284,10 @@ function(_xr_apply_no_lto)
       string(TOLOWER "${_p}" _pl)
       if(_fl MATCHES "${_pl}")
         list(APPEND _files "${_f}")
+        string(MD5 _hk "${_f}")
+        if(DEFINED _twin_${_hk})
+          list(APPEND _files "${_twin_${_hk}}")
+        endif()
         list(APPEND _hits "${_p}")
       endif()
     endforeach()

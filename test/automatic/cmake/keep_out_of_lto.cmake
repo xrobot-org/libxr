@@ -314,6 +314,39 @@ if(NOT _rc2k EQUAL 0
   message(FATAL_ERROR "case2k failed on generated source:\n${_diag2k}")
 endif()
 
+# Case 2l: 源码目录已有同名文件时，add_custom_command(OUTPUT ...) 生成源码仍须命中构建目录副本
+set(_s2l "${WORK}/case2l_src")
+file(MAKE_DIRECTORY "${_s2l}")
+file(WRITE "${_s2l}/co_tasks.c" "int co_src(void) { return 0; }\n")
+file(WRITE "${_s2l}/co_tmpl.c" "int co_gen(void) { return 0; }\n")
+file(
+  WRITE "${_s2l}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(coexist_gen_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_custom_command(OUTPUT co_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/co_tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/co_tasks.c)\nadd_library(co_lib STATIC co_tasks.c)\ntarget_compile_options(co_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)co_tasks\\\\.c$\" REQUIRED)\nfunction(_v2l)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/co_tasks.c\" TARGET_DIRECTORY co_lib COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2l missing -fno-lto on coexisting generated source: \${_o}\")\n  endif()\n  message(STATUS \"CASE2L_COEXIST_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2l)\n"
+)
+_run_cfg("${_s2l}" "${WORK}/case2l_bin" _rc2l _diag2l)
+if(NOT _rc2l EQUAL 0
+   OR NOT _diag2l MATCHES "CASE2L_COEXIST_OK"
+   OR _diag2l MATCHES "matched no target sources"
+)
+  message(FATAL_ERROR "case2l failed on coexisting generated source:\n${_diag2l}")
+endif()
+
+# Case 2m: CMake 3.19 CMP0115 省略扩展名写法（add_library(... ext_tasks)）仍须匹配 ext_tasks.c
+set(_s2m "${WORK}/case2m_src")
+file(MAKE_DIRECTORY "${_s2m}")
+file(WRITE "${_s2m}/ext_tasks.c" "int ext_tasks(void) { return 0; }\n")
+file(
+  WRITE "${_s2m}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_ext_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_library(ext_lib STATIC ext_tasks)\ntarget_compile_options(ext_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)ext_tasks\\\\.c$\" REQUIRED)\nfunction(_v2m)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/ext_tasks.c\" TARGET_DIRECTORY ext_lib COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2m missing -fno-lto on extensionless source: \${_o}\")\n  endif()\n  message(STATUS \"CASE2M_EXTENSIONLESS_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2m)\n"
+)
+_run_cfg("${_s2m}" "${WORK}/case2m_bin" _rc2m _diag2m)
+if(NOT _rc2m EQUAL 0
+   OR NOT _diag2m MATCHES "CASE2M_EXTENSIONLESS_OK"
+   OR _diag2m MATCHES "matched no target sources"
+)
+  message(FATAL_ERROR "case2m failed on extensionless source:\n${_diag2m}")
+endif()
+
 _run_cfg(
   "${_s2}"
   "${WORK}/case3_bin"
