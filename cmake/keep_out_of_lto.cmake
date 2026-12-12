@@ -184,7 +184,8 @@ function(_xr_apply_no_lto)
   set(_tgts "")
   set(_cands "")
   set(_dext "")
-  # Exact 34-entry CMP0115 extension table from CMake cmSourceFileLocation.
+  # Compilable CMP0115 source extensions from CMake cmSourceFileLocation
+  # (headers and .in templates are excluded because they are never compiled with -fno-lto).
   set(_exts
       .c
       .C
@@ -202,14 +203,6 @@ function(_xr_apply_no_lto)
       .ccm
       .cxxm
       .c++m
-      .h
-      .hh
-      .h++
-      .hm
-      .hpp
-      .hxx
-      .in
-      .txx
       .f
       .F
       .for
@@ -232,6 +225,20 @@ function(_xr_apply_no_lto)
     if(_di)
       set(_ign TRUE)
     endif()
+    set(_probe_ext TRUE)
+    get_directory_property(
+      _dpol DIRECTORY "${_d}" DEFINITION CMAKE_POLICY_DEFAULT_CMP0115
+    )
+    if(_dpol STREQUAL "NEW")
+      set(_probe_ext FALSE)
+    elseif(NOT _dpol STREQUAL "OLD")
+      get_directory_property(
+        _dmrv DIRECTORY "${_d}" DEFINITION CMAKE_MINIMUM_REQUIRED_VERSION
+      )
+      if(NOT "${_dmrv}" STREQUAL "" AND _dmrv VERSION_GREATER_EQUAL "3.20")
+        set(_probe_ext FALSE)
+      endif()
+    endif()
     get_directory_property(_bd DIRECTORY "${_d}" BINARY_DIR)
     get_directory_property(_bt DIRECTORY "${_d}" BUILDSYSTEM_TARGETS)
     foreach(_t IN LISTS _bt)
@@ -251,7 +258,7 @@ function(_xr_apply_no_lto)
           foreach(_s IN LISTS _unw)
             if(IS_ABSOLUTE "${_s}")
               get_filename_component(_f "${_s}" ABSOLUTE)
-              if(NOT EXISTS "${_f}" OR IS_DIRECTORY "${_f}")
+              if(_probe_ext AND (NOT EXISTS "${_f}" OR IS_DIRECTORY "${_f}"))
                 set(_m FALSE)
                 foreach(_ext IN LISTS _exts)
                   if(EXISTS "${_f}${_ext}" AND NOT IS_DIRECTORY "${_f}${_ext}")
@@ -275,7 +282,7 @@ function(_xr_apply_no_lto)
             else()
               get_filename_component(_fs "${_s}" ABSOLUTE BASE_DIR "${_d}")
               get_filename_component(_fb "${_s}" ABSOLUTE BASE_DIR "${_bd}")
-              if(NOT EXISTS "${_fs}" OR IS_DIRECTORY "${_fs}")
+              if(_probe_ext AND (NOT EXISTS "${_fs}" OR IS_DIRECTORY "${_fs}"))
                 foreach(_ext IN LISTS _exts)
                   if(EXISTS "${_fs}${_ext}" AND NOT IS_DIRECTORY "${_fs}${_ext}")
                     set(_fs "${_fs}${_ext}")
@@ -285,7 +292,7 @@ function(_xr_apply_no_lto)
                 endforeach()
               endif()
               if(NOT EXISTS "${_fs}" OR IS_DIRECTORY "${_fs}")
-                if(NOT EXISTS "${_fb}" OR IS_DIRECTORY "${_fb}")
+                if(_probe_ext AND (NOT EXISTS "${_fb}" OR IS_DIRECTORY "${_fb}"))
                   set(_m FALSE)
                   foreach(_ext IN LISTS _exts)
                     if(EXISTS "${_fb}${_ext}" AND NOT IS_DIRECTORY "${_fb}${_ext}")
@@ -324,10 +331,10 @@ function(_xr_apply_no_lto)
     endforeach()
   endwhile()
   set(_all_ext ${_saved} ${_dext} ${LIBXR_EXTRA_NO_LTO_SOURCES})
-  if(NOT _pats AND NOT _all_ext)
+  if("${_pats}" STREQUAL "" AND "${_all_ext}" STREQUAL "")
     return()
   endif()
-  if(_all_ext)
+  if(NOT "${_all_ext}" STREQUAL "")
     list(REMOVE_DUPLICATES _all_ext)
   endif()
   set(_files "")
@@ -339,7 +346,7 @@ function(_xr_apply_no_lto)
     list(APPEND _files "${_ea}")
     list(APPEND _cands "${_ea}")
   endforeach()
-  if(_cands)
+  if(NOT "${_cands}" STREQUAL "")
     list(REMOVE_DUPLICATES _cands)
   endif()
   set(_hits "")
@@ -354,7 +361,7 @@ function(_xr_apply_no_lto)
       endif()
     endforeach()
   endforeach()
-  if(_files)
+  if(NOT "${_files}" STREQUAL "")
     list(REMOVE_DUPLICATES _files)
     set_property(
       SOURCE ${_files}
@@ -363,7 +370,7 @@ function(_xr_apply_no_lto)
       PROPERTY COMPILE_OPTIONS "-fno-lto"
     )
   endif()
-  if(_req AND NOT _ign)
+  if(NOT "${_req}" STREQUAL "" AND NOT _ign)
     list(REMOVE_DUPLICATES _req)
     _xr_project_uses_lto("${_dirs}" "${_tgts}" _uses_lto)
     if(_uses_lto)
