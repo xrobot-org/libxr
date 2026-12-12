@@ -446,7 +446,8 @@ add_test(
   NAME keep_out_of_lto
   COMMAND
     "${CMAKE_COMMAND}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/keep_out_of_lto"
-    "-DCHECK=${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/keep_out_of_lto.cmake" -P
+    "-DCHECK=${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/keep_out_of_lto.cmake"
+    "-DTEST_GENERATOR=${CMAKE_GENERATOR}" -P
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keep_out_of_lto.cmake"
 )
 set_tests_properties(keep_out_of_lto PROPERTIES TIMEOUT 60)
@@ -457,8 +458,7 @@ add_test(
   NAME config_options
   COMMAND
     "${CMAKE_COMMAND}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/config_options"
-    "-DREPO=${CMAKE_CURRENT_SOURCE_DIR}/../.."
-    "-DTEST_GENERATOR=${CMAKE_GENERATOR}" -P
+    "-DREPO=${CMAKE_CURRENT_SOURCE_DIR}/../.." "-DTEST_GENERATOR=${CMAKE_GENERATOR}" -P
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config_options.cmake"
 )
 set_tests_properties(config_options PROPERTIES TIMEOUT 120)
@@ -474,17 +474,15 @@ add_test(
 )
 set_tests_properties(shared_resource_model PROPERTIES TIMEOUT 30)
 
-add_test(
-  NAME bus_model
-  COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"
-          "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus/check_bus_model.py"
+add_test(NAME bus_model
+         COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus/check_bus_model.py"
 )
 set_tests_properties(bus_model PROPERTIES TIMEOUT 30)
 
-add_test(
-  NAME i2c_watchdog_model
-  COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"
-          "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus/check_i2c_watchdog_model.py"
+add_test(NAME i2c_watchdog_model
+         COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus/check_i2c_watchdog_model.py"
 )
 set_tests_properties(i2c_watchdog_model PROPERTIES TIMEOUT 30)
 

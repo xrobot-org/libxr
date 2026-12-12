@@ -13,9 +13,21 @@ xr_prepare_cmake_test_work_dir("${WORK}" "${CMAKE_CURRENT_LIST_DIR}/../../..")
 # 隔离宿主的策略最低版本覆盖，避免 CMake >= 4.0 将 3.19 测试工程的 CMP0115 强制升为 NEW。
 unset(ENV{CMAKE_POLICY_VERSION_MINIMUM})
 
+set(_parent_gen "")
+if(DEFINED TEST_GENERATOR)
+  set(_parent_gen "${TEST_GENERATOR}")
+endif()
+if("${_parent_gen}" STREQUAL "" AND DEFINED ENV{CMAKE_GENERATOR})
+  set(_parent_gen "$ENV{CMAKE_GENERATOR}")
+endif()
+set(_cfg_gen_args "")
+if(NOT "${_parent_gen}" STREQUAL "")
+  set(_cfg_gen_args -G "${_parent_gen}")
+endif()
+
 function(_run_cfg src bin out_rc out_diag)
   execute_process(
-    COMMAND "${CMAKE_COMMAND}" -S "${src}" -B "${bin}" ${ARGN}
+    COMMAND "${CMAKE_COMMAND}" -S "${src}" -B "${bin}" ${_cfg_gen_args} ${ARGN}
     RESULT_VARIABLE _rc
     OUTPUT_VARIABLE _out
     ERROR_VARIABLE _err
