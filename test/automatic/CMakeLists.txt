@@ -457,7 +457,8 @@ add_test(
   NAME config_options
   COMMAND
     "${CMAKE_COMMAND}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/config_options"
-    "-DREPO=${CMAKE_CURRENT_SOURCE_DIR}/../.." -P
+    "-DREPO=${CMAKE_CURRENT_SOURCE_DIR}/../.."
+    "-DTEST_GENERATOR=${CMAKE_GENERATOR}" -P
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config_options.cmake"
 )
 set_tests_properties(config_options PROPERTIES TIMEOUT 120)

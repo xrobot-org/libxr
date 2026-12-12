@@ -165,6 +165,17 @@ if(NOT _rc2e EQUAL 0 OR NOT _diag2e MATCHES "missing_tasks" OR NOT _diag2e MATCH
   message(FATAL_ERROR "case2e failed under LANGUAGES NONE superbuild:\n${_diag2e}")
 endif()
 
+# Case 2f: INTERFACE 库携带 INTERFACE_COMPILE_OPTIONS -flto 时应触发 REQUIRED 告警
+set(_s2f "${WORK}/case2f_src")
+file(MAKE_DIRECTORY "${_s2f}")
+file(WRITE "${_s2f}/app.c" "int main(void) { return 0; }\n")
+file(WRITE "${_s2f}/CMakeLists.txt"
+     "cmake_minimum_required(VERSION 3.19)\nproject(iface_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_library(iface_opts INTERFACE)\ntarget_compile_options(iface_opts INTERFACE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)missing_tasks\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_link_libraries(app PRIVATE iface_opts)\n")
+_run_cfg("${_s2f}" "${WORK}/case2f_bin" _rc2f _diag2f)
+if(NOT _rc2f EQUAL 0 OR NOT _diag2f MATCHES "missing_tasks")
+  message(FATAL_ERROR "case2f failed to detect INTERFACE_COMPILE_OPTIONS -flto:\n${_diag2f}")
+endif()
+
 _run_cfg(
   "${_s2}" "${WORK}/case3_bin" _rc3 _diag3 -DENABLE_REQ=OFF -DENABLE_OPT=ON
   -DLIBXR_EXTRA_NO_LTO_SOURCES=no_such_file.c
