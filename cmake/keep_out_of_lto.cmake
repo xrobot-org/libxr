@@ -215,11 +215,7 @@ function(_xr_apply_no_lto)
           foreach(_s IN LISTS _unw)
             if(IS_ABSOLUTE "${_s}")
               get_filename_component(_f "${_s}" ABSOLUTE)
-            else()
-              get_filename_component(_fs "${_s}" ABSOLUTE BASE_DIR "${_d}")
-              get_filename_component(_fb "${_s}" ABSOLUTE BASE_DIR "${_bd}")
-              get_source_file_property(_gs "${_s}" DIRECTORY "${_d}" GENERATED)
-              if(NOT _gs AND NOT EXISTS "${_fs}")
+              if(NOT EXISTS "${_f}" OR IS_DIRECTORY "${_f}")
                 foreach(
                   _ext IN
                   ITEMS .c
@@ -233,22 +229,49 @@ function(_xr_apply_no_lto)
                         .s
                         .S
                 )
-                  if(EXISTS "${_fs}${_ext}")
+                  if(EXISTS "${_f}${_ext}" AND NOT IS_DIRECTORY "${_f}${_ext}")
+                    set(_f "${_f}${_ext}")
+                    break()
+                  endif()
+                endforeach()
+              endif()
+            else()
+              get_filename_component(_fs "${_s}" ABSOLUTE BASE_DIR "${_d}")
+              get_filename_component(_fb "${_s}" ABSOLUTE BASE_DIR "${_bd}")
+              if((NOT EXISTS "${_fs}" OR IS_DIRECTORY "${_fs}")
+                 AND (NOT EXISTS "${_fb}" OR IS_DIRECTORY "${_fb}")
+              )
+                foreach(
+                  _ext IN
+                  ITEMS .c
+                        .cc
+                        .cpp
+                        .cxx
+                        .C
+                        .c++
+                        .M
+                        .mm
+                        .s
+                        .S
+                )
+                  if(EXISTS "${_fs}${_ext}" AND NOT IS_DIRECTORY "${_fs}${_ext}")
                     set(_fs "${_fs}${_ext}")
                     set(_fb "${_fb}${_ext}")
                     break()
-                  elseif(EXISTS "${_fb}${_ext}")
+                  elseif(EXISTS "${_fb}${_ext}" AND NOT IS_DIRECTORY "${_fb}${_ext}")
                     set(_fb "${_fb}${_ext}")
                     break()
                   endif()
                 endforeach()
               endif()
-              if(_gs OR NOT EXISTS "${_fs}")
+              if(NOT EXISTS "${_fs}" OR IS_DIRECTORY "${_fs}")
                 set(_f "${_fb}")
               else()
                 set(_f "${_fs}")
                 string(MD5 _hk "${_f}")
                 set(_twin_${_hk} "${_fb}")
+                set(_twin_d_${_hk} "${_d}")
+                set(_twin_s_${_hk} "${_s}")
               endif()
             endif()
             list(APPEND _cands "${_f}")
@@ -286,7 +309,18 @@ function(_xr_apply_no_lto)
         list(APPEND _files "${_f}")
         string(MD5 _hk "${_f}")
         if(DEFINED _twin_${_hk})
-          list(APPEND _files "${_twin_${_hk}}")
+          set(_tb "${_twin_${_hk}}")
+          if(EXISTS "${_tb}" AND NOT IS_DIRECTORY "${_tb}")
+            list(APPEND _files "${_tb}")
+          else()
+            set(_td "${_twin_d_${_hk}}")
+            set(_ts "${_twin_s_${_hk}}")
+            get_source_file_property(_g_ts "${_ts}" DIRECTORY "${_td}" GENERATED)
+            get_source_file_property(_g_tb "${_tb}" DIRECTORY "${_td}" GENERATED)
+            if(_g_ts OR _g_tb)
+              list(APPEND _files "${_tb}")
+            endif()
+          endif()
         endif()
         list(APPEND _hits "${_p}")
       endif()

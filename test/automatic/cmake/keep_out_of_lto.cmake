@@ -331,13 +331,15 @@ if(NOT _rc2l EQUAL 0
   message(FATAL_ERROR "case2l failed on coexisting generated source:\n${_diag2l}")
 endif()
 
-# Case 2m: CMake 3.19 CMP0115 省略扩展名写法（add_library(... ext_tasks)）仍须匹配 ext_tasks.c
+# Case 2m: CMake 3.19 CMP0115 省略扩展名写法（相对/绝对/CMP0076 INTERFACE_SOURCES）仍须匹配
 set(_s2m "${WORK}/case2m_src")
 file(MAKE_DIRECTORY "${_s2m}")
 file(WRITE "${_s2m}/ext_tasks.c" "int ext_tasks(void) { return 0; }\n")
+file(WRITE "${_s2m}/ext_abs.c" "int ext_abs(void) { return 0; }\n")
+file(WRITE "${_s2m}/ext_iface_src.c" "int ext_iface_src(void) { return 0; }\n")
 file(
   WRITE "${_s2m}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_ext_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_library(ext_lib STATIC ext_tasks)\ntarget_compile_options(ext_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)ext_tasks\\\\.c$\" REQUIRED)\nfunction(_v2m)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/ext_tasks.c\" TARGET_DIRECTORY ext_lib COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2m missing -fno-lto on extensionless source: \${_o}\")\n  endif()\n  message(STATUS \"CASE2M_EXTENSIONLESS_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2m)\n"
+  "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_ext_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_library(ext_iface INTERFACE)\ntarget_sources(ext_iface INTERFACE ext_iface_src)\nadd_library(ext_lib STATIC ext_tasks \"\${CMAKE_CURRENT_SOURCE_DIR}/ext_abs\")\ntarget_link_libraries(ext_lib PRIVATE ext_iface)\ntarget_compile_options(ext_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)ext_(tasks|abs|iface_src)\\\\.c$\" REQUIRED)\nfunction(_v2m)\n  foreach(_fn IN ITEMS ext_tasks.c ext_abs.c ext_iface_src.c)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/\${_fn}\" TARGET_DIRECTORY ext_lib COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2m missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2M_EXTENSIONLESS_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2m)\n"
 )
 _run_cfg("${_s2m}" "${WORK}/case2m_bin" _rc2m _diag2m)
 if(NOT _rc2m EQUAL 0
@@ -345,6 +347,33 @@ if(NOT _rc2m EQUAL 0
    OR _diag2m MATCHES "matched no target sources"
 )
   message(FATAL_ERROR "case2m failed on extensionless source:\n${_diag2m}")
+endif()
+
+# Case 2n: configure_file 在构建目录生成的非命中源码不被前置属性查询污染且可正常构建
+set(_s2n "${WORK}/case2n_src")
+file(MAKE_DIRECTORY "${_s2n}")
+file(WRITE "${_s2n}/cfg.c.in" "int cfg_fn(void) { return 7; }\n")
+file(
+  WRITE "${_s2n}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(unmatched_gen_cfg LANGUAGES C)\ninclude(\"${CHECK}\")\nconfigure_file(cfg.c.in config.c COPYONLY)\nadd_library(cfg_lib STATIC config.c)\nxr_keep_sources_out_of_lto(\"(^|/)other\\\\.c$\")\n"
+)
+_run_cfg("${_s2n}" "${WORK}/case2n_bin" _rc2n _diag2n)
+if(NOT _rc2n EQUAL 0)
+  message(
+    FATAL_ERROR "case2n configure failed on unmatched generated config.c:\n${_diag2n}"
+  )
+endif()
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" --build "${WORK}/case2n_bin" --target cfg_lib
+  RESULT_VARIABLE _rc2n_build
+  OUTPUT_VARIABLE _out2n_build
+  ERROR_VARIABLE _err2n_build
+)
+if(NOT _rc2n_build EQUAL 0)
+  message(
+    FATAL_ERROR
+      "case2n build failed on unmatched generated config.c:\n${_out2n_build}\n${_err2n_build}"
+  )
 endif()
 
 _run_cfg(
