@@ -222,6 +222,11 @@ class LinuxBinaryFileFlash : public Flash
         }
       }
     }
+    struct stat st{};
+    if (::lstat(cur.c_str(), &st) != 0 || !S_ISLNK(st.st_mode))
+    {
+      return cur;
+    }
     return {};
   }
 
@@ -297,27 +302,35 @@ class LinuxBinaryFileFlash : public Flash
     std::string tmp_path;
     static std::atomic<uint32_t> tmp_seq{0U};
     const unsigned long pid = static_cast<unsigned long>(::getpid());
-    const char* tmp_fmt =
-        (parent_dir_ == "/") ? "/.libxr_flash_tmp.%lu.%u" : "%s/.libxr_flash_tmp.%lu.%u";
+    const size_t target_slash = target_path_.find_last_of('/');
+    const std::string target_base = (target_slash == std::string::npos)
+                                        ? target_path_
+                                        : target_path_.substr(target_slash + 1U);
+    const char* tmp_fmt = (parent_dir_ == "/") ? "/%s" : "%s/%s";
+    char base_buf[64];
     char name_buf[PATH_MAX];
     for (int attempt = 0; attempt < 128; ++attempt)
     {
       const uint32_t seq = tmp_seq.fetch_add(1U, std::memory_order_relaxed);
-      const int n =
-          (parent_dir_ == "/")
-              ? std::snprintf(name_buf, sizeof(name_buf), tmp_fmt, pid,
-                              static_cast<unsigned>(seq))
-              : std::snprintf(name_buf, sizeof(name_buf), tmp_fmt, parent_dir_.c_str(),
-                              pid, static_cast<unsigned>(seq));
+      const int bn = std::snprintf(base_buf, sizeof(base_buf), ".libxr_flash_tmp.%lu.%u",
+                                   pid, static_cast<unsigned>(seq));
+      if (bn <= 0 || static_cast<size_t>(bn) >= sizeof(base_buf))
+      {
+        return ErrorCode::FAILED;
+      }
+      if (target_base == base_buf)
+      {
+        continue;
+      }
+      const int n = (parent_dir_ == "/")
+                        ? std::snprintf(name_buf, sizeof(name_buf), tmp_fmt, base_buf)
+                        : std::snprintf(name_buf, sizeof(name_buf), tmp_fmt,
+                                        parent_dir_.c_str(), base_buf);
       if (n <= 0 || static_cast<size_t>(n) >= sizeof(name_buf))
       {
         return ErrorCode::FAILED;
       }
       tmp_path.assign(name_buf, static_cast<size_t>(n));
-      if (tmp_path == target_path_)
-      {
-        continue;
-      }
       fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, target_mode);
       if (fd >= 0 || errno != EEXIST)
       {

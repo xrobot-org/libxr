@@ -20,7 +20,11 @@ class STM32Watchdog : public Watchdog
    * @param hiwdg HAL IWDG 句柄 / HAL IWDG handle.
    * @param timeout_ms 看门狗超时时间（ms） / Watchdog timeout in milliseconds.
    * @param feed_ms 自动喂狗周期（ms） / Automatic feed period in milliseconds.
-   * @param clock LSI 时钟频率（Hz） / LSI clock frequency in Hz.
+   * @param clock 用于换算重载值的 LSI 频率（Hz；默认 `LSI_VALUE` 为标称值，若需严格保证
+   *              实际硬件毫秒下限须传入覆盖芯片温漂上限的 LSI 频率） /
+   *              LSI clock frequency in Hz used for reload calculation (default
+   *              `LSI_VALUE` is nominal; supply an upper-bound LSI frequency if
+   *              guaranteeing a strict hardware millisecond lower bound).
    */
   explicit STM32Watchdog(IWDG_HandleTypeDef* hiwdg, uint32_t timeout_ms = 1000,
                          uint32_t feed_ms = 250, uint32_t clock = LSI_VALUE);
@@ -30,17 +34,19 @@ class STM32Watchdog : public Watchdog
    * @param config 目标超时与喂狗周期配置 / Target timeout and auto-feed configuration.
    * @note `Start()` 之前直接写入 `hiwdg_->Init` 与软件周期；`Start()` 之后仅在临界区记录
    *       挂起配置并递增代际号，由 `Feed()` 非阻塞写入硬件。降分频且重载值增大时先写
-   *       `RLR` 并待刷新生效后再降 `PR`，确保过渡期硬件超时始终不低于
-   *       `min(old_timeout_ms, new_timeout_ms)`；`Watchdog::ThreadFun()` 会在过渡开始时
-   *       将 `auto_feed_interval_ms` 收紧至不大于 `min(old_feed_ms, new_feed_ms)`，外部
-   *       定时或易被抢占的喂狗上下文仍须保证实际喂狗间隔低于上述最短超时。
+   *       `RLR` 并待刷新生效后再降 `PR`，使按 `clock_` 换算的硬件超时不低于
+   *       `min(old_timeout_ms, new_timeout_ms)`（严格毫秒下限取决于 `clock_` 覆盖实际
+   *       LSI 上界）；`Watchdog::ThreadFun()` 会在过渡开始时将 `auto_feed_interval_ms`
+   *       收紧至不大于 `min(old_feed_ms, new_feed_ms)`，外部定时或易被抢占的喂狗上下文
+   *       仍须保证实际喂狗间隔低于上述最短超时。
    *       Before `Start()`, updates `hiwdg_->Init` and software intervals directly. After
    *       `Start()`, stages the pending config and bumps `pending_gen_` under a brief
    *       critical section for non-blocking `Feed()` application. When lowering `PR`
    *       with a larger `RLR`, `RLR` is widened and reloaded before `PR` is reduced so
-   *       the hardware timeout never drops below `min(old_timeout_ms, new_timeout_ms)`;
-   *       callers driving `Feed()` externally or under preemption must still keep real
-   *       feed intervals below that minimum.
+   *       the timeout computed from `clock_` never drops below
+   *       `min(old_timeout_ms, new_timeout_ms)` (strict ms guarantees assume `clock_`
+   *       covers true LSI upper drift); callers driving `Feed()` externally or under
+   *       preemption must still keep real feed intervals below that minimum.
    * @return ErrorCode 操作结果 / Operation result.
    */
   ErrorCode SetConfig(const Configuration& config) override;

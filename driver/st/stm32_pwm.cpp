@@ -126,12 +126,31 @@ ErrorCode STM32PWM::SetConfig(Configuration config)
   uint32_t clock_freq = 0;  // NOLINT
 
 #if defined(STM32F0) || defined(STM32G0)
-  // STM32F0 与 STM32G0 仅具备单一 APB1 总线；APB 预分频不为 1 时定时器时钟为 2 * PCLK1。
-  // STM32F0 and STM32G0 share a single APB1 bus; timer clock doubles when PPRE != 1.
-  clock_freq = HAL_RCC_GetPCLK1Freq();
-  if ((RCC->CFGR & RCC_CFGR_PPRE_2) != 0U)
+  // STM32F0 与 STM32G0 单一 APB1 定时器时钟在 PPRE != 1 时为 2 * PCLK1；
+  // STM32G0B1 等器件上 TIM1/TIM15 还可通过 RCC->CCIPR 选择 PLLQ。
+  // STM32F0/G0 APB1 timers run at 2 * PCLK1 when PPRE != 1; G0 TIM1/TIM15 may also
+  // select PLLQ via RCC->CCIPR.
+#if defined(STM32G0) && defined(RCC_CCIPR_TIM1SEL)
+  if (htim_->Instance == TIM1 && __HAL_RCC_GET_TIM1_SOURCE() == RCC_TIM1CLKSOURCE_PLL)
   {
-    clock_freq *= 2U;
+    clock_freq = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_TIM1);
+  }
+  else
+#endif
+#if defined(STM32G0) && defined(RCC_CCIPR_TIM15SEL)
+      if (htim_->Instance == TIM15 &&
+          __HAL_RCC_GET_TIM15_SOURCE() == RCC_TIM15CLKSOURCE_PLL)
+  {
+    clock_freq = HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_TIM15);
+  }
+  else
+#endif
+  {
+    clock_freq = HAL_RCC_GetPCLK1Freq();
+    if ((RCC->CFGR & RCC_CFGR_PPRE_2) != 0U)
+    {
+      clock_freq *= 2U;
+    }
   }
 #else
   if (

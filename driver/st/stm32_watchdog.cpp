@@ -214,7 +214,6 @@ ErrorCode STM32Watchdog::Start()
       auto_feed_ = true;
       return ErrorCode::OK;
     }
-    auto_feed_ = true;
   }
 
   if (HAL_IWDG_Init(hiwdg_) != HAL_OK)
@@ -225,6 +224,7 @@ ErrorCode STM32Watchdog::Start()
   {
     STM32PrimaskGuard guard;
     started_ = true;
+    auto_feed_ = true;
   }
   return ErrorCode::OK;
 }
