@@ -464,11 +464,74 @@ endif()
 
 # Case 2o: CMP0115=NEW（VERSION 3.20 / VERSION 3.19...3.20 / SET CMP0115 NEW 前后置 / PUSH-add_subdirectory-POP / if(FALSE) 死分支 / add_subdirectory 子工程）
 if(NOT CMAKE_VERSION VERSION_LESS 3.20)
-  foreach(_m2o IN ITEMS ver320 range319_320 pol_before pol_after_and_sub add_subdir_range
-                        push_sub_pop
+  foreach(
+    _m2o IN
+    ITEMS ver320
+          range319_320
+          pol_before
+          pol_after_and_sub
+          add_subdir_range
+          push_sub_pop
+          r12_edge_cases
   )
     set(_s2o "${WORK}/case2o_${_m2o}_src")
     set(_b2o "${WORK}/case2o_${_m2o}_bin")
+    if(_m2o STREQUAL "r12_edge_cases")
+      file(MAKE_DIRECTORY "${_s2o}/sub_early" "${_s2o}/sub_late" "${_s2o}/sub_nops"
+           "${_s2o}/sub_edef"
+      )
+      file(WRITE "${_s2o}/iso_new.cmake" "cmake_policy(SET CMP0115 NEW)\n")
+      file(WRITE "${_s2o}/nops_new.cmake" "cmake_policy(SET CMP0115 NEW)\n")
+      file(WRITE "${_s2o}/after_inc.c" "int after_inc(void) { return 1; }\n")
+      file(WRITE "${_s2o}/sub_early/early_ext.c" "int early_ext(void) { return 2; }\n")
+      file(WRITE "${_s2o}/sub_late/late_dup.c.cpp" "int late_cpp(void) { return 3; }\n")
+      file(WRITE "${_s2o}/sub_late/late_tmpl.in" "int late_c(void) { return 4; }\n")
+      file(WRITE "${_s2o}/sub_nops/nops_dup.c.cpp" "int nops_cpp(void) { return 5; }\n")
+      file(WRITE "${_s2o}/sub_nops/nops_tmpl.in" "int nops_c(void) { return 6; }\n")
+      file(WRITE "${_s2o}/sub_edef/edef_dup.c.cpp" "int edef_cpp(void) { return 7; }\n")
+      file(WRITE "${_s2o}/sub_edef/edef_tmpl.in" "int edef_c(void) { return 8; }\n")
+      file(
+        WRITE "${_s2o}/sub_early/CMakeLists.txt"
+        "cmake_minimum_required(VERSION 3.19)\nadd_library(early_lib STATIC early_ext)\ntarget_compile_options(early_lib PRIVATE -flto)\n"
+      )
+      file(
+        WRITE "${_s2o}/sub_late/CMakeLists.txt"
+        "cmake_minimum_required(VERSION 3.19)\nconfigure_file(late_tmpl.in late_dup.c COPYONLY)\nadd_library(late_lib STATIC late_dup.c)\ntarget_compile_options(late_lib PRIVATE -flto)\n"
+      )
+      file(
+        WRITE "${_s2o}/sub_nops/CMakeLists.txt"
+        "cmake_minimum_required(VERSION 3.19)\ninclude(../nops_new.cmake NO_POLICY_SCOPE)\nconfigure_file(nops_tmpl.in nops_dup.c COPYONLY)\nadd_library(nops_lib STATIC nops_dup.c)\ntarget_compile_options(nops_lib PRIVATE -flto)\n"
+      )
+      file(
+        WRITE "${_s2o}/sub_edef/CMakeLists.txt"
+        "cmake_minimum_required(VERSION 3.19)\nset(flag \"\")\nset(unset_me \"x\")\nset(unset_me)\nif(DEFINED flag AND NOT DEFINED unset_me)\n  cmake_policy(SET CMP0115 NEW)\nendif()\nconfigure_file(edef_tmpl.in edef_dup.c COPYONLY)\nadd_library(edef_lib STATIC edef_dup.c)\ntarget_compile_options(edef_lib PRIVATE -flto)\n"
+      )
+      file(
+        WRITE "${_s2o}/CMakeLists.txt"
+        "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_r12_edges LANGUAGES C CXX)\ninclude(\"${CHECK}\")\ninclude(iso_new.cmake)\nif(TRUE OR FALSE AND FALSE)\n  cmake_policy(SET CMP0115 NEW)\nendif()\nif(\"CACHE\")\n  cmake_policy(SET CMP0115 NEW)\nendif()\nadd_subdirectory(sub_early)\nset(CMAKE_POLICY_DEFAULT_CMP0115 NEW)\nadd_subdirectory(sub_late)\nadd_subdirectory(sub_nops)\nadd_subdirectory(sub_edef)\nadd_library(root_old STATIC after_inc)\ntarget_compile_options(root_old PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)(after_inc|early_ext|late_dup|nops_dup|edef_dup)\\\\.c$\" REQUIRED)\nfunction(_v2o_r12)\n  get_source_file_property(_o1 \"\${CMAKE_CURRENT_SOURCE_DIR}/after_inc.c\" TARGET_DIRECTORY root_old COMPILE_OPTIONS)\n  get_source_file_property(_o2 \"\${CMAKE_CURRENT_SOURCE_DIR}/sub_early/early_ext.c\" TARGET_DIRECTORY early_lib COMPILE_OPTIONS)\n  get_source_file_property(_o3 \"\${CMAKE_CURRENT_BINARY_DIR}/sub_late/late_dup.c\" TARGET_DIRECTORY late_lib COMPILE_OPTIONS)\n  get_source_file_property(_o4 \"\${CMAKE_CURRENT_BINARY_DIR}/sub_nops/nops_dup.c\" TARGET_DIRECTORY nops_lib COMPILE_OPTIONS)\n  get_source_file_property(_o5 \"\${CMAKE_CURRENT_BINARY_DIR}/sub_edef/edef_dup.c\" TARGET_DIRECTORY edef_lib COMPILE_OPTIONS)\n  foreach(_ov IN ITEMS _o1 _o2 _o3 _o4 _o5)\n    if(NOT \"-fno-lto\" IN_LIST \${_ov})\n      message(FATAL_ERROR \"case2o(r12_edge_cases) missing -fno-lto in \${_ov}: \${\${_ov}}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2O_CMP0115_NEW_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2o_r12)\n"
+      )
+      _run_cfg("${_s2o}" "${_b2o}" _rc2o _diag2o)
+      if(NOT _rc2o EQUAL 0
+         OR NOT _diag2o MATCHES "CASE2O_CMP0115_NEW_OK"
+         OR _diag2o MATCHES "\\[LibXR\\] Potential LTO flags detected"
+      )
+        message(FATAL_ERROR "case2o (r12_edge_cases) failed:\n${_diag2o}")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" --build "${_b2o}" --target root_old early_lib late_lib
+                nops_lib edef_lib
+        RESULT_VARIABLE _rc2o_build
+        OUTPUT_VARIABLE _out2o_build
+        ERROR_VARIABLE _err2o_build
+      )
+      if(NOT _rc2o_build EQUAL 0)
+        message(
+          FATAL_ERROR
+            "case2o (r12_edge_cases) build failed:\n${_out2o_build}\n${_err2o_build}"
+        )
+      endif()
+      continue()
+    endif()
     file(MAKE_DIRECTORY "${_s2o}/sub")
     file(WRITE "${_s2o}/shim.c.in" "int shim_fn(void) { return 9; }\n")
     file(WRITE "${_s2o}/dup.c.cpp" "int dup_cpp(void) { return 1; }\n")
