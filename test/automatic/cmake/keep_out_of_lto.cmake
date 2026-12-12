@@ -5,8 +5,20 @@
 #   cmake -DWORK=<dir> -DCHECK=<keep_out_of_lto.cmake> -P test/automatic/cmake/keep_out_of_lto.cmake
 
 cmake_minimum_required(VERSION 3.19)
-file(REMOVE_RECURSE "${WORK}")
-file(MAKE_DIRECTORY "${WORK}")
+if(NOT DEFINED WORK OR "${WORK}" STREQUAL "")
+  message(FATAL_ERROR "WORK must be set to a dedicated scratch directory.")
+endif()
+get_filename_component(_work_abs "${WORK}" ABSOLUTE)
+get_filename_component(_repo_abs "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+string(FIND "${_repo_abs}/" "${_work_abs}/" _work_is_repo_prefix)
+if(_work_abs STREQUAL "/"
+   OR _work_abs MATCHES "^[A-Za-z]:/$"
+   OR _work_is_repo_prefix EQUAL 0
+)
+  message(FATAL_ERROR "Refusing unsafe WORK path: ${_work_abs}")
+endif()
+file(REMOVE_RECURSE "${_work_abs}")
+file(MAKE_DIRECTORY "${_work_abs}")
 
 function(_run_cfg src bin out_rc out_diag)
   execute_process(
@@ -314,14 +326,15 @@ if(NOT _rc2k EQUAL 0
   message(FATAL_ERROR "case2k failed on generated source:\n${_diag2k}")
 endif()
 
-# Case 2l: 源码目录已有同名文件时，add_custom_command(OUTPUT ...) 生成源码仍须命中构建目录副本
+# Case 2l: 源码目录已有同名文件时，add_custom_command(OUTPUT ...) 生成源码（含锚定构建目录的正则）仍须命中构建目录副本
 set(_s2l "${WORK}/case2l_src")
 file(MAKE_DIRECTORY "${_s2l}")
 file(WRITE "${_s2l}/co_tasks.c" "int co_src(void) { return 0; }\n")
+file(WRITE "${_s2l}/co_dir_tasks.c" "int co_dir_src(void) { return 0; }\n")
 file(WRITE "${_s2l}/co_tmpl.c" "int co_gen(void) { return 0; }\n")
 file(
   WRITE "${_s2l}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(coexist_gen_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_custom_command(OUTPUT co_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/co_tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/co_tasks.c)\nadd_library(co_lib STATIC co_tasks.c)\ntarget_compile_options(co_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)co_tasks\\\\.c$\" REQUIRED)\nfunction(_v2l)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/co_tasks.c\" TARGET_DIRECTORY co_lib COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2l missing -fno-lto on coexisting generated source: \${_o}\")\n  endif()\n  message(STATUS \"CASE2L_COEXIST_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2l)\n"
+  "cmake_minimum_required(VERSION 3.19)\nproject(coexist_gen_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_custom_command(OUTPUT co_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/co_tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/co_tasks.c)\nadd_custom_command(OUTPUT co_dir_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/co_tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/co_dir_tasks.c)\nadd_library(co_lib STATIC co_tasks.c co_dir_tasks.c)\ntarget_compile_options(co_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)co_tasks\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"\${CMAKE_CURRENT_BINARY_DIR}/co_dir_tasks\\\\.c$\" REQUIRED)\nfunction(_v2l)\n  foreach(_fn IN ITEMS co_tasks.c co_dir_tasks.c)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/\${_fn}\" TARGET_DIRECTORY co_lib COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2l missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2L_COEXIST_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2l)\n"
 )
 _run_cfg("${_s2l}" "${WORK}/case2l_bin" _rc2l _diag2l)
 if(NOT _rc2l EQUAL 0
@@ -331,15 +344,17 @@ if(NOT _rc2l EQUAL 0
   message(FATAL_ERROR "case2l failed on coexisting generated source:\n${_diag2l}")
 endif()
 
-# Case 2m: CMake 3.19 CMP0115 省略扩展名写法（相对/绝对/CMP0076 INTERFACE_SOURCES）仍须匹配
+# Case 2m: CMake 3.19 CMP0115 省略扩展名写法（相对/绝对/CMP0076 INTERFACE_SOURCES 及源码目录 .cpp 优先于构建目录 .c）
 set(_s2m "${WORK}/case2m_src")
 file(MAKE_DIRECTORY "${_s2m}")
 file(WRITE "${_s2m}/ext_tasks.c" "int ext_tasks(void) { return 0; }\n")
 file(WRITE "${_s2m}/ext_abs.c" "int ext_abs(void) { return 0; }\n")
 file(WRITE "${_s2m}/ext_iface_src.c" "int ext_iface_src(void) { return 0; }\n")
+file(WRITE "${_s2m}/ext_prio.cpp" "int ext_prio(void) { return 1; }\n")
+file(WRITE "${_s2m}/ext_prio.c.in" "int ext_prio(void) { return 2; }\n")
 file(
   WRITE "${_s2m}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_ext_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_library(ext_iface INTERFACE)\ntarget_sources(ext_iface INTERFACE ext_iface_src)\nadd_library(ext_lib STATIC ext_tasks \"\${CMAKE_CURRENT_SOURCE_DIR}/ext_abs\")\ntarget_link_libraries(ext_lib PRIVATE ext_iface)\ntarget_compile_options(ext_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)ext_(tasks|abs|iface_src)\\\\.c$\" REQUIRED)\nfunction(_v2m)\n  foreach(_fn IN ITEMS ext_tasks.c ext_abs.c ext_iface_src.c)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/\${_fn}\" TARGET_DIRECTORY ext_lib COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2m missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2M_EXTENSIONLESS_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2m)\n"
+  "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_ext_lto LANGUAGES C CXX)\ninclude(\"${CHECK}\")\nconfigure_file(ext_prio.c.in ext_prio.c COPYONLY)\nadd_library(ext_iface INTERFACE)\ntarget_sources(ext_iface INTERFACE ext_iface_src)\nadd_library(ext_lib STATIC ext_tasks \"\${CMAKE_CURRENT_SOURCE_DIR}/ext_abs\" ext_prio)\ntarget_link_libraries(ext_lib PRIVATE ext_iface)\ntarget_compile_options(ext_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)ext_(tasks|abs|iface_src)\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)ext_prio\\\\.cpp$\" REQUIRED)\nfunction(_v2m)\n  foreach(_fn IN ITEMS ext_tasks.c ext_abs.c ext_iface_src.c ext_prio.cpp)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/\${_fn}\" TARGET_DIRECTORY ext_lib COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2m missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2M_EXTENSIONLESS_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2m)\n"
 )
 _run_cfg("${_s2m}" "${WORK}/case2m_bin" _rc2m _diag2m)
 if(NOT _rc2m EQUAL 0

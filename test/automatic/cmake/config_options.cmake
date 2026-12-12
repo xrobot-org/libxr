@@ -5,9 +5,20 @@
 #   cmake -DWORK=<dir> -DREPO=<repo_root> -P test/automatic/cmake/config_options.cmake
 
 cmake_minimum_required(VERSION 3.19)
-
-file(REMOVE_RECURSE "${WORK}")
-file(MAKE_DIRECTORY "${WORK}")
+if(NOT DEFINED WORK OR "${WORK}" STREQUAL "")
+  message(FATAL_ERROR "WORK must be set to a dedicated scratch directory.")
+endif()
+get_filename_component(_work_abs "${WORK}" ABSOLUTE)
+get_filename_component(_repo_abs "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+string(FIND "${_repo_abs}/" "${_work_abs}/" _work_is_repo_prefix)
+if(_work_abs STREQUAL "/"
+   OR _work_abs MATCHES "^[A-Za-z]:/$"
+   OR _work_is_repo_prefix EQUAL 0
+)
+  message(FATAL_ERROR "Refusing unsafe WORK path: ${_work_abs}")
+endif()
+file(REMOVE_RECURSE "${_work_abs}")
+file(MAKE_DIRECTORY "${_work_abs}")
 
 set(_consumer "${WORK}/consumer")
 file(MAKE_DIRECTORY "${_consumer}")
@@ -79,8 +90,8 @@ endif()
 # ----------------------------------------------------------------------------
 set(_b1 "${WORK}/b_switch_single_core")
 execute_process(
-  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b1}" ${_single_gen_args} -DLIBXR_SYSTEM=none
-          -DLIBXR_DRIVER=linux
+  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b1}" ${_single_gen_args}
+          -DLIBXR_SYSTEM=none -DLIBXR_DRIVER=linux
   RESULT_VARIABLE _rc1a
   OUTPUT_VARIABLE _out1a
   ERROR_VARIABLE _err1a
@@ -94,8 +105,8 @@ if(NOT _defs1a MATCHES "LIBXR_SINGLE_CORE=\\$<BOOL:ON>")
 endif()
 
 execute_process(
-  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b1}" ${_single_gen_args} -DLIBXR_SYSTEM=linux
-          -DLIBXR_DRIVER=linux
+  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b1}" ${_single_gen_args}
+          -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux
   RESULT_VARIABLE _rc1b
   OUTPUT_VARIABLE _out1b
   ERROR_VARIABLE _err1b
@@ -105,7 +116,9 @@ if(NOT _rc1b EQUAL 0)
 endif()
 file(READ "${_b1}/xr_defs.txt" _defs1b)
 if(NOT _defs1b MATCHES "LIBXR_SINGLE_CORE=\\$<BOOL:OFF>")
-  message(FATAL_ERROR "case1b: stale LIBXR_SINGLE_CORE leaked after none->linux: ${_defs1b}")
+  message(
+    FATAL_ERROR "case1b: stale LIBXR_SINGLE_CORE leaked after none->linux: ${_defs1b}"
+  )
 endif()
 
 # ----------------------------------------------------------------------------
@@ -113,28 +126,28 @@ endif()
 # ----------------------------------------------------------------------------
 set(_b2 "${WORK}/b_explicit_single_core")
 execute_process(
-  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b2}" ${_single_gen_args} -DLIBXR_SYSTEM=none
-          -DLIBXR_DRIVER=linux -DLIBXR_SINGLE_CORE=ON
+  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b2}" ${_single_gen_args}
+          -DLIBXR_SYSTEM=none -DLIBXR_DRIVER=linux -DLIBXR_SINGLE_CORE=ON
   RESULT_VARIABLE _rc2a
-  OUTPUT_QUIET
-  ERROR_QUIET
+  OUTPUT_QUIET ERROR_QUIET
 )
 if(NOT _rc2a EQUAL 0)
   message(FATAL_ERROR "case2a explicit configure failed")
 endif()
 execute_process(
-  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b2}" ${_single_gen_args} -DLIBXR_SYSTEM=linux
-          -DLIBXR_DRIVER=linux
+  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b2}" ${_single_gen_args}
+          -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux
   RESULT_VARIABLE _rc2b
-  OUTPUT_QUIET
-  ERROR_QUIET
+  OUTPUT_QUIET ERROR_QUIET
 )
 if(NOT _rc2b EQUAL 0)
   message(FATAL_ERROR "case2b explicit reconfigure failed")
 endif()
 file(READ "${_b2}/xr_defs.txt" _defs2b)
 if(NOT _defs2b MATCHES "LIBXR_SINGLE_CORE=\\$<BOOL:ON>")
-  message(FATAL_ERROR "case2b: explicit LIBXR_SINGLE_CORE=ON lost on reconfigure: ${_defs2b}")
+  message(
+    FATAL_ERROR "case2b: explicit LIBXR_SINGLE_CORE=ON lost on reconfigure: ${_defs2b}"
+  )
 endif()
 
 # ----------------------------------------------------------------------------
@@ -142,26 +155,26 @@ endif()
 # ----------------------------------------------------------------------------
 set(_b3 "${WORK}/b_single_debug")
 execute_process(
-  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b3}" ${_single_gen_args} -DLIBXR_SYSTEM=linux
-          -DLIBXR_DRIVER=linux -DCMAKE_BUILD_TYPE=Debug
+  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b3}" ${_single_gen_args}
+          -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DCMAKE_BUILD_TYPE=Debug
   RESULT_VARIABLE _rc3a
-  OUTPUT_QUIET
-  ERROR_QUIET
+  OUTPUT_QUIET ERROR_QUIET
 )
 file(READ "${_b3}/xr_defs.txt" _defs3a)
 if(NOT _rc3a EQUAL 0 OR NOT _defs3a MATCHES "(^|;)LIBXR_DEBUG_BUILD(;|$)")
   message(FATAL_ERROR "case3a: expected LIBXR_DEBUG_BUILD on Debug: ${_defs3a}")
 endif()
 execute_process(
-  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b3}" ${_single_gen_args} -DLIBXR_SYSTEM=linux
-          -DLIBXR_DRIVER=linux -DCMAKE_BUILD_TYPE=Release
+  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b3}" ${_single_gen_args}
+          -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DCMAKE_BUILD_TYPE=Release
   RESULT_VARIABLE _rc3b
-  OUTPUT_QUIET
-  ERROR_QUIET
+  OUTPUT_QUIET ERROR_QUIET
 )
 file(READ "${_b3}/xr_defs.txt" _defs3b)
 if(NOT _rc3b EQUAL 0 OR _defs3b MATCHES "LIBXR_DEBUG_BUILD")
-  message(FATAL_ERROR "case3b: unexpected LIBXR_DEBUG_BUILD after Debug->Release: ${_defs3b}")
+  message(
+    FATAL_ERROR "case3b: unexpected LIBXR_DEBUG_BUILD after Debug->Release: ${_defs3b}"
+  )
 endif()
 
 # ----------------------------------------------------------------------------
@@ -210,20 +223,23 @@ else()
     COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b5}" -G "Ninja Multi-Config"
             -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=OFF
     RESULT_VARIABLE _rc5
-    OUTPUT_QUIET
-    ERROR_QUIET
+    OUTPUT_QUIET ERROR_QUIET
   )
   file(READ "${_b5}/xr_defs.txt" _defs5)
   if(NOT _rc5 EQUAL 0 OR _defs5 MATCHES "LIBXR_DEBUG_BUILD")
-    message(FATAL_ERROR "case5: explicit LIBXR_DEBUG_BUILD=OFF ignored in multi-config: ${_defs5}")
+    message(
+      FATAL_ERROR
+        "case5: explicit LIBXR_DEBUG_BUILD=OFF ignored in multi-config: ${_defs5}"
+    )
   endif()
 
   # Verify explicit -DLIBXR_DEBUG_BUILD=ON keeps LIBXR_DEBUG_BUILD defined under --config Release.
   set(_b6 "${WORK}/b_multi_explicit_on")
   execute_process(
-    COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b6}" -G "Ninja Multi-Config"
-            -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=ON
-            -DPROBE_EXPECT_DEBUG_IN_RELEASE=ON
+    COMMAND
+      "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b6}" -G "Ninja Multi-Config"
+      -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=ON
+      -DPROBE_EXPECT_DEBUG_IN_RELEASE=ON
     RESULT_VARIABLE _rc6_cfg
     OUTPUT_VARIABLE _o6c
     ERROR_VARIABLE _e6c
@@ -233,7 +249,10 @@ else()
   endif()
   file(READ "${_b6}/xr_defs.txt" _defs6)
   if(NOT _defs6 MATCHES "(^|;)LIBXR_DEBUG_BUILD(;|$)")
-    message(FATAL_ERROR "case6: explicit LIBXR_DEBUG_BUILD=ON ignored in multi-config: ${_defs6}")
+    message(
+      FATAL_ERROR
+        "case6: explicit LIBXR_DEBUG_BUILD=ON ignored in multi-config: ${_defs6}"
+    )
   endif()
   execute_process(
     COMMAND "${CMAKE_COMMAND}" --build "${_b6}" --config Release --target probe -j 4
@@ -242,6 +261,9 @@ else()
     ERROR_VARIABLE _e6r
   )
   if(NOT _rc6_rel EQUAL 0)
-    message(FATAL_ERROR "case6 Release build with LIBXR_DEBUG_BUILD=ON failed:\n${_o6r}\n${_e6r}")
+    message(
+      FATAL_ERROR
+        "case6 Release build with LIBXR_DEBUG_BUILD=ON failed:\n${_o6r}\n${_e6r}"
+    )
   endif()
 endif()
