@@ -44,7 +44,7 @@ endif()
 
 # Case 1: 普通路径、深层 tasks.c、INTERFACE_SOURCES、条件 genex、跳过表达式、LIBXR_EXTRA_NO_LTO_SOURCES
 set(_s1 "${WORK}/case1_src")
-file(MAKE_DIRECTORY "${_s1}/sub" "${_s1}/third_party/kernel" "${_s1}/custom")
+file(MAKE_DIRECTORY "${_s1}/sub/debug" "${_s1}/third_party/kernel" "${_s1}/custom")
 foreach(
   _f IN
   ITEMS sub/wrap.c
@@ -53,6 +53,8 @@ foreach(
         sub/nested.c
         sub/trail.c
         sub/prefixed.c
+        sub/debug/frag.c
+        sub/frag.c
         sub/multi1.c
         sub/multi2.c
         sub/mix_ok.c
@@ -76,7 +78,7 @@ file(
 project(case1 LANGUAGES C)
 include(\"${CHECK}\")
 set(LIBXR_EXTRA_NO_LTO_SOURCES \"custom/manual_wrap.c\")
-foreach(_p IN ITEMS wrap iface cond nested trail prefixed multi1 multi2 mix_ok mix_dbg mix_a mix_b tasks)
+foreach(_p IN ITEMS wrap iface cond nested trail prefixed frag multi1 multi2 mix_ok mix_dbg mix_a mix_b tasks)
   xr_keep_sources_out_of_lto(\"(^|/)\${_p}\\\\.c$\" REQUIRED)
 endforeach()
 xr_keep_sources_out_of_lto(\"(^|/)zero[123]\\\\.c$\")
@@ -96,11 +98,12 @@ add_executable(app
   \"$<$<AND:$<BOOL:ON>,$<BOOL:1>>:$<BUILD_INTERFACE:${_s1}/sub/nested.c>>\"
   \"$<BUILD_INTERFACE:$<1:${_s1}/sub/trail.c>;>\"
   \"${_s1}/sub/$<1:prefixed.c>\"
+  \"${_s1}/sub/$<$<CONFIG:Debug>:debug/>frag.c\"
 )
 target_compile_options(app PRIVATE -flto)
 target_link_libraries(app PRIVATE iface_lib)
 function(_verify_opts)
-  foreach(_f IN ITEMS sub/wrap.c sub/iface.c sub/cond.c sub/nested.c sub/trail.c sub/prefixed.c sub/multi1.c sub/multi2.c sub/mix_ok.c sub/mix_dbg.c sub/mix_a.c sub/mix_b.c third_party/kernel/tasks.c custom/manual_wrap.c)
+  foreach(_f IN ITEMS sub/wrap.c sub/iface.c sub/cond.c sub/nested.c sub/trail.c sub/prefixed.c sub/debug/frag.c sub/frag.c sub/multi1.c sub/multi2.c sub/mix_ok.c sub/mix_dbg.c sub/mix_a.c sub/mix_b.c third_party/kernel/tasks.c custom/manual_wrap.c)
     get_source_file_property(_opts \"${_s1}/\${_f}\" COMPILE_OPTIONS)
     if(NOT \"-fno-lto\" IN_LIST _opts)
       message(FATAL_ERROR \"case1: missing -fno-lto on \${_f}: \${_opts}\")
@@ -280,6 +283,19 @@ if(NOT _rc2i EQUAL 0 OR _diag2i MATCHES "missing_nested")
   message(
     FATAL_ERROR "case2i failed to honor nested LIBXR_NO_LTO_IGNORE_MISSING:\n${_diag2i}"
   )
+endif()
+
+# Case 2j: 带引号的 SHELL:"-flto" 仍应触发 REQUIRED 告警
+set(_s2j "${WORK}/case2j_src")
+file(MAKE_DIRECTORY "${_s2j}")
+file(WRITE "${_s2j}/app.c" "int main(void) { return 0; }\n")
+file(
+  WRITE "${_s2j}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(shell_quoted_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_shell_lto\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_compile_options(app PRIVATE [=[SHELL:\"-flto\"]=])\n"
+)
+_run_cfg("${_s2j}" "${WORK}/case2j_bin" _rc2j _diag2j)
+if(NOT _rc2j EQUAL 0 OR NOT _diag2j MATCHES "missing_shell_lto")
+  message(FATAL_ERROR "case2j failed to detect SHELL:\"-flto\":\n${_diag2j}")
 endif()
 
 _run_cfg(
