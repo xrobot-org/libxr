@@ -72,7 +72,10 @@ ErrorCode STM32PWM::SetDutyCycle(float value)
   // max CCR.
   const uint64_t max_ccr = Is32BitTimer(htim_->Instance) ? 0xFFFFFFFFULL : 0xFFFFULL;
   const uint64_t period_plus_one = static_cast<uint64_t>(htim_->Init.Period) + 1ULL;
-  uint64_t raw_pulse = static_cast<uint64_t>(static_cast<float>(period_plus_one) * value);
+  uint64_t raw_pulse =
+      (value >= 1.0f)
+          ? period_plus_one
+          : static_cast<uint64_t>(static_cast<float>(period_plus_one) * value);
   if (raw_pulse > max_ccr)
   {
     raw_pulse = max_ccr;

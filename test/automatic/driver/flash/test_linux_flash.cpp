@@ -13,10 +13,20 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#if defined(__linux__)
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
+
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <climits>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -815,8 +825,17 @@ void TestSymlinkAndPermissionsPreserved()
     const char kUserTag[] = "libxr_xattr_v1";
     const bool user_xattr_set = (::setxattr(acl_file.c_str(), "user.libxr_tag", kUserTag,
                                             sizeof(kUserTag) - 1U, 0) == 0);
-    if (::setxattr(acl_file.c_str(), "system.posix_acl_access", &acl_blob,
-                   sizeof(acl_blob), 0) == 0)
+    if (!user_xattr_set)
+    {
+      TEST_ASSERT(errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS);
+    }
+    const int set_acl_rc = ::setxattr(acl_file.c_str(), "system.posix_acl_access",
+                                      &acl_blob, sizeof(acl_blob), 0);
+    if (set_acl_rc != 0)
+    {
+      TEST_ASSERT(errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS);
+    }
+    else
     {
       LibXR::LinuxBinaryFileFlash<kFlashSize> acl_flash(acl_file, kEraseSize, kWriteSize);
       std::array<uint8_t, 16U> payload{};
@@ -865,6 +884,130 @@ void TestSymlinkAndPermissionsPreserved()
         TEST_ASSERT(::waitpid(child, &status, 0) == child);
         TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
       }
+
+      // 11b) 父目录带默认 ACL（system.posix_acl_default），但原文件无扩展访问 ACL：
+      //      替换时必须剥除临时文件继承的默认 ACL，且 fremovexattr
+      //      失败（EIO）时必须回滚。
+      // 11b) Parent directory has Default ACL while target file has no extended access
+      //      ACL: replacement must strip inherited ACL, and roll back if fremovexattr
+      //      fails with EIO.
+      const std::string def_acl_dir = MakeTempDir("posix_def_acl");
+      TEST_ASSERT(::chmod(def_acl_dir.c_str(), 0755) == 0);
+      TEST_ASSERT(::setxattr(def_acl_dir.c_str(), "system.posix_acl_default", &acl_blob,
+                             sizeof(acl_blob), 0) == 0);
+      const std::string plain_file = def_acl_dir + "/plain.bin";
+      {
+        LibXR::LinuxBinaryFileFlash<kFlashSize> seed(plain_file, kEraseSize, kWriteSize);
+        TEST_ASSERT(seed.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+      }
+      TEST_ASSERT(::removexattr(plain_file.c_str(), "system.posix_acl_access") == 0);
+      TEST_ASSERT(::chmod(plain_file.c_str(), 0640) == 0);
+      TEST_ASSERT(::getxattr(plain_file.c_str(), "system.posix_acl_access", nullptr, 0U) <
+                      0 &&
+                  errno == ENODATA);
+
+      {
+        LibXR::LinuxBinaryFileFlash<kFlashSize> plain_flash(plain_file, kEraseSize,
+                                                            kWriteSize);
+        std::array<uint8_t, 16U> payload_b{};
+        payload_b.fill(0xB4U);
+        TEST_ASSERT(plain_flash.Write(
+                        0U, LibXR::ConstRawData{payload_b.data(), payload_b.size()}) ==
+                    LibXR::ErrorCode::OK);
+      }
+      TEST_ASSERT(::getxattr(plain_file.c_str(), "system.posix_acl_access", nullptr, 0U) <
+                      0 &&
+                  errno == ENODATA);
+      struct stat plain_st{};
+      TEST_ASSERT(::lstat(plain_file.c_str(), &plain_st) == 0);
+      TEST_ASSERT((plain_st.st_mode & 07777) == 0640);
+
+      if (::geteuid() == 0)
+      {
+        const pid_t child = ::fork();
+        TEST_ASSERT(child >= 0);
+        if (child == 0)
+        {
+          (void)::setgroups(0, nullptr);
+          if (::setgid(65534) != 0 || ::setuid(65534) != 0)
+          {
+            _exit(2);
+          }
+          const int rfd = ::open(plain_file.c_str(), O_RDONLY);
+          if (rfd >= 0)
+          {
+            (void)::close(rfd);
+            _exit(3);
+          }
+          _exit((errno == EACCES) ? 0 : 4);
+        }
+        int status = 0;
+        TEST_ASSERT(::waitpid(child, &status, 0) == child);
+        TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      }
+
+#if defined(__linux__) && defined(__NR_fremovexattr) && defined(PR_SET_NO_NEW_PRIVS) && \
+    defined(SECCOMP_MODE_FILTER) &&                                                     \
+    ((defined(__x86_64__) && !defined(__ILP32__)) || defined(__aarch64__))
+      {
+        const pid_t child = ::fork();
+        TEST_ASSERT(child >= 0);
+        if (child == 0)
+        {
+          LibXR::LinuxBinaryFileFlash<kFlashSize> fail_flash(plain_file, kEraseSize,
+                                                             kWriteSize);
+#if defined(__x86_64__) && !defined(__ILP32__)
+          constexpr uint32_t kSeccompArch = AUDIT_ARCH_X86_64;
+#else
+          constexpr uint32_t kSeccompArch = AUDIT_ARCH_AARCH64;
+#endif
+          struct sock_filter filter[] = {
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                       static_cast<uint32_t>(offsetof(struct seccomp_data, arch))),
+              BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, kSeccompArch, 0, 3),
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                       static_cast<uint32_t>(offsetof(struct seccomp_data, nr))),
+              BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K,
+                       static_cast<uint32_t>(__NR_fremovexattr), 0, 1),
+              BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EIO & SECCOMP_RET_DATA)),
+              BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+          };
+          struct sock_fprog prog = {
+              static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])),
+              filter,
+          };
+          if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+              ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0)
+          {
+            _exit((errno == ENOSYS || errno == EINVAL || errno == EACCES) ? 77 : 2);
+          }
+          std::array<uint8_t, 16U> bad_payload{};
+          bad_payload.fill(0x11U);
+          const LibXR::ErrorCode rc = fail_flash.Write(
+              0U, LibXR::ConstRawData{bad_payload.data(), bad_payload.size()});
+          std::array<uint8_t, 16U> mem_head{};
+          if (rc != LibXR::ErrorCode::FAILED ||
+              fail_flash.Read(0U, LibXR::RawData{mem_head.data(), mem_head.size()}) !=
+                  LibXR::ErrorCode::OK ||
+              mem_head[0] != 0xB4U)
+          {
+            _exit(3);
+          }
+          _exit(0);
+        }
+        int status = 0;
+        TEST_ASSERT(::waitpid(child, &status, 0) == child);
+        TEST_ASSERT(WIFEXITED(status) &&
+                    (WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 77));
+        TEST_ASSERT(CountTempArtifacts(def_acl_dir, "plain.bin") == 0U);
+        TEST_ASSERT(
+            ::getxattr(plain_file.c_str(), "system.posix_acl_access", nullptr, 0U) < 0 &&
+            errno == ENODATA);
+        const std::vector<uint8_t> disk_after = ReadRawDiskFile(plain_file);
+        TEST_ASSERT(disk_after.size() == kFlashSize && disk_after[0] == 0xB4U);
+      }
+#endif
+      RemoveTempDir(def_acl_dir);
     }
     RemoveTempDir(acl_dir);
   }

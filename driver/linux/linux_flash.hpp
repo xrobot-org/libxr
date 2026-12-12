@@ -30,16 +30,22 @@ namespace LibXR
  * @tparam FLASH_SIZE 闪存容量（字节） / Flash size in bytes
  * @note 指向同一底层镜像文件的写/擦操作须由单一所有者串行发起；构造时固定父目录描述符，
  *       `Write()`/`Erase()` 使用同目录临时文件配合 `renameat()` 原子替换目标目录项的
- *       inode（保留既有属主/属组、权限位、POSIX 访问 ACL `system.posix_acl_access` 与
- *       `user.*` 扩展属性；同一底层文件上的其他独立硬链接及绑定旧 inode
- * 的特权内核标签/租约 不会被同步更新）；`fsync(fd)` 确保文件内容落盘，父目录 `fsync`
+ *       inode（在权限允许时保留既有属主与属组；若非特权进程无法还原异主文件原属主，仅当原文件
+ *       无扩展访问 ACL、原权限含属主读写位且能保留原属组时才以当前有效 UID 提交新
+ * inode，同时 保留权限位、POSIX 访问 ACL `system.posix_acl_access` 与 `user.*`
+ * 扩展属性；同一底层 文件上的其他独立硬链接及绑定旧 inode
+ * 的特权内核标签/租约不会被同步更新）；`fsync(fd)` 确保文件内容落盘，父目录 `fsync`
  * 仅尽力执行，返回 `OK` 不保证目录项在断电后已持久化。 Concurrent write/erase calls
  * against the same backing image must be serialized by a single owner. Construction pins
  * the target's parent-directory descriptor, and `Write()`/`Erase()` use atomic temp-file
- * + `renameat()` replacement (preserving existing owner/group when permitted, mode bits,
- * `system.posix_acl_access`, and `user.*` xattrs, while independent hard links and
- * old-inode kernel leases/MAC state are not updated). File data is flushed via
- * `fsync(fd)`, whereas parent-directory `fsync` is best-effort across power loss.
+ * + `renameat()` replacement (preserving existing owner and group when permitted; if an
+ * unprivileged caller cannot restore a foreign owner, replacement proceeds under the
+ * caller's effective UID only when the original file has no extended access ACL, grants
+ * owner read/write mode bits, and its group can be preserved, while preserving mode bits,
+ * `system.posix_acl_access`, and `user.*` xattrs; independent hard links and old-inode
+ * kernel leases/MAC state are not updated). File data is flushed via `fsync(fd)`, whereas
+ * parent-directory `fsync` is best-effort and returning `OK` does not guarantee
+ * directory-entry durability across power loss.
  */
 template <size_t FLASH_SIZE>
 class LinuxBinaryFileFlash : public Flash
@@ -378,6 +384,16 @@ class LinuxBinaryFileFlash : public Flash
     return false;
   }
 
+  static bool RemoveXattrIfPresent(int dst_fd, const char* name, bool required)
+  {
+    if (::fremovexattr(dst_fd, name) == 0 || errno == ENODATA || errno == ENOTSUP ||
+        errno == EOPNOTSUPP || errno == ENOSYS)
+    {
+      return true;
+    }
+    return !required;
+  }
+
   static bool CopySingleXattr(int src_fd, int dst_fd, const char* name, bool required)
   {
     std::array<char, 256> small_buf{};
@@ -395,8 +411,7 @@ class LinuxBinaryFileFlash : public Flash
     {
       if (errno == ENODATA)
       {
-        (void)::fremovexattr(dst_fd, name);
-        return true;
+        return RemoveXattrIfPresent(dst_fd, name, required);
       }
       if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS)
       {
@@ -407,13 +422,29 @@ class LinuxBinaryFileFlash : public Flash
     const ssize_t needed = ::fgetxattr(src_fd, name, nullptr, 0U);
     if (needed < 0)
     {
-      return errno == ENODATA;
+      if (errno == ENODATA)
+      {
+        return RemoveXattrIfPresent(dst_fd, name, required);
+      }
+      if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS)
+      {
+        return true;
+      }
+      return !required;
     }
     std::vector<char> buf(static_cast<size_t>(needed) + 1U);
     const ssize_t got = ::fgetxattr(src_fd, name, buf.data(), buf.size());
     if (got < 0)
     {
-      return errno == ENODATA;
+      if (errno == ENODATA)
+      {
+        return RemoveXattrIfPresent(dst_fd, name, required);
+      }
+      if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS)
+      {
+        return true;
+      }
+      return !required;
     }
     if (::fsetxattr(dst_fd, name, buf.data(), static_cast<size_t>(got), 0) == 0)
     {
