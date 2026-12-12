@@ -4,7 +4,6 @@
 
 #include "gpio.hpp"
 #include "main.h"
-#include "stm32_primask_guard.hpp"
 
 #ifdef HAL_GPIO_MODULE_ENABLED
 
@@ -256,10 +255,7 @@ class STM32GPIO final : public GPIO
 
     gpio_init.Speed = GPIO_SPEED_FREQ_HIGH;
 
-    {
-      STM32PrimaskGuard guard;
-      HAL_GPIO_Init(port_, &gpio_init);
-    }
+    InitInterruptPin(&gpio_init);
 
     return ErrorCode::OK;
   }
@@ -291,6 +287,8 @@ class STM32GPIO final : public GPIO
 #endif
 
  private:
+  void InitInterruptPin(GPIO_InitTypeDef* gpio_init);
+
   GPIO_TypeDef* port_;
   uint16_t pin_;
   IRQn_Type irq_;

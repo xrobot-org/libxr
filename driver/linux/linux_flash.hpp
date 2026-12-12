@@ -227,7 +227,30 @@ class LinuxBinaryFileFlash : public Flash
     {
       return {};
     }
-    std::string cur = CollapseDotSegments(path);
+    std::string initial = path;
+    if (initial[0] != '/')
+    {
+      char cwd_buf[PATH_MAX];
+      if (::getcwd(cwd_buf, sizeof(cwd_buf)) == nullptr)
+      {
+        return {};
+      }
+      const size_t cwd_len = std::strlen(cwd_buf);
+      if (cwd_len == 0U)
+      {
+        return {};
+      }
+      std::string abs_path;
+      abs_path.reserve(cwd_len + 1U + initial.size());
+      abs_path.assign(cwd_buf, cwd_len);
+      if (abs_path.back() != '/')
+      {
+        abs_path.push_back('/');
+      }
+      abs_path.append(initial);
+      initial.swap(abs_path);
+    }
+    std::string cur = CollapseDotSegments(initial);
     for (int hop = 0; hop < 40; ++hop)
     {
       if (cur.empty() || cur.size() >= PATH_MAX)
@@ -550,6 +573,19 @@ class LinuxBinaryFileFlash : public Flash
       if (errno != EINTR)
       {
         ok = false;
+      }
+    }
+
+    if (ok)
+    {
+      const int verify_rfd = ::openat(dir_fd, base_buf, O_RDONLY);
+      if (verify_rfd < 0)
+      {
+        ok = false;
+      }
+      else
+      {
+        (void)::close(verify_rfd);
       }
     }
 

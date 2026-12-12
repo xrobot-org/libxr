@@ -245,6 +245,39 @@ ErrorCode STM32GPIO::DisableInterrupt()
   return ErrorCode::OK;
 }
 
+void STM32GPIO::InitInterruptPin(GPIO_InitTypeDef* gpio_init)
+{
+  STM32PrimaskGuard guard;
+#if defined(EXTI) || defined(EXTI_D1) || defined(EXTI_D2)
+  const uint32_t PIN_MASK = static_cast<uint32_t>(pin_);
+  volatile uint32_t& imr = GetExtiImr();
+  const bool WAS_ENABLED = (imr & PIN_MASK) != 0U;
+  HAL_GPIO_Init(port_, gpio_init);
+  if (!WAS_ENABLED)
+  {
+    imr = imr & ~PIN_MASK;
+  }
+#elif defined(SYSCFG)
+  if constexpr (HasSyscfgIoIer<std::remove_reference_t<decltype(*SYSCFG)>>::value)
+  {
+    const uint32_t IO_MASK = PortExtiPinMask(port_, pin_);
+    volatile uint32_t& ier = SYSCFG->IO_IER;
+    const bool WAS_ENABLED = (ier & IO_MASK) != 0U;
+    HAL_GPIO_Init(port_, gpio_init);
+    if (!WAS_ENABLED)
+    {
+      ier = ier & ~IO_MASK;
+    }
+  }
+  else
+  {
+    HAL_GPIO_Init(port_, gpio_init);
+  }
+#else
+  HAL_GPIO_Init(port_, gpio_init);
+#endif
+}
+
 #if XR_STM32_GPIO_PORT_EXTI
 static void STM32_GPIO_EXTI_Dispatch(GPIO_TypeDef* port, uint16_t pin)
 {

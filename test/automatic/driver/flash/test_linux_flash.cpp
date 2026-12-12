@@ -615,7 +615,7 @@ void TestSymlinkAndPermissionsPreserved()
           (void)::setgroups(0, nullptr);
           if (::setgid(65534) != 0 || ::setuid(65534) != 0)
           {
-            _exit(0);
+            _exit(2);
           }
           LibXR::LinuxBinaryFileFlash<kFlashSize> child_flash(alien_file, kEraseSize,
                                                               kWriteSize);
@@ -643,6 +643,97 @@ void TestSymlinkAndPermissionsPreserved()
       }
       RemoveTempDir(alien_dir);
     }
+  }
+
+  // 9)
+  // 相对路径构造后切换当前工作目录（chdir）：后续局部写入仍落到原镜像而非新目录同名文件。
+  // 9) Relative path constructed before chdir(): later writes update the original image.
+  {
+    const std::string dir_a = MakeTempDir("chdir_a");
+    const std::string dir_b = MakeTempDir("chdir_b");
+    char saved_cwd[PATH_MAX];
+    TEST_ASSERT(::getcwd(saved_cwd, sizeof(saved_cwd)) != nullptr);
+
+    {
+      std::ofstream seed_b(dir_b + "/rel_flash.bin", std::ios::binary | std::ios::trunc);
+      TEST_ASSERT(seed_b.is_open());
+      std::array<uint8_t, kFlashSize> b_bytes{};
+      b_bytes.fill(0x22U);
+      seed_b.write(reinterpret_cast<const char*>(b_bytes.data()),
+                   static_cast<std::streamsize>(b_bytes.size()));
+      seed_b.close();
+    }
+
+    TEST_ASSERT(::chdir(dir_a.c_str()) == 0);
+    LibXR::LinuxBinaryFileFlash<kFlashSize> rel_flash("rel_flash.bin", kEraseSize,
+                                                      kWriteSize);
+    TEST_ASSERT(rel_flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+    std::array<uint8_t, 16U> part_a{};
+    part_a.fill(0x71U);
+    TEST_ASSERT(rel_flash.Write(0U, LibXR::ConstRawData{part_a.data(), part_a.size()}) ==
+                LibXR::ErrorCode::OK);
+
+    TEST_ASSERT(::chdir(dir_b.c_str()) == 0);
+    std::array<uint8_t, 16U> part_b{};
+    part_b.fill(0x83U);
+    TEST_ASSERT(rel_flash.Write(16U, LibXR::ConstRawData{part_b.data(), part_b.size()}) ==
+                LibXR::ErrorCode::OK);
+    TEST_ASSERT(::chdir(saved_cwd) == 0);
+
+    const std::vector<uint8_t> disk_a = ReadRawDiskFile(dir_a + "/rel_flash.bin");
+    TEST_ASSERT(disk_a.size() == kFlashSize);
+    TEST_ASSERT(std::memcmp(disk_a.data(), part_a.data(), 16U) == 0);
+    TEST_ASSERT(std::memcmp(disk_a.data() + 16U, part_b.data(), 16U) == 0);
+    const std::vector<uint8_t> disk_b = ReadRawDiskFile(dir_b + "/rel_flash.bin");
+    TEST_ASSERT(disk_b.size() == kFlashSize);
+    for (uint8_t b : disk_b)
+    {
+      TEST_ASSERT(b == 0x22U);
+    }
+    RemoveTempDir(dir_a);
+    RemoveTempDir(dir_b);
+  }
+
+  // 10) 非特权进程在 umask 0466 下新建不可读镜像（0200）：提交前因 O_RDONLY
+  // 校验失败而回滚。 10) Unprivileged caller with umask 0466 (0200 new file): rejected
+  // before renameat.
+  {
+    const std::string umask_dir = MakeTempDir("umask0466");
+    bool can_run_nonroot = (::geteuid() != 0);
+    if (!can_run_nonroot)
+    {
+      can_run_nonroot = (::chown(umask_dir.c_str(), 65534, 65534) == 0 &&
+                         ::chmod(umask_dir.c_str(), 0755) == 0);
+    }
+    if (can_run_nonroot)
+    {
+      const std::string umask_file = umask_dir + "/unreadable_new.bin";
+      const pid_t child = ::fork();
+      TEST_ASSERT(child >= 0);
+      if (child == 0)
+      {
+        if (::geteuid() == 0)
+        {
+          (void)::setgroups(0, nullptr);
+          if (::setgid(65534) != 0 || ::setuid(65534) != 0)
+          {
+            _exit(2);
+          }
+        }
+        (void)::umask(0466);
+        LibXR::LinuxBinaryFileFlash<kFlashSize> u_flash(umask_file, kEraseSize,
+                                                        kWriteSize);
+        const LibXR::ErrorCode rc = u_flash.Erase(0U, kFlashSize);
+        _exit((rc == LibXR::ErrorCode::FAILED) ? 0 : 1);
+      }
+      int status = 0;
+      TEST_ASSERT(::waitpid(child, &status, 0) == child);
+      TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      struct stat st{};
+      TEST_ASSERT(::lstat(umask_file.c_str(), &st) != 0 && errno == ENOENT);
+      TEST_ASSERT(CountTempArtifacts(umask_dir, "unreadable_new.bin") == 0U);
+    }
+    RemoveTempDir(umask_dir);
   }
 
   RemoveTempDir(dir);
