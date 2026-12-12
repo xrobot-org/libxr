@@ -123,100 +123,26 @@ void LibXR::Timer::RefreshTimerInIdle()
   }
 
   // 限制单次空闲调用的追赶 tick 数，避免浏览器标签页挂起恢复后回调风暴阻塞事件循环；
-  // 超出部分借助 ControlBlock 内部标记按最先到期时刻最多推进 MAX_CATCHUP_TICKS 个
-  // 事件步（每个长周期定时器最多触发一次），其余按余量静音折叠，实现零堆分配 O(N)。
+  // 超出部分直接折算进各启用任务的 count_（饱和到 cycle_ - 1），确保 1 Hz 后台节流下
+  // 长周期任务不丢拍且挂起恢复后最多补发一次。
   // Cap catch-up ticks per idle call to avoid callback storms after tab suspension;
-  // advance skipped ms chronologically across at most MAX_CATCHUP_TICKS expiry events
-  // using an in-block mark (at most one firing per timer, deterministic O(N), zero heap
-  // allocation) and silently fold any remaining excess by cycle remainder.
+  // fold skipped elapsed ms into each enabled task's count_ saturated at cycle_ - 1 so
+  // throttled long-period timers do not lose phase and overdue timers fire once cleanly.
   in_timer = true;
   const uint32_t ticks_to_process = std::min(elapsed, MAX_CATCHUP_TICKS);
   if (elapsed > MAX_CATCHUP_TICKS)
   {
-    uint32_t rem_skip = elapsed - MAX_CATCHUP_TICKS;
-    auto advance_silent = [](uint32_t delta)
-    {
-      if (delta == 0U)
-      {
-        return;
-      }
-      for (ControlBlock* pos = head_.load(std::memory_order_acquire);
-           pos != &tail_sentinel_; pos = pos->next_.load(std::memory_order_acquire))
-      {
-        if (!pos->enable_ || pos->cycle_ == 0U)
-        {
-          continue;
-        }
-        const uint64_t to_first = (pos->count_ >= pos->cycle_)
-                                      ? 1ULL
-                                      : static_cast<uint64_t>(pos->cycle_ - pos->count_);
-        if (delta >= to_first)
-        {
-          const uint64_t rem = static_cast<uint64_t>(delta) - to_first;
-          pos->count_ = static_cast<uint32_t>(rem % pos->cycle_);
-        }
-        else
-        {
-          pos->count_ = static_cast<uint32_t>(pos->count_ + delta);
-        }
-      }
-    };
-
-    uint32_t event_steps = 0U;
-    while (rem_skip > 0U && event_steps < MAX_CATCHUP_TICKS)
-    {
-      uint32_t step = rem_skip;
-      bool any_due = false;
-      for (ControlBlock* pos = head_.load(std::memory_order_acquire);
-           pos != &tail_sentinel_; pos = pos->next_.load(std::memory_order_acquire))
-      {
-        if (!pos->enable_ || pos->cycle_ <= MAX_CATCHUP_TICKS ||
-            pos->catchup_fired_ != 0U)
-        {
-          continue;
-        }
-        const uint32_t to_first =
-            (pos->count_ >= pos->cycle_) ? 1U : (pos->cycle_ - pos->count_);
-        if (to_first <= step)
-        {
-          step = to_first;
-          any_due = true;
-        }
-      }
-      if (!any_due)
-      {
-        break;
-      }
-      advance_silent(step - 1U);
-      for (ControlBlock* pos = head_.load(std::memory_order_acquire);
-           pos != &tail_sentinel_; pos = pos->next_.load(std::memory_order_acquire))
-      {
-        if (!pos->enable_ || pos->cycle_ == 0U)
-        {
-          continue;
-        }
-        pos->count_++;
-        if (pos->count_ >= pos->cycle_)
-        {
-          pos->count_ = 0U;
-          if (pos->cycle_ > MAX_CATCHUP_TICKS && pos->catchup_fired_ == 0U)
-          {
-            pos->catchup_fired_ = 1U;
-            pos->Run();
-          }
-        }
-      }
-      rem_skip -= step;
-      ++event_steps;
-    }
-    if (rem_skip > 0U)
-    {
-      advance_silent(rem_skip);
-    }
+    const uint32_t skipped = elapsed - MAX_CATCHUP_TICKS;
     for (ControlBlock* pos = head_.load(std::memory_order_acquire);
          pos != &tail_sentinel_; pos = pos->next_.load(std::memory_order_acquire))
     {
-      pos->catchup_fired_ = 0U;
+      if (!pos->enable_ || pos->cycle_ == 0U)
+      {
+        continue;
+      }
+      const uint64_t advanced = static_cast<uint64_t>(pos->count_) + skipped;
+      pos->count_ = (advanced >= pos->cycle_) ? (pos->cycle_ - 1U)
+                                              : static_cast<uint32_t>(advanced);
     }
     last_refresh_time =
         MillisecondTimestamp(static_cast<uint32_t>(now) - MAX_CATCHUP_TICKS);

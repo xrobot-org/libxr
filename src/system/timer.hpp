@@ -63,8 +63,6 @@ class Timer
     uint32_t cycle_ = 0;   ///< 任务周期（单位：毫秒） / Task cycle (unit: milliseconds)
     uint32_t count_ = 0;   ///< 计数器 / Counter
     bool enable_ = false;  ///< 任务是否启用 / Flag indicating whether the task is enabled
-    uint8_t catchup_fired_ =
-        0U;  ///< WebAsm 空闲追赶单次触发标记 / Single-fire catch-up mark (WebAsm idle)
   };
 
   using TimerHandle = ControlBlock*;  ///< 定时器任务句柄 / Timer task handle
@@ -113,7 +111,6 @@ class Timer
     data->count_ = 0U;
     data->cycle_ = cycle;
     data->enable_ = false;
-    data->catchup_fired_ = 0U;
 
     return data;
   }
@@ -214,15 +211,20 @@ class Timer
    * @brief  在空闲时刷新定时器 / Refreshes the timer during idle time
    *
    * @details
-   * 在 WebAsm 平台（`system/webasm/libxr_system.cpp`）上，单次调用最多按时间顺序处理
-   * `50` 个长周期到期事件步（每个长周期定时器在积压期内最多触发一次）并随后执行至多
-   * `50` 次逐 tick `Timer::Refresh()`，其余更长空闲间隔按周期余量静音折叠，以防
-   * 回调风暴；在 `none` 平台（`system/none/libxr_system.cpp`）上，每次调用仅推进 `1`
-   * 个欠下的 tick 并保留其余积压由后续调用逐步追赶。
-   * On WebAsm (`system/webasm/libxr_system.cpp`), each call processes at most `50`
-   * chronological long-period expiry steps (at most one catch-up firing per timer) plus
-   * up to `50` trailing per-tick `Timer::Refresh()` calls, silently folding any further
-   * excess by cycle remainder to prevent callback storms; on `none`
+   * 在 WebAsm 平台（`system/webasm/libxr_system.cpp`）上，单次调用最多执行 `50` 次
+   * 逐 tick `Timer::Refresh()`；当流逝时间超过 `50` ms 时，超出的 `elapsed - 50` ms 会
+   * 累加进各已启用任务的 `count_` 并饱和到 `cycle_ - 1`（防止浏览器标签页挂起恢复后发生
+   * 回调风暴，同时保证长周期任务在后续首个 tick 触发一次、在 `1 Hz` 后台节流下不丢拍，
+   * 且未到期任务保留准确进度，短周期 `cycle_ <= 50` 任务可在尾部 `50` tick 内触发）；
+   * 在 `none` 平台（`system/none/libxr_system.cpp`）上，每次调用仅推进 `1` 个欠下的 tick
+   * 并保留其余积压由后续调用逐步追赶。
+   * On WebAsm (`system/webasm/libxr_system.cpp`), each call executes up to `50`
+   * trailing per-tick `Timer::Refresh()` calls; when `elapsed > 50` ms, the skipped
+   * `elapsed - 50` ms is folded into each enabled task's `count_` saturated at
+   * `cycle_ - 1` (preventing callback storms after tab suspension while letting overdue
+   * long-period timers fire once on the first trailing tick without losing elapsed time
+   * under 1 Hz throttling, keeping exact progress for non-due timers, and running
+   * `cycle_ <= 50` timers during the trailing `50` ticks); on `none`
    * (`system/none/libxr_system.cpp`), each call advances `1` overdue tick and retains
    * remaining backlog across subsequent calls.
    */
