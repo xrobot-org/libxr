@@ -27,6 +27,9 @@ namespace LibXR
  * @brief Linux 二进制文件闪存实现 / Linux binary-file flash implementation
  *
  * @tparam FLASH_SIZE 闪存容量（字节） / Flash size in bytes
+ * @note 指向同一底层镜像文件的写/擦操作须由单一所有者串行发起。
+ *       Concurrent write/erase calls against the same backing image must be serialized by
+ *       a single owner.
  */
 template <size_t FLASH_SIZE>
 class LinuxBinaryFileFlash : public Flash
@@ -178,7 +181,7 @@ class LinuxBinaryFileFlash : public Flash
       return {};
     }
     std::string cur = path;
-    for (int hop = 0; hop < 16; ++hop)
+    for (int hop = 0; hop < 40; ++hop)
     {
       struct stat st{};
       if (::lstat(cur.c_str(), &st) != 0 || !S_ISLNK(st.st_mode))
@@ -311,6 +314,10 @@ class LinuxBinaryFileFlash : public Flash
         return ErrorCode::FAILED;
       }
       tmp_path.assign(name_buf, static_cast<size_t>(n));
+      if (tmp_path == target_path_)
+      {
+        continue;
+      }
       fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, target_mode);
       if (fd >= 0 || errno != EEXIST)
       {

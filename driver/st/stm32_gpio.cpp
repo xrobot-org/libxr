@@ -255,20 +255,28 @@ static void STM32_GPIO_EXTI_Dispatch(GPIO_TypeDef* port, uint16_t pin)
   }
 
   uint16_t remaining = pin;
-#if defined(EXTI) || defined(EXTI_D1) || defined(EXTI_D2)
-  remaining = static_cast<uint16_t>(remaining & GetExtiImr());
-#elif defined(SYSCFG)
-  remaining = static_cast<uint16_t>(remaining & ReadPortSyscfgIoIerMask(SYSCFG, port));
-#endif
   while (remaining != 0U)
   {
     const uint8_t LINE =
         static_cast<uint8_t>(__builtin_ctz(static_cast<unsigned>(remaining)));
+    remaining = static_cast<uint16_t>(remaining & (remaining - 1U));
+#if defined(EXTI) || defined(EXTI_D1) || defined(EXTI_D2)
+    const uint32_t LINE_MASK = 1UL << LINE;
+    if ((GetExtiImr() & LINE_MASK) == 0U)
+    {
+      continue;
+    }
+#elif defined(SYSCFG)
+    const uint16_t LINE_MASK = static_cast<uint16_t>(1U << LINE);
+    if ((ReadPortSyscfgIoIerMask(SYSCFG, port) & LINE_MASK) == 0U)
+    {
+      continue;
+    }
+#endif
     if (auto* gpio = STM32GPIO::map[PORT_IDX][LINE])
     {
       gpio->callback_.Run(true);
     }
-    remaining = static_cast<uint16_t>(remaining & (remaining - 1U));
   }
 }
 

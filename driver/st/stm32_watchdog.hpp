@@ -29,12 +29,18 @@ class STM32Watchdog : public Watchdog
    * @brief 配置看门狗参数 / Configure watchdog parameters.
    * @param config 目标超时与喂狗周期配置 / Target timeout and auto-feed configuration.
    * @note `Start()` 之前直接写入 `hiwdg_->Init` 与软件周期；`Start()` 之后仅在临界区记录
-   *       挂起配置并递增代际号，延迟到 `Feed()` 上下文通过非阻塞两步状态机写入 `IWDG`
-   * 硬件， 既防止休眠中的喂狗线程因提前缩窗复位，也避免在 `Feed()` 内忙等 `IWDG->SR`。
+   *       挂起配置并递增代际号，由 `Feed()` 非阻塞写入硬件。降分频且重载值增大时先写
+   *       `RLR` 并待刷新生效后再降 `PR`，确保过渡期硬件超时始终不低于
+   *       `min(old_timeout_ms, new_timeout_ms)`；`Watchdog::ThreadFun()` 会在过渡开始时
+   *       将 `auto_feed_interval_ms` 收紧至不大于 `min(old_feed_ms, new_feed_ms)`，外部
+   *       定时或易被抢占的喂狗上下文仍须保证实际喂狗间隔低于上述最短超时。
    *       Before `Start()`, updates `hiwdg_->Init` and software intervals directly. After
-   *       `Start()`, stages the pending configuration and bumps `pending_gen_` under a
-   *       brief critical section for non-blocking two-step commit inside `Feed()`,
-   *       avoiding early reset of a sleeping feeder thread and blocking `SR` waits.
+   *       `Start()`, stages the pending config and bumps `pending_gen_` under a brief
+   *       critical section for non-blocking `Feed()` application. When lowering `PR`
+   *       with a larger `RLR`, `RLR` is widened and reloaded before `PR` is reduced so
+   *       the hardware timeout never drops below `min(old_timeout_ms, new_timeout_ms)`;
+   *       callers driving `Feed()` externally or under preemption must still keep real
+   *       feed intervals below that minimum.
    * @return ErrorCode 操作结果 / Operation result.
    */
   ErrorCode SetConfig(const Configuration& config) override;
@@ -43,16 +49,17 @@ class STM32Watchdog : public Watchdog
    * @brief 喂狗并推进非阻塞 IWDG 重配状态机 / Refresh watchdog and advance the
    *        non-blocking IWDG reconfiguration state machine.
    * @note `Start()` 之后须从单一喂狗上下文调用（禁止与 `Watchdog::ThreadFun()` 并发手动
-   *       调用）。有挂起重配且 `IWDG->SR` 更新标志（`PVU`/`RVU`/`WVU`）清零时，先写
-   *       `KR=0xAAAA` 喂满旧窗口，再写 `KR=0x5555` 与 `PR`/`RLR`，并按降分频过渡窗口与
-   *       新周期收紧 `auto_feed_interval_ms` 返回；后续 `Feed()` 均执行
-   * `KR=0xAAAA`，待相关 `IWDG->SR` 更新标志清零后即加载新 `RLR` 并正式提交 `timeout_ms_`
-   * 与 `auto_feed_interval_ms`。 After `Start()`, invoke from a single feed context. When
-   * a pending config sees clear `IWDG->SR` update flags (`PVU`/`RVU`/`WVU`), step 1
-   * refreshes (`KR=0xAAAA`), writes `PR`/`RLR` under `KR=0x5555`, clamps
-   * `auto_feed_interval_ms` for the prescaler transition window, and returns immediately.
-   * Subsequent `Feed()` calls keep refreshing and complete the commit once those
-   * `IWDG->SR` update flags clear.
+   *       调用）。有挂起重配且 `IWDG->SR` 更新标志（`PVU`/`RVU`/`WVU`/`EWU`）清零时，先
+   *       刷新 `KR=0xAAAA` 再按安全顺序写 `RLR`/`PR`（降分频且重载增大时先扩 `RLR` 并待
+   *       一次刷新装载后再写 `PR`），并立即将 `auto_feed_interval_ms` 收紧至不大于
+   *       `min(old_feed_ms, new_feed_ms)`；后续 `Feed()` 均刷新 `KR=0xAAAA`，待
+   *       `IWDG->SR` 更新标志清零后提交 `timeout_ms_` 与新喂狗周期。 After `Start()`,
+   *       invoke from a single feed context. When a pending config sees clear
+   *       `IWDG->SR` update flags (`PVU`/`RVU`/`WVU`/`EWU`), `Feed()` refreshes
+   *       (`KR=0xAAAA`), updates `RLR`/`PR` in safe order (widening and reloading
+   *       `RLR` first when lowering `PR` with a larger `RLR`), clamps
+   *       `auto_feed_interval_ms`, and completes commit once those `IWDG->SR` flags
+   * clear.
    * @return ErrorCode 操作结果 / Operation result.
    */
   ErrorCode Feed() override;
@@ -73,15 +80,22 @@ class STM32Watchdog : public Watchdog
     uint8_t prescaler = 0;
   };
 
+  enum class SyncStage : uint8_t
+  {
+    kIdle = 0U,
+    kWaitRlr,
+    kWritePr,
+    kWaitCommit
+  };
+
   PendingConfig pending_{};
   PendingConfig syncing_cfg_{};
   uint32_t pending_gen_ = 0;
   uint32_t syncing_gen_ = 0;
   uint32_t applied_gen_ = 0;
-  bool started_ = false;         ///< IWDG 已启动标志 / Whether IWDG has started
-  bool init_confirmed_ = false;  ///< 初始配置已在硬件确认 / Initial HW config confirmed
-  bool syncing_ =
-      false;  ///< PR/RLR 正在等待硬件 SR 更新标志同步 / PR/RLR awaiting SR sync
+  bool started_ = false;  ///< IWDG 已启动标志 / Whether IWDG has started
+  SyncStage sync_stage_ = SyncStage::kIdle;  ///< 非阻塞 PR/RLR 过渡阶段 / Non-blocking
+                                             ///< PR/RLR transition stage
 };
 
 }  // namespace LibXR

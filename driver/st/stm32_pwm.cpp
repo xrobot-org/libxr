@@ -126,8 +126,13 @@ ErrorCode STM32PWM::SetConfig(Configuration config)
   uint32_t clock_freq = 0;  // NOLINT
 
 #if defined(STM32F0) || defined(STM32G0)
-  // STM32F0 and STM32 G0 do not have PCLK1/PCLK2，use HCLK as reference clock
-  clock_freq = HAL_RCC_GetHCLKFreq();
+  // STM32F0 与 STM32G0 仅具备单一 APB1 总线；APB 预分频不为 1 时定时器时钟为 2 * PCLK1。
+  // STM32F0 and STM32G0 share a single APB1 bus; timer clock doubles when PPRE != 1.
+  clock_freq = HAL_RCC_GetPCLK1Freq();
+  if ((RCC->CFGR & RCC_CFGR_PPRE_2) != 0U)
+  {
+    clock_freq *= 2U;
+  }
 #else
   if (
 #if defined(TIM1)
