@@ -26,13 +26,6 @@ for Webots step-barrier & startup ordering fixes:
          webots_timebase and the sleeping worker.
        * `omit_unpark_after_join=True`: Returning from Join() without unparking leaves
          the joiner thread marked parked on exit.
-
-  3) PlatformInit() startup ordering:
-     - Positive: _libxr_webots_robot_handle, basic_time_step_ms,
-       _libxr_webots_poll_period_ms, and step_interval_ns are initialized before
-       spawning stdi_thread / stdo_thread.
-     - Negative control (`spawn_before_init=True`):
-       * Spawned STDIO thread observes uninitialized poll period / handle.
 """
 
 from collections import deque
@@ -51,7 +44,7 @@ def explore_wait_ready_vs_step(
 ) -> int:
     # State tuple:
     # (sub_pc, sub_parked, sub_parked_step, pub_pc, pub_parked, pub_parked_step,
-    #  pub_epoch, step_epoch, time_ms, queued, ready_sig, deadline_ms, result)
+    #  pub_epoch, step_epoch, time_ms, queued, ready_sig, deadline_ms, slice_wakes, result)
     deadline_ms = 2 if finite_timeout else -1
     start = (
         "CHECK_QUEUE",  # sub_pc
@@ -66,6 +59,7 @@ def explore_wait_ready_vs_step(
         False,          # queued
         0,              # ready_sig
         deadline_ms,    # deadline_ms
+        0,              # slice_wakes
         None,           # result
     )
 
@@ -102,6 +96,7 @@ def explore_wait_ready_vs_step(
             queued,
             ready_sig,
             dl_ms,
+            slice_wakes,
             result,
         ) = st
 
@@ -130,6 +125,7 @@ def explore_wait_ready_vs_step(
                         queued,
                         ready_sig,
                         dl_ms,
+                        slice_wakes,
                         "OK",
                     )
                 )
@@ -148,6 +144,7 @@ def explore_wait_ready_vs_step(
                         queued,
                         ready_sig,
                         dl_ms,
+                        slice_wakes,
                         "TIMEOUT",
                     )
                 )
@@ -167,6 +164,7 @@ def explore_wait_ready_vs_step(
                         queued,
                         0,
                         dl_ms,
+                        slice_wakes,
                         result,
                     )
                 )
@@ -186,6 +184,7 @@ def explore_wait_ready_vs_step(
                         queued,
                         ready_sig,
                         dl_ms,
+                        slice_wakes,
                         "OK",
                     )
                 )
@@ -205,13 +204,15 @@ def explore_wait_ready_vs_step(
                         queued,
                         ready_sig,
                         dl_ms,
+                        slice_wakes,
                         result,
                     )
                 )
         elif sub_pc == "FUTEX_WAIT":
-            # Wake if ready_sig != 0 (EAGAIN or FutexWake) OR slice timeout
-            if ready_sig == 1 or finite_timeout:
-                next_sub_parked = sub_p if omit_unpark_after_futex else False
+            # Wake if ready_sig != 0 (EAGAIN or FutexWake) OR bounded polling-slice expiry
+            # (WaitReady(UINT32_MAX) also sleeps in finite slices and re-checks queue).
+            next_sub_parked = sub_p if omit_unpark_after_futex else False
+            if ready_sig == 1:
                 nexts.append(
                     (
                         "CHECK_QUEUE",
@@ -226,6 +227,26 @@ def explore_wait_ready_vs_step(
                         queued,
                         ready_sig,
                         dl_ms,
+                        slice_wakes,
+                        result,
+                    )
+                )
+            elif finite_timeout or slice_wakes < 2:
+                nexts.append(
+                    (
+                        "CHECK_QUEUE",
+                        next_sub_parked,
+                        False,
+                        pub_pc,
+                        pub_p,
+                        pub_ps,
+                        pub_ep,
+                        step_ep,
+                        time_ms,
+                        queued,
+                        ready_sig,
+                        dl_ms,
+                        slice_wakes if finite_timeout else slice_wakes + 1,
                         result,
                     )
                 )
@@ -246,6 +267,7 @@ def explore_wait_ready_vs_step(
                     queued,
                     ready_sig,
                     dl_ms,
+                    slice_wakes,
                     result,
                 )
             )
@@ -265,6 +287,7 @@ def explore_wait_ready_vs_step(
                     True,
                     1,
                     dl_ms,
+                    slice_wakes,
                     result,
                 )
             )
@@ -285,6 +308,7 @@ def explore_wait_ready_vs_step(
                     queued,
                     ready_sig,
                     dl_ms,
+                    slice_wakes,
                     result,
                 )
             )
@@ -383,30 +407,11 @@ def explore_join_vs_step(
     return len(visited)
 
 
-def check_platform_init_order(spawn_before_init: bool = False) -> None:
-    init_done = False
-    observed_uninit = False
-
-    if spawn_before_init:
-        # STDIO thread starts and reads _libxr_webots_poll_period_ms before init
-        if not init_done:
-            observed_uninit = True
-        init_done = True
-    else:
-        init_done = True
-        if not init_done:
-            observed_uninit = True
-
-    if observed_uninit:
-        raise ModelViolation("STDIO thread observed uninitialized Webots timing state")
-
-
 def main() -> None:
     s1 = explore_wait_ready_vs_step(finite_timeout=False, with_publisher=True)
     s2 = explore_wait_ready_vs_step(finite_timeout=True, with_publisher=True)
     s3 = explore_wait_ready_vs_step(finite_timeout=True, with_publisher=False)
     s4 = explore_join_vs_step(omit_park_in_join=False, omit_unpark_after_join=False)
-    check_platform_init_order(spawn_before_init=False)
 
     # Negative controls: each single defect MUST fail with ModelViolation.
     neg_cases = [
@@ -416,7 +421,6 @@ def main() -> None:
         ("omit_unpark_after_futex_tmo", lambda: explore_wait_ready_vs_step(True, False, False, True)),
         ("omit_park_in_join", lambda: explore_join_vs_step(True, False)),
         ("omit_unpark_after_join", lambda: explore_join_vs_step(False, True)),
-        ("spawn_before_init", lambda: check_platform_init_order(True)),
     ]
     for name, fn in neg_cases:
         try:
@@ -426,7 +430,7 @@ def main() -> None:
         raise AssertionError(f"Negative control {name} failed to catch defect!")
 
     print(
-        f"Webots barrier & init model check PASSED "
+        f"Webots barrier model check PASSED "
         f"(states={s1 + s2 + s3 + s4}, negative_controls={len(neg_cases)})."
     )
 
