@@ -112,13 +112,32 @@ void LibXR::Timer::RefreshTimerInIdle()
     return;
   }
 
+  constexpr uint32_t MAX_CATCHUP_TICKS = 50U;
   static auto last_refresh_time = Timebase::GetMilliseconds();
 
-  while (static_cast<uint32_t>(Timebase::GetMilliseconds() - last_refresh_time) > 0u)
+  const auto now = Timebase::GetMilliseconds();
+  const uint32_t elapsed = static_cast<uint32_t>(now - last_refresh_time);
+  if (elapsed == 0U)
   {
-    in_timer = true;
-    last_refresh_time = (last_refresh_time + 1);
-    Timer::Refresh();
-    in_timer = false;
+    return;
   }
+
+  // 限制单次空闲调用的追赶 tick 数，避免浏览器标签页挂起恢复后阻塞事件循环。
+  // Cap catch-up ticks per idle call to avoid hanging the browser event loop after tab
+  // suspension.
+  const uint32_t ticks_to_process = std::min(elapsed, MAX_CATCHUP_TICKS);
+  if (elapsed > MAX_CATCHUP_TICKS)
+  {
+    last_refresh_time =
+        MillisecondTimestamp(static_cast<uint32_t>(now) - MAX_CATCHUP_TICKS);
+  }
+
+  in_timer = true;
+  for (uint32_t i = 0U; i < ticks_to_process; ++i)
+  {
+    last_refresh_time =
+        MillisecondTimestamp(static_cast<uint32_t>(last_refresh_time) + 1U);
+    Timer::Refresh();
+  }
+  in_timer = false;
 }

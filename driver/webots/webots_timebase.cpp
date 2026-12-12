@@ -10,11 +10,11 @@ WebotsTimebase::WebotsTimebase()
 
 MicrosecondTimestamp Timebase::GetMicroseconds()
 {
-  return _libxr_webots_time_count * 1000ULL;
+  return _libxr_webots_time_count.load(std::memory_order_acquire) * 1000ULL;
 }
 
 MillisecondTimestamp Timebase::GetMilliseconds()
 {
-  return static_cast<uint32_t>(_libxr_webots_time_count);
+  return static_cast<uint32_t>(_libxr_webots_time_count.load(std::memory_order_acquire));
 }
 }  // namespace LibXR

@@ -27,6 +27,9 @@
 
 #include "crc.hpp"
 #include "libxr_def.hpp"
+#if defined(LIBXR_SYSTEM_webots)
+#include "../webots/libxr_system.hpp"
+#endif
 #include "message.hpp"
 
 namespace LibXR
@@ -1695,13 +1698,25 @@ class LinuxSharedTopic : public Topic
 
       wait_ms = MonotonicTime::WaitSliceMilliseconds(wait_ms);
 
-      const int futex_ans = FutexWait(&control.ready_signal, 0, wait_ms);
-      if (futex_ans == 0 || errno == EAGAIN || errno == EINTR)
+      int futex_ans = 0;
+      int futex_errno = 0;
+      {
+#if defined(LIBXR_SYSTEM_webots)
+        // Webots 实时线程进入 futex 阻塞前先挂起步进屏障，防止死锁时间步推进。
+        // Park the Webots realtime thread before blocking on futex so simulation steps
+        // can advance.
+        WebotsRealtimeParkGuard park_guard(false);
+#endif
+        futex_ans = FutexWait(&control.ready_signal, 0, wait_ms);
+        futex_errno = errno;
+      }
+
+      if (futex_ans == 0 || futex_errno == EAGAIN || futex_errno == EINTR)
       {
         continue;
       }
 
-      if (errno == ETIMEDOUT)
+      if (futex_errno == ETIMEDOUT)
       {
         if (infinite_wait)
         {
