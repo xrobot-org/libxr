@@ -34,19 +34,24 @@ class STM32Watchdog : public Watchdog
    * @param config 目标超时与喂狗周期配置 / Target timeout and auto-feed configuration.
    * @note `Start()` 之前直接写入 `hiwdg_->Init` 与软件周期；`Start()` 之后仅在临界区记录
    *       挂起配置并递增代际号，由 `Feed()` 非阻塞写入硬件。降分频且重载值增大时先写
-   *       `RLR` 并待刷新生效后再降 `PR`，使按 `clock_` 换算的硬件超时不低于
-   *       `min(old_timeout_ms, new_timeout_ms)`（严格毫秒下限取决于 `clock_` 覆盖实际
-   *       LSI 上界）；`Watchdog::ThreadFun()` 会在过渡开始时将 `auto_feed_interval_ms`
-   *       收紧至不大于 `min(old_feed_ms, new_feed_ms)`，外部定时或易被抢占的喂狗上下文
-   *       仍须保证实际喂狗间隔低于上述最短超时。
+   *       `RLR` 并经一次独立刷新 `Feed()` 后再降 `PR`，使按 `clock_` 换算的目标超时
+   *       下限为 `min(old_timeout_ms, new_timeout_ms)`（`HAL_IWDG_Refresh()` 仅写
+   *       `KR=0xAAAA` 且硬件无重载完成状态位，降 `PR` 前连续两次 `Feed()` 间隔仍须覆盖
+   *       硬件 LSI 重载延迟，严格毫秒下限亦取决于 `clock_` 覆盖实际 LSI 上界）；
+   *       `Watchdog::ThreadFun()` 会在过渡开始时将 `auto_feed_interval_ms` 收紧至不大于
+   *       `min(old_feed_ms, new_feed_ms)`，外部定时或易被抢占的喂狗上下文仍须保证实际
+   *       喂狗间隔低于上述最短超时。
    *       Before `Start()`, updates `hiwdg_->Init` and software intervals directly. After
    *       `Start()`, stages the pending config and bumps `pending_gen_` under a brief
    *       critical section for non-blocking `Feed()` application. When lowering `PR`
-   *       with a larger `RLR`, `RLR` is widened and reloaded before `PR` is reduced so
-   *       the timeout computed from `clock_` never drops below
-   *       `min(old_timeout_ms, new_timeout_ms)` (strict ms guarantees assume `clock_`
-   *       covers true LSI upper drift); callers driving `Feed()` externally or under
-   *       preemption must still keep real feed intervals below that minimum.
+   *       with a larger `RLR`, `Feed()` writes the widened `RLR` first and issues a
+   *       separate refresh `Feed()` before lowering `PR`, targeting a configured floor
+   *       of `min(old_timeout_ms, new_timeout_ms)` from `clock_` (`HAL_IWDG_Refresh()`
+   *       writes `KR=0xAAAA` without polling a reload-complete flag, so consecutive
+   *       `Feed()` intervals before reducing `PR` must cover the LSI reload delay, and
+   *       strict ms guarantees assume `clock_` covers true LSI upper drift); callers
+   *       driving `Feed()` externally or under preemption must also keep real feed
+   *       intervals below that minimum.
    * @return ErrorCode 操作结果 / Operation result.
    */
   ErrorCode SetConfig(const Configuration& config) override;
@@ -56,16 +61,19 @@ class STM32Watchdog : public Watchdog
    *        non-blocking IWDG reconfiguration state machine.
    * @note `Start()` 之后须从单一喂狗上下文调用（禁止与 `Watchdog::ThreadFun()` 并发手动
    *       调用）。有挂起重配且 `IWDG->SR` 更新标志（`PVU`/`RVU`/`WVU`/`EWU`）清零时，先
-   *       刷新 `KR=0xAAAA` 再按安全顺序写 `RLR`/`PR`（降分频且重载增大时先扩 `RLR` 并待
-   *       一次刷新装载后再写 `PR`），并立即将 `auto_feed_interval_ms` 收紧至不大于
-   *       `min(old_feed_ms, new_feed_ms)`；后续 `Feed()` 均刷新 `KR=0xAAAA`，待
-   *       `IWDG->SR` 更新标志清零后提交 `timeout_ms_` 与新喂狗周期。 After `Start()`,
-   *       invoke from a single feed context. When a pending config sees clear
-   *       `IWDG->SR` update flags (`PVU`/`RVU`/`WVU`/`EWU`), `Feed()` refreshes
-   *       (`KR=0xAAAA`), updates `RLR`/`PR` in safe order (widening and reloading
-   *       `RLR` first when lowering `PR` with a larger `RLR`), clamps
-   *       `auto_feed_interval_ms`, and completes commit once those `IWDG->SR` flags
-   * clear.
+   *       刷新 `KR=0xAAAA` 再按安全顺序写 `RLR`/`PR`（降分频且重载增大时先写扩大的
+   *       `RLR`，并在下一次 `Feed()` 执行刷新之后再写 `PR`；因 `HAL_IWDG_Refresh()` 不
+   *       回读硬件计数加载完成标志，两次 `Feed()` 间隔需覆盖 LSI 重载延迟），同时立即将
+   *       `auto_feed_interval_ms` 收紧至不大于 `min(old_feed_ms, new_feed_ms)`；后续
+   *       `Feed()` 均刷新 `KR=0xAAAA`，待 `IWDG->SR` 更新标志清零后提交 `timeout_ms_` 与
+   *       新喂狗周期。 After `Start()`, invoke from a single feed context. When a pending
+   *       config sees clear `IWDG->SR` update flags (`PVU`/`RVU`/`WVU`/`EWU`), `Feed()`
+   *       refreshes (`KR=0xAAAA`), updates `RLR`/`PR` in safe order (when lowering `PR`
+   *       with a larger `RLR`, writes widened `RLR` first and issues a separate refresh
+   *       `Feed()` before lowering `PR`; `HAL_IWDG_Refresh()` does not poll a hardware
+   *       reload-complete bit, so consecutive `Feed()` intervals must cover the LSI
+   * reload delay), clamps `auto_feed_interval_ms`, and commits once those `IWDG->SR`
+   * flags clear.
    * @return ErrorCode 操作结果 / Operation result.
    */
   ErrorCode Feed() override;

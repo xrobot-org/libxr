@@ -27,9 +27,13 @@ namespace LibXR
  * @brief Linux 二进制文件闪存实现 / Linux binary-file flash implementation
  *
  * @tparam FLASH_SIZE 闪存容量（字节） / Flash size in bytes
- * @note 指向同一底层镜像文件的写/擦操作须由单一所有者串行发起。
+ * @note 指向同一底层镜像文件的写/擦操作须由单一所有者串行发起；`Write()`/`Erase()`
+ *       使用同目录临时文件配合 `rename()` 原子替换目标目录项的 inode（以保证掉电与写入
+ *       安全性），因此同一镜像上的其他独立硬链接不会被同步更新。
  *       Concurrent write/erase calls against the same backing image must be serialized by
- *       a single owner.
+ *       a single owner. `Write()`/`Erase()` use atomic temp-file + `rename()` replacement
+ * for crash safety, which replaces the target directory entry's inode and therefore does
+ * not update independent hard links to the previous inode.
  */
 template <size_t FLASH_SIZE>
 class LinuxBinaryFileFlash : public Flash
@@ -174,13 +178,56 @@ class LinuxBinaryFileFlash : public Flash
   bool write_order_check_;
   bool write_as_one_check_;
 
+  static std::string CollapseDotSegments(const std::string& p)
+  {
+    if (p.empty())
+    {
+      return {};
+    }
+    const bool is_abs = (p[0] == '/');
+    std::string out;
+    out.reserve(p.size());
+    if (is_abs)
+    {
+      out.push_back('/');
+    }
+    size_t pos = 0U;
+    while (pos < p.size())
+    {
+      while (pos < p.size() && p[pos] == '/')
+      {
+        ++pos;
+      }
+      if (pos >= p.size())
+      {
+        break;
+      }
+      const size_t next = p.find('/', pos);
+      const size_t len = (next == std::string::npos) ? (p.size() - pos) : (next - pos);
+      if (!(len == 1U && p[pos] == '.'))
+      {
+        if (!out.empty() && out.back() != '/')
+        {
+          out.push_back('/');
+        }
+        out.append(p, pos, len);
+      }
+      pos = (next == std::string::npos) ? p.size() : (next + 1U);
+    }
+    if (out.empty())
+    {
+      return ".";
+    }
+    return out;
+  }
+
   static std::string ResolveTargetPath(const std::string& path)
   {
     if (path.empty())
     {
       return {};
     }
-    std::string cur = path;
+    std::string cur = CollapseDotSegments(path);
     for (int hop = 0; hop < 40; ++hop)
     {
       struct stat st{};
@@ -221,6 +268,7 @@ class LinuxBinaryFileFlash : public Flash
           cur.append(link_buf, static_cast<size_t>(len));
         }
       }
+      cur = CollapseDotSegments(cur);
     }
     struct stat st{};
     if (::lstat(cur.c_str(), &st) != 0 || !S_ISLNK(st.st_mode))
@@ -285,7 +333,7 @@ class LinuxBinaryFileFlash : public Flash
     struct stat target_st{};
     if (::stat(target_path_.c_str(), &target_st) == 0)
     {
-      if (::access(target_path_.c_str(), W_OK) != 0)
+      if (::faccessat(AT_FDCWD, target_path_.c_str(), W_OK, AT_EACCESS) != 0)
       {
         return ErrorCode::FAILED;
       }
