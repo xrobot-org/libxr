@@ -1,0 +1,415 @@
+# LTO 防护规则（cmake/keep_out_of_lto.cmake）的内容与行为检查。
+# Content and behavior checks for cmake/keep_out_of_lto.cmake.
+#
+# 用法 / Usage:
+#   cmake -DWORK=<dir> -DCHECK=<keep_out_of_lto.cmake> -P test/automatic/cmake/keep_out_of_lto.cmake
+
+cmake_minimum_required(VERSION 3.19)
+file(REMOVE_RECURSE "${WORK}")
+file(MAKE_DIRECTORY "${WORK}")
+
+function(_run_cfg src bin out_rc out_diag)
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -S "${src}" -B "${bin}" ${ARGN}
+    RESULT_VARIABLE _rc
+    OUTPUT_VARIABLE _out
+    ERROR_VARIABLE _err
+  )
+  set(${out_rc}
+      ${_rc}
+      PARENT_SCOPE
+  )
+  set(${out_diag}
+      "${_out}\n${_err}"
+      PARENT_SCOPE
+  )
+endfunction()
+
+# Probe GNU or Clang compiler; skip on MSVC/unsupported hosts.
+file(MAKE_DIRECTORY "${WORK}/probe_src")
+file(WRITE "${WORK}/probe_src/p.c" "int main(void) { return 0; }\n")
+file(
+  WRITE "${WORK}/probe_src/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)
+project(probe LANGUAGES C)
+if(NOT (CMAKE_C_COMPILER_ID MATCHES \"GNU|Clang\"))
+  message(FATAL_ERROR \"NOT_GNU_OR_CLANG: \${CMAKE_C_COMPILER_ID}\")
+endif()"
+)
+_run_cfg("${WORK}/probe_src" "${WORK}/probe_bin" _probe_rc _probe_diag)
+if(NOT _probe_rc EQUAL 0 AND _probe_diag MATCHES "NOT_GNU_OR_CLANG")
+  message(STATUS "Skipping keep_out_of_lto test: requires GNU or Clang compiler.")
+  return()
+endif()
+
+# Case 1: 普通路径、深层 tasks.c、INTERFACE_SOURCES、条件 genex、跳过表达式、LIBXR_EXTRA_NO_LTO_SOURCES
+set(_s1 "${WORK}/case1_src")
+file(MAKE_DIRECTORY "${_s1}/sub/debug" "${_s1}/third_party/kernel" "${_s1}/custom")
+foreach(
+  _f IN
+  ITEMS sub/wrap.c
+        sub/iface.c
+        sub/cond.c
+        sub/nested.c
+        sub/trail.c
+        sub/prefixed.c
+        sub/debug/frag.c
+        sub/frag.c
+        sub/multi1.c
+        sub/multi2.c
+        sub/mix_ok.c
+        sub/mix_dbg.c
+        sub/mix_a.c
+        sub/mix_b.c
+        sub/normal.c
+        sub/obj.c
+        sub/zero1.c
+        sub/zero2.c
+        sub/zero3.c
+        sub/inst.c
+        third_party/kernel/tasks.c
+        custom/manual_wrap.c
+)
+  file(WRITE "${_s1}/${_f}" "int fn(void) { return 0; }\n")
+endforeach()
+file(
+  WRITE "${_s1}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)
+project(case1 LANGUAGES C)
+include(\"${CHECK}\")
+set(LIBXR_EXTRA_NO_LTO_SOURCES \"custom/manual_wrap.c\")
+foreach(_p IN ITEMS wrap iface cond nested trail prefixed frag multi1 multi2 mix_ok mix_dbg mix_a mix_b tasks)
+  xr_keep_sources_out_of_lto(\"(^|/)\${_p}\\\\.c$\" REQUIRED)
+endforeach()
+xr_keep_sources_out_of_lto(\"(^|/)zero[123]\\\\.c$\")
+xr_keep_sources_out_of_lto(\"(^|/)inst\\\\.c$\")
+add_library(obj_lib OBJECT sub/obj.c)
+add_library(iface_lib INTERFACE)
+target_sources(iface_lib INTERFACE \"$<BUILD_INTERFACE:${_s1}/sub/iface.c>\")
+add_executable(app
+  sub/wrap.c sub/normal.c third_party/kernel/tasks.c
+  \"$<TARGET_OBJECTS:obj_lib>\"
+  \"$<0:${_s1}/sub/zero1.c;${_s1}/sub/zero2.c;${_s1}/sub/zero3.c>\"
+  \"$<INSTALL_INTERFACE:sub/inst.c>\"
+  \"$<BUILD_INTERFACE:${_s1}/sub/multi1.c;${_s1}/sub/multi2.c>\"
+  \"$<BUILD_INTERFACE:$<TARGET_PROPERTY:unknown>;${_s1}/sub/mix_ok.c;$<$<CONFIG:Debug>:${_s1}/sub/mix_dbg.c>>\"
+  \"$<BUILD_INTERFACE:$<$<CONFIG:Debug>:${_s1}/sub/mix_a.c;${_s1}/sub/mix_b.c>;$<TARGET_PROPERTY:unknown>>\"
+  \"$<$<BOOL:ON>:${_s1}/sub/cond.c>\"
+  \"$<$<AND:$<BOOL:ON>,$<BOOL:1>>:$<BUILD_INTERFACE:${_s1}/sub/nested.c>>\"
+  \"$<BUILD_INTERFACE:$<1:${_s1}/sub/trail.c>;>\"
+  \"${_s1}/sub/$<1:prefixed.c>\"
+  \"${_s1}/sub/$<$<CONFIG:Debug>:debug/>frag.c\"
+)
+target_compile_options(app PRIVATE -flto)
+target_link_libraries(app PRIVATE iface_lib)
+function(_verify_opts)
+  foreach(_f IN ITEMS sub/wrap.c sub/iface.c sub/cond.c sub/nested.c sub/trail.c sub/prefixed.c sub/debug/frag.c sub/frag.c sub/multi1.c sub/multi2.c sub/mix_ok.c sub/mix_dbg.c sub/mix_a.c sub/mix_b.c third_party/kernel/tasks.c custom/manual_wrap.c)
+    get_source_file_property(_opts \"${_s1}/\${_f}\" COMPILE_OPTIONS)
+    if(NOT \"-fno-lto\" IN_LIST _opts)
+      message(FATAL_ERROR \"case1: missing -fno-lto on \${_f}: \${_opts}\")
+    endif()
+  endforeach()
+  foreach(_f IN ITEMS sub/normal.c sub/obj.c sub/zero1.c sub/zero2.c sub/zero3.c sub/inst.c)
+    get_source_file_property(_opts \"${_s1}/\${_f}\" COMPILE_OPTIONS)
+    if(_opts AND \"-fno-lto\" IN_LIST _opts)
+      message(FATAL_ERROR \"case1: unexpected -fno-lto on \${_f}: \${_opts}\")
+    endif()
+  endforeach()
+  message(STATUS \"CASE1_VERIFIED\")
+endfunction()
+cmake_language(DEFER CALL _verify_opts)"
+)
+_run_cfg("${_s1}" "${WORK}/case1_bin" _rc1 _diag1)
+if(NOT _rc1 EQUAL 0
+   OR NOT _diag1 MATCHES "CASE1_VERIFIED"
+   OR _diag1 MATCHES "matched no target sources"
+)
+  message(FATAL_ERROR "case1 failed (rc=${_rc1}):\n${_diag1}")
+endif()
+
+# Case 2 & Case 3: 逐条 REQUIRED 告警、LIBXR_EXTRA_NO_LTO_SOURCES 不屏蔽缺失、IGNORE_MISSING、不存在报错
+set(_s2 "${WORK}/case2_src")
+file(MAKE_DIRECTORY "${_s2}")
+file(WRITE "${_s2}/main.cpp" "int main() { return 0; }\n")
+file(WRITE "${_s2}/extra_uart.c" "int extra_uart(void) { return 0; }\n")
+file(
+  WRITE "${_s2}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)
+project(case2 LANGUAGES C CXX)
+include(\"${CHECK}\")
+option(ENABLE_REQ \"\" ON)
+option(ENABLE_OPT \"\" OFF)
+option(TARGET_LTO \"\" OFF)
+if(ENABLE_REQ)
+  xr_keep_sources_out_of_lto(\"(^|/)missing_tasks\\\\.c$\" REQUIRED)
+  xr_keep_sources_out_of_lto(\"(^|/)extra_uart\\\\.c$\" REQUIRED)
+endif()
+if(ENABLE_OPT)
+  xr_keep_sources_out_of_lto(\"(^|/)optional_hal_pcd\\\\.c$\")
+endif()
+add_executable(app main.cpp extra_uart.c)
+if(TARGET_LTO)
+  target_compile_options(app PRIVATE -flto)
+endif()"
+)
+
+_run_cfg(
+  "${_s2}"
+  "${WORK}/case2a_bin"
+  _rc2a
+  _diag2a
+  -DENABLE_REQ=ON
+  -DTARGET_LTO=ON
+  -DLIBXR_EXTRA_NO_LTO_SOURCES=extra_uart.c
+)
+if(NOT _rc2a EQUAL 0
+   OR NOT _diag2a MATCHES "missing_tasks"
+   OR _diag2a MATCHES "extra_uart"
+)
+  message(FATAL_ERROR "case2a failed:\n${_diag2a}")
+endif()
+
+_run_cfg(
+  "${_s2}"
+  "${WORK}/case2b_bin"
+  _rc2b
+  _diag2b
+  -DENABLE_REQ=ON
+  -DTARGET_LTO=ON
+  -DLIBXR_NO_LTO_IGNORE_MISSING=ON
+)
+if(NOT _rc2b EQUAL 0 OR _diag2b MATCHES "matched no target sources")
+  message(FATAL_ERROR "case2b: IGNORE_MISSING did not silence warning:\n${_diag2b}")
+endif()
+
+_run_cfg(
+  "${_s2}"
+  "${WORK}/case2c_bin"
+  _rc2c
+  _diag2c
+  -DENABLE_REQ=OFF
+  -DENABLE_OPT=ON
+  -DTARGET_LTO=ON
+)
+if(NOT _rc2c EQUAL 0 OR _diag2c MATCHES "matched no target sources")
+  message(FATAL_ERROR "case2c: unexpected warning for non-REQUIRED:\n${_diag2c}")
+endif()
+
+_run_cfg("${_s2}" "${WORK}/case2d_bin" _rc2d _diag2d -DENABLE_REQ=ON -DTARGET_LTO=OFF)
+if(NOT _rc2d EQUAL 0 OR _diag2d MATCHES "matched no target sources")
+  message(FATAL_ERROR "case2d: unexpected warning without LTO:\n${_diag2d}")
+endif()
+
+# Case 2e: 顶层 LANGUAGES NONE + 子目录启用编译器、CMAKE_C_FLAGS=-flto 及普通变量 EXTRA 均应生效
+set(_s2e "${WORK}/case2e_src")
+file(MAKE_DIRECTORY "${_s2e}/sub")
+file(WRITE "${_s2e}/sub/app.c" "int main(void) { return 0; }\n")
+file(WRITE "${_s2e}/sub_extra.c" "int sub_extra(void) { return 0; }\n")
+file(
+  WRITE "${_s2e}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(super LANGUAGES NONE)\nadd_subdirectory(sub)\nfunction(_v2e)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/sub_extra.c\" COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2e missing -fno-lto on sub_extra.c: \${_o}\")\n  endif()\n  message(STATUS \"CASE2E_EXTRA_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2e)\n"
+)
+file(
+  WRITE "${_s2e}/sub/CMakeLists.txt"
+  "project(sub LANGUAGES C)\nset(CMAKE_C_FLAGS \"\${CMAKE_C_FLAGS} -flto\")\ninclude(\"${CHECK}\")\nset(LIBXR_EXTRA_NO_LTO_SOURCES sub_extra.c)\nxr_keep_sources_out_of_lto(\"(^|/)missing_tasks\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\n"
+)
+_run_cfg("${_s2e}" "${WORK}/case2e_bin" _rc2e _diag2e)
+if(NOT _rc2e EQUAL 0
+   OR NOT _diag2e MATCHES "missing_tasks"
+   OR NOT _diag2e MATCHES "CASE2E_EXTRA_OK"
+)
+  message(FATAL_ERROR "case2e failed under LANGUAGES NONE superbuild:\n${_diag2e}")
+endif()
+
+# Case 2f: INTERFACE 库 -flto 与目录级 add_compile_options(-flto) 均应触发 REQUIRED 告警
+set(_s2f "${WORK}/case2f_src")
+file(MAKE_DIRECTORY "${_s2f}")
+file(WRITE "${_s2f}/app.c" "int main(void) { return 0; }\n")
+file(
+  WRITE "${_s2f}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(iface_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_library(iface_opts INTERFACE)\ntarget_compile_options(iface_opts INTERFACE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)missing_tasks\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_link_libraries(app PRIVATE iface_opts)\n"
+)
+_run_cfg("${_s2f}" "${WORK}/case2f_bin" _rc2f _diag2f)
+if(NOT _rc2f EQUAL 0 OR NOT _diag2f MATCHES "missing_tasks")
+  message(
+    FATAL_ERROR "case2f failed to detect INTERFACE_COMPILE_OPTIONS -flto:\n${_diag2f}"
+  )
+endif()
+# Case 2g: 目录级 add_compile_options(-flto) 应触发 REQUIRED 告警
+set(_s2g "${WORK}/case2g_src")
+file(MAKE_DIRECTORY "${_s2g}")
+file(WRITE "${_s2g}/app.c" "int main(void) { return 0; }\n")
+file(
+  WRITE "${_s2g}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(dir_lto LANGUAGES C)\nadd_compile_options(-flto)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_dir_lto\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\n"
+)
+_run_cfg("${_s2g}" "${WORK}/case2g_bin" _rc2g _diag2g)
+if(NOT _rc2g EQUAL 0 OR NOT _diag2g MATCHES "missing_dir_lto")
+  message(FATAL_ERROR "case2g failed:\n${_diag2g}")
+endif()
+
+# Case 2h: 嵌套子目录在零 xr_keep_sources_out_of_lto 调用时后置 LIBXR_EXTRA_NO_LTO_SOURCES 仍须生效
+set(_s2h "${WORK}/case2h_src")
+file(MAKE_DIRECTORY "${_s2h}/bsp")
+file(WRITE "${_s2h}/bsp/app.c" "int main(void) { return 0; }\n")
+file(WRITE "${_s2h}/bsp/post_extra.c" "int post_extra(void) { return 0; }\n")
+file(
+  WRITE "${_s2h}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(nested_post_extra LANGUAGES C)\nadd_subdirectory(bsp)\nfunction(_v2h)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/bsp/post_extra.c\" TARGET_DIRECTORY app COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2h missing -fno-lto on bsp/post_extra.c: \${_o}\")\n  endif()\n  message(STATUS \"CASE2H_POST_EXTRA_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2h)\n"
+)
+file(
+  WRITE "${_s2h}/bsp/CMakeLists.txt"
+  "include(\"${CHECK}\")\n_xr_ensure_no_lto_deferred()\nadd_executable(app app.c post_extra.c)\nset(LIBXR_EXTRA_NO_LTO_SOURCES bsp/post_extra.c)\n"
+)
+_run_cfg("${_s2h}" "${WORK}/case2h_bin" _rc2h _diag2h)
+if(NOT _rc2h EQUAL 0 OR NOT _diag2h MATCHES "CASE2H_POST_EXTRA_OK")
+  message(FATAL_ERROR "case2h failed:\n${_diag2h}")
+endif()
+
+# Case 2i: 嵌套子目录通过普通变量设置 LIBXR_NO_LTO_IGNORE_MISSING=ON 应屏蔽顶层 DEFER 告警
+set(_s2i "${WORK}/case2i_src")
+file(MAKE_DIRECTORY "${_s2i}/bsp")
+file(WRITE "${_s2i}/bsp/app.c" "int main(void) { return 0; }\n")
+file(
+  WRITE "${_s2i}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(nested_ignore_missing LANGUAGES C)\nadd_subdirectory(bsp)\n"
+)
+file(
+  WRITE "${_s2i}/bsp/CMakeLists.txt"
+  "set(LIBXR_NO_LTO_IGNORE_MISSING ON)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_nested\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_compile_options(app PRIVATE -flto)\n"
+)
+_run_cfg("${_s2i}" "${WORK}/case2i_bin" _rc2i _diag2i)
+if(NOT _rc2i EQUAL 0 OR _diag2i MATCHES "missing_nested")
+  message(
+    FATAL_ERROR "case2i failed to honor nested LIBXR_NO_LTO_IGNORE_MISSING:\n${_diag2i}"
+  )
+endif()
+
+# Case 2j: 带引号的 SHELL:"-flto" 仍应触发 REQUIRED 告警
+set(_s2j "${WORK}/case2j_src")
+file(MAKE_DIRECTORY "${_s2j}")
+file(WRITE "${_s2j}/app.c" "int main(void) { return 0; }\n")
+file(
+  WRITE "${_s2j}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(shell_quoted_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_shell_lto\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_compile_options(app PRIVATE [=[SHELL:\"-flto\"]=])\n"
+)
+_run_cfg("${_s2j}" "${WORK}/case2j_bin" _rc2j _diag2j)
+if(NOT _rc2j EQUAL 0 OR NOT _diag2j MATCHES "missing_shell_lto")
+  message(FATAL_ERROR "case2j failed to detect SHELL:\"-flto\":\n${_diag2j}")
+endif()
+
+# Case 2k: add_custom_command(OUTPUT gen_tasks.c) 相对路径生成源码位于构建目录而非源码目录
+set(_s2k "${WORK}/case2k_src")
+file(MAKE_DIRECTORY "${_s2k}")
+file(WRITE "${_s2k}/tmpl.c" "int gen_tasks(void) { return 0; }\n")
+file(
+  WRITE "${_s2k}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(generated_src_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_custom_command(OUTPUT gen_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/gen_tasks.c)\nadd_library(gen_lib STATIC gen_tasks.c)\ntarget_compile_options(gen_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)gen_tasks\\\\.c$\" REQUIRED)\nfunction(_v2k)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/gen_tasks.c\" TARGET_DIRECTORY gen_lib COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2k missing -fno-lto on generated binary-dir source: \${_o}\")\n  endif()\n  message(STATUS \"CASE2K_GENERATED_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2k)\n"
+)
+_run_cfg("${_s2k}" "${WORK}/case2k_bin" _rc2k _diag2k)
+if(NOT _rc2k EQUAL 0
+   OR NOT _diag2k MATCHES "CASE2K_GENERATED_OK"
+   OR _diag2k MATCHES "matched no target sources"
+)
+  message(FATAL_ERROR "case2k failed on generated source:\n${_diag2k}")
+endif()
+
+# Case 2l: 源码目录已有同名文件时，add_custom_command(OUTPUT ...) 生成源码仍须命中构建目录副本
+set(_s2l "${WORK}/case2l_src")
+file(MAKE_DIRECTORY "${_s2l}")
+file(WRITE "${_s2l}/co_tasks.c" "int co_src(void) { return 0; }\n")
+file(WRITE "${_s2l}/co_tmpl.c" "int co_gen(void) { return 0; }\n")
+file(
+  WRITE "${_s2l}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(coexist_gen_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_custom_command(OUTPUT co_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/co_tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/co_tasks.c)\nadd_library(co_lib STATIC co_tasks.c)\ntarget_compile_options(co_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)co_tasks\\\\.c$\" REQUIRED)\nfunction(_v2l)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/co_tasks.c\" TARGET_DIRECTORY co_lib COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2l missing -fno-lto on coexisting generated source: \${_o}\")\n  endif()\n  message(STATUS \"CASE2L_COEXIST_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2l)\n"
+)
+_run_cfg("${_s2l}" "${WORK}/case2l_bin" _rc2l _diag2l)
+if(NOT _rc2l EQUAL 0
+   OR NOT _diag2l MATCHES "CASE2L_COEXIST_OK"
+   OR _diag2l MATCHES "matched no target sources"
+)
+  message(FATAL_ERROR "case2l failed on coexisting generated source:\n${_diag2l}")
+endif()
+
+# Case 2m: CMake 3.19 CMP0115 省略扩展名写法（add_library(... ext_tasks)）仍须匹配 ext_tasks.c
+set(_s2m "${WORK}/case2m_src")
+file(MAKE_DIRECTORY "${_s2m}")
+file(WRITE "${_s2m}/ext_tasks.c" "int ext_tasks(void) { return 0; }\n")
+file(
+  WRITE "${_s2m}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_ext_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_library(ext_lib STATIC ext_tasks)\ntarget_compile_options(ext_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)ext_tasks\\\\.c$\" REQUIRED)\nfunction(_v2m)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/ext_tasks.c\" TARGET_DIRECTORY ext_lib COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2m missing -fno-lto on extensionless source: \${_o}\")\n  endif()\n  message(STATUS \"CASE2M_EXTENSIONLESS_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2m)\n"
+)
+_run_cfg("${_s2m}" "${WORK}/case2m_bin" _rc2m _diag2m)
+if(NOT _rc2m EQUAL 0
+   OR NOT _diag2m MATCHES "CASE2M_EXTENSIONLESS_OK"
+   OR _diag2m MATCHES "matched no target sources"
+)
+  message(FATAL_ERROR "case2m failed on extensionless source:\n${_diag2m}")
+endif()
+
+_run_cfg(
+  "${_s2}"
+  "${WORK}/case3_bin"
+  _rc3
+  _diag3
+  -DENABLE_REQ=OFF
+  -DENABLE_OPT=ON
+  -DLIBXR_EXTRA_NO_LTO_SOURCES=no_such_file.c
+)
+if(_rc3 EQUAL 0 OR NOT _diag3 MATCHES "does not exist")
+  message(
+    FATAL_ERROR "case3: expected FATAL_ERROR for nonexistent extra source:\n${_diag3}"
+  )
+endif()
+
+# Case 4: 真实 --wrap + -flto 回归（先探测 -O2 -flto 链接，支持时配置/构建/运行必须成功）
+file(MAKE_DIRECTORY "${WORK}/lto_probe_src")
+file(WRITE "${WORK}/lto_probe_src/p.c" "int main(void) { return 0; }\n")
+file(
+  WRITE "${WORK}/lto_probe_src/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(lto_probe LANGUAGES C)\nadd_executable(p p.c)\ntarget_compile_options(p PRIVATE -O2 -flto)\ntarget_link_options(p PRIVATE -flto)\n"
+)
+_run_cfg("${WORK}/lto_probe_src" "${WORK}/lto_probe_bin" _lp_cfg _lp_diag)
+set(_host_lto FALSE)
+if(_lp_cfg EQUAL 0)
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" --build "${WORK}/lto_probe_bin"
+    RESULT_VARIABLE _lp_bld
+    OUTPUT_QUIET ERROR_QUIET
+  )
+  if(_lp_bld EQUAL 0)
+    set(_host_lto TRUE)
+  endif()
+endif()
+
+if(_host_lto)
+  set(_s4 "${WORK}/case4_src")
+  set(_b4 "${WORK}/case4_bin")
+  file(MAKE_DIRECTORY "${_s4}")
+  file(WRITE "${_s4}/wrapped.c" "int target_tick(void) { return 1; }\n")
+  file(
+    WRITE "${_s4}/wrapper.c"
+    "extern int __real_target_tick(void);\nint __wrap_target_tick(void) { return __real_target_tick() + 41; }\n"
+  )
+  file(
+    WRITE "${_s4}/main.c"
+    "extern int target_tick(void);\nint main(void) { return target_tick() == 42 ? 0 : 1; }\n"
+  )
+  file(
+    WRITE "${_s4}/CMakeLists.txt"
+    "cmake_minimum_required(VERSION 3.19)\nproject(case4 LANGUAGES C)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)wrapped\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)wrapper\\\\.c$\" REQUIRED)\nadd_executable(wrap_lto_test main.c wrapped.c wrapper.c)\ntarget_compile_options(wrap_lto_test PRIVATE -O2 -flto)\ntarget_link_options(wrap_lto_test PRIVATE -flto -Wl,--wrap=target_tick)\nadd_custom_target(run_wrap_lto_test COMMAND \$<TARGET_FILE:wrap_lto_test> DEPENDS wrap_lto_test)\n"
+  )
+  _run_cfg("${_s4}" "${_b4}" _rc4_cfg _diag4_cfg)
+  if(NOT _rc4_cfg EQUAL 0)
+    message(FATAL_ERROR "case4 configure failed:\n${_diag4_cfg}")
+  endif()
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" --build "${_b4}" --target run_wrap_lto_test
+    RESULT_VARIABLE _rc4_run
+    OUTPUT_VARIABLE _o4b
+    ERROR_VARIABLE _e4b
+  )
+  if(NOT _rc4_run EQUAL 0)
+    message(FATAL_ERROR "case4 build/run failed:\n${_o4b}\n${_e4b}")
+  endif()
+endif()

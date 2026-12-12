@@ -18,4 +18,4 @@ target_compile_definitions(
 # function is defined in assembly, so LTO does not apply to it; tick.cpp still stays out
 # of LTO (see cmake/keep_out_of_lto.cmake).
 target_link_options(${PROJECT_NAME} INTERFACE "-Wl,--wrap=_tx_timer_interrupt")
-xr_keep_sources_out_of_lto("system/threadx/tick\\.cpp$")
+xr_keep_sources_out_of_lto("system/threadx/tick\\.cpp$" REQUIRED)
