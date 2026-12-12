@@ -9,9 +9,9 @@ namespace LibXR
 {
 
 /**
- * @brief STM32 极短临界区 RAII PRIMASK 保护器（< 1 us，仅用于寄存器/状态字读写，禁止调用
- * OS API） / RAII PRIMASK guard for sub-microsecond STM32 critical sections
- * (register/state access only; OS API calls are forbidden inside).
+ * @brief STM32 极短临界区 RAII PRIMASK 保护器（设计目标 < 1 us，仅用于寄存器/状态字读写，
+ * 禁止调用 OS API） / RAII PRIMASK guard for short STM32 critical sections
+ * (target < 1 us; register/state access only; OS API calls are forbidden inside).
  */
 class STM32PrimaskGuard
 {

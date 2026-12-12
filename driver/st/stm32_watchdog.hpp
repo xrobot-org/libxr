@@ -43,15 +43,16 @@ class STM32Watchdog : public Watchdog
    * @brief 喂狗并推进非阻塞 IWDG 重配状态机 / Refresh watchdog and advance the
    *        non-blocking IWDG reconfiguration state machine.
    * @note `Start()` 之后须从单一喂狗上下文调用（禁止与 `Watchdog::ThreadFun()` 并发手动
-   *       调用）。有挂起重配且 `IWDG->SR` 空闲时，先写 `KR=0xAAAA` 喂满旧窗口，再写
-   *       `KR=0x5555` 与 `PR`/`RLR` 并立即钳位较短的 `auto_feed_interval_ms` 返回；
-   *       后续 `Feed()` 均执行 `KR=0xAAAA`，待 `IWDG->SR` 清零后即加载新 `RLR` 并正式提交
-   *       `timeout_ms_` 与 `auto_feed_interval_ms`。
-   *       After `Start()`, invoke from a single feed context. When a pending config sees
-   *       clear `IWDG->SR` flags, step 1 refreshes (`KR=0xAAAA`), writes `PR`/`RLR` under
-   *       `KR=0x5555`, clamps `auto_feed_interval_ms`, and returns immediately.
-   * Subsequent `Feed()` calls keep refreshing and complete the commit once `IWDG->SR`
-   * clears.
+   *       调用）。有挂起重配且 `IWDG->SR` 更新标志（`PVU`/`RVU`/`WVU`）清零时，先写
+   *       `KR=0xAAAA` 喂满旧窗口，再写 `KR=0x5555` 与 `PR`/`RLR`，并按降分频过渡窗口与
+   *       新周期收紧 `auto_feed_interval_ms` 返回；后续 `Feed()` 均执行
+   * `KR=0xAAAA`，待相关 `IWDG->SR` 更新标志清零后即加载新 `RLR` 并正式提交 `timeout_ms_`
+   * 与 `auto_feed_interval_ms`。 After `Start()`, invoke from a single feed context. When
+   * a pending config sees clear `IWDG->SR` update flags (`PVU`/`RVU`/`WVU`), step 1
+   * refreshes (`KR=0xAAAA`), writes `PR`/`RLR` under `KR=0x5555`, clamps
+   * `auto_feed_interval_ms` for the prescaler transition window, and returns immediately.
+   * Subsequent `Feed()` calls keep refreshing and complete the commit once those
+   * `IWDG->SR` update flags clear.
    * @return ErrorCode 操作结果 / Operation result.
    */
   ErrorCode Feed() override;
@@ -77,8 +78,10 @@ class STM32Watchdog : public Watchdog
   uint32_t pending_gen_ = 0;
   uint32_t syncing_gen_ = 0;
   uint32_t applied_gen_ = 0;
-  bool started_ = false;  ///< IWDG 已启动标志 / Whether IWDG has started
-  bool syncing_ = false;  ///< PR/RLR 正在等待硬件 SR 同步 / PR/RLR awaiting SR sync
+  bool started_ = false;         ///< IWDG 已启动标志 / Whether IWDG has started
+  bool init_confirmed_ = false;  ///< 初始配置已在硬件确认 / Initial HW config confirmed
+  bool syncing_ =
+      false;  ///< PR/RLR 正在等待硬件 SR 更新标志同步 / PR/RLR awaiting SR sync
 };
 
 }  // namespace LibXR

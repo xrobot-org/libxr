@@ -116,6 +116,7 @@ ErrorCode STM32Watchdog::Feed()
         auto_feed_interval_ms = pending_.feed_ms;
       }
       applied_gen_ = syncing_gen_;
+      init_confirmed_ = true;
       syncing_ = false;
     }
     return ErrorCode::OK;
@@ -162,9 +163,23 @@ ErrorCode STM32Watchdog::Feed()
     syncing_cfg_ = snap;
     syncing_gen_ = snap_gen;
     syncing_ = true;
-    if (snap.feed_ms < auto_feed_interval_ms)
+    uint32_t max_feed = snap.feed_ms;
+    const uint8_t old_pr = static_cast<uint8_t>(hiwdg_->Init.Prescaler);
+    if (snap.prescaler < old_pr)
     {
-      auto_feed_interval_ms = snap.feed_ms;
+      // 降低分频时旧计数值在新分频下会成倍加快；按过渡期最短有效超时的一半收紧喂狗周期。
+      // Lowering prescaler speeds up the loaded old counter; clamp feed period to half
+      // the scaled transition window until Step 2 reloads the new RLR.
+      const uint32_t eff_timeout = timeout_ms_ >> (old_pr - snap.prescaler);
+      const uint32_t safe_sync_feed = (eff_timeout > 2U) ? (eff_timeout / 2U) : 1U;
+      if (safe_sync_feed < max_feed)
+      {
+        max_feed = safe_sync_feed;
+      }
+    }
+    if (max_feed < auto_feed_interval_ms)
+    {
+      auto_feed_interval_ms = max_feed;
     }
   }
   return ErrorCode::OK;
@@ -177,7 +192,7 @@ ErrorCode STM32Watchdog::Start()
     if (started_)
     {
       auto_feed_ = true;
-      return ErrorCode::OK;
+      return init_confirmed_ ? ErrorCode::OK : ErrorCode::FAILED;
     }
     started_ = true;
     auto_feed_ = true;
@@ -187,9 +202,23 @@ ErrorCode STM32Watchdog::Start()
   if (status != HAL_OK)
   {
     (void)HAL_IWDG_Refresh(hiwdg_);
+    STM32PrimaskGuard guard;
+    if (applied_gen_ == pending_gen_)
+    {
+      pending_.prescaler = static_cast<uint8_t>(hiwdg_->Init.Prescaler);
+      pending_.reload = static_cast<uint16_t>(hiwdg_->Init.Reload);
+      pending_.timeout_ms = timeout_ms_;
+      pending_.feed_ms = auto_feed_interval_ms;
+      ++pending_gen_;
+    }
+    return ErrorCode::FAILED;
   }
 
-  return status == HAL_OK ? ErrorCode::OK : ErrorCode::FAILED;
+  {
+    STM32PrimaskGuard guard;
+    init_confirmed_ = true;
+  }
+  return ErrorCode::OK;
 }
 
 ErrorCode STM32Watchdog::Stop()

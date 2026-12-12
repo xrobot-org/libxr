@@ -249,7 +249,7 @@ ErrorCode STM32PWM::SetConfig(Configuration config)
     }
   }
 
-  if (!found || period == 0)
+  if (!found || period < 2U)
   {
     return ErrorCode::INIT_ERR;
   }

@@ -373,6 +373,10 @@ class LinuxBinaryFileFlash : public Flash
       return ErrorCode::FAILED;
     }
 
+    // rename 成功后新镜像已原子生效；父目录 fsync 为尽力而为以增强目录项掉电持久性，
+    // 不回滚或误报失败以保持 flash_area_ 与磁盘镜像一致。
+    // After rename succeeds the new image is committed; parent directory fsync is
+    // best-effort for directory-entry durability so flash_area_ stays consistent.
     const int dir_fd = ::open(parent_dir_.c_str(), O_RDONLY | O_DIRECTORY);
     if (dir_fd >= 0)
     {

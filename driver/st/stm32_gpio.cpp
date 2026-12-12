@@ -201,7 +201,7 @@ ErrorCode STM32GPIO::EnableInterrupt()
     imr = imr | PIN_MASK;
   }
 #elif defined(SYSCFG)
-  if constexpr (HasSyscfgIoIer<decltype(*SYSCFG)>::value)
+  if constexpr (HasSyscfgIoIer<std::remove_reference_t<decltype(*SYSCFG)>>::value)
   {
     const uint32_t IO_MASK = PortExtiPinMask(port_, pin_);
     STM32PrimaskGuard guard;
@@ -226,7 +226,7 @@ ErrorCode STM32GPIO::DisableInterrupt()
     imr = imr & ~PIN_MASK;
   }
 #elif defined(SYSCFG)
-  if constexpr (HasSyscfgIoIer<decltype(*SYSCFG)>::value)
+  if constexpr (HasSyscfgIoIer<std::remove_reference_t<decltype(*SYSCFG)>>::value)
   {
     // STM32WB0/WL3 通过 SYSCFG->IO_IER 按引脚屏蔽，避免电平触发下产生中断风暴。
     // Mask per-pin via SYSCFG->IO_IER on STM32WB0/WL3 so shared NVIC stays safe.
