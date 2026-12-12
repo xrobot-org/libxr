@@ -79,13 +79,13 @@ class Timer
    * @details
    * 该方法创建一个新的周期性任务，任务将在 `cycle` 毫秒的周期内运行。
    * 若 `cycle` 小于等于 0，则会触发 `ASSERT` 断言。
-   * 在由 `RefreshTimerInIdle()` 驱动的单线程事件循环平台（如 WebAsm）上，单次空闲调用
-   * 的追赶 tick 数上限与积压合并语义见 `RefreshTimerInIdle()` 说明。
+   * 在 WebAsm 等需经由 `RefreshTimerInIdle()` 驱动的平台上，追赶与积压处理语义见
+   * `RefreshTimerInIdle()` 说明。
    *
    * This method creates a new periodic task that runs in a cycle of `cycle` milliseconds.
-   * If `cycle` is less than or equal to 0, it triggers an `ASSERT` assertion. On
-   * event-loop platforms driven by `RefreshTimerInIdle()` (such as WebAsm), catch-up
-   * caps and backlog folding semantics follow `RefreshTimerInIdle()`.
+   * If `cycle` is less than or equal to 0, it triggers an `ASSERT` assertion. On targets
+   * driven via `RefreshTimerInIdle()` (such as WebAsm and `none`), idle catch-up
+   * behavior follows `RefreshTimerInIdle()`.
    */
   template <typename ArgType>
   [[nodiscard]] static TimerHandle CreateTask(void (*fun)(ArgType), ArgType arg,
@@ -211,12 +211,17 @@ class Timer
    * @brief  在空闲时刷新定时器 / Refreshes the timer during idle time
    *
    * @details
-   * 在单线程事件循环平台（如 WebAsm）上，单次调用最多逐 tick 执行 `50` 次
-   * `Timer::Refresh()`；若距离上次刷新超过 `50` 毫秒，超出部分的积压回调将被合并
-   * 折叠（长周期定时器按余量折算并最多补触发一次，短周期积压不按次数补放）。
-   * On single-threaded event-loop targets (such as WebAsm), each call runs at most `50`
-   * catch-up ticks of `Timer::Refresh()`; longer idle gaps fold and coalesce overdue
-   * callbacks (long-period timers keep cycle remainder with at most one catch-up firing).
+   * 在 WebAsm 平台（`system/webasm/libxr_system.cpp`）上，单次调用最多按时间顺序处理
+   * `50` 个长周期到期事件步（每个长周期定时器在积压期内最多触发一次）并随后执行至多
+   * `50` 次逐 tick `Timer::Refresh()`，其余更长空闲间隔按周期余量静音折叠，以防
+   * 回调风暴；在 `none` 平台（`system/none/libxr_system.cpp`）上，每次调用仅推进 `1`
+   * 个欠下的 tick 并保留其余积压由后续调用逐步追赶。
+   * On WebAsm (`system/webasm/libxr_system.cpp`), each call processes at most `50`
+   * chronological long-period expiry steps (at most one catch-up firing per timer) plus
+   * up to `50` trailing per-tick `Timer::Refresh()` calls, silently folding any further
+   * excess by cycle remainder to prevent callback storms; on `none`
+   * (`system/none/libxr_system.cpp`), each call advances `1` overdue tick and retains
+   * remaining backlog across subsequent calls.
    */
   static void RefreshTimerInIdle();
 

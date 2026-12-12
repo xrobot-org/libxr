@@ -4,7 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
-#include <vector>
+#include <unordered_set>
 
 #include "libxr_assert.hpp"
 #include "libxr_def.hpp"
@@ -124,29 +124,19 @@ void LibXR::Timer::RefreshTimerInIdle()
   }
 
   // 限制单次空闲调用的追赶 tick 数，避免浏览器标签页挂起恢复后回调风暴阻塞事件循环；
-  // 超出部分按长周期定时器的最先到期时刻分段静音快进并逐个触发（每个长周期定时器在
-  // 单次追赶窗口内最多触发一次），确保 Start()/Stop()/SetCycle() 严格按时间顺序生效。
+  // 超出部分按长周期定时器的最先到期时刻最多推进 MAX_CATCHUP_TICKS 个事件步（每个
+  // 长周期定时器最多触发一次），剩余超出部分按周期余量静音折叠，确保时间顺序并保持 O(N)。
   // Cap catch-up ticks per idle call to avoid callback storms after tab suspension;
-  // advance skipped ms chronologically across long-period timer expiries (at most one
-  // catch-up firing per timer per idle gap) so Start()/Stop()/SetCycle() take effect in
-  // exact time order.
+  // advance skipped ms chronologically across at most MAX_CATCHUP_TICKS long-period
+  // expiry events (at most one firing per timer) and silently fold any remaining excess
+  // by cycle remainder to preserve time order in O(N) time.
   in_timer = true;
   const uint32_t ticks_to_process = std::min(elapsed, MAX_CATCHUP_TICKS);
   if (elapsed > MAX_CATCHUP_TICKS)
   {
     uint32_t rem_skip = elapsed - MAX_CATCHUP_TICKS;
-    std::vector<ControlBlock*> fired_once;
-    auto has_fired = [&fired_once](ControlBlock* p)
-    {
-      for (ControlBlock* f : fired_once)
-      {
-        if (f == p)
-        {
-          return true;
-        }
-      }
-      return false;
-    };
+    static std::unordered_set<ControlBlock*> fired_once;
+    fired_once.clear();
     auto advance_silent = [](uint32_t delta)
     {
       if (delta == 0U)
@@ -175,14 +165,16 @@ void LibXR::Timer::RefreshTimerInIdle()
       }
     };
 
-    while (rem_skip > 0U)
+    uint32_t event_steps = 0U;
+    while (rem_skip > 0U && event_steps < MAX_CATCHUP_TICKS)
     {
       uint32_t step = rem_skip;
       bool any_due = false;
       for (ControlBlock* pos = head_.load(std::memory_order_acquire);
            pos != &tail_sentinel_; pos = pos->next_.load(std::memory_order_acquire))
       {
-        if (!pos->enable_ || pos->cycle_ <= MAX_CATCHUP_TICKS || has_fired(pos))
+        if (!pos->enable_ || pos->cycle_ <= MAX_CATCHUP_TICKS ||
+            fired_once.find(pos) != fired_once.end())
         {
           continue;
         }
@@ -196,8 +188,6 @@ void LibXR::Timer::RefreshTimerInIdle()
       }
       if (!any_due)
       {
-        advance_silent(rem_skip);
-        rem_skip = 0U;
         break;
       }
       advance_silent(step - 1U);
@@ -212,15 +202,21 @@ void LibXR::Timer::RefreshTimerInIdle()
         if (pos->count_ >= pos->cycle_)
         {
           pos->count_ = 0U;
-          if (pos->cycle_ > MAX_CATCHUP_TICKS && !has_fired(pos))
+          if (pos->cycle_ > MAX_CATCHUP_TICKS && fired_once.find(pos) == fired_once.end())
           {
-            fired_once.push_back(pos);
+            fired_once.insert(pos);
             pos->Run();
           }
         }
       }
       rem_skip -= step;
+      ++event_steps;
     }
+    if (rem_skip > 0U)
+    {
+      advance_silent(rem_skip);
+    }
+    fired_once.clear();
     last_refresh_time =
         MillisecondTimestamp(static_cast<uint32_t>(now) - MAX_CATCHUP_TICKS);
   }
