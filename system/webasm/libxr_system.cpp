@@ -122,12 +122,26 @@ void LibXR::Timer::RefreshTimerInIdle()
     return;
   }
 
-  // 限制单次空闲调用的追赶 tick 数，避免浏览器标签页挂起恢复后阻塞事件循环。
-  // Cap catch-up ticks per idle call to avoid hanging the browser event loop after tab
-  // suspension.
+  // 限制单次空闲调用的追赶 tick 数，避免浏览器标签页挂起恢复后回调风暴阻塞事件循环；
+  // 跳过部分先饱和折算到各启用定时器计数，避免 1 Hz 后台节流导致长周期定时器变慢。
+  // Cap catch-up ticks per idle call to prevent callback storms after tab suspension;
+  // fold skipped elapsed ms into enabled timer counts (saturated to cycle_ - 1) so
+  // background throttling does not slow down long-period timers.
   const uint32_t ticks_to_process = std::min(elapsed, MAX_CATCHUP_TICKS);
   if (elapsed > MAX_CATCHUP_TICKS)
   {
+    const uint32_t skipped = elapsed - MAX_CATCHUP_TICKS;
+    for (ControlBlock* pos = head_.load(std::memory_order_acquire);
+         pos != &tail_sentinel_; pos = pos->next_.load(std::memory_order_acquire))
+    {
+      if (!pos->enable_ || pos->cycle_ == 0U)
+      {
+        continue;
+      }
+      const uint64_t advanced = static_cast<uint64_t>(pos->count_) + skipped;
+      pos->count_ = (advanced >= pos->cycle_) ? (pos->cycle_ - 1U)
+                                              : static_cast<uint32_t>(advanced);
+    }
     last_refresh_time =
         MillisecondTimestamp(static_cast<uint32_t>(now) - MAX_CATCHUP_TICKS);
   }

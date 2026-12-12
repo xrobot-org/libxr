@@ -69,5 +69,15 @@ inline timespec RealtimeDeadlineFromNow(uint32_t milliseconds)
   return ts;
 }
 
+/**
+ * @brief 阻塞等待期间的平台守卫（Webots 下挂起当前实时线程以允许仿真步进） /
+ *        Platform guard around blocking waits (parks Webots realtime thread so steps
+ *        advance).
+ */
+struct BlockingWaitGuard
+{
+  WebotsRealtimeParkGuard park_guard{false};
+};
+
 }  // namespace MonotonicTime
 }  // namespace LibXR

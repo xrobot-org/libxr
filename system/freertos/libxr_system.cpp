@@ -10,7 +10,6 @@
 #include "timer.hpp"
 
 static_assert(configTICK_RATE_HZ == 1000, "configTICK_RATE_HZ must be 1000");
-static_assert(sizeof(TickType_t) >= 4, "TickType_t must be at least 32 bits");
 
 #if defined(configUSE_TIMERS) && (configUSE_TIMERS + 0)
 #warning \

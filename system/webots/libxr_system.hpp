@@ -120,6 +120,9 @@ void WebotsWaitUntilRealtimeThreadsParked();
 /**
  * @brief  Webots 实时线程挂起状态 RAII 守卫
  *         RAII guard for Webots realtime thread parked state
+ * @pre 禁止在当前线程已处于挂起态的作用域内嵌套构造；析构时会无条件恢复运行态。
+ *      Must not be nested while the current thread is already parked; destruction
+ *      unconditionally marks the thread running again.
  */
 class WebotsRealtimeParkGuard
 {
