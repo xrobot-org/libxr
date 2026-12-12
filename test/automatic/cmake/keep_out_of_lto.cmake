@@ -45,10 +45,10 @@ endif()
 # Case 1: 普通路径、深层 tasks.c、INTERFACE_SOURCES、条件 genex、跳过表达式、LIBXR_EXTRA_NO_LTO_SOURCES
 set(_s1 "${WORK}/case1_src")
 file(MAKE_DIRECTORY "${_s1}/sub" "${_s1}/third_party/kernel" "${_s1}/custom")
-foreach(_f IN ITEMS sub/wrap.c sub/iface.c sub/cond.c sub/nested.c sub/multi1.c sub/multi2.c
-                     sub/mix_ok.c sub/mix_dbg.c sub/mix_a.c sub/mix_b.c sub/normal.c sub/obj.c
-                     sub/zero1.c sub/zero2.c sub/zero3.c sub/inst.c third_party/kernel/tasks.c
-                     custom/manual_wrap.c)
+foreach(_f IN ITEMS sub/wrap.c sub/iface.c sub/cond.c sub/nested.c sub/trail.c sub/multi1.c
+                     sub/multi2.c sub/mix_ok.c sub/mix_dbg.c sub/mix_a.c sub/mix_b.c sub/normal.c
+                     sub/obj.c sub/zero1.c sub/zero2.c sub/zero3.c sub/inst.c
+                     third_party/kernel/tasks.c custom/manual_wrap.c)
   file(WRITE "${_s1}/${_f}" "int fn(void) { return 0; }\n")
 endforeach()
 file(
@@ -57,7 +57,7 @@ file(
 project(case1 LANGUAGES C)
 include(\"${CHECK}\")
 set(LIBXR_EXTRA_NO_LTO_SOURCES \"custom/manual_wrap.c\")
-foreach(_p IN ITEMS wrap iface cond nested multi1 multi2 mix_ok mix_dbg mix_a mix_b tasks)
+foreach(_p IN ITEMS wrap iface cond nested trail multi1 multi2 mix_ok mix_dbg mix_a mix_b tasks)
   xr_keep_sources_out_of_lto(\"(^|/)\${_p}\\\\.c$\" REQUIRED)
 endforeach()
 xr_keep_sources_out_of_lto(\"(^|/)zero[123]\\\\.c$\")
@@ -75,11 +75,12 @@ add_executable(app
   \"$<BUILD_INTERFACE:$<$<CONFIG:Debug>:${_s1}/sub/mix_a.c;${_s1}/sub/mix_b.c>;$<TARGET_PROPERTY:unknown>>\"
   \"$<$<BOOL:ON>:${_s1}/sub/cond.c>\"
   \"$<$<AND:$<BOOL:ON>,$<BOOL:1>>:$<BUILD_INTERFACE:${_s1}/sub/nested.c>>\"
+  \"$<BUILD_INTERFACE:$<1:${_s1}/sub/trail.c>;>\"
 )
 target_compile_options(app PRIVATE -flto)
 target_link_libraries(app PRIVATE iface_lib)
 function(_verify_opts)
-  foreach(_f IN ITEMS sub/wrap.c sub/iface.c sub/cond.c sub/nested.c sub/multi1.c sub/multi2.c sub/mix_ok.c sub/mix_dbg.c sub/mix_a.c sub/mix_b.c third_party/kernel/tasks.c custom/manual_wrap.c)
+  foreach(_f IN ITEMS sub/wrap.c sub/iface.c sub/cond.c sub/nested.c sub/trail.c sub/multi1.c sub/multi2.c sub/mix_ok.c sub/mix_dbg.c sub/mix_a.c sub/mix_b.c third_party/kernel/tasks.c custom/manual_wrap.c)
     get_source_file_property(_opts \"${_s1}/\${_f}\" COMPILE_OPTIONS)
     if(NOT \"-fno-lto\" IN_LIST _opts)
       message(FATAL_ERROR \"case1: missing -fno-lto on \${_f}: \${_opts}\")
@@ -186,13 +187,14 @@ if(NOT _rc2g EQUAL 0 OR NOT _diag2g MATCHES "missing_dir_lto")
   message(FATAL_ERROR "case2g failed:\n${_diag2g}")
 endif()
 
-# Case 2h: 零 xr_keep_sources_out_of_lto 调用时，末尾设置 LIBXR_EXTRA_NO_LTO_SOURCES 仍须生效
+# Case 2h: 嵌套子目录在零 xr_keep_sources_out_of_lto 调用时后置 LIBXR_EXTRA_NO_LTO_SOURCES 仍须生效
 set(_s2h "${WORK}/case2h_src")
-file(MAKE_DIRECTORY "${_s2h}")
-file(WRITE "${_s2h}/app.c" "int main(void) { return 0; }\n")
-file(WRITE "${_s2h}/post_extra.c" "int post_extra(void) { return 0; }\n")
-file(WRITE "${_s2h}/CMakeLists.txt"
-     "cmake_minimum_required(VERSION 3.19)\nproject(post_extra_only LANGUAGES C)\ninclude(\"${CHECK}\")\n_xr_ensure_no_lto_deferred()\nadd_executable(app app.c post_extra.c)\nset(LIBXR_EXTRA_NO_LTO_SOURCES post_extra.c)\nfunction(_v2h)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/post_extra.c\" COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2h missing -fno-lto on post_extra.c: \${_o}\")\n  endif()\n  message(STATUS \"CASE2H_POST_EXTRA_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2h)\n")
+file(MAKE_DIRECTORY "${_s2h}/bsp")
+file(WRITE "${_s2h}/bsp/app.c" "int main(void) { return 0; }\n")
+file(WRITE "${_s2h}/bsp/post_extra.c" "int post_extra(void) { return 0; }\n")
+file(WRITE "${_s2h}/CMakeLists.txt" "cmake_minimum_required(VERSION 3.19)\nproject(nested_post_extra LANGUAGES C)\nadd_subdirectory(bsp)\nfunction(_v2h)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/bsp/post_extra.c\" COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2h missing -fno-lto on bsp/post_extra.c: \${_o}\")\n  endif()\n  message(STATUS \"CASE2H_POST_EXTRA_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2h)\n")
+file(WRITE "${_s2h}/bsp/CMakeLists.txt"
+     "include(\"${CHECK}\")\n_xr_ensure_no_lto_deferred()\nadd_executable(app app.c post_extra.c)\nset(LIBXR_EXTRA_NO_LTO_SOURCES bsp/post_extra.c)\n")
 _run_cfg("${_s2h}" "${WORK}/case2h_bin" _rc2h _diag2h)
 if(NOT _rc2h EQUAL 0 OR NOT _diag2h MATCHES "CASE2H_POST_EXTRA_OK")
   message(FATAL_ERROR "case2h failed:\n${_diag2h}")
@@ -228,17 +230,13 @@ if(_host_lto)
   file(WRITE "${_s4}/wrapper.c" "extern int __real_target_tick(void);\nint __wrap_target_tick(void) { return __real_target_tick() + 41; }\n")
   file(WRITE "${_s4}/main.c" "extern int target_tick(void);\nint main(void) { return target_tick() == 42 ? 0 : 1; }\n")
   file(WRITE "${_s4}/CMakeLists.txt"
-       "cmake_minimum_required(VERSION 3.19)\nproject(case4 LANGUAGES C)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)wrapped\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)wrapper\\\\.c$\" REQUIRED)\nadd_executable(wrap_lto_test main.c wrapped.c wrapper.c)\ntarget_compile_options(wrap_lto_test PRIVATE -O2 -flto)\ntarget_link_options(wrap_lto_test PRIVATE -flto -Wl,--wrap=target_tick)\n")
+       "cmake_minimum_required(VERSION 3.19)\nproject(case4 LANGUAGES C)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)wrapped\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)wrapper\\\\.c$\" REQUIRED)\nadd_executable(wrap_lto_test main.c wrapped.c wrapper.c)\ntarget_compile_options(wrap_lto_test PRIVATE -O2 -flto)\ntarget_link_options(wrap_lto_test PRIVATE -flto -Wl,--wrap=target_tick)\nadd_custom_target(run_wrap_lto_test COMMAND \$<TARGET_FILE:wrap_lto_test> DEPENDS wrap_lto_test)\n")
   _run_cfg("${_s4}" "${_b4}" _rc4_cfg _diag4_cfg)
   if(NOT _rc4_cfg EQUAL 0)
     message(FATAL_ERROR "case4 configure failed:\n${_diag4_cfg}")
   endif()
-  execute_process(COMMAND "${CMAKE_COMMAND}" --build "${_b4}" RESULT_VARIABLE _rc4_bld OUTPUT_VARIABLE _o4b ERROR_VARIABLE _e4b)
-  if(NOT _rc4_bld EQUAL 0)
-    message(FATAL_ERROR "case4 build failed:\n${_o4b}\n${_e4b}")
-  endif()
-  execute_process(COMMAND "${_b4}/wrap_lto_test" RESULT_VARIABLE _rc4_run)
+  execute_process(COMMAND "${CMAKE_COMMAND}" --build "${_b4}" --target run_wrap_lto_test RESULT_VARIABLE _rc4_run OUTPUT_VARIABLE _o4b ERROR_VARIABLE _e4b)
   if(NOT _rc4_run EQUAL 0)
-    message(FATAL_ERROR "case4 runtime failed with rc=${_rc4_run}")
+    message(FATAL_ERROR "case4 build/run failed:\n${_o4b}\n${_e4b}")
   endif()
 endif()

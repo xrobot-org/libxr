@@ -56,12 +56,22 @@ cmake_language(DEFER CALL _dump_defs)
 "
 )
 
+find_program(_ninja_exe NAMES ninja ninja-build)
+set(_parent_gen "${TEST_GENERATOR}")
+if("${_parent_gen}" STREQUAL "" AND DEFINED ENV{CMAKE_GENERATOR})
+  set(_parent_gen "$ENV{CMAKE_GENERATOR}")
+endif()
 set(_single_gen_args "")
-if(DEFINED TEST_GENERATOR
-   AND NOT "${TEST_GENERATOR}" STREQUAL ""
-   AND NOT "${TEST_GENERATOR}" MATCHES "Multi-Config|Visual Studio|Xcode"
-)
-  set(_single_gen_args -G "${TEST_GENERATOR}")
+if(NOT "${_parent_gen}" STREQUAL "")
+  if("${_parent_gen}" MATCHES "Multi-Config|Visual Studio|Xcode")
+    if(_ninja_exe)
+      set(_single_gen_args -G Ninja)
+    else()
+      set(_single_gen_args -G "Unix Makefiles")
+    endif()
+  else()
+    set(_single_gen_args -G "${_parent_gen}")
+  endif()
 endif()
 
 # ----------------------------------------------------------------------------
@@ -157,7 +167,6 @@ endif()
 # ----------------------------------------------------------------------------
 # Case 4: 多配置生成器（Ninja Multi-Config）默认使用 $<CONFIG:Debug> 且轻量编译单文件验证。
 # ----------------------------------------------------------------------------
-find_program(_ninja_exe NAMES ninja ninja-build)
 if(NOT _ninja_exe)
   message(STATUS "Skipping Ninja Multi-Config checks: ninja executable not found")
 else()
