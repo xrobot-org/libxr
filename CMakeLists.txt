@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.12)
+cmake_minimum_required(VERSION 3.19)
 
 project(xr LANGUAGES C CXX ASM)
 
@@ -7,18 +7,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(LIBXR_DEV_ASSERT_BUILD "Enable LibXR maintainer-only development assertions" OFF)
 
-# LIBXR_DEBUG_BUILD 默认跟随构建类型：用户未显式设置时，每次配置都按当前构建类型重新计算
-# （Debug 开启、其余关闭），作为普通变量不写入缓存，因此同一构建目录里切换构建类型后立即
-# 生效；用 -DLIBXR_DEBUG_BUILD=ON/OFF 显式设置后该值进入缓存，此后始终按用户的值。它与维护
-# 者专用的 LIBXR_DEV_ASSERT_BUILD 相互独立。
-# LIBXR_DEBUG_BUILD defaults to the build type: when the user has not set it, it is
-# recomputed on every configure from the current build type (on for Debug, off otherwise)
-# as a normal variable that is not written to the cache, so switching the build type in an
-# existing build directory takes effect immediately; once set explicitly with
-# -DLIBXR_DEBUG_BUILD=ON/OFF it becomes a cache entry and the user's value is kept on later
-# reconfigures. It is independent of the maintainer-only LIBXR_DEV_ASSERT_BUILD.
+# LIBXR_DEBUG_BUILD 默认跟随构建类型：用户未显式设置时，单配置生成器按当前 CMAKE_BUILD_TYPE
+# 重新计算（Debug 开启、其余关闭），多配置生成器通过生成器表达式跟随 $<CONFIG:Debug>，均不写入
+# 缓存；用 -DLIBXR_DEBUG_BUILD=ON/OFF 显式设置后该值进入缓存，此后始终按用户的值。它与维护者专用
+# 的 LIBXR_DEV_ASSERT_BUILD 相互独立。
+# LIBXR_DEBUG_BUILD defaults to the build type: when unset, single-config generators
+# recompute it from CMAKE_BUILD_TYPE on every configure and multi-config generators follow
+# $<CONFIG:Debug> without writing to cache; explicit -DLIBXR_DEBUG_BUILD=ON/OFF stays
+# cached and always wins. It is independent of the maintainer-only LIBXR_DEV_ASSERT_BUILD.
+get_property(_xr_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+set(_xr_debug_build_genex OFF)
 if(NOT DEFINED LIBXR_DEBUG_BUILD)
-  if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+  if(_xr_is_multi_config)
+    set(_xr_debug_build_genex ON)
+  elseif(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(LIBXR_DEBUG_BUILD ON)
   else()
     set(LIBXR_DEBUG_BUILD OFF)
@@ -63,7 +65,9 @@ target_compile_options(
 
 include(cmake/config.cmake)
 
-if(LIBXR_DEBUG_BUILD)
+if(_xr_debug_build_genex)
+  target_compile_definitions(${PROJECT_NAME} PUBLIC $<$<CONFIG:Debug>:LIBXR_DEBUG_BUILD>)
+elseif(LIBXR_DEBUG_BUILD)
   target_compile_definitions(${PROJECT_NAME} PUBLIC LIBXR_DEBUG_BUILD)
 endif()
 
@@ -243,6 +247,12 @@ target_compile_definitions(${PROJECT_NAME} PUBLIC EIGEN_NO_IO)
 
 # XRobot integration. A BSP enables it by setting XROBOT_MODULES_DIR to <BSP root>/Modules.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/XRobot.cmake)
+
+# Register any user-supplied LIBXR_EXTRA_NO_LTO_SOURCES even on drivers without built-in
+# xr_keep_sources_out_of_lto calls.
+if(LIBXR_EXTRA_NO_LTO_SOURCES)
+  _xr_ensure_no_lto_deferred()
+endif()
 
 if(LIBXR_TEST_BUILD)
   if(NOT LIBXR_SHARED_BUILD AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

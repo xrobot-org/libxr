@@ -440,6 +440,28 @@ add_test(
 )
 set_tests_properties(xrobot_freshness PROPERTIES TIMEOUT 60)
 
+# LTO 防护规则（cmake/keep_out_of_lto.cmake）的内容与行为检查。
+# Behavior checks for cmake/keep_out_of_lto.cmake.
+add_test(
+  NAME keep_out_of_lto
+  COMMAND
+    "${CMAKE_COMMAND}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/keep_out_of_lto"
+    "-DCHECK=${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/keep_out_of_lto.cmake" -P
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keep_out_of_lto.cmake"
+)
+set_tests_properties(keep_out_of_lto PROPERTIES TIMEOUT 60)
+
+# LIBXR_SINGLE_CORE 与多配置生成器 LIBXR_DEBUG_BUILD 的缓存及派生回归检查。
+# Regression checks for LIBXR_SINGLE_CORE cache behavior and multi-config LIBXR_DEBUG_BUILD.
+add_test(
+  NAME config_options
+  COMMAND
+    "${CMAKE_COMMAND}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/config_options"
+    "-DREPO=${CMAKE_CURRENT_SOURCE_DIR}/../.." -P
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config_options.cmake"
+)
+set_tests_properties(config_options PROPERTIES TIMEOUT 120)
+
 find_program(XR_TEST_PYTHON3_EXECUTABLE python3)
 if(NOT XR_TEST_PYTHON3_EXECUTABLE)
   message(FATAL_ERROR "Automatic tests require python3 for shared_resource_model.")

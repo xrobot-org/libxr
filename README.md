@@ -28,10 +28,10 @@ stack XRUSB, data structures and robotics utilities.
 
 ## 🔧 安装 / Installation
 
-LibXR 以源码形式加入 CMake 工程，需要支持 C++20 的编译器和 CMake 3.12 或更高版本。工程通常以 Git
+LibXR 以源码形式加入 CMake 工程，需要支持 C++20 的编译器和 CMake 3.19 或更高版本。工程通常以 Git
 子模块引入 LibXR，设置系统层和驱动层后用 `add_subdirectory` 加入构建，再链接目标 `xr`：
 
-LibXR is added to a CMake project as source code and needs a C++20 compiler and CMake 3.12 or
+LibXR is added to a CMake project as source code and needs a C++20 compiler and CMake 3.19 or
 later. A project usually adds LibXR as a Git submodule, sets the system and driver layers,
 adds it with `add_subdirectory` and links the target `xr`:
 
@@ -292,10 +292,10 @@ cmake --build build --parallel 8
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-测试需要 util-linux 的 `script` 提供伪终端，构建矩阵与目录约定见
+测试需要 util-linux 的 `script` 提供伪终端；下方命令中的 `--no-tests=error` 需 CTest 3.17 或更高版本，`--test-dir` 需 CTest 3.20 或更高版本；构建矩阵与目录约定见
 [test/README.md](https://github.com/xrobot-org/libxr/blob/master/test/README.md)。
 
-The tests need `script` from util-linux for a pseudo-terminal; the build matrix and the directory
+The tests need `script` from util-linux for a pseudo-terminal; in the commands below, `--no-tests=error` requires CTest 3.17 or newer and `--test-dir` requires CTest 3.20 or newer. The build matrix and the directory
 layout are described in [test/README.md](https://github.com/xrobot-org/libxr/blob/master/test/README.md).
 
 ---
