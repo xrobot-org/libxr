@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <array>
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "flash.hpp"
 #include "libxr_def.hpp"
@@ -26,16 +28,18 @@ namespace LibXR
  * @brief Linux 二进制文件闪存实现 / Linux binary-file flash implementation
  *
  * @tparam FLASH_SIZE 闪存容量（字节） / Flash size in bytes
- * @note 指向同一底层镜像文件的写/擦操作须由单一所有者串行发起；`Write()`/`Erase()`
- *       使用同目录临时文件配合 `renameat()` 原子替换目标目录项的
- * inode（以保证写入安全）， 同一底层文件上的其他独立硬链接不会被同步更新；`fsync(fd)`
- * 确保文件内容落盘， 父目录 `fsync(sync_dir_fd)` 仅尽力执行，返回 `OK`
- * 不保证目录项在断电后已持久化。 Concurrent write/erase calls against the same backing
- * image must be serialized by a single owner. `Write()`/`Erase()` use atomic temp-file +
- * `renameat()` replacement, which replaces the target directory entry's inode and
- * therefore does not update independent hard links. File data is flushed via `fsync(fd)`,
- * whereas parent-directory `fsync(sync_dir_fd)` is best-effort and `OK` does not
- * guarantee directory-entry durability across power loss.
+ * @note 指向同一底层镜像文件的写/擦操作须由单一所有者串行发起；构造时固定父目录描述符，
+ *       `Write()`/`Erase()` 使用同目录临时文件配合 `renameat()` 原子替换目标目录项的
+ *       inode（保留既有属主/属组、权限位、POSIX 访问 ACL `system.posix_acl_access` 与
+ *       `user.*` 扩展属性；同一底层文件上的其他独立硬链接及绑定旧 inode
+ * 的特权内核标签/租约 不会被同步更新）；`fsync(fd)` 确保文件内容落盘，父目录 `fsync`
+ * 仅尽力执行，返回 `OK` 不保证目录项在断电后已持久化。 Concurrent write/erase calls
+ * against the same backing image must be serialized by a single owner. Construction pins
+ * the target's parent-directory descriptor, and `Write()`/`Erase()` use atomic temp-file
+ * + `renameat()` replacement (preserving existing owner/group when permitted, mode bits,
+ * `system.posix_acl_access`, and `user.*` xattrs, while independent hard links and
+ * old-inode kernel leases/MAC state are not updated). File data is flushed via
+ * `fsync(fd)`, whereas parent-directory `fsync` is best-effort across power loss.
  */
 template <size_t FLASH_SIZE>
 class LinuxBinaryFileFlash : public Flash
@@ -55,16 +59,29 @@ class LinuxBinaryFileFlash : public Flash
                        size_t min_write_size = sizeof(uint8_t),
                        bool write_order_check = false, bool write_as_one_check = false)
       : Flash(min_erase_size, min_write_size, RawData(&flash_area_, sizeof(flash_area_))),
-        target_path_(ResolveTargetPath(file_path)),
-        parent_dir_(ParentDirOf(target_path_)),
         write_order_check_(write_order_check),
         write_as_one_check_(write_as_one_check)
   {
-    if (!target_path_.empty())
+    ResolveAndPinTarget(file_path);
+    if (parent_dir_fd_ >= 0 && !target_base_.empty())
     {
       LoadExistingImage();
     }
   }
+
+  /**
+   * @brief 析构并关闭固定的父目录描述符 / Destruct and close pinned parent-directory fd
+   */
+  ~LinuxBinaryFileFlash() { ClosePinnedTarget(); }
+
+  /// 禁止拷贝构造 / Copy construction disabled.
+  LinuxBinaryFileFlash(const LinuxBinaryFileFlash&) = delete;
+  /// 禁止拷贝赋值 / Copy assignment disabled.
+  LinuxBinaryFileFlash& operator=(const LinuxBinaryFileFlash&) = delete;
+  /// 禁止移动构造（基类持有内部缓冲区地址） / Move construction disabled.
+  LinuxBinaryFileFlash(LinuxBinaryFileFlash&&) = delete;
+  /// 禁止移动赋值（基类持有内部缓冲区地址） / Move assignment disabled.
+  LinuxBinaryFileFlash& operator=(LinuxBinaryFileFlash&&) = delete;
 
   /**
    * @brief 擦除闪存区域 / Erase flash area
@@ -151,220 +168,170 @@ class LinuxBinaryFileFlash : public Flash
   }
 
  private:
-  std::string target_path_;
-  std::string parent_dir_;
+#ifdef O_PATH
+  static constexpr int kDirPinFlags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#else
+  static constexpr int kDirPinFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
 
-  static std::string ParentDirOf(const std::string& path)
-  {
-    const size_t slash = path.rfind('/');
-    if (slash == std::string::npos)
-    {
-      return ".";
-    }
-    if (slash == 0)
-    {
-      return "/";
-    }
-    return path.substr(0, slash);
-  }
+  int parent_dir_fd_ = -1;
+  std::string target_base_;
   std::array<uint8_t, FLASH_SIZE> flash_area_ = {};
   bool write_order_check_;
   bool write_as_one_check_;
 
-  static std::string CollapseDotSegments(const std::string& p)
+  void ClosePinnedTarget()
   {
-    if (p.empty())
+    if (parent_dir_fd_ >= 0)
     {
-      return {};
+      (void)::close(parent_dir_fd_);
+      parent_dir_fd_ = -1;
     }
-    const bool trailing_dir =
-        (p.back() == '/') || (p == ".") ||
-        (p.size() >= 2U && p[p.size() - 2U] == '/' && p.back() == '.');
-    const bool is_abs = (p[0] == '/');
-    std::string out;
-    out.reserve(p.size());
-    if (is_abs)
-    {
-      out.push_back('/');
-    }
-    size_t pos = 0U;
-    while (pos < p.size())
-    {
-      while (pos < p.size() && p[pos] == '/')
-      {
-        ++pos;
-      }
-      if (pos >= p.size())
-      {
-        break;
-      }
-      const size_t next = p.find('/', pos);
-      const size_t len = (next == std::string::npos) ? (p.size() - pos) : (next - pos);
-      if (!(len == 1U && p[pos] == '.'))
-      {
-        if (!out.empty() && out.back() != '/')
-        {
-          out.push_back('/');
-        }
-        out.append(p, pos, len);
-      }
-      pos = (next == std::string::npos) ? p.size() : (next + 1U);
-    }
-    if (out.empty())
-    {
-      return ".";
-    }
-    if (trailing_dir && out != "/" && out != ".")
-    {
-      out.push_back('/');
-    }
-    return out;
+    target_base_.clear();
   }
 
-  static std::string ResolveTargetPath(const std::string& path)
+  void ResolveAndPinTarget(const std::string& path)
   {
-    if (path.empty())
+    if (path.empty() || path.size() >= PATH_MAX)
     {
-      return {};
+      return;
     }
-    std::string initial = path;
-    if (initial[0] != '/')
+
+    std::string cur = path;
+    int dir_fd = ::open((cur[0] == '/') ? "/" : ".", kDirPinFlags);
+    if (dir_fd < 0)
     {
-      char cwd_buf[PATH_MAX];
-      if (::getcwd(cwd_buf, sizeof(cwd_buf)) == nullptr)
-      {
-        return {};
-      }
-      const size_t cwd_len = std::strlen(cwd_buf);
-      if (cwd_len == 0U)
-      {
-        return {};
-      }
-      std::string abs_path;
-      abs_path.reserve(cwd_len + 1U + initial.size());
-      abs_path.assign(cwd_buf, cwd_len);
-      if (abs_path.back() != '/')
-      {
-        abs_path.push_back('/');
-      }
-      abs_path.append(initial);
-      initial.swap(abs_path);
+      return;
     }
-    std::string cur = CollapseDotSegments(initial);
-    for (int hop = 0; hop < 40; ++hop)
+
+    for (int hop = 0; hop <= 40; ++hop)
     {
-      if (cur.empty() || cur.size() >= PATH_MAX)
+      if (cur.empty() || cur.back() == '/')
       {
-        return {};
+        (void)::close(dir_fd);
+        return;
       }
+
+      std::vector<std::string> parts;
+      size_t pos = 0U;
+      while (pos < cur.size())
+      {
+        while (pos < cur.size() && cur[pos] == '/')
+        {
+          ++pos;
+        }
+        if (pos >= cur.size())
+        {
+          break;
+        }
+        const size_t next = cur.find('/', pos);
+        const size_t len =
+            (next == std::string::npos) ? (cur.size() - pos) : (next - pos);
+        parts.emplace_back(cur, pos, len);
+        pos = (next == std::string::npos) ? cur.size() : (next + 1U);
+      }
+
+      if (parts.empty())
+      {
+        (void)::close(dir_fd);
+        return;
+      }
+
+      const std::string& base = parts.back();
+      if (base == "." || base == "..")
+      {
+        (void)::close(dir_fd);
+        return;
+      }
+
+      for (size_t i = 0U; i + 1U < parts.size(); ++i)
+      {
+        if (parts[i] == ".")
+        {
+          continue;
+        }
+        const int next_fd = ::openat(dir_fd, parts[i].c_str(), kDirPinFlags);
+        (void)::close(dir_fd);
+        if (next_fd < 0)
+        {
+          return;
+        }
+        dir_fd = next_fd;
+      }
+
       struct stat st{};
-      if (::lstat(cur.c_str(), &st) != 0)
+      if (::fstatat(dir_fd, base.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0)
       {
-        return (errno == ENOENT) ? cur : std::string{};
-      }
-      if (!S_ISLNK(st.st_mode))
-      {
-        return S_ISDIR(st.st_mode) ? std::string{} : cur;
-      }
-      char resolved[PATH_MAX];
-      if (::realpath(cur.c_str(), resolved) != nullptr)
-      {
-        struct stat target_st{};
-        if (::stat(resolved, &target_st) != 0 || S_ISDIR(target_st.st_mode))
+        if (errno == ENOENT)
         {
-          return {};
+          parent_dir_fd_ = dir_fd;
+          target_base_ = base;
+          return;
         }
-        return std::string(resolved);
+        (void)::close(dir_fd);
+        return;
       }
-      if (errno != ENOENT && errno != ENAMETOOLONG)
+
+      if (S_ISLNK(st.st_mode))
       {
-        return {};
-      }
-      char link_buf[PATH_MAX];
-      const ssize_t len = ::readlink(cur.c_str(), link_buf, sizeof(link_buf) - 1);
-      if (len <= 0 || static_cast<size_t>(len) >= sizeof(link_buf))
-      {
-        return {};
-      }
-      link_buf[len] = '\0';
-      if (link_buf[0] == '/')
-      {
+        if (hop == 40)
+        {
+          (void)::close(dir_fd);
+          return;
+        }
+        char link_buf[PATH_MAX];
+        const ssize_t len =
+            ::readlinkat(dir_fd, base.c_str(), link_buf, sizeof(link_buf) - 1U);
+        if (len <= 0 || static_cast<size_t>(len) >= sizeof(link_buf))
+        {
+          (void)::close(dir_fd);
+          return;
+        }
+        link_buf[len] = '\0';
         cur.assign(link_buf, static_cast<size_t>(len));
+        if (cur[0] == '/')
+        {
+          (void)::close(dir_fd);
+          dir_fd = ::open("/", kDirPinFlags);
+          if (dir_fd < 0)
+          {
+            return;
+          }
+        }
+        continue;
       }
-      else
+
+      if (S_ISREG(st.st_mode))
       {
-        const size_t slash = cur.find_last_of('/');
-        if (slash == std::string::npos)
-        {
-          cur.assign(link_buf, static_cast<size_t>(len));
-        }
-        else
-        {
-          cur.resize(slash + 1U);
-          cur.append(link_buf, static_cast<size_t>(len));
-        }
+        parent_dir_fd_ = dir_fd;
+        target_base_ = base;
+        return;
       }
-      cur = CollapseDotSegments(cur);
+
+      (void)::close(dir_fd);
+      return;
     }
-    if (cur.empty() || cur.size() >= PATH_MAX)
-    {
-      return {};
-    }
-    struct stat st{};
-    if (::lstat(cur.c_str(), &st) != 0)
-    {
-      return (errno == ENOENT) ? cur : std::string{};
-    }
-    if (!S_ISLNK(st.st_mode) && !S_ISDIR(st.st_mode))
-    {
-      return cur;
-    }
-    return {};
+
+    (void)::close(dir_fd);
   }
 
   void LoadExistingImage()
   {
-    const size_t target_slash = target_path_.find_last_of('/');
-    const std::string target_base = (target_slash == std::string::npos)
-                                        ? target_path_
-                                        : target_path_.substr(target_slash + 1U);
-    if (target_base.empty() || target_base == "." || target_base == "..")
-    {
-      target_path_.clear();
-      return;
-    }
-
-#ifdef O_PATH
-    constexpr int kDirLookupFlags = O_PATH | O_DIRECTORY;
-#else
-    constexpr int kDirLookupFlags = O_RDONLY | O_DIRECTORY;
-#endif
-    const int dir_fd = ::open(parent_dir_.c_str(), kDirLookupFlags);
-    if (dir_fd < 0)
-    {
-      if (errno != ENOENT)
-      {
-        target_path_.clear();
-      }
-      return;
-    }
-
-    const int fd = ::openat(dir_fd, target_base.c_str(), O_RDONLY);
-    (void)::close(dir_fd);
+    const int fd = ::openat(parent_dir_fd_, target_base_.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0)
     {
       if (errno != ENOENT)
       {
-        target_path_.clear();
+        ClosePinnedTarget();
       }
       return;
     }
 
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || S_ISDIR(st.st_mode))
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
     {
       (void)::close(fd);
-      target_path_.clear();
+      ClosePinnedTarget();
       return;
     }
 
@@ -388,11 +355,138 @@ class LinuxBinaryFileFlash : public Flash
       else
       {
         flash_area_.fill(0);
-        target_path_.clear();
+        ClosePinnedTarget();
         break;
       }
     }
     (void)::close(fd);
+  }
+
+  static bool HasExtendedAccessAcl(int fd, bool& ok_out)
+  {
+    ok_out = true;
+    const ssize_t n = ::fgetxattr(fd, "system.posix_acl_access", nullptr, 0U);
+    if (n >= 0)
+    {
+      return true;
+    }
+    if (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS)
+    {
+      return false;
+    }
+    ok_out = false;
+    return false;
+  }
+
+  static bool CopySingleXattr(int src_fd, int dst_fd, const char* name, bool required)
+  {
+    std::array<char, 256> small_buf{};
+    const ssize_t n = ::fgetxattr(src_fd, name, small_buf.data(), small_buf.size());
+    if (n >= 0)
+    {
+      if (::fsetxattr(dst_fd, name, small_buf.data(), static_cast<size_t>(n), 0) == 0)
+      {
+        return true;
+      }
+      return !required && (errno == ENOTSUP || errno == EOPNOTSUPP || errno == EPERM ||
+                           errno == EACCES);
+    }
+    if (errno != ERANGE)
+    {
+      if (errno == ENODATA)
+      {
+        (void)::fremovexattr(dst_fd, name);
+        return true;
+      }
+      if (errno == ENOTSUP || errno == EOPNOTSUPP || errno == ENOSYS)
+      {
+        return true;
+      }
+      return !required;
+    }
+    const ssize_t needed = ::fgetxattr(src_fd, name, nullptr, 0U);
+    if (needed < 0)
+    {
+      return errno == ENODATA;
+    }
+    std::vector<char> buf(static_cast<size_t>(needed) + 1U);
+    const ssize_t got = ::fgetxattr(src_fd, name, buf.data(), buf.size());
+    if (got < 0)
+    {
+      return errno == ENODATA;
+    }
+    if (::fsetxattr(dst_fd, name, buf.data(), static_cast<size_t>(got), 0) == 0)
+    {
+      return true;
+    }
+    return !required &&
+           (errno == ENOTSUP || errno == EOPNOTSUPP || errno == EPERM || errno == EACCES);
+  }
+
+  static bool PreserveExtendedAttributes(int src_fd, int dst_fd, mode_t target_mode,
+                                         bool has_access_acl)
+  {
+    if (::fchmod(dst_fd, target_mode) != 0)
+    {
+      return false;
+    }
+
+    ssize_t list_len = ::flistxattr(src_fd, nullptr, 0U);
+    if (list_len > 0)
+    {
+      std::vector<char> names(static_cast<size_t>(list_len) + 1U);
+      list_len = ::flistxattr(src_fd, names.data(), names.size());
+      if (list_len < 0)
+      {
+        if (errno != ENOTSUP && errno != EOPNOTSUPP && errno != ENOSYS)
+        {
+          return false;
+        }
+      }
+      else
+      {
+        size_t off = 0U;
+        const size_t total = static_cast<size_t>(list_len);
+        while (off < total)
+        {
+          const char* attr_name = names.data() + off;
+          const size_t name_len = std::strlen(attr_name);
+          off += name_len + 1U;
+          if (name_len == 0U || std::strcmp(attr_name, "system.posix_acl_access") == 0)
+          {
+            continue;
+          }
+          const bool is_user_attr = (std::strncmp(attr_name, "user.", 5U) == 0);
+          if (!CopySingleXattr(src_fd, dst_fd, attr_name, is_user_attr))
+          {
+            return false;
+          }
+        }
+      }
+    }
+    else if (list_len < 0 && errno != ENOTSUP && errno != EOPNOTSUPP && errno != ENOSYS)
+    {
+      return false;
+    }
+
+    if (!CopySingleXattr(src_fd, dst_fd, "system.posix_acl_access", true))
+    {
+      return false;
+    }
+
+    if (!has_access_acl)
+    {
+      struct stat check_st{};
+      if (::fstat(dst_fd, &check_st) != 0)
+      {
+        return false;
+      }
+      if ((check_st.st_mode & 07777) != target_mode && ::fchmod(dst_fd, target_mode) != 0)
+      {
+        return false;
+      }
+    }
+    return true;
   }
 
   static bool WriteAll(int fd, const uint8_t* buf, size_t len)
@@ -436,45 +530,40 @@ class LinuxBinaryFileFlash : public Flash
 
   ErrorCode WriteImageToFile(size_t op_offset, size_t op_size, const uint8_t* write_data)
   {
-    if (target_path_.empty() || target_path_.size() >= PATH_MAX)
+    if (parent_dir_fd_ < 0 || target_base_.empty())
     {
       return ErrorCode::FAILED;
     }
 
-    const size_t target_slash = target_path_.find_last_of('/');
-    const std::string target_base = (target_slash == std::string::npos)
-                                        ? target_path_
-                                        : target_path_.substr(target_slash + 1U);
-    if (target_base.empty() || target_base == "." || target_base == "..")
-    {
-      return ErrorCode::FAILED;
-    }
-
-#ifdef O_PATH
-    constexpr int kDirLookupFlags = O_PATH | O_DIRECTORY;
-#else
-    constexpr int kDirLookupFlags = O_RDONLY | O_DIRECTORY;
-#endif
-    const int dir_fd = ::open(parent_dir_.c_str(), kDirLookupFlags);
-    if (dir_fd < 0)
-    {
-      return ErrorCode::FAILED;
-    }
-
-    // 保留既有文件可写检查、属主/属组与权限；新建文件沿用 0666 & ~umask（与 std::ofstream
-    // 一致）。 Enforce write permission on existing target and preserve its uid/gid/mode
-    // across renameat; newly created files use 0666 & ~umask.
     mode_t target_mode = 0666;
     uid_t target_uid = 0;
     gid_t target_gid = 0;
     bool preserve_attrs = false;
+    bool has_access_acl = false;
+    int orig_fd = -1;
     struct stat target_st{};
-    if (::fstatat(dir_fd, target_base.c_str(), &target_st, 0) == 0)
+    if (::fstatat(parent_dir_fd_, target_base_.c_str(), &target_st, 0) == 0)
     {
-      if (S_ISDIR(target_st.st_mode) ||
-          ::faccessat(dir_fd, target_base.c_str(), W_OK, AT_EACCESS) != 0)
+      if (!S_ISREG(target_st.st_mode) ||
+          ::faccessat(parent_dir_fd_, target_base_.c_str(), W_OK, AT_EACCESS) != 0)
       {
-        (void)::close(dir_fd);
+        return ErrorCode::FAILED;
+      }
+      orig_fd = ::openat(parent_dir_fd_, target_base_.c_str(), O_RDONLY | O_CLOEXEC);
+      if (orig_fd < 0)
+      {
+        return ErrorCode::FAILED;
+      }
+      if (::fstat(orig_fd, &target_st) != 0 || !S_ISREG(target_st.st_mode))
+      {
+        (void)::close(orig_fd);
+        return ErrorCode::FAILED;
+      }
+      bool acl_probe_ok = true;
+      has_access_acl = HasExtendedAccessAcl(orig_fd, acl_probe_ok);
+      if (!acl_probe_ok)
+      {
+        (void)::close(orig_fd);
         return ErrorCode::FAILED;
       }
       target_mode = target_st.st_mode & 07777;
@@ -484,7 +573,6 @@ class LinuxBinaryFileFlash : public Flash
     }
     else if (errno != ENOENT)
     {
-      (void)::close(dir_fd);
       return ErrorCode::FAILED;
     }
 
@@ -499,14 +587,18 @@ class LinuxBinaryFileFlash : public Flash
                                    pid, static_cast<unsigned>(seq));
       if (bn <= 0 || static_cast<size_t>(bn) >= sizeof(base_buf))
       {
-        (void)::close(dir_fd);
+        if (orig_fd >= 0)
+        {
+          (void)::close(orig_fd);
+        }
         return ErrorCode::FAILED;
       }
-      if (target_base == base_buf)
+      if (target_base_ == base_buf)
       {
         continue;
       }
-      fd = ::openat(dir_fd, base_buf, O_WRONLY | O_CREAT | O_EXCL, target_mode);
+      fd = ::openat(parent_dir_fd_, base_buf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                    target_mode);
       if (fd >= 0 || errno != EEXIST)
       {
         break;
@@ -514,7 +606,10 @@ class LinuxBinaryFileFlash : public Flash
     }
     if (fd < 0)
     {
-      (void)::close(dir_fd);
+      if (orig_fd >= 0)
+      {
+        (void)::close(orig_fd);
+      }
       return ErrorCode::FAILED;
     }
 
@@ -530,7 +625,8 @@ class LinuxBinaryFileFlash : public Flash
       {
         if (::fchown(fd, target_uid, target_gid) != 0)
         {
-          if ((target_mode & (S_IRUSR | S_IWUSR)) != (S_IRUSR | S_IWUSR))
+          if (has_access_acl ||
+              (target_mode & (S_IRUSR | S_IWUSR)) != (S_IRUSR | S_IWUSR))
           {
             ok = false;
           }
@@ -546,10 +642,12 @@ class LinuxBinaryFileFlash : public Flash
       {
         ok = false;
       }
-      if (ok && ::fchmod(fd, target_mode) != 0)
+      if (ok && !PreserveExtendedAttributes(orig_fd, fd, target_mode, has_access_acl))
       {
         ok = false;
       }
+      (void)::close(orig_fd);
+      orig_fd = -1;
     }
 
     const size_t suffix_offset = op_offset + op_size;
@@ -578,7 +676,7 @@ class LinuxBinaryFileFlash : public Flash
 
     if (ok)
     {
-      const int verify_rfd = ::openat(dir_fd, base_buf, O_RDONLY);
+      const int verify_rfd = ::openat(parent_dir_fd_, base_buf, O_RDONLY | O_CLOEXEC);
       if (verify_rfd < 0)
       {
         ok = false;
@@ -592,19 +690,18 @@ class LinuxBinaryFileFlash : public Flash
     const int close_rc = ::close(fd);
     fd = -1;
     if (!ok || close_rc < 0 ||
-        ::renameat(dir_fd, base_buf, dir_fd, target_base.c_str()) != 0)
+        ::renameat(parent_dir_fd_, base_buf, parent_dir_fd_, target_base_.c_str()) != 0)
     {
-      (void)::unlinkat(dir_fd, base_buf, 0);
-      (void)::close(dir_fd);
+      (void)::unlinkat(parent_dir_fd_, base_buf, 0);
       return ErrorCode::FAILED;
     }
-    (void)::close(dir_fd);
 
     // renameat 成功后新镜像已原子生效；父目录 fsync 为尽力而为以增强目录项掉电持久性，
     // 不回滚或误报失败以保持 flash_area_ 与磁盘镜像一致。
     // After renameat succeeds the new image is committed; parent directory fsync is
     // best-effort for directory-entry durability so flash_area_ stays consistent.
-    const int sync_dir_fd = ::open(parent_dir_.c_str(), O_RDONLY | O_DIRECTORY);
+    const int sync_dir_fd =
+        ::openat(parent_dir_fd_, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (sync_dir_fd >= 0)
     {
       while (::fsync(sync_dir_fd) < 0 && errno == EINTR)

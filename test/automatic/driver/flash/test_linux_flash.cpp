@@ -5,10 +5,12 @@
  */
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -555,6 +557,44 @@ void TestSymlinkAndPermissionsPreserved()
       TEST_ASSERT(std::memcmp(check_buf.data(), payload_a.data(), 16U) == 0);
       TEST_ASSERT(std::memcmp(check_buf.data() + 16U, payload_b.data(), 16U) == 0);
     }
+
+    // 在 4080 字节深目录中通过 16 字节短相对路径读写与重开（完整路径 4097 >= PATH_MAX）。
+    // Access, chdir invariance, and reopen via 16-byte relative filename inside 4080-byte
+    // cwd.
+    {
+      const int saved_cwd_fd = ::open(".", O_RDONLY | O_DIRECTORY);
+      TEST_ASSERT(saved_cwd_fd >= 0);
+      TEST_ASSERT(::chdir(deep_parent.c_str()) == 0);
+      const std::string rel16 = "0123456789abcdef";
+      std::array<uint8_t, 16U> rel_a{};
+      rel_a.fill(0x52U);
+      std::array<uint8_t, 16U> rel_b{};
+      rel_b.fill(0xA7U);
+      {
+        LibXR::LinuxBinaryFileFlash<kFlashSize> rel_deep(rel16, kEraseSize, kWriteSize);
+        TEST_ASSERT(rel_deep.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+        TEST_ASSERT(rel_deep.Write(0U, LibXR::ConstRawData{rel_a.data(), rel_a.size()}) ==
+                    LibXR::ErrorCode::OK);
+        TEST_ASSERT(::fchdir(saved_cwd_fd) == 0);
+        TEST_ASSERT(
+            rel_deep.Write(16U, LibXR::ConstRawData{rel_b.data(), rel_b.size()}) ==
+            LibXR::ErrorCode::OK);
+      }
+      TEST_ASSERT(::chdir(deep_parent.c_str()) == 0);
+      {
+        LibXR::LinuxBinaryFileFlash<kFlashSize> rel_reopen(rel16, kEraseSize, kWriteSize);
+        std::array<uint8_t, 32U> check_rel{};
+        TEST_ASSERT(
+            rel_reopen.Read(0U, LibXR::RawData{check_rel.data(), check_rel.size()}) ==
+            LibXR::ErrorCode::OK);
+        TEST_ASSERT(std::memcmp(check_rel.data(), rel_a.data(), 16U) == 0);
+        TEST_ASSERT(std::memcmp(check_rel.data() + 16U, rel_b.data(), 16U) == 0);
+      }
+      TEST_ASSERT(::unlink(rel16.c_str()) == 0);
+      TEST_ASSERT(::fchdir(saved_cwd_fd) == 0);
+      (void)::close(saved_cwd_fd);
+    }
+
     TEST_ASSERT(CountTempArtifacts(deep_parent, "f") == 0U);
     TEST_ASSERT(::unlink(deep_file.c_str()) == 0);
     for (auto it = deep_dirs.rbegin(); it != deep_dirs.rend(); ++it)
@@ -734,6 +774,99 @@ void TestSymlinkAndPermissionsPreserved()
       TEST_ASSERT(CountTempArtifacts(umask_dir, "unreadable_new.bin") == 0U);
     }
     RemoveTempDir(umask_dir);
+  }
+
+  // 11) 既有镜像带有 POSIX 访问 ACL（system.posix_acl_access）与 user.*
+  // xattr：替换后保留。 11) Existing image with POSIX access ACL and user.* xattr
+  // preserves them across Write().
+  {
+    const std::string acl_dir = MakeTempDir("posix_acl");
+    TEST_ASSERT(::chmod(acl_dir.c_str(), 0755) == 0);
+    const std::string acl_file = acl_dir + "/acl_flash.bin";
+    {
+      LibXR::LinuxBinaryFileFlash<kFlashSize> seed(acl_file, kEraseSize, kWriteSize);
+      TEST_ASSERT(seed.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+    }
+    TEST_ASSERT(::chmod(acl_file.c_str(), 0600) == 0);
+
+    // Linux posix_acl_xattr (little-endian): version=2, 5 entries granting uid 65534 r--.
+    struct AclEntry
+    {
+      uint16_t tag;
+      uint16_t perm;
+      uint32_t id;
+    };
+    struct AclBlob
+    {
+      uint32_t version;
+      AclEntry entries[5];
+    };
+    static_assert(sizeof(AclBlob) == 44U, "Unexpected POSIX ACL xattr layout");
+    const AclBlob acl_blob = {
+        2U,
+        {
+            {0x01U, 06U, 0xFFFFFFFFU},
+            {0x02U, 04U, 65534U},
+            {0x04U, 00U, 0xFFFFFFFFU},
+            {0x10U, 04U, 0xFFFFFFFFU},
+            {0x20U, 00U, 0xFFFFFFFFU},
+        },
+    };
+    const char kUserTag[] = "libxr_xattr_v1";
+    const bool user_xattr_set = (::setxattr(acl_file.c_str(), "user.libxr_tag", kUserTag,
+                                            sizeof(kUserTag) - 1U, 0) == 0);
+    if (::setxattr(acl_file.c_str(), "system.posix_acl_access", &acl_blob,
+                   sizeof(acl_blob), 0) == 0)
+    {
+      LibXR::LinuxBinaryFileFlash<kFlashSize> acl_flash(acl_file, kEraseSize, kWriteSize);
+      std::array<uint8_t, 16U> payload{};
+      payload.fill(0xC9U);
+      TEST_ASSERT(
+          acl_flash.Write(0U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
+          LibXR::ErrorCode::OK);
+
+      AclBlob read_acl{};
+      const ssize_t acl_n = ::getxattr(acl_file.c_str(), "system.posix_acl_access",
+                                       &read_acl, sizeof(read_acl));
+      TEST_ASSERT(acl_n == static_cast<ssize_t>(sizeof(acl_blob)));
+      TEST_ASSERT(std::memcmp(&read_acl, &acl_blob, sizeof(acl_blob)) == 0);
+
+      if (user_xattr_set)
+      {
+        char tag_buf[32] = {};
+        const ssize_t tag_n =
+            ::getxattr(acl_file.c_str(), "user.libxr_tag", tag_buf, sizeof(tag_buf));
+        TEST_ASSERT(tag_n == static_cast<ssize_t>(sizeof(kUserTag) - 1U));
+        TEST_ASSERT(std::memcmp(tag_buf, kUserTag, sizeof(kUserTag) - 1U) == 0);
+      }
+
+      if (::geteuid() == 0)
+      {
+        const pid_t child = ::fork();
+        TEST_ASSERT(child >= 0);
+        if (child == 0)
+        {
+          (void)::setgroups(0, nullptr);
+          if (::setgid(65534) != 0 || ::setuid(65534) != 0)
+          {
+            _exit(2);
+          }
+          const int rfd = ::open(acl_file.c_str(), O_RDONLY);
+          if (rfd < 0)
+          {
+            _exit(3);
+          }
+          uint8_t head[16] = {};
+          const ssize_t rn = ::read(rfd, head, sizeof(head));
+          (void)::close(rfd);
+          _exit((rn == 16 && head[0] == 0xC9U) ? 0 : 4);
+        }
+        int status = 0;
+        TEST_ASSERT(::waitpid(child, &status, 0) == child);
+        TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      }
+    }
+    RemoveTempDir(acl_dir);
   }
 
   RemoveTempDir(dir);
