@@ -1,0 +1,403 @@
+/**
+ * @file test_linux_flash.cpp
+ * @brief LinuxBinaryFileFlash 原子持久化与失败回滚测试 /
+ *        LinuxBinaryFileFlash atomic persistence and failure rollback tests.
+ */
+
+#include <dirent.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "linux_flash.hpp"
+#include "test_assert.hpp"
+
+namespace
+{
+
+constexpr size_t kFlashSize = 4096U;
+constexpr size_t kEraseSize = 512U;
+constexpr size_t kWriteSize = 16U;
+
+std::vector<uint8_t> ReadRawDiskFile(const std::string& path)
+{
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  TEST_ASSERT(file.is_open());
+  const std::streamsize size = file.tellg();
+  TEST_ASSERT(size >= 0);
+  file.seekg(0, std::ios::beg);
+  std::vector<uint8_t> buf(static_cast<size_t>(size));
+  if (size > 0)
+  {
+    TEST_ASSERT(file.read(reinterpret_cast<char*>(buf.data()), size).good());
+  }
+  return buf;
+}
+
+size_t CountTempArtifacts(const std::string& dir_path, const std::string& base_name)
+{
+  DIR* dir = ::opendir(dir_path.c_str());
+  TEST_ASSERT(dir != nullptr);
+  size_t count = 0;
+  const std::string prefix = base_name + ".tmp.";
+  while (struct dirent* ent = ::readdir(dir))
+  {
+    const std::string name(ent->d_name);
+    if (name.rfind(prefix, 0) == 0)
+    {
+      ++count;
+    }
+  }
+  ::closedir(dir);
+  return count;
+}
+
+std::string MakeTempDir(const char* suffix)
+{
+  std::string tmpl = std::string("/tmp/libxr_flash_test_") + suffix + "_XXXXXX";
+  char* created = ::mkdtemp(tmpl.data());
+  TEST_ASSERT(created != nullptr);
+  return tmpl;
+}
+
+void RemoveTempDir(const std::string& dir_path)
+{
+  DIR* dir = ::opendir(dir_path.c_str());
+  if (dir != nullptr)
+  {
+    while (struct dirent* ent = ::readdir(dir))
+    {
+      const std::string name(ent->d_name);
+      if (name != "." && name != "..")
+      {
+        (void)::unlink((dir_path + "/" + name).c_str());
+      }
+    }
+    ::closedir(dir);
+  }
+  (void)::rmdir(dir_path.c_str());
+}
+
+void TestNormalPersistenceAndReopen()
+{
+  const std::string dir = MakeTempDir("persist");
+  const std::string base = "flash.bin";
+  const std::string path = dir + "/" + base;
+  (void)::unlink(path.c_str());
+
+  std::array<uint8_t, kFlashSize> expected{};
+  expected.fill(0x00U);
+
+  {
+    LibXR::LinuxBinaryFileFlash<kFlashSize> flash(path, kEraseSize, kWriteSize, false,
+                                                  true);
+    TEST_ASSERT(flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+    expected.fill(0xFFU);
+
+    std::array<uint8_t, 64U> block_a{};
+    for (size_t i = 0; i < block_a.size(); ++i)
+    {
+      block_a[i] = static_cast<uint8_t>(0xA0U ^ i);
+    }
+    TEST_ASSERT(flash.Write(512U, LibXR::ConstRawData{block_a.data(), block_a.size()}) ==
+                LibXR::ErrorCode::OK);
+    std::memcpy(expected.data() + 512U, block_a.data(), block_a.size());
+
+    std::array<uint8_t, 32U> block_b{};
+    for (size_t i = 0; i < block_b.size(); ++i)
+    {
+      block_b[i] = static_cast<uint8_t>(0x30U + i);
+    }
+    TEST_ASSERT(flash.Write(2048U, LibXR::ConstRawData{block_b.data(), block_b.size()}) ==
+                LibXR::ErrorCode::OK);
+    std::memcpy(expected.data() + 2048U, block_b.data(), block_b.size());
+
+    std::array<uint8_t, kFlashSize> mem_read{};
+    TEST_ASSERT(flash.Read(0U, LibXR::RawData{mem_read.data(), mem_read.size()}) ==
+                LibXR::ErrorCode::OK);
+    TEST_ASSERT(std::memcmp(mem_read.data(), expected.data(), kFlashSize) == 0);
+
+    const std::vector<uint8_t> disk = ReadRawDiskFile(path);
+    TEST_ASSERT(disk.size() == kFlashSize);
+    TEST_ASSERT(std::memcmp(disk.data(), expected.data(), kFlashSize) == 0);
+    TEST_ASSERT(CountTempArtifacts(dir, base) == 0U);
+  }
+
+  // 从磁盘重新打开并二次局部擦除，验证持久化与读写一致性。
+  // Re-open from disk and erase one sector, verifying persistence and consistency.
+  {
+    LibXR::LinuxBinaryFileFlash<kFlashSize> reopened(path, kEraseSize, kWriteSize, false,
+                                                     true);
+    std::array<uint8_t, kFlashSize> mem_read{};
+    TEST_ASSERT(reopened.Read(0U, LibXR::RawData{mem_read.data(), mem_read.size()}) ==
+                LibXR::ErrorCode::OK);
+    TEST_ASSERT(std::memcmp(mem_read.data(), expected.data(), kFlashSize) == 0);
+
+    TEST_ASSERT(reopened.Erase(512U, kEraseSize) == LibXR::ErrorCode::OK);
+    std::memset(expected.data() + 512U, 0xFF, kEraseSize);
+
+    const std::vector<uint8_t> disk = ReadRawDiskFile(path);
+    TEST_ASSERT(disk.size() == kFlashSize);
+    TEST_ASSERT(std::memcmp(disk.data(), expected.data(), kFlashSize) == 0);
+    TEST_ASSERT(CountTempArtifacts(dir, base) == 0U);
+  }
+
+  RemoveTempDir(dir);
+}
+
+void TestWriteFailurePreservesDiskAndMemory()
+{
+  // 1) 无效父路径（/dev/null 不是目录，对 root 也必定失败）。
+  // 1) Invalid parent path (/dev/null is not a directory, fails even for root).
+  {
+    LibXR::LinuxBinaryFileFlash<kFlashSize> bad_flash("/dev/null/flash_bad.bin",
+                                                      kEraseSize, kWriteSize);
+    std::array<uint8_t, 16U> payload{};
+    payload.fill(0x5AU);
+    TEST_ASSERT(
+        bad_flash.Write(0U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
+        LibXR::ErrorCode::FAILED);
+    TEST_ASSERT(bad_flash.Erase(0U, kEraseSize) == LibXR::ErrorCode::FAILED);
+
+    std::array<uint8_t, kFlashSize> mem_read{};
+    TEST_ASSERT(bad_flash.Read(0U, LibXR::RawData{mem_read.data(), mem_read.size()}) ==
+                LibXR::ErrorCode::OK);
+    for (uint8_t b : mem_read)
+    {
+      TEST_ASSERT(b == 0x00U);
+    }
+  }
+
+  // 2) 已有有效镜像：通过 RLIMIT_FSIZE 触发写入中途失败（root 下同样生效）。
+  // 2) Existing valid image: trigger mid-write failure via RLIMIT_FSIZE (works as root).
+  {
+    const std::string dir = MakeTempDir("fail_rlimit");
+    const std::string base = "flash.bin";
+    const std::string path = dir + "/" + base;
+    (void)::unlink(path.c_str());
+
+    std::array<uint8_t, kFlashSize> baseline{};
+    baseline.fill(0xFFU);
+
+    {
+      LibXR::LinuxBinaryFileFlash<kFlashSize> seed(path, kEraseSize, kWriteSize, false,
+                                                   true);
+      TEST_ASSERT(seed.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+      std::array<uint8_t, 64U> initial{};
+      for (size_t i = 0; i < initial.size(); ++i)
+      {
+        initial[i] = static_cast<uint8_t>(0x40U + i);
+      }
+      TEST_ASSERT(seed.Write(0U, LibXR::ConstRawData{initial.data(), initial.size()}) ==
+                  LibXR::ErrorCode::OK);
+      std::memcpy(baseline.data(), initial.data(), initial.size());
+    }
+
+    LibXR::LinuxBinaryFileFlash<kFlashSize> flash(path, kEraseSize, kWriteSize, false,
+                                                  false);
+
+    struct rlimit old_limit{};
+    TEST_ASSERT(::getrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+    void (*old_sigxfsz)(int) = std::signal(SIGXFSZ, SIG_IGN);
+
+    struct rlimit small_limit = old_limit;
+    small_limit.rlim_cur = static_cast<rlim_t>(kFlashSize / 2U);
+    TEST_ASSERT(::setrlimit(RLIMIT_FSIZE, &small_limit) == 0);
+
+    std::array<uint8_t, 64U> new_data{};
+    new_data.fill(0x12U);
+    const LibXR::ErrorCode write_rc =
+        flash.Write(1024U, LibXR::ConstRawData{new_data.data(), new_data.size()});
+    const LibXR::ErrorCode erase_rc = flash.Erase(0U, kEraseSize);
+
+    TEST_ASSERT(::setrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+    (void)std::signal(SIGXFSZ, old_sigxfsz);
+
+    TEST_ASSERT(write_rc == LibXR::ErrorCode::FAILED);
+    TEST_ASSERT(erase_rc == LibXR::ErrorCode::FAILED);
+    TEST_ASSERT(CountTempArtifacts(dir, base) == 0U);
+
+    // 内存与磁盘镜像均必须保持完全不变。
+    // Both in-memory flash_area_ and on-disk image must remain completely intact.
+    std::array<uint8_t, kFlashSize> mem_read{};
+    TEST_ASSERT(flash.Read(0U, LibXR::RawData{mem_read.data(), mem_read.size()}) ==
+                LibXR::ErrorCode::OK);
+    TEST_ASSERT(std::memcmp(mem_read.data(), baseline.data(), kFlashSize) == 0);
+
+    const std::vector<uint8_t> disk = ReadRawDiskFile(path);
+    TEST_ASSERT(disk.size() == kFlashSize);
+    TEST_ASSERT(std::memcmp(disk.data(), baseline.data(), kFlashSize) == 0);
+
+    // 若非 root 进程，额外验证只读目录权限拒绝回滚。
+    // For non-root runs, also verify read-only directory permission failure rollback.
+    if (::geteuid() != 0)
+    {
+      TEST_ASSERT(::chmod(dir.c_str(), 0555) == 0);
+      TEST_ASSERT(
+          flash.Write(1024U, LibXR::ConstRawData{new_data.data(), new_data.size()}) ==
+          LibXR::ErrorCode::FAILED);
+      TEST_ASSERT(flash.Erase(0U, kEraseSize) == LibXR::ErrorCode::FAILED);
+      TEST_ASSERT(::chmod(dir.c_str(), 0755) == 0);
+      TEST_ASSERT(CountTempArtifacts(dir, base) == 0U);
+      const std::vector<uint8_t> disk_after = ReadRawDiskFile(path);
+      TEST_ASSERT(disk_after.size() == kFlashSize);
+      TEST_ASSERT(std::memcmp(disk_after.data(), baseline.data(), kFlashSize) == 0);
+    }
+
+    RemoveTempDir(dir);
+  }
+}
+
+void TestEdgeCasesAndConstructorReadState()
+{
+  const std::string dir = MakeTempDir("edges");
+  const std::string partial_path = dir + "/partial.bin";
+
+  // 构造时存在短于 FLASH_SIZE 的文件：前缀正确读取，剩余部分清零。
+  // Existing file shorter than FLASH_SIZE: prefix loaded cleanly, tail stays zeroed.
+  {
+    std::ofstream out(partial_path, std::ios::binary | std::ios::trunc);
+    TEST_ASSERT(out.is_open());
+    const uint8_t hdr[4] = {0xDE, 0xAD, 0xBE, 0xEF};
+    out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    out.close();
+
+    LibXR::LinuxBinaryFileFlash<kFlashSize> flash(partial_path, kEraseSize, kWriteSize);
+    std::array<uint8_t, 16U> head{};
+    TEST_ASSERT(flash.Read(0U, LibXR::RawData{head.data(), head.size()}) ==
+                LibXR::ErrorCode::OK);
+    TEST_ASSERT(head[0] == 0xDE && head[1] == 0xAD && head[2] == 0xBE && head[3] == 0xEF);
+    for (size_t i = 4U; i < head.size(); ++i)
+    {
+      TEST_ASSERT(head[i] == 0x00U);
+    }
+
+    // 越界与空指针边界检查 / Bounds and null-pointer checks.
+    TEST_ASSERT(flash.Write(std::numeric_limits<size_t>::max() - 8U,
+                            LibXR::ConstRawData{head.data(), 16U}) ==
+                LibXR::ErrorCode::OUT_OF_RANGE);
+    TEST_ASSERT(flash.Erase(std::numeric_limits<size_t>::max() - kEraseSize + 1U,
+                            kEraseSize) == LibXR::ErrorCode::OUT_OF_RANGE);
+    TEST_ASSERT(flash.Write(0U, LibXR::ConstRawData{nullptr, kWriteSize}) ==
+                LibXR::ErrorCode::ARG_ERR);
+  }
+
+  // 把目录路径传给构造函数时，badbit 触发清零且不崩溃。
+  // Passing a directory path to constructor resets flash_area_ cleanly without UB.
+  {
+    LibXR::LinuxBinaryFileFlash<kFlashSize> dir_flash(dir, kEraseSize, kWriteSize);
+    std::array<uint8_t, kFlashSize> mem_read{};
+    TEST_ASSERT(dir_flash.Read(0U, LibXR::RawData{mem_read.data(), mem_read.size()}) ==
+                LibXR::ErrorCode::OK);
+    for (uint8_t b : mem_read)
+    {
+      TEST_ASSERT(b == 0x00U);
+    }
+  }
+
+  RemoveTempDir(dir);
+}
+
+void TestSymlinkAndPermissionsPreserved()
+{
+  const std::string dir = MakeTempDir("symlink_perm");
+  const std::string real_path = dir + "/real.bin";
+  const std::string link_path = dir + "/link.bin";
+  const std::string dangling_target = dir + "/dangling_target.bin";
+  const std::string dangling_link = dir + "/dangling_link.bin";
+
+  // 1) 已有符号链接与自定义权限：写入后保持链接与权限不变。
+  // 1) Existing symlink and custom permissions: both symlink and mode stay intact.
+  {
+    std::ofstream seed(real_path, std::ios::binary | std::ios::trunc);
+    TEST_ASSERT(seed.is_open());
+    std::array<uint8_t, kFlashSize> init_bytes{};
+    init_bytes.fill(0xFFU);
+    seed.write(reinterpret_cast<const char*>(init_bytes.data()),
+               static_cast<std::streamsize>(init_bytes.size()));
+    seed.close();
+    TEST_ASSERT(::chmod(real_path.c_str(), 0640) == 0);
+    TEST_ASSERT(::symlink(real_path.c_str(), link_path.c_str()) == 0);
+
+    LibXR::LinuxBinaryFileFlash<kFlashSize> flash(link_path, kEraseSize, kWriteSize,
+                                                  false, true);
+    std::array<uint8_t, 16U> payload{};
+    payload.fill(0x5CU);
+    TEST_ASSERT(flash.Write(0U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
+                LibXR::ErrorCode::OK);
+
+    struct stat link_st{};
+    TEST_ASSERT(::lstat(link_path.c_str(), &link_st) == 0);
+    TEST_ASSERT(S_ISLNK(link_st.st_mode));
+
+    struct stat real_st{};
+    TEST_ASSERT(::stat(real_path.c_str(), &real_st) == 0);
+    TEST_ASSERT((real_st.st_mode & 07777) == 0640);
+
+    const std::vector<uint8_t> disk = ReadRawDiskFile(real_path);
+    TEST_ASSERT(disk.size() == kFlashSize);
+    TEST_ASSERT(std::memcmp(disk.data(), payload.data(), payload.size()) == 0);
+    TEST_ASSERT(CountTempArtifacts(dir, "real.bin") == 0U);
+  }
+
+  // 2) 悬空相对符号链接：写入在目标路径创建实体文件且不替换链接本身。
+  // 2) Dangling relative symlink: creates target file without replacing the symlink.
+  {
+    TEST_ASSERT(::symlink("dangling_target.bin", dangling_link.c_str()) == 0);
+    LibXR::LinuxBinaryFileFlash<kFlashSize> flash(dangling_link, kEraseSize, kWriteSize);
+    std::array<uint8_t, 16U> payload{};
+    payload.fill(0xA3U);
+    TEST_ASSERT(flash.Write(16U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
+                LibXR::ErrorCode::OK);
+
+    struct stat link_st{};
+    TEST_ASSERT(::lstat(dangling_link.c_str(), &link_st) == 0);
+    TEST_ASSERT(S_ISLNK(link_st.st_mode));
+
+    const std::vector<uint8_t> disk = ReadRawDiskFile(dangling_target);
+    TEST_ASSERT(disk.size() == kFlashSize);
+    TEST_ASSERT(std::memcmp(disk.data() + 16U, payload.data(), payload.size()) == 0);
+  }
+
+  // 3) 非 root 进程：只读 0444 目标文件在可写目录中仍应拒绝覆写。
+  // 3) Non-root run: read-only 0444 target in a writable directory rejects overwrite.
+  if (::geteuid() != 0)
+  {
+    const std::string ro_path = dir + "/ro.bin";
+    {
+      LibXR::LinuxBinaryFileFlash<kFlashSize> seed(ro_path, kEraseSize, kWriteSize);
+      TEST_ASSERT(seed.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+    }
+    TEST_ASSERT(::chmod(ro_path.c_str(), 0444) == 0);
+    LibXR::LinuxBinaryFileFlash<kFlashSize> ro_flash(ro_path, kEraseSize, kWriteSize);
+    std::array<uint8_t, 16U> payload{};
+    payload.fill(0x11U);
+    TEST_ASSERT(ro_flash.Write(0U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
+                LibXR::ErrorCode::FAILED);
+    TEST_ASSERT(::chmod(ro_path.c_str(), 0644) == 0);
+  }
+
+  RemoveTempDir(dir);
+}
+
+}  // namespace
+
+void test_linux_flash()
+{
+  TestNormalPersistenceAndReopen();
+  TestWriteFailurePreservesDiskAndMemory();
+  TestEdgeCasesAndConstructorReadState();
+  TestSymlinkAndPermissionsPreserved();
+}

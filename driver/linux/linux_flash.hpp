@@ -1,11 +1,21 @@
 #pragma once
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <vector>
 
 #include "flash.hpp"
 #include "libxr_def.hpp"
@@ -38,14 +48,23 @@ class LinuxBinaryFileFlash : public Flash
                        bool write_order_check = false, bool write_as_one_check = false)
       : Flash(min_erase_size, min_write_size, RawData(&flash_area_, sizeof(flash_area_))),
         file_path_(file_path),
+        target_path_(ResolveTargetPath(file_path)),
+        tmp_path_buf_(target_path_.size() + 48U, '\0'),
         write_order_check_(write_order_check),
         write_as_one_check_(write_as_one_check)
   {
-    std::ifstream file(file_path_, std::ios::binary);
-    if (file)
+    if (!target_path_.empty())
     {
-      file.read(reinterpret_cast<char*>(flash_area_.data()),
-                static_cast<std::streamsize>(flash_area_.size()));
+      std::ifstream file(target_path_, std::ios::binary);
+      if (file.is_open())
+      {
+        file.read(reinterpret_cast<char*>(flash_area_.data()),
+                  static_cast<std::streamsize>(flash_area_.size()));
+        if (file.bad() || (file.fail() && !file.eof()))
+        {
+          flash_area_.fill(0);
+        }
+      }
     }
   }
 
@@ -61,14 +80,21 @@ class LinuxBinaryFileFlash : public Flash
     ASSERT(offset % MinEraseSize() == 0);
     ASSERT(size % MinEraseSize() == 0);
 
-    if ((offset + size) > flash_area_.size())
+    if (offset > flash_area_.size() || size > flash_area_.size() - offset)
     {
       return ErrorCode::OUT_OF_RANGE;
     }
 
-    Memory::FastSet(flash_area_.data() + offset, 0xFF, size);
+    if (WriteImageToFile(offset, size, nullptr) != ErrorCode::OK)
+    {
+      return ErrorCode::FAILED;
+    }
 
-    return SyncToFile();
+    if (size > 0)
+    {
+      Memory::FastSet(flash_area_.data() + offset, 0xFF, size);
+    }
+    return ErrorCode::OK;
   }
 
   /**
@@ -80,9 +106,14 @@ class LinuxBinaryFileFlash : public Flash
    */
   ErrorCode Write(size_t offset, ConstRawData data) override
   {
-    if ((offset + data.size_) > flash_area_.size())
+    if (offset > flash_area_.size() || data.size_ > flash_area_.size() - offset)
     {
       return ErrorCode::OUT_OF_RANGE;
+    }
+
+    if (data.size_ > 0 && data.addr_ == nullptr)
+    {
+      return ErrorCode::ARG_ERR;
     }
 
     if (offset % MinWriteSize() != 0 || data.size_ % MinWriteSize() != 0)
@@ -109,25 +140,215 @@ class LinuxBinaryFileFlash : public Flash
       }
     }
 
-    Memory::FastCopy(dst, src, data.size_);
-    return SyncToFile();
+    if (WriteImageToFile(offset, data.size_, src) != ErrorCode::OK)
+    {
+      return ErrorCode::FAILED;
+    }
+
+    if (data.size_ > 0)
+    {
+      Memory::FastCopy(dst, src, data.size_);
+    }
+    return ErrorCode::OK;
   }
 
  private:
   std::string file_path_;
+  std::string target_path_;
+  std::vector<char> tmp_path_buf_;
+  std::atomic<uint32_t> tmp_seq_{0U};
   std::array<uint8_t, FLASH_SIZE> flash_area_ = {};
   bool write_order_check_;
   bool write_as_one_check_;
 
-  ErrorCode SyncToFile()
+  static std::string ResolveTargetPath(const std::string& path)
   {
-    std::ofstream file(file_path_, std::ios::binary | std::ios::trunc);
-    if (!file)
+    if (path.empty())
+    {
+      return {};
+    }
+    std::string cur = path;
+    for (int hop = 0; hop < 16; ++hop)
+    {
+      struct stat st{};
+      if (::lstat(cur.c_str(), &st) != 0 || !S_ISLNK(st.st_mode))
+      {
+        return cur;
+      }
+      char resolved[PATH_MAX];
+      if (::realpath(cur.c_str(), resolved) != nullptr)
+      {
+        return std::string(resolved);
+      }
+      if (errno != ENOENT)
+      {
+        return {};
+      }
+      char link_buf[PATH_MAX];
+      const ssize_t len = ::readlink(cur.c_str(), link_buf, sizeof(link_buf) - 1);
+      if (len <= 0 || static_cast<size_t>(len) >= sizeof(link_buf))
+      {
+        return {};
+      }
+      link_buf[len] = '\0';
+      if (link_buf[0] == '/')
+      {
+        cur.assign(link_buf, static_cast<size_t>(len));
+      }
+      else
+      {
+        const size_t slash = cur.find_last_of('/');
+        if (slash == std::string::npos)
+        {
+          cur.assign(link_buf, static_cast<size_t>(len));
+        }
+        else
+        {
+          cur.resize(slash + 1U);
+          cur.append(link_buf, static_cast<size_t>(len));
+        }
+      }
+    }
+    return {};
+  }
+
+  static bool WriteAll(int fd, const uint8_t* buf, size_t len)
+  {
+    size_t written = 0;
+    while (written < len)
+    {
+      const ssize_t rc = ::write(fd, buf + written, len - written);
+      if (rc > 0)
+      {
+        written += static_cast<size_t>(rc);
+      }
+      else if (rc < 0 && errno == EINTR)
+      {
+        continue;
+      }
+      else
+      {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool WriteEraseFill(int fd, size_t len)
+  {
+    std::array<uint8_t, 256> ff_chunk;
+    ff_chunk.fill(0xFF);
+    size_t remaining = len;
+    while (remaining > 0)
+    {
+      const size_t chunk = (remaining < ff_chunk.size()) ? remaining : ff_chunk.size();
+      if (!WriteAll(fd, ff_chunk.data(), chunk))
+      {
+        return false;
+      }
+      remaining -= chunk;
+    }
+    return true;
+  }
+
+  ErrorCode WriteImageToFile(size_t op_offset, size_t op_size, const uint8_t* write_data)
+  {
+    if (target_path_.empty())
     {
       return ErrorCode::FAILED;
     }
-    file.write(reinterpret_cast<const char*>(flash_area_.data()),
-               static_cast<std::streamsize>(flash_area_.size()));
+
+    // 保留既有文件可写检查、属组与权限；新建文件沿用 0666 & ~umask（与 std::ofstream
+    // 一致）。 Enforce write permission on existing target and preserve its group/mode
+    // across rename; newly created files use 0666 & ~umask.
+    mode_t target_mode = 0666;
+    gid_t target_gid = 0;
+    bool preserve_attrs = false;
+    struct stat target_st{};
+    if (::stat(target_path_.c_str(), &target_st) == 0)
+    {
+      if (::access(target_path_.c_str(), W_OK) != 0)
+      {
+        return ErrorCode::FAILED;
+      }
+      target_mode = target_st.st_mode & 07777;
+      target_gid = target_st.st_gid;
+      preserve_attrs = true;
+    }
+    else if (errno != ENOENT)
+    {
+      return ErrorCode::FAILED;
+    }
+
+    int fd = -1;
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+    for (int attempt = 0; attempt < 128; ++attempt)
+    {
+      const uint32_t seq = tmp_seq_.fetch_add(1U, std::memory_order_relaxed);
+      const int n =
+          std::snprintf(tmp_path_buf_.data(), tmp_path_buf_.size(), "%s.tmp.%lu.%u",
+                        target_path_.c_str(), pid, static_cast<unsigned>(seq));
+      if (n <= 0 || static_cast<size_t>(n) >= tmp_path_buf_.size())
+      {
+        return ErrorCode::FAILED;
+      }
+      fd = ::open(tmp_path_buf_.data(), O_WRONLY | O_CREAT | O_EXCL, target_mode);
+      if (fd >= 0 || errno != EEXIST)
+      {
+        break;
+      }
+    }
+    if (fd < 0)
+    {
+      return ErrorCode::FAILED;
+    }
+
+    bool ok = true;
+    if (preserve_attrs)
+    {
+      if (target_gid != ::getegid() &&
+          ::fchown(fd, static_cast<uid_t>(-1), target_gid) != 0)
+      {
+        ok = false;
+      }
+      if (ok && ::fchmod(fd, target_mode) != 0)
+      {
+        ok = false;
+      }
+    }
+
+    const size_t suffix_offset = op_offset + op_size;
+    const size_t suffix_size = flash_area_.size() - suffix_offset;
+
+    if (ok)
+    {
+      ok = WriteAll(fd, flash_area_.data(), op_offset);
+    }
+    if (ok)
+    {
+      ok = (write_data != nullptr) ? WriteAll(fd, write_data, op_size)
+                                   : WriteEraseFill(fd, op_size);
+    }
+    if (ok)
+    {
+      ok = WriteAll(fd, flash_area_.data() + suffix_offset, suffix_size);
+    }
+    while (ok && ::fsync(fd) < 0)
+    {
+      if (errno != EINTR)
+      {
+        ok = false;
+      }
+    }
+
+    const int close_rc = ::close(fd);
+    fd = -1;
+    if (!ok || close_rc < 0 || ::rename(tmp_path_buf_.data(), target_path_.c_str()) != 0)
+    {
+      (void)::unlink(tmp_path_buf_.data());
+      return ErrorCode::FAILED;
+    }
+
     return ErrorCode::OK;
   }
 };

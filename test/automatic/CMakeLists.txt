@@ -275,6 +275,68 @@ endif()
 add_test(NAME test_power_hooks COMMAND test_power_hooks)
 set_tests_properties(test_power_hooks PROPERTIES TIMEOUT 10)
 
+# STM32 GPIO EXTI 与 IWDG 独立模拟回归测试（不链接 Linux xr 库）。
+# Standalone mock regression tests for STM32 GPIO EXTI and IWDG (without Linux xr lib).
+foreach(_xr_gpio_mode IN ITEMS 1 2 3)
+  set(_xr_gpio_target "test_stm32_gpio_exti_${_xr_gpio_mode}")
+  add_executable(
+    ${_xr_gpio_target} driver/stm32/test_stm32_gpio_exti.cpp
+                         ../../driver/st/stm32_gpio.cpp
+  )
+  target_include_directories(
+    ${_xr_gpio_target}
+    PRIVATE driver/stm32/gpio_mock
+            ../../driver/st
+            ../../src
+            ../../src/core
+            ../../src/core/assert
+            ../../src/core/print
+            ../../src/core/rw
+            ../../src/driver
+            ../../src/structure
+            ../../src/structure/queue
+            ../../src/system
+            ../../src/utils
+            ../../src/middleware
+            ../../system/none
+  )
+  target_compile_definitions(
+    ${_xr_gpio_target} PRIVATE XR_STM32_GPIO_TEST_MODE=${_xr_gpio_mode}
+                               LIBXR_DEBUG_BUILD=1
+  )
+  target_compile_features(${_xr_gpio_target} PRIVATE cxx_std_20)
+  target_compile_options(${_xr_gpio_target} PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME ${_xr_gpio_target} COMMAND ${_xr_gpio_target})
+  set_tests_properties(${_xr_gpio_target} PROPERTIES TIMEOUT 10)
+endforeach()
+
+add_executable(
+  test_stm32_watchdog driver/stm32/test_stm32_watchdog.cpp
+                      ../../driver/st/stm32_watchdog.cpp
+)
+target_include_directories(
+  test_stm32_watchdog
+  PRIVATE driver/stm32/watchdog_mock
+          ../../driver/st
+          ../../src
+          ../../src/core
+          ../../src/core/assert
+          ../../src/core/print
+          ../../src/core/rw
+          ../../src/driver
+          ../../src/structure
+          ../../src/structure/queue
+          ../../src/system
+          ../../src/utils
+          ../../src/middleware
+          ../../system/none
+)
+target_compile_definitions(test_stm32_watchdog PRIVATE LIBXR_DEBUG_BUILD=1)
+target_compile_features(test_stm32_watchdog PRIVATE cxx_std_20)
+target_compile_options(test_stm32_watchdog PRIVATE -Wall -Wextra -Werror)
+add_test(NAME test_stm32_watchdog COMMAND test_stm32_watchdog)
+set_tests_properties(test_stm32_watchdog PROPERTIES TIMEOUT 10)
+
 # USB 仿真后端和 DAP 仿真（driver/usb/sim/usb_sim.cmake）。
 # The USB simulation backend and the DAP simulation (driver/usb/sim/usb_sim.cmake).
 include(driver/usb/sim/usb_sim.cmake)
@@ -308,6 +370,7 @@ add_executable(
   driver/debug/swd_general_gpio/test_swd_general_gpio.cpp
   driver/debug/swd_protocol/test_swd_protocol.cpp
   driver/driver_async_condition/test_driver_async_condition.cpp
+  driver/flash/test_linux_flash.cpp
   driver/hardware_id/test_hardware_id.cpp
   driver/power/test_power.cpp
   driver/shared_resource/test_shared_resource.cpp

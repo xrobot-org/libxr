@@ -171,7 +171,8 @@ STM32CANFD::STM32CANFD(FDCAN_HandleTypeDef* hcan, uint32_t queue_size)
       hcan_(hcan),
       id_(STM32_FDCAN_GetID(hcan->Instance)),
       tx_queue_(queue_size),
-      tx_fd_queue_(queue_size)
+      tx_fd_queue_(queue_size),
+      tx_elmt_max_bytes_(ResolveTxElmtMaxBytes(hcan))
 {
   CheckMessageRAMOffset(hcan);
   map[id_] = this;
@@ -655,6 +656,10 @@ ErrorCode STM32CANFD::AddMessage(const FDPack& pack)
   {
     return ErrorCode::SIZE_ERR;
   }
+  if (DlcToBytes(BytesToDlc(pack.len)) > tx_elmt_max_bytes_)
+  {
+    return ErrorCode::SIZE_ERR;
+  }
   if (pack.type != Type::STANDARD && pack.type != Type::EXTENDED)
   {
     return ErrorCode::FAILED;
@@ -764,6 +769,7 @@ void STM32CANFD::TxService(bool in_isr)
 
           if (has_fd)
           {
+            DEV_ASSERT(DlcToBytes(BytesToDlc(pfd.len)) <= tx_elmt_max_bytes_);
             FDCAN_TxHeaderTypeDef hdr{};
             BuildTxHeader(pfd, hdr);
 

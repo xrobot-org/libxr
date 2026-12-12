@@ -7,6 +7,10 @@
 
 #ifdef HAL_GPIO_MODULE_ENABLED
 
+#if !defined(EXTI) && !defined(EXTI_D1) && !defined(EXTI_D2)
+#include <atomic>
+#endif
+
 #if (defined(GPIO_CRL_MODE0) || defined(GPIO_CRL_MODE0_Msk)) && \
     (defined(GPIO_CRL_CNF0) || defined(GPIO_CRL_CNF0_Msk))
 #define XR_STM32_GPIO_HAS_F1_LAYOUT 1
@@ -93,6 +97,17 @@ class STM32GPIO final : public GPIO
   ErrorCode EnableInterrupt();
 
   ErrorCode DisableInterrupt();
+
+  bool IsIrqEnabled() const
+  {
+#if defined(EXTI) || defined(EXTI_D1) || defined(EXTI_D2)
+    return true;
+#else
+    return irq_enabled_.load(std::memory_order_acquire) != 0U;
+#endif
+  }
+
+  IRQn_Type Irq() const { return irq_; }
 
   inline ErrorCode SetConfig(Configuration config)
   {
@@ -273,6 +288,9 @@ class STM32GPIO final : public GPIO
   GPIO_TypeDef* port_;
   uint16_t pin_;
   IRQn_Type irq_;
+#if !defined(EXTI) && !defined(EXTI_D1) && !defined(EXTI_D2)
+  std::atomic<uint32_t> irq_enabled_{1U};
+#endif
 };
 
 }  // namespace LibXR
