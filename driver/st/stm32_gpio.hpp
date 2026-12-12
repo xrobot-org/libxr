@@ -7,10 +7,6 @@
 
 #ifdef HAL_GPIO_MODULE_ENABLED
 
-#if !defined(EXTI) && !defined(EXTI_D1) && !defined(EXTI_D2)
-#include <atomic>
-#endif
-
 #if (defined(GPIO_CRL_MODE0) || defined(GPIO_CRL_MODE0_Msk)) && \
     (defined(GPIO_CRL_CNF0) || defined(GPIO_CRL_CNF0_Msk))
 #define XR_STM32_GPIO_HAS_F1_LAYOUT 1

@@ -80,19 +80,23 @@ struct HasSyscfgIoIer<T, std::void_t<decltype(std::declval<T*>()->IO_IER)>>
 {
 };
 
-template <typename T>
 static inline uint32_t PortExtiPinMask(GPIO_TypeDef* port, uint16_t pin)
 {
   const uint32_t PIN_MASK = static_cast<uint32_t>(pin);
+#ifdef GPIOA
+  if (port == GPIOA)
+  {
+    return PIN_MASK;
+  }
+#endif
 #ifdef GPIOB
   if (port == GPIOB)
   {
     return PIN_MASK << 16U;
   }
-#else
-  static_cast<void>(port);
 #endif
-  return PIN_MASK;
+  static_cast<void>(port);
+  return 0U;
 }
 
 template <typename T>
@@ -101,15 +105,20 @@ static inline uint32_t ReadPortSyscfgIoIerMask(T* syscfg, GPIO_TypeDef* port)
   if constexpr (HasSyscfgIoIer<T>::value)
   {
     const uint32_t IO_IER = syscfg->IO_IER;
+#ifdef GPIOA
+    if (port == GPIOA)
+    {
+      return IO_IER & 0xFFFFU;
+    }
+#endif
 #ifdef GPIOB
     if (port == GPIOB)
     {
       return IO_IER >> 16U;
     }
-#else
-    static_cast<void>(port);
 #endif
-    return IO_IER & 0xFFFFU;
+    static_cast<void>(port);
+    return 0U;
   }
   else
   {
@@ -194,7 +203,7 @@ ErrorCode STM32GPIO::EnableInterrupt()
 #elif defined(SYSCFG)
   if constexpr (HasSyscfgIoIer<decltype(*SYSCFG)>::value)
   {
-    const uint32_t IO_MASK = PortExtiPinMask<decltype(*SYSCFG)>(port_, pin_);
+    const uint32_t IO_MASK = PortExtiPinMask(port_, pin_);
     STM32PrimaskGuard guard;
     volatile uint32_t& ier = SYSCFG->IO_IER;
     ier = ier | IO_MASK;
@@ -221,7 +230,7 @@ ErrorCode STM32GPIO::DisableInterrupt()
   {
     // STM32WB0/WL3 通过 SYSCFG->IO_IER 按引脚屏蔽，避免电平触发下产生中断风暴。
     // Mask per-pin via SYSCFG->IO_IER on STM32WB0/WL3 so shared NVIC stays safe.
-    const uint32_t IO_MASK = PortExtiPinMask<decltype(*SYSCFG)>(port_, pin_);
+    const uint32_t IO_MASK = PortExtiPinMask(port_, pin_);
     STM32PrimaskGuard guard;
     volatile uint32_t& ier = SYSCFG->IO_IER;
     ier = ier & ~IO_MASK;
