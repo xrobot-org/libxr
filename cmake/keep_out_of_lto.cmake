@@ -90,7 +90,7 @@ function(_xr_unwrap_source_genex raw out_var)
       break()
     endif()
   endwhile()
-  if(_cur AND NOT _cur MATCHES "/$")
+  if(NOT "${_cur}" STREQUAL "" AND NOT _cur MATCHES "/$")
     set(_out "${_cur}")
   endif()
   set(${out_var}
@@ -184,7 +184,43 @@ function(_xr_apply_no_lto)
   set(_tgts "")
   set(_cands "")
   set(_dext "")
-  while(_pend)
+  # Exact 34-entry CMP0115 extension table from CMake cmSourceFileLocation.
+  set(_exts
+      .c
+      .C
+      .c++
+      .cc
+      .cpp
+      .cxx
+      .cu
+      .mpp
+      .m
+      .M
+      .mm
+      .ixx
+      .cppm
+      .ccm
+      .cxxm
+      .c++m
+      .h
+      .hh
+      .h++
+      .hm
+      .hpp
+      .hxx
+      .in
+      .txx
+      .f
+      .F
+      .for
+      .f77
+      .f90
+      .f95
+      .f03
+      .hip
+      .ispc
+  )
+  while(NOT "${_pend}" STREQUAL "")
     list(GET _pend 0 _d)
     list(REMOVE_AT _pend 0)
     get_directory_property(_subs DIRECTORY "${_d}" SUBDIRECTORIES)
@@ -210,20 +246,8 @@ function(_xr_apply_no_lto)
       endif()
       foreach(_sp IN LISTS _sps)
         get_target_property(_pv ${_t} ${_sp})
-        if(_pv)
+        if(NOT _pv STREQUAL "_pv-NOTFOUND" AND NOT "${_pv}" STREQUAL "")
           _xr_unwrap_source_genex("${_pv}" _unw)
-          set(_exts
-              .c
-              .cc
-              .cpp
-              .cxx
-              .C
-              .c++
-              .M
-              .mm
-              .s
-              .S
-          )
           foreach(_s IN LISTS _unw)
             if(IS_ABSOLUTE "${_s}")
               get_filename_component(_f "${_s}" ABSOLUTE)
@@ -251,19 +275,18 @@ function(_xr_apply_no_lto)
             else()
               get_filename_component(_fs "${_s}" ABSOLUTE BASE_DIR "${_d}")
               get_filename_component(_fb "${_s}" ABSOLUTE BASE_DIR "${_bd}")
-              if((NOT EXISTS "${_fs}" OR IS_DIRECTORY "${_fs}")
-                 AND (NOT EXISTS "${_fb}" OR IS_DIRECTORY "${_fb}")
-              )
-                set(_m FALSE)
+              if(NOT EXISTS "${_fs}" OR IS_DIRECTORY "${_fs}")
                 foreach(_ext IN LISTS _exts)
                   if(EXISTS "${_fs}${_ext}" AND NOT IS_DIRECTORY "${_fs}${_ext}")
                     set(_fs "${_fs}${_ext}")
                     set(_fb "${_fb}${_ext}")
-                    set(_m TRUE)
                     break()
                   endif()
                 endforeach()
-                if(NOT _m)
+              endif()
+              if(NOT EXISTS "${_fs}" OR IS_DIRECTORY "${_fs}")
+                if(NOT EXISTS "${_fb}" OR IS_DIRECTORY "${_fb}")
+                  set(_m FALSE)
                   foreach(_ext IN LISTS _exts)
                     if(EXISTS "${_fb}${_ext}" AND NOT IS_DIRECTORY "${_fb}${_ext}")
                       set(_fb "${_fb}${_ext}")
@@ -271,20 +294,18 @@ function(_xr_apply_no_lto)
                       break()
                     endif()
                   endforeach()
+                  if(NOT _m AND NOT _s MATCHES "\\.[^/\\\\]+$")
+                    foreach(_ext IN LISTS _exts)
+                      get_source_file_property(
+                        _gb "${_fb}${_ext}" DIRECTORY "${_d}" GENERATED
+                      )
+                      if(_gb)
+                        set(_fb "${_fb}${_ext}")
+                        break()
+                      endif()
+                    endforeach()
+                  endif()
                 endif()
-                if(NOT _m AND NOT _s MATCHES "\\.[^/\\\\]+$")
-                  foreach(_ext IN LISTS _exts)
-                    get_source_file_property(
-                      _gb "${_fb}${_ext}" DIRECTORY "${_d}" GENERATED
-                    )
-                    if(_gb)
-                      set(_fb "${_fb}${_ext}")
-                      break()
-                    endif()
-                  endforeach()
-                endif()
-              endif()
-              if(NOT EXISTS "${_fs}" OR IS_DIRECTORY "${_fs}")
                 set(_f "${_fb}")
               else()
                 get_source_file_property(_g_ts "${_fs}" DIRECTORY "${_d}" GENERATED)

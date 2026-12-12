@@ -8,12 +8,33 @@ cmake_minimum_required(VERSION 3.19)
 if(NOT DEFINED WORK OR "${WORK}" STREQUAL "")
   message(FATAL_ERROR "WORK must be set to a dedicated scratch directory.")
 endif()
-get_filename_component(_work_abs "${WORK}" ABSOLUTE)
-get_filename_component(_repo_abs "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
-string(FIND "${_repo_abs}/" "${_work_abs}/" _work_is_repo_prefix)
-if(_work_abs STREQUAL "/"
-   OR _work_abs MATCHES "^[A-Za-z]:/$"
+file(REAL_PATH "${CMAKE_CURRENT_LIST_DIR}/../../.." _repo_real)
+if(EXISTS "${WORK}")
+  file(REAL_PATH "${WORK}" _work_abs)
+else()
+  get_filename_component(_work_dir "${WORK}" DIRECTORY)
+  get_filename_component(_work_name "${WORK}" NAME)
+  if(NOT "${_work_dir}" STREQUAL "" AND EXISTS "${_work_dir}")
+    file(REAL_PATH "${_work_dir}" _work_dir_real)
+    set(_work_abs "${_work_dir_real}/${_work_name}")
+  else()
+    get_filename_component(_work_abs "${WORK}" ABSOLUTE)
+  endif()
+endif()
+file(TO_CMAKE_PATH "${_work_abs}" _work_cmp)
+file(TO_CMAKE_PATH "${_repo_real}" _repo_cmp)
+if(CMAKE_HOST_WIN32 OR APPLE)
+  string(TOLOWER "${_work_cmp}" _work_cmp)
+  string(TOLOWER "${_repo_cmp}" _repo_cmp)
+endif()
+string(REGEX REPLACE "/+$" "" _work_cmp "${_work_cmp}")
+string(REGEX REPLACE "/+$" "" _repo_cmp "${_repo_cmp}")
+string(FIND "${_repo_cmp}/" "${_work_cmp}/" _work_is_repo_prefix)
+string(FIND "${_work_cmp}/" "${_repo_cmp}/" _repo_is_work_prefix)
+if("${_work_cmp}" STREQUAL ""
+   OR _work_cmp MATCHES "^([A-Za-z]:)?$"
    OR _work_is_repo_prefix EQUAL 0
+   OR _repo_is_work_prefix EQUAL 0
 )
   message(FATAL_ERROR "Refusing unsafe WORK path: ${_work_abs}")
 endif()
@@ -344,17 +365,19 @@ if(NOT _rc2l EQUAL 0
   message(FATAL_ERROR "case2l failed on coexisting generated source:\n${_diag2l}")
 endif()
 
-# Case 2m: CMake 3.19 CMP0115 省略扩展名写法（相对/绝对/CMP0076 INTERFACE_SOURCES 及源码目录 .cpp 优先于构建目录 .c）
+# Case 2m: CMake 3.19 CMP0115 省略扩展名写法（相对/绝对/CMP0076 INTERFACE_SOURCES、.C/.ixx、OFF 单项及源码目录 .cpp 优先于构建目录无后缀文件）
 set(_s2m "${WORK}/case2m_src")
 file(MAKE_DIRECTORY "${_s2m}")
 file(WRITE "${_s2m}/ext_tasks.c" "int ext_tasks(void) { return 0; }\n")
 file(WRITE "${_s2m}/ext_abs.c" "int ext_abs(void) { return 0; }\n")
 file(WRITE "${_s2m}/ext_iface_src.c" "int ext_iface_src(void) { return 0; }\n")
 file(WRITE "${_s2m}/ext_prio.cpp" "int ext_prio(void) { return 1; }\n")
-file(WRITE "${_s2m}/ext_prio.c.in" "int ext_prio(void) { return 2; }\n")
+file(WRITE "${_s2m}/ext_prio.in" "int ext_prio_bin(void) { return 2; }\n")
+file(WRITE "${_s2m}/upper_shim.C" "int upper_shim(void) { return 3; }\n")
+file(WRITE "${_s2m}/OFF.c" "int off_fn(void) { return 4; }\n")
 file(
   WRITE "${_s2m}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_ext_lto LANGUAGES C CXX)\ninclude(\"${CHECK}\")\nconfigure_file(ext_prio.c.in ext_prio.c COPYONLY)\nadd_library(ext_iface INTERFACE)\ntarget_sources(ext_iface INTERFACE ext_iface_src)\nadd_library(ext_lib STATIC ext_tasks \"\${CMAKE_CURRENT_SOURCE_DIR}/ext_abs\" ext_prio)\ntarget_link_libraries(ext_lib PRIVATE ext_iface)\ntarget_compile_options(ext_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)ext_(tasks|abs|iface_src)\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)ext_prio\\\\.cpp$\" REQUIRED)\nfunction(_v2m)\n  foreach(_fn IN ITEMS ext_tasks.c ext_abs.c ext_iface_src.c ext_prio.cpp)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/\${_fn}\" TARGET_DIRECTORY ext_lib COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2m missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2M_EXTENSIONLESS_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2m)\n"
+  "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_ext_lto LANGUAGES C CXX)\ninclude(\"${CHECK}\")\nconfigure_file(ext_prio.in ext_prio COPYONLY)\nadd_library(ext_iface INTERFACE)\ntarget_sources(ext_iface INTERFACE ext_iface_src)\nadd_library(ext_lib STATIC ext_tasks \"\${CMAKE_CURRENT_SOURCE_DIR}/ext_abs\" ext_prio upper_shim)\ntarget_link_libraries(ext_lib PRIVATE ext_iface)\ntarget_compile_options(ext_lib PRIVATE -flto)\nadd_library(falsy_lib STATIC OFF)\ntarget_compile_options(falsy_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)ext_(tasks|abs|iface_src)\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)ext_prio\\\\.cpp$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)upper_shim\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)off\\\\.c$\" REQUIRED)\nfunction(_v2m)\n  foreach(_fn IN ITEMS ext_tasks.c ext_abs.c ext_iface_src.c ext_prio.cpp upper_shim.C OFF.c)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/\${_fn}\" TARGET_DIRECTORY ext_lib COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2m missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2M_EXTENSIONLESS_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2m)\n"
 )
 _run_cfg("${_s2m}" "${WORK}/case2m_bin" _rc2m _diag2m)
 if(NOT _rc2m EQUAL 0
