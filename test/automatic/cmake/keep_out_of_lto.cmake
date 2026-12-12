@@ -10,6 +10,8 @@ if(NOT DEFINED WORK OR "${WORK}" STREQUAL "")
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/work_dir_guard.cmake")
 xr_prepare_cmake_test_work_dir("${WORK}" "${CMAKE_CURRENT_LIST_DIR}/../../..")
+# 隔离宿主的策略最低版本覆盖，避免 CMake >= 4.0 将 3.19 测试工程的 CMP0115 强制升为 NEW。
+unset(ENV{CMAKE_POLICY_VERSION_MINIMUM})
 
 function(_run_cfg src bin out_rc out_diag)
   execute_process(

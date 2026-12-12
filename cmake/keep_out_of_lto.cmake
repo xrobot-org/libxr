@@ -345,7 +345,12 @@ function(_xr_apply_no_lto)
   set(_files "")
   foreach(_e IN LISTS _all_ext)
     get_filename_component(_ea "${_e}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
-    if(NOT EXISTS "${_ea}" OR IS_DIRECTORY "${_ea}")
+    if(IS_DIRECTORY "${_ea}")
+      message(
+        FATAL_ERROR
+          "[LibXR] LIBXR_EXTRA_NO_LTO_SOURCES path is not an existing file (directory): ${_ea}."
+      )
+    elseif(NOT EXISTS "${_ea}")
       message(FATAL_ERROR "[LibXR] LIBXR_EXTRA_NO_LTO_SOURCES does not exist: ${_ea}.")
     endif()
     list(APPEND _files "${_ea}")

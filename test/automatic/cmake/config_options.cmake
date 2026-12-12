@@ -176,8 +176,10 @@ if(NOT _ninja_exe)
 else()
   set(_b4 "${WORK}/b_multi_config")
   execute_process(
-    COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b4}" -G "Ninja Multi-Config"
-            -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux
+    COMMAND
+      "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b4}" -G "Ninja Multi-Config"
+      "-DCMAKE_CONFIGURATION_TYPES=Debug;Release" -DLIBXR_SYSTEM=linux
+      -DLIBXR_DRIVER=linux
     RESULT_VARIABLE _rc4_cfg
     OUTPUT_VARIABLE _out4
     ERROR_VARIABLE _err4
@@ -211,8 +213,10 @@ else()
   # Verify explicit -DLIBXR_DEBUG_BUILD=OFF overrides multi-config Debug too.
   set(_b5 "${WORK}/b_multi_explicit_off")
   execute_process(
-    COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b5}" -G "Ninja Multi-Config"
-            -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=OFF
+    COMMAND
+      "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b5}" -G "Ninja Multi-Config"
+      "-DCMAKE_CONFIGURATION_TYPES=Debug;Release" -DLIBXR_SYSTEM=linux
+      -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=OFF
     RESULT_VARIABLE _rc5
     OUTPUT_QUIET ERROR_QUIET
   )
@@ -229,8 +233,8 @@ else()
   execute_process(
     COMMAND
       "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b6}" -G "Ninja Multi-Config"
-      -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=ON
-      -DPROBE_EXPECT_DEBUG_IN_RELEASE=ON
+      "-DCMAKE_CONFIGURATION_TYPES=Debug;Release" -DLIBXR_SYSTEM=linux
+      -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=ON -DPROBE_EXPECT_DEBUG_IN_RELEASE=ON
     RESULT_VARIABLE _rc6_cfg
     OUTPUT_VARIABLE _o6c
     ERROR_VARIABLE _e6c
