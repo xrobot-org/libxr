@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <unordered_set>
 
 #include "libxr_assert.hpp"
 #include "libxr_def.hpp"
@@ -124,19 +123,17 @@ void LibXR::Timer::RefreshTimerInIdle()
   }
 
   // 限制单次空闲调用的追赶 tick 数，避免浏览器标签页挂起恢复后回调风暴阻塞事件循环；
-  // 超出部分按长周期定时器的最先到期时刻最多推进 MAX_CATCHUP_TICKS 个事件步（每个
-  // 长周期定时器最多触发一次），剩余超出部分按周期余量静音折叠，确保时间顺序并保持 O(N)。
+  // 超出部分借助 ControlBlock 内部标记按最先到期时刻最多推进 MAX_CATCHUP_TICKS 个
+  // 事件步（每个长周期定时器最多触发一次），其余按余量静音折叠，实现零堆分配 O(N)。
   // Cap catch-up ticks per idle call to avoid callback storms after tab suspension;
-  // advance skipped ms chronologically across at most MAX_CATCHUP_TICKS long-period
-  // expiry events (at most one firing per timer) and silently fold any remaining excess
-  // by cycle remainder to preserve time order in O(N) time.
+  // advance skipped ms chronologically across at most MAX_CATCHUP_TICKS expiry events
+  // using an in-block mark (at most one firing per timer, deterministic O(N), zero heap
+  // allocation) and silently fold any remaining excess by cycle remainder.
   in_timer = true;
   const uint32_t ticks_to_process = std::min(elapsed, MAX_CATCHUP_TICKS);
   if (elapsed > MAX_CATCHUP_TICKS)
   {
     uint32_t rem_skip = elapsed - MAX_CATCHUP_TICKS;
-    static std::unordered_set<ControlBlock*> fired_once;
-    fired_once.clear();
     auto advance_silent = [](uint32_t delta)
     {
       if (delta == 0U)
@@ -174,7 +171,7 @@ void LibXR::Timer::RefreshTimerInIdle()
            pos != &tail_sentinel_; pos = pos->next_.load(std::memory_order_acquire))
       {
         if (!pos->enable_ || pos->cycle_ <= MAX_CATCHUP_TICKS ||
-            fired_once.find(pos) != fired_once.end())
+            pos->catchup_fired_ != 0U)
         {
           continue;
         }
@@ -202,9 +199,9 @@ void LibXR::Timer::RefreshTimerInIdle()
         if (pos->count_ >= pos->cycle_)
         {
           pos->count_ = 0U;
-          if (pos->cycle_ > MAX_CATCHUP_TICKS && fired_once.find(pos) == fired_once.end())
+          if (pos->cycle_ > MAX_CATCHUP_TICKS && pos->catchup_fired_ == 0U)
           {
-            fired_once.insert(pos);
+            pos->catchup_fired_ = 1U;
             pos->Run();
           }
         }
@@ -216,7 +213,11 @@ void LibXR::Timer::RefreshTimerInIdle()
     {
       advance_silent(rem_skip);
     }
-    fired_once.clear();
+    for (ControlBlock* pos = head_.load(std::memory_order_acquire);
+         pos != &tail_sentinel_; pos = pos->next_.load(std::memory_order_acquire))
+    {
+      pos->catchup_fired_ = 0U;
+    }
     last_refresh_time =
         MillisecondTimestamp(static_cast<uint32_t>(now) - MAX_CATCHUP_TICKS);
   }

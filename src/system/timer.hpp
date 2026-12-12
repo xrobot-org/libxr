@@ -63,6 +63,8 @@ class Timer
     uint32_t cycle_ = 0;   ///< 任务周期（单位：毫秒） / Task cycle (unit: milliseconds)
     uint32_t count_ = 0;   ///< 计数器 / Counter
     bool enable_ = false;  ///< 任务是否启用 / Flag indicating whether the task is enabled
+    uint8_t catchup_fired_ =
+        0U;  ///< WebAsm 空闲追赶单次触发标记 / Single-fire catch-up mark (WebAsm idle)
   };
 
   using TimerHandle = ControlBlock*;  ///< 定时器任务句柄 / Timer task handle
@@ -111,6 +113,7 @@ class Timer
     data->count_ = 0U;
     data->cycle_ = cycle;
     data->enable_ = false;
+    data->catchup_fired_ = 0U;
 
     return data;
   }
