@@ -298,6 +298,22 @@ if(NOT _rc2j EQUAL 0 OR NOT _diag2j MATCHES "missing_shell_lto")
   message(FATAL_ERROR "case2j failed to detect SHELL:\"-flto\":\n${_diag2j}")
 endif()
 
+# Case 2k: add_custom_command(OUTPUT gen_tasks.c) 相对路径生成源码位于构建目录而非源码目录
+set(_s2k "${WORK}/case2k_src")
+file(MAKE_DIRECTORY "${_s2k}")
+file(WRITE "${_s2k}/tmpl.c" "int gen_tasks(void) { return 0; }\n")
+file(
+  WRITE "${_s2k}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(generated_src_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_custom_command(OUTPUT gen_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/gen_tasks.c)\nadd_library(gen_lib STATIC gen_tasks.c)\ntarget_compile_options(gen_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)gen_tasks\\\\.c$\" REQUIRED)\nfunction(_v2k)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/gen_tasks.c\" TARGET_DIRECTORY gen_lib COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2k missing -fno-lto on generated binary-dir source: \${_o}\")\n  endif()\n  message(STATUS \"CASE2K_GENERATED_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2k)\n"
+)
+_run_cfg("${_s2k}" "${WORK}/case2k_bin" _rc2k _diag2k)
+if(NOT _rc2k EQUAL 0
+   OR NOT _diag2k MATCHES "CASE2K_GENERATED_OK"
+   OR _diag2k MATCHES "matched no target sources"
+)
+  message(FATAL_ERROR "case2k failed on generated source:\n${_diag2k}")
+endif()
+
 _run_cfg(
   "${_s2}"
   "${WORK}/case3_bin"
