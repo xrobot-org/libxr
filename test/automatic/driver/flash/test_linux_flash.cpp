@@ -5,8 +5,10 @@
  */
 
 #include <dirent.h>
+#include <grp.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -472,11 +474,19 @@ void TestSymlinkAndPermissionsPreserved()
     const std::vector<uint8_t> disk = ReadRawDiskFile(real_hop);
     TEST_ASSERT(disk.size() == kFlashSize);
     TEST_ASSERT(std::memcmp(disk.data() + 32U, payload.data(), payload.size()) == 0);
+
+    LibXR::LinuxBinaryFileFlash<kFlashSize> hop_reopen(hop3, kEraseSize, kWriteSize);
+    std::array<uint8_t, 16U> readback{};
+    TEST_ASSERT(hop_reopen.Read(32U, LibXR::RawData{readback.data(), readback.size()}) ==
+                LibXR::ErrorCode::OK);
+    TEST_ASSERT(std::memcmp(readback.data(), payload.data(), payload.size()) == 0);
   }
 
-  // 7) 超长父目录（~4080 字节，拼接临时后缀后会超出 PATH_MAX=4096）：通过 dirfd+renameat
-  // 落盘。 7) Deep parent directory (~4080 bytes where full temp path > PATH_MAX=4096)
-  // works via dirfd+renameat.
+  // 7) 超长父目录（~4080 字节）：合法路径（< PATH_MAX，拼接临时后缀超出
+  // PATH_MAX）可写且重开一致；
+  //    目标路径本身 >= PATH_MAX 时拒绝提交，防止落盘后重开读不到镜像。
+  // 7) Deep parent directory (~4080 bytes): valid target (< PATH_MAX, temp > PATH_MAX)
+  //    persists and reopens cleanly; target >= PATH_MAX is rejected before commit.
   {
     std::string deep_parent = dir;
     std::vector<std::string> deep_dirs;
@@ -494,17 +504,57 @@ void TestSymlinkAndPermissionsPreserved()
       TEST_ASSERT(::mkdir(deep_parent.c_str(), 0755) == 0);
       deep_dirs.push_back(deep_parent);
     }
-    TEST_ASSERT(deep_parent.size() >= 4070U && deep_parent.size() <= 4085U);
+    TEST_ASSERT(deep_parent.size() == 4080U);
     TEST_ASSERT(deep_parent.size() + 30U > PATH_MAX);
 
+    const std::string over_path = deep_parent + "/0123456789abcdef";
+    TEST_ASSERT(over_path.size() >= PATH_MAX);
+    {
+      LibXR::LinuxBinaryFileFlash<kFlashSize> over_flash(over_path, kEraseSize,
+                                                         kWriteSize);
+      std::array<uint8_t, 16U> payload{};
+      payload.fill(0x44U);
+      TEST_ASSERT(over_flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::FAILED);
+      TEST_ASSERT(
+          over_flash.Write(0U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
+          LibXR::ErrorCode::FAILED);
+      TEST_ASSERT(CountTempArtifacts(deep_parent, "0123456789abcdef") == 0U);
+    }
+
     const std::string deep_file = deep_parent + "/f";
-    LibXR::LinuxBinaryFileFlash<kFlashSize> deep_flash(deep_file, kEraseSize, kWriteSize);
-    TEST_ASSERT(deep_flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
-    std::array<uint8_t, 16U> payload{};
-    payload.fill(0x6BU);
-    TEST_ASSERT(
-        deep_flash.Write(0U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
-        LibXR::ErrorCode::OK);
+    std::array<uint8_t, 16U> payload_a{};
+    payload_a.fill(0x6BU);
+    {
+      LibXR::LinuxBinaryFileFlash<kFlashSize> deep_flash(deep_file, kEraseSize,
+                                                         kWriteSize);
+      TEST_ASSERT(deep_flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+      TEST_ASSERT(
+          deep_flash.Write(0U, LibXR::ConstRawData{payload_a.data(), payload_a.size()}) ==
+          LibXR::ErrorCode::OK);
+    }
+    {
+      LibXR::LinuxBinaryFileFlash<kFlashSize> deep_reopen(deep_file, kEraseSize,
+                                                          kWriteSize);
+      std::array<uint8_t, 32U> check_buf{};
+      TEST_ASSERT(
+          deep_reopen.Read(0U, LibXR::RawData{check_buf.data(), check_buf.size()}) ==
+          LibXR::ErrorCode::OK);
+      TEST_ASSERT(std::memcmp(check_buf.data(), payload_a.data(), 16U) == 0);
+      for (size_t i = 16U; i < 32U; ++i)
+      {
+        TEST_ASSERT(check_buf[i] == 0xFFU);
+      }
+      std::array<uint8_t, 16U> payload_b{};
+      payload_b.fill(0x9EU);
+      TEST_ASSERT(deep_reopen.Write(
+                      16U, LibXR::ConstRawData{payload_b.data(), payload_b.size()}) ==
+                  LibXR::ErrorCode::OK);
+      TEST_ASSERT(
+          deep_reopen.Read(0U, LibXR::RawData{check_buf.data(), check_buf.size()}) ==
+          LibXR::ErrorCode::OK);
+      TEST_ASSERT(std::memcmp(check_buf.data(), payload_a.data(), 16U) == 0);
+      TEST_ASSERT(std::memcmp(check_buf.data() + 16U, payload_b.data(), 16U) == 0);
+    }
     TEST_ASSERT(CountTempArtifacts(deep_parent, "f") == 0U);
     TEST_ASSERT(::unlink(deep_file.c_str()) == 0);
     for (auto it = deep_dirs.rbegin(); it != deep_dirs.rend(); ++it)
@@ -513,9 +563,12 @@ void TestSymlinkAndPermissionsPreserved()
     }
   }
 
-  // 8) root 权限下：异主/异组 0260 既有文件替换后保持原 UID/GID/mode。
-  // 8) Under root: existing 0260 target with alien UID/GID keeps uid/gid/mode after
-  // replace.
+  // 8) root 权限下：异主/异组 0260 既有文件替换后保持原
+  // UID/GID/mode；降权子进程因无法保留原
+  //    属主且 0260 无属主读权限而拒写回滚。
+  // 8) Under root: existing 0260 target with alien UID/GID keeps uid/gid/mode;
+  // dropped-priv
+  //    child rejects and rolls back without corrupting the 0260 image.
   if (::geteuid() == 0)
   {
     const std::string uid_file = dir + "/uid_0260.bin";
@@ -537,6 +590,58 @@ void TestSymlinkAndPermissionsPreserved()
       TEST_ASSERT(uid_st.st_uid == 65534);
       TEST_ASSERT(uid_st.st_gid == 65534);
       TEST_ASSERT((uid_st.st_mode & 07777) == 0260);
+
+      const std::string alien_dir = MakeTempDir("alien0260");
+      if (::chown(alien_dir.c_str(), 65534, 65534) == 0 &&
+          ::chmod(alien_dir.c_str(), 0755) == 0)
+      {
+        const std::string alien_file = alien_dir + "/alien_0260.bin";
+        {
+          std::ofstream out(alien_file, std::ios::binary | std::ios::trunc);
+          TEST_ASSERT(out.is_open());
+          std::array<uint8_t, kFlashSize> seed_bytes{};
+          seed_bytes.fill(0x3CU);
+          out.write(reinterpret_cast<const char*>(seed_bytes.data()),
+                    static_cast<std::streamsize>(seed_bytes.size()));
+          out.close();
+        }
+        TEST_ASSERT(::chown(alien_file.c_str(), 0, 65534) == 0);
+        TEST_ASSERT(::chmod(alien_file.c_str(), 0260) == 0);
+
+        const pid_t child = ::fork();
+        TEST_ASSERT(child >= 0);
+        if (child == 0)
+        {
+          (void)::setgroups(0, nullptr);
+          if (::setgid(65534) != 0 || ::setuid(65534) != 0)
+          {
+            _exit(0);
+          }
+          LibXR::LinuxBinaryFileFlash<kFlashSize> child_flash(alien_file, kEraseSize,
+                                                              kWriteSize);
+          std::array<uint8_t, 16U> bad_write{};
+          bad_write.fill(0xABU);
+          const LibXR::ErrorCode rc = child_flash.Write(
+              0U, LibXR::ConstRawData{bad_write.data(), bad_write.size()});
+          _exit((rc == LibXR::ErrorCode::FAILED) ? 0 : 1);
+        }
+        int status = 0;
+        TEST_ASSERT(::waitpid(child, &status, 0) == child);
+        TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        TEST_ASSERT(CountTempArtifacts(alien_dir, "alien_0260.bin") == 0U);
+        struct stat alien_st{};
+        TEST_ASSERT(::stat(alien_file.c_str(), &alien_st) == 0);
+        TEST_ASSERT(alien_st.st_uid == 0);
+        TEST_ASSERT(alien_st.st_gid == 65534);
+        TEST_ASSERT((alien_st.st_mode & 07777) == 0260);
+        const std::vector<uint8_t> alien_disk = ReadRawDiskFile(alien_file);
+        TEST_ASSERT(alien_disk.size() == kFlashSize);
+        for (uint8_t b : alien_disk)
+        {
+          TEST_ASSERT(b == 0x3CU);
+        }
+      }
+      RemoveTempDir(alien_dir);
     }
   }
 

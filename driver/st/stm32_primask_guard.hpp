@@ -13,9 +13,9 @@ namespace LibXR
  * 寄存器/状态字读写或初始化期硬件重配，禁止调用 OS API） /
  * RAII PRIMASK guard for STM32 critical sections (hot-path target < 1 us;
  * cold-path hardware reconfiguration such as STM32GPIO::SetConfig() calling
- * HAL_GPIO_Init() may hold PRIMASK for several microseconds on slower MCUs
- * e.g. ~3-5 us at 64 MHz Cortex-M0+ and should run during init or low-priority
- * contexts; OS API calls are always forbidden inside).
+ * HAL_GPIO_Init() may hold PRIMASK for several microseconds on slower MCUs for
+ * high pin indices and should run during init or low-priority contexts; OS API
+ * calls are always forbidden inside).
  */
 class STM32PrimaskGuard
 {

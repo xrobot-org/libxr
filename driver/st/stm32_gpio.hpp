@@ -100,12 +100,15 @@ class STM32GPIO final : public GPIO
    *
    * @param config 目标 GPIO 配置 / Target GPIO configuration.
    * @return ErrorCode 操作结果 / Operation result.
-   * @note 非中断方向走无锁寄存器快路径；中断模式需在 STM32PrimaskGuard 内调用
-   *       HAL_GPIO_Init()，在低主频 MCU（如 64 MHz
-   * Cortex-M0+）高位引脚上可能屏蔽中断数微秒， 建议在初始化或低优先级上下文调用 /
-   * Non-interrupt directions use the register fast path; interrupt modes call
-   * HAL_GPIO_Init() under STM32PrimaskGuard, which may mask IRQs for several microseconds
-   * on slower MCUs (call during init or low-priority contexts).
+   * @note 非中断方向走无锁寄存器快路径，同一 GPIO 端口的并发重配（及双核器件跨核共享
+   *       GPIO/EXTI 寄存器配置）须由调用方串行化；中断模式需在 STM32PrimaskGuard 内调用
+   *       HAL_GPIO_Init()，在低主频 MCU 高位引脚上可能屏蔽中断数微秒，建议在初始化或
+   *       低优先级上下文调用 / Non-interrupt directions use the lockless register fast
+   *       path, so concurrent SetConfig() calls on the same GPIO port (and cross-core
+   *       shared GPIO/EXTI setup on dual-core MCUs) must be serialized by the caller;
+   *       interrupt modes call HAL_GPIO_Init() under STM32PrimaskGuard, which may mask
+   *       IRQs for several microseconds on slower MCUs for high pin indices (call during
+   *       init or low-priority contexts).
    */
   inline ErrorCode SetConfig(Configuration config)
   {

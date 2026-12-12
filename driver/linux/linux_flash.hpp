@@ -13,7 +13,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <string>
 
 #include "flash.hpp"
@@ -63,16 +62,7 @@ class LinuxBinaryFileFlash : public Flash
   {
     if (!target_path_.empty())
     {
-      std::ifstream file(target_path_, std::ios::binary);
-      if (file.is_open())
-      {
-        file.read(reinterpret_cast<char*>(flash_area_.data()),
-                  static_cast<std::streamsize>(flash_area_.size()));
-        if (file.bad() || (file.fail() && !file.eof()))
-        {
-          flash_area_.fill(0);
-        }
-      }
+      LoadExistingImage();
     }
   }
 
@@ -240,17 +230,30 @@ class LinuxBinaryFileFlash : public Flash
     std::string cur = CollapseDotSegments(path);
     for (int hop = 0; hop < 40; ++hop)
     {
-      struct stat st{};
-      if (::lstat(cur.c_str(), &st) != 0 || !S_ISLNK(st.st_mode))
+      if (cur.empty() || cur.size() >= PATH_MAX)
       {
-        return cur;
+        return {};
+      }
+      struct stat st{};
+      if (::lstat(cur.c_str(), &st) != 0)
+      {
+        return (errno == ENOENT) ? cur : std::string{};
+      }
+      if (!S_ISLNK(st.st_mode))
+      {
+        return S_ISDIR(st.st_mode) ? std::string{} : cur;
       }
       char resolved[PATH_MAX];
       if (::realpath(cur.c_str(), resolved) != nullptr)
       {
+        struct stat target_st{};
+        if (::stat(resolved, &target_st) != 0 || S_ISDIR(target_st.st_mode))
+        {
+          return {};
+        }
         return std::string(resolved);
       }
-      if (errno != ENOENT)
+      if (errno != ENOENT && errno != ENAMETOOLONG)
       {
         return {};
       }
@@ -280,12 +283,93 @@ class LinuxBinaryFileFlash : public Flash
       }
       cur = CollapseDotSegments(cur);
     }
+    if (cur.empty() || cur.size() >= PATH_MAX)
+    {
+      return {};
+    }
     struct stat st{};
-    if (::lstat(cur.c_str(), &st) != 0 || !S_ISLNK(st.st_mode))
+    if (::lstat(cur.c_str(), &st) != 0)
+    {
+      return (errno == ENOENT) ? cur : std::string{};
+    }
+    if (!S_ISLNK(st.st_mode) && !S_ISDIR(st.st_mode))
     {
       return cur;
     }
     return {};
+  }
+
+  void LoadExistingImage()
+  {
+    const size_t target_slash = target_path_.find_last_of('/');
+    const std::string target_base = (target_slash == std::string::npos)
+                                        ? target_path_
+                                        : target_path_.substr(target_slash + 1U);
+    if (target_base.empty() || target_base == "." || target_base == "..")
+    {
+      target_path_.clear();
+      return;
+    }
+
+#ifdef O_PATH
+    constexpr int kDirLookupFlags = O_PATH | O_DIRECTORY;
+#else
+    constexpr int kDirLookupFlags = O_RDONLY | O_DIRECTORY;
+#endif
+    const int dir_fd = ::open(parent_dir_.c_str(), kDirLookupFlags);
+    if (dir_fd < 0)
+    {
+      if (errno != ENOENT)
+      {
+        target_path_.clear();
+      }
+      return;
+    }
+
+    const int fd = ::openat(dir_fd, target_base.c_str(), O_RDONLY);
+    (void)::close(dir_fd);
+    if (fd < 0)
+    {
+      if (errno != ENOENT)
+      {
+        target_path_.clear();
+      }
+      return;
+    }
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || S_ISDIR(st.st_mode))
+    {
+      (void)::close(fd);
+      target_path_.clear();
+      return;
+    }
+
+    size_t total = 0U;
+    while (total < flash_area_.size())
+    {
+      const ssize_t rc =
+          ::read(fd, flash_area_.data() + total, flash_area_.size() - total);
+      if (rc > 0)
+      {
+        total += static_cast<size_t>(rc);
+      }
+      else if (rc == 0)
+      {
+        break;
+      }
+      else if (errno == EINTR)
+      {
+        continue;
+      }
+      else
+      {
+        flash_area_.fill(0);
+        target_path_.clear();
+        break;
+      }
+    }
+    (void)::close(fd);
   }
 
   static bool WriteAll(int fd, const uint8_t* buf, size_t len)
@@ -329,7 +413,7 @@ class LinuxBinaryFileFlash : public Flash
 
   ErrorCode WriteImageToFile(size_t op_offset, size_t op_size, const uint8_t* write_data)
   {
-    if (target_path_.empty())
+    if (target_path_.empty() || target_path_.size() >= PATH_MAX)
     {
       return ErrorCode::FAILED;
     }
