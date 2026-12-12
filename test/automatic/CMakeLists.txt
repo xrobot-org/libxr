@@ -447,7 +447,7 @@ add_test(
   COMMAND
     "${CMAKE_COMMAND}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/keep_out_of_lto"
     "-DCHECK=${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/keep_out_of_lto.cmake"
-    "-DTEST_GENERATOR=${CMAKE_GENERATOR}" -P
+    "-DTEST_GENERATOR=${CMAKE_GENERATOR}" "-DTEST_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}" -P
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keep_out_of_lto.cmake"
 )
 set_tests_properties(keep_out_of_lto PROPERTIES TIMEOUT 60)
@@ -458,7 +458,8 @@ add_test(
   NAME config_options
   COMMAND
     "${CMAKE_COMMAND}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/config_options"
-    "-DREPO=${CMAKE_CURRENT_SOURCE_DIR}/../.." "-DTEST_GENERATOR=${CMAKE_GENERATOR}" -P
+    "-DREPO=${CMAKE_CURRENT_SOURCE_DIR}/../.." "-DTEST_GENERATOR=${CMAKE_GENERATOR}"
+    "-DTEST_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}" -P
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config_options.cmake"
 )
 set_tests_properties(config_options PROPERTIES TIMEOUT 120)

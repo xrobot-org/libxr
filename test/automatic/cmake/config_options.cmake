@@ -63,16 +63,26 @@ set(_parent_gen "${TEST_GENERATOR}")
 if("${_parent_gen}" STREQUAL "" AND DEFINED ENV{CMAKE_GENERATOR})
   set(_parent_gen "$ENV{CMAKE_GENERATOR}")
 endif()
+set(_parent_make "")
+if(DEFINED TEST_MAKE_PROGRAM AND NOT "${TEST_MAKE_PROGRAM}" STREQUAL "")
+  set(_parent_make "${TEST_MAKE_PROGRAM}")
+  if("${_parent_gen}" MATCHES "Ninja" AND EXISTS "${_parent_make}")
+    set(_ninja_exe "${_parent_make}")
+  endif()
+endif()
 set(_single_gen_args "")
 if(NOT "${_parent_gen}" STREQUAL "")
   if("${_parent_gen}" MATCHES "Multi-Config|Visual Studio|Xcode")
     if(_ninja_exe)
-      set(_single_gen_args -G Ninja)
+      set(_single_gen_args -G Ninja "-DCMAKE_MAKE_PROGRAM=${_ninja_exe}")
     else()
       set(_single_gen_args -G "Unix Makefiles")
     endif()
   else()
     set(_single_gen_args -G "${_parent_gen}")
+    if(NOT "${_parent_make}" STREQUAL "")
+      list(APPEND _single_gen_args "-DCMAKE_MAKE_PROGRAM=${_parent_make}")
+    endif()
   endif()
 endif()
 
@@ -178,8 +188,8 @@ else()
   execute_process(
     COMMAND
       "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b4}" -G "Ninja Multi-Config"
-      "-DCMAKE_CONFIGURATION_TYPES=Debug;Release" -DLIBXR_SYSTEM=linux
-      -DLIBXR_DRIVER=linux
+      "-DCMAKE_MAKE_PROGRAM=${_ninja_exe}" "-DCMAKE_CONFIGURATION_TYPES=Debug;Release"
+      -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux
     RESULT_VARIABLE _rc4_cfg
     OUTPUT_VARIABLE _out4
     ERROR_VARIABLE _err4
@@ -215,8 +225,8 @@ else()
   execute_process(
     COMMAND
       "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b5}" -G "Ninja Multi-Config"
-      "-DCMAKE_CONFIGURATION_TYPES=Debug;Release" -DLIBXR_SYSTEM=linux
-      -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=OFF
+      "-DCMAKE_MAKE_PROGRAM=${_ninja_exe}" "-DCMAKE_CONFIGURATION_TYPES=Debug;Release"
+      -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=OFF
     RESULT_VARIABLE _rc5
     OUTPUT_QUIET ERROR_QUIET
   )
@@ -233,8 +243,9 @@ else()
   execute_process(
     COMMAND
       "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b6}" -G "Ninja Multi-Config"
-      "-DCMAKE_CONFIGURATION_TYPES=Debug;Release" -DLIBXR_SYSTEM=linux
-      -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=ON -DPROBE_EXPECT_DEBUG_IN_RELEASE=ON
+      "-DCMAKE_MAKE_PROGRAM=${_ninja_exe}" "-DCMAKE_CONFIGURATION_TYPES=Debug;Release"
+      -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=ON
+      -DPROBE_EXPECT_DEBUG_IN_RELEASE=ON
     RESULT_VARIABLE _rc6_cfg
     OUTPUT_VARIABLE _o6c
     ERROR_VARIABLE _e6c
