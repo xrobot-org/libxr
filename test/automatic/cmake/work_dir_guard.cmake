@@ -63,6 +63,13 @@ function(xr_prepare_cmake_test_work_dir work_path repo_dir)
       set(_probe_dir "${_next_probe}")
     endwhile()
   endif()
+  if("${_work_abs}" MATCHES "\\["
+     OR "${_work_abs}" MATCHES "\\]"
+     OR "${_work_abs}" MATCHES "\\*"
+     OR "${_work_abs}" MATCHES "\\?"
+  )
+    message(FATAL_ERROR "Refusing WORK path with glob metacharacters: ${_work_abs}")
+  endif()
   if("${_work_cmp}" STREQUAL ""
      OR _work_cmp MATCHES "^([A-Za-z]:)?$"
      OR EXISTS "${_work_abs}/CMakeCache.txt"

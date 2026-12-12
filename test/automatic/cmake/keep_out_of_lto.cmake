@@ -199,7 +199,43 @@ if(NOT _rc2c EQUAL 0 OR _diag2c MATCHES "\\[LibXR\\] Potential LTO flags detecte
   message(FATAL_ERROR "case2c: unexpected warning for non-REQUIRED:\n${_diag2c}")
 endif()
 
-_run_cfg("${_s2}" "${WORK}/case2d_bin" _rc2d _diag2d -DENABLE_REQ=ON -DTARGET_LTO=OFF)
+set(_had_env_cflags FALSE)
+if(DEFINED ENV{CFLAGS})
+  set(_had_env_cflags TRUE)
+  set(_saved_env_cflags "$ENV{CFLAGS}")
+  unset(ENV{CFLAGS})
+endif()
+set(_had_env_cxxflags FALSE)
+if(DEFINED ENV{CXXFLAGS})
+  set(_had_env_cxxflags TRUE)
+  set(_saved_env_cxxflags "$ENV{CXXFLAGS}")
+  unset(ENV{CXXFLAGS})
+endif()
+set(_had_env_ldflags FALSE)
+if(DEFINED ENV{LDFLAGS})
+  set(_had_env_ldflags TRUE)
+  set(_saved_env_ldflags "$ENV{LDFLAGS}")
+  unset(ENV{LDFLAGS})
+endif()
+_run_cfg(
+  "${_s2}"
+  "${WORK}/case2d_bin"
+  _rc2d
+  _diag2d
+  -DENABLE_REQ=ON
+  -DTARGET_LTO=OFF
+  -DCMAKE_C_FLAGS=
+  -DCMAKE_CXX_FLAGS=
+)
+if(_had_env_cflags)
+  set(ENV{CFLAGS} "${_saved_env_cflags}")
+endif()
+if(_had_env_cxxflags)
+  set(ENV{CXXFLAGS} "${_saved_env_cxxflags}")
+endif()
+if(_had_env_ldflags)
+  set(ENV{LDFLAGS} "${_saved_env_ldflags}")
+endif()
 if(NOT _rc2d EQUAL 0 OR _diag2d MATCHES "\\[LibXR\\] Potential LTO flags detected")
   message(FATAL_ERROR "case2d: unexpected warning without LTO:\n${_diag2d}")
 endif()
@@ -243,7 +279,7 @@ if(NOT _rc2f EQUAL 0
     FATAL_ERROR "case2f failed to detect INTERFACE_COMPILE_OPTIONS -flto:\n${_diag2f}"
   )
 endif()
-# Case 2g: 目录级 add_compile_options(-flto) 应触发 REQUIRED 告警
+# Case 2g: 目录级 add_compile_options(-flto) 与旧式目标属性 COMPILE_FLAGS 均应触发 REQUIRED 告警
 set(_s2g "${WORK}/case2g_src")
 file(MAKE_DIRECTORY "${_s2g}")
 file(WRITE "${_s2g}/app.c" "int main(void) { return 0; }\n")
@@ -257,6 +293,21 @@ if(NOT _rc2g EQUAL 0
       "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_dir_lto"
 )
   message(FATAL_ERROR "case2g failed:\n${_diag2g}")
+endif()
+
+set(_s2g_cf "${WORK}/case2g_cflags_src")
+file(MAKE_DIRECTORY "${_s2g_cf}")
+file(WRITE "${_s2g_cf}/app.c" "int main(void) { return 0; }\n")
+file(
+  WRITE "${_s2g_cf}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(tgt_cflags_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_tgt_cflags\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\nset_property(TARGET app PROPERTY COMPILE_FLAGS \"-flto\")\n"
+)
+_run_cfg("${_s2g_cf}" "${WORK}/case2g_cflags_bin" _rc2gcf _diag2gcf)
+if(NOT _rc2gcf EQUAL 0
+   OR NOT _diag2gcf MATCHES
+      "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_tgt_cflags"
+)
+  message(FATAL_ERROR "case2g COMPILE_FLAGS failed:\n${_diag2gcf}")
 endif()
 
 # Case 2h: 嵌套子目录在零 xr_keep_sources_out_of_lto 调用时后置 LIBXR_EXTRA_NO_LTO_SOURCES 仍须生效
@@ -561,7 +612,7 @@ if(_host_lto)
   endif()
 endif()
 
-# Case 5: work_dir_guard 不得删除没有所有权标记的已有非空目录
+# Case 5: work_dir_guard 不得删除没有所有权标记或含 glob 元字符的已有非空目录
 set(_guard_dir "${WORK}/unmarked_nonempty")
 file(MAKE_DIRECTORY "${_guard_dir}")
 file(WRITE "${_guard_dir}/keep.txt" "preserve\n")
@@ -579,5 +630,25 @@ if(_rc_guard EQUAL 0
   message(
     FATAL_ERROR
       "work_dir_guard failed to protect unmarked non-empty WORK dir:\n${_out_guard}\n${_err_guard}"
+  )
+endif()
+
+set(_glob_dir "${WORK}/work[1]")
+file(MAKE_DIRECTORY "${_glob_dir}")
+file(WRITE "${_glob_dir}/keep.txt" "preserve\n")
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" "-DWORK=${_glob_dir}" "-DCHECK=${CHECK}" -P
+          "${CMAKE_CURRENT_LIST_DIR}/keep_out_of_lto.cmake"
+  RESULT_VARIABLE _rc_glob
+  OUTPUT_VARIABLE _out_glob
+  ERROR_VARIABLE _err_glob
+)
+if(_rc_glob EQUAL 0
+   OR NOT "${_out_glob}\n${_err_glob}" MATCHES "glob metacharacters"
+   OR NOT EXISTS "${_glob_dir}/keep.txt"
+)
+  message(
+    FATAL_ERROR
+      "work_dir_guard failed to protect bracketed WORK dir:\n${_out_glob}\n${_err_glob}"
   )
 endif()
