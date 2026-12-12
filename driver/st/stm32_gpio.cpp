@@ -2,7 +2,6 @@
 
 #ifdef HAL_GPIO_MODULE_ENABLED
 
-#include <atomic>
 #include <type_traits>
 
 #include "stm32_primask_guard.hpp"
@@ -66,41 +65,61 @@ static inline volatile uint32_t& GetExtiImr()
 }
 
 }  // namespace
-#else
-#if XR_STM32_GPIO_PORT_EXTI
-static std::atomic<uint32_t> port_irq_enabled_mask[STM32GPIO::kPortCount] = {};
-#else
-static std::atomic<uint32_t> line_irq_enabled_mask{0U};
-#endif
-
-// 在 PRIMASK 之外用 seq_cst 栅栏收敛 NVIC 使能状态，既消除 HAL DSB/ISB 导致的
-// >1us 关中断，又消除并发 Enable/Disable 交错覆盖 NVIC 状态的竞态。
-// Converge NVIC enable state outside PRIMASK using seq_cst fences, keeping the
-// PRIMASK section <1us while closing concurrent Enable/Disable NVIC races.
-static void SyncNvicFromMask(std::atomic<uint32_t>& mask, IRQn_Type irq)
+#elif defined(SYSCFG)
+namespace
 {
-  for (;;)
+
+template <typename, typename = void>
+struct HasSyscfgIoIer : std::false_type
+{
+};
+
+template <typename T>
+struct HasSyscfgIoIer<T, std::void_t<decltype(std::declval<T*>()->IO_IER)>>
+    : std::true_type
+{
+};
+
+template <typename T>
+static inline uint32_t PortExtiPinMask(GPIO_TypeDef* port, uint16_t pin)
+{
+  const uint32_t PIN_MASK = static_cast<uint32_t>(pin);
+#ifdef GPIOB
+  if (port == GPIOB)
   {
-    if (mask.load(std::memory_order_seq_cst) != 0U)
+    return PIN_MASK << 16U;
+  }
+#else
+  static_cast<void>(port);
+#endif
+  return PIN_MASK;
+}
+
+template <typename T>
+static inline uint32_t ReadPortSyscfgIoIerMask(T* syscfg, GPIO_TypeDef* port)
+{
+  if constexpr (HasSyscfgIoIer<T>::value)
+  {
+    const uint32_t IO_IER = syscfg->IO_IER;
+#ifdef GPIOB
+    if (port == GPIOB)
     {
-      HAL_NVIC_EnableIRQ(irq);
-      std::atomic_thread_fence(std::memory_order_seq_cst);
-      if (mask.load(std::memory_order_seq_cst) != 0U)
-      {
-        return;
-      }
+      return IO_IER >> 16U;
     }
-    else
-    {
-      HAL_NVIC_DisableIRQ(irq);
-      std::atomic_thread_fence(std::memory_order_seq_cst);
-      if (mask.load(std::memory_order_seq_cst) == 0U)
-      {
-        return;
-      }
-    }
+#else
+    static_cast<void>(port);
+#endif
+    return IO_IER & 0xFFFFU;
+  }
+  else
+  {
+    static_cast<void>(syscfg);
+    static_cast<void>(port);
+    return 0xFFFFU;
   }
 }
+
+}  // namespace
 #endif
 
 #if XR_STM32_GPIO_PORT_EXTI
@@ -156,22 +175,8 @@ STM32GPIO::STM32GPIO(GPIO_TypeDef* port, uint16_t pin, IRQn_Type irq)
     const std::size_t PORT_IDX = STM32_GPIO_PortToIndex(port);
     ASSERT(PORT_IDX < kPortCount);
     map[PORT_IDX][STM32_GPIO_PinToLine(pin)] = this;
-#if !defined(EXTI) && !defined(EXTI_D1) && !defined(EXTI_D2)
-    {
-      STM32PrimaskGuard guard;
-      port_irq_enabled_mask[PORT_IDX].fetch_or(static_cast<uint32_t>(pin),
-                                               std::memory_order_acq_rel);
-    }
-#endif
 #else
     map[STM32_GPIO_PinToLine(pin)] = this;
-#if !defined(EXTI) && !defined(EXTI_D1) && !defined(EXTI_D2)
-    {
-      STM32PrimaskGuard guard;
-      line_irq_enabled_mask.fetch_or(static_cast<uint32_t>(pin),
-                                     std::memory_order_acq_rel);
-    }
-#endif
 #endif
   }
 }
@@ -183,33 +188,19 @@ ErrorCode STM32GPIO::EnableInterrupt()
   const uint32_t PIN_MASK = static_cast<uint32_t>(pin_);
   {
     STM32PrimaskGuard guard;
-    GetExtiImr() |= PIN_MASK;
+    volatile uint32_t& imr = GetExtiImr();
+    imr = imr | PIN_MASK;
   }
-  HAL_NVIC_EnableIRQ(irq_);
-#elif XR_STM32_GPIO_PORT_EXTI
-  const std::size_t PORT_IDX = STM32_GPIO_PortToIndex(port_);
+#elif defined(SYSCFG)
+  if constexpr (HasSyscfgIoIer<decltype(*SYSCFG)>::value)
   {
+    const uint32_t IO_MASK = PortExtiPinMask<decltype(*SYSCFG)>(port_, pin_);
     STM32PrimaskGuard guard;
-    irq_enabled_.store(1U, std::memory_order_release);
-    if (PORT_IDX < kPortCount)
-    {
-      port_irq_enabled_mask[PORT_IDX].fetch_or(static_cast<uint32_t>(pin_),
-                                               std::memory_order_acq_rel);
-    }
+    volatile uint32_t& ier = SYSCFG->IO_IER;
+    ier = ier | IO_MASK;
   }
-  if (PORT_IDX < kPortCount)
-  {
-    SyncNvicFromMask(port_irq_enabled_mask[PORT_IDX], irq_);
-  }
-#else
-  {
-    STM32PrimaskGuard guard;
-    irq_enabled_.store(1U, std::memory_order_release);
-    line_irq_enabled_mask.fetch_or(static_cast<uint32_t>(pin_),
-                                   std::memory_order_acq_rel);
-  }
-  SyncNvicFromMask(line_irq_enabled_mask, irq_);
 #endif
+  HAL_NVIC_EnableIRQ(irq_);
   return ErrorCode::OK;
 }
 
@@ -222,42 +213,25 @@ ErrorCode STM32GPIO::DisableInterrupt()
   const uint32_t PIN_MASK = static_cast<uint32_t>(pin_);
   {
     STM32PrimaskGuard guard;
-    GetExtiImr() &= ~PIN_MASK;
+    volatile uint32_t& imr = GetExtiImr();
+    imr = imr & ~PIN_MASK;
   }
-#elif XR_STM32_GPIO_PORT_EXTI
-  const std::size_t PORT_IDX = STM32_GPIO_PortToIndex(port_);
-  bool should_sync = false;
+#elif defined(SYSCFG)
+  if constexpr (HasSyscfgIoIer<decltype(*SYSCFG)>::value)
   {
-    // 仅在 <1us PRIMASK 区间内更新 32 位位掩码；NVIC 使能/关闭收敛移出临界区。
-    // Update the 32-bit port mask inside <1us PRIMASK; converge NVIC outside.
+    // STM32WB0/WL3 通过 SYSCFG->IO_IER 按引脚屏蔽，避免电平触发下产生中断风暴。
+    // Mask per-pin via SYSCFG->IO_IER on STM32WB0/WL3 so shared NVIC stays safe.
+    const uint32_t IO_MASK = PortExtiPinMask<decltype(*SYSCFG)>(port_, pin_);
     STM32PrimaskGuard guard;
-    irq_enabled_.store(0U, std::memory_order_release);
-    if (PORT_IDX < kPortCount)
-    {
-      const uint32_t NEXT = port_irq_enabled_mask[PORT_IDX].fetch_and(
-                                ~static_cast<uint32_t>(pin_), std::memory_order_acq_rel) &
-                            ~static_cast<uint32_t>(pin_);
-      should_sync = (NEXT == 0U);
-    }
+    volatile uint32_t& ier = SYSCFG->IO_IER;
+    ier = ier & ~IO_MASK;
   }
-  if (should_sync)
+  else
   {
-    SyncNvicFromMask(port_irq_enabled_mask[PORT_IDX], irq_);
+    HAL_NVIC_DisableIRQ(irq_);
   }
 #else
-  bool should_sync = false;
-  {
-    STM32PrimaskGuard guard;
-    irq_enabled_.store(0U, std::memory_order_release);
-    const uint32_t NEXT = line_irq_enabled_mask.fetch_and(~static_cast<uint32_t>(pin_),
-                                                          std::memory_order_acq_rel) &
-                          ~static_cast<uint32_t>(pin_);
-    should_sync = (NEXT == 0U);
-  }
-  if (should_sync)
-  {
-    SyncNvicFromMask(line_irq_enabled_mask, irq_);
-  }
+  HAL_NVIC_DisableIRQ(irq_);
 #endif
   return ErrorCode::OK;
 }
@@ -274,6 +248,8 @@ static void STM32_GPIO_EXTI_Dispatch(GPIO_TypeDef* port, uint16_t pin)
   uint16_t remaining = pin;
 #if defined(EXTI) || defined(EXTI_D1) || defined(EXTI_D2)
   remaining = static_cast<uint16_t>(remaining & GetExtiImr());
+#elif defined(SYSCFG)
+  remaining = static_cast<uint16_t>(remaining & ReadPortSyscfgIoIerMask(SYSCFG, port));
 #endif
   while (remaining != 0U)
   {
@@ -281,10 +257,7 @@ static void STM32_GPIO_EXTI_Dispatch(GPIO_TypeDef* port, uint16_t pin)
         static_cast<uint8_t>(__builtin_ctz(static_cast<unsigned>(remaining)));
     if (auto* gpio = STM32GPIO::map[PORT_IDX][LINE])
     {
-      if (gpio->IsIrqEnabled())
-      {
-        gpio->callback_.Run(true);
-      }
+      gpio->callback_.Run(true);
     }
     remaining = static_cast<uint16_t>(remaining & (remaining - 1U));
   }
@@ -314,10 +287,7 @@ static void STM32_GPIO_EXTI_Dispatch(uint16_t pin)
   const uint8_t LINE = STM32_GPIO_PinToLine(pin);
   if (auto* gpio = STM32GPIO::map[LINE])
   {
-    if (gpio->IsIrqEnabled())
-    {
-      gpio->callback_.Run(true);
-    }
+    gpio->callback_.Run(true);
   }
 }
 

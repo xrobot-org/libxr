@@ -15,7 +15,6 @@
 #include <cstring>
 #include <fstream>
 #include <string>
-#include <vector>
 
 #include "flash.hpp"
 #include "libxr_def.hpp"
@@ -47,10 +46,8 @@ class LinuxBinaryFileFlash : public Flash
                        size_t min_write_size = sizeof(uint8_t),
                        bool write_order_check = false, bool write_as_one_check = false)
       : Flash(min_erase_size, min_write_size, RawData(&flash_area_, sizeof(flash_area_))),
-        file_path_(file_path),
         target_path_(ResolveTargetPath(file_path)),
         parent_dir_(ParentDirOf(target_path_)),
-        tmp_path_buf_(parent_dir_.size() + 64U, '\0'),
         write_order_check_(write_order_check),
         write_as_one_check_(write_as_one_check)
   {
@@ -154,10 +151,8 @@ class LinuxBinaryFileFlash : public Flash
   }
 
  private:
-  std::string file_path_;
   std::string target_path_;
   std::string parent_dir_;
-  std::vector<char> tmp_path_buf_;
 
   static std::string ParentDirOf(const std::string& path)
   {
@@ -172,7 +167,6 @@ class LinuxBinaryFileFlash : public Flash
     }
     return path.substr(0, slash);
   }
-  std::atomic<uint32_t> tmp_seq_{0U};
   std::array<uint8_t, FLASH_SIZE> flash_area_ = {};
   bool write_order_check_;
   bool write_as_one_check_;
@@ -297,23 +291,27 @@ class LinuxBinaryFileFlash : public Flash
     }
 
     int fd = -1;
+    std::string tmp_path;
+    static std::atomic<uint32_t> tmp_seq{0U};
     const unsigned long pid = static_cast<unsigned long>(::getpid());
     const char* tmp_fmt =
         (parent_dir_ == "/") ? "/.libxr_flash_tmp.%lu.%u" : "%s/.libxr_flash_tmp.%lu.%u";
+    char name_buf[PATH_MAX];
     for (int attempt = 0; attempt < 128; ++attempt)
     {
-      const uint32_t seq = tmp_seq_.fetch_add(1U, std::memory_order_relaxed);
+      const uint32_t seq = tmp_seq.fetch_add(1U, std::memory_order_relaxed);
       const int n =
           (parent_dir_ == "/")
-              ? std::snprintf(tmp_path_buf_.data(), tmp_path_buf_.size(), tmp_fmt, pid,
+              ? std::snprintf(name_buf, sizeof(name_buf), tmp_fmt, pid,
                               static_cast<unsigned>(seq))
-              : std::snprintf(tmp_path_buf_.data(), tmp_path_buf_.size(), tmp_fmt,
-                              parent_dir_.c_str(), pid, static_cast<unsigned>(seq));
-      if (n <= 0 || static_cast<size_t>(n) >= tmp_path_buf_.size())
+              : std::snprintf(name_buf, sizeof(name_buf), tmp_fmt, parent_dir_.c_str(),
+                              pid, static_cast<unsigned>(seq));
+      if (n <= 0 || static_cast<size_t>(n) >= sizeof(name_buf))
       {
         return ErrorCode::FAILED;
       }
-      fd = ::open(tmp_path_buf_.data(), O_WRONLY | O_CREAT | O_EXCL, target_mode);
+      tmp_path.assign(name_buf, static_cast<size_t>(n));
+      fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, target_mode);
       if (fd >= 0 || errno != EEXIST)
       {
         break;
@@ -369,9 +367,9 @@ class LinuxBinaryFileFlash : public Flash
 
     const int close_rc = ::close(fd);
     fd = -1;
-    if (!ok || close_rc < 0 || ::rename(tmp_path_buf_.data(), target_path_.c_str()) != 0)
+    if (!ok || close_rc < 0 || ::rename(tmp_path.c_str(), target_path_.c_str()) != 0)
     {
-      (void)::unlink(tmp_path_buf_.data());
+      (void)::unlink(tmp_path.c_str());
       return ErrorCode::FAILED;
     }
 

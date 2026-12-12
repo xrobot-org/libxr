@@ -98,26 +98,6 @@ class STM32GPIO final : public GPIO
 
   ErrorCode DisableInterrupt();
 
-  /**
-   * @brief 查询本引脚中断是否处于软件启用状态 / Query whether this pin interrupt is
-   * enabled.
-   * @return bool 已启用返回 true / Returns true when enabled.
-   */
-  bool IsIrqEnabled() const
-  {
-#if defined(EXTI) || defined(EXTI_D1) || defined(EXTI_D2)
-    return true;
-#else
-    return irq_enabled_.load(std::memory_order_acquire) != 0U;
-#endif
-  }
-
-  /**
-   * @brief 获取本引脚对应的 NVIC 中断号 / Get the NVIC IRQn associated with this pin.
-   * @return IRQn_Type 关联的 NVIC 中断号 / Associated NVIC IRQn.
-   */
-  IRQn_Type Irq() const { return irq_; }
-
   inline ErrorCode SetConfig(Configuration config)
   {
     const bool IS_NON_IRQ_DIRECTION =
@@ -189,14 +169,16 @@ class STM32GPIO final : public GPIO
       if (config.direction != Direction::INPUT)
       {
         const uint32_t PIN_MASK = 0x1u << PIN_POS;
+        uint32_t otyper = port_->OTYPER;
         if (config.direction == Direction::OUTPUT_OPEN_DRAIN)
         {
-          port_->OTYPER |= PIN_MASK;
+          otyper |= PIN_MASK;
         }
         else
         {
-          port_->OTYPER &= ~PIN_MASK;
+          otyper &= ~PIN_MASK;
         }
+        port_->OTYPER = otyper;
 
 #if XR_STM32_GPIO_HAS_OSPEEDR
         uint32_t ospeedr = port_->OSPEEDR;
@@ -297,9 +279,6 @@ class STM32GPIO final : public GPIO
   GPIO_TypeDef* port_;
   uint16_t pin_;
   IRQn_Type irq_;
-#if !defined(EXTI) && !defined(EXTI_D1) && !defined(EXTI_D2)
-  std::atomic<uint32_t> irq_enabled_{1U};
-#endif
 };
 
 }  // namespace LibXR

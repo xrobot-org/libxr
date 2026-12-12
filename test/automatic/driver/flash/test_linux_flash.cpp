@@ -46,12 +46,12 @@ std::vector<uint8_t> ReadRawDiskFile(const std::string& path)
   return buf;
 }
 
-size_t CountTempArtifacts(const std::string& dir_path, const std::string& base_name)
+size_t CountTempArtifacts(const std::string& dir_path, const std::string&)
 {
   DIR* dir = ::opendir(dir_path.c_str());
   TEST_ASSERT(dir != nullptr);
   size_t count = 0;
-  const std::string prefix = base_name + ".tmp.";
+  const std::string prefix = ".libxr_flash_tmp.";
   while (struct dirent* ent = ::readdir(dir))
   {
     const std::string name(ent->d_name);
@@ -387,6 +387,21 @@ void TestSymlinkAndPermissionsPreserved()
     TEST_ASSERT(ro_flash.Write(0U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
                 LibXR::ErrorCode::FAILED);
     TEST_ASSERT(::chmod(ro_path.c_str(), 0644) == 0);
+  }
+
+  // 4) 255 字节最长合法目标文件名：短临时文件名可正常落盘更新。
+  // 4) Max-length (255-byte) target filename: short temp basename persists cleanly.
+  {
+    const std::string long_name(255U, 'a');
+    const std::string long_path = dir + "/" + long_name;
+    LibXR::LinuxBinaryFileFlash<kFlashSize> long_flash(long_path, kEraseSize, kWriteSize);
+    TEST_ASSERT(long_flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+    std::array<uint8_t, 16U> payload{};
+    payload.fill(0x7DU);
+    TEST_ASSERT(
+        long_flash.Write(0U, LibXR::ConstRawData{payload.data(), payload.size()}) ==
+        LibXR::ErrorCode::OK);
+    TEST_ASSERT(CountTempArtifacts(dir, long_name) == 0U);
   }
 
   RemoveTempDir(dir);

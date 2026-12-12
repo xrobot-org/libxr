@@ -79,18 +79,7 @@ namespace LibXR
  */
 class STM32CANFD : public FDCAN
 {
- public:
-  template <typename, typename = void>
-  struct HasMessageRAMOffset : std::false_type
-  {
-  };
-
-  template <typename T>
-  struct HasMessageRAMOffset<
-      T, std::void_t<decltype(std::declval<T>()->Init.MessageRAMOffset)>> : std::true_type
-  {
-  };
-
+ private:
   template <typename, typename = void>
   struct HasTxElmtSize : std::false_type
   {
@@ -159,8 +148,7 @@ class STM32CANFD : public FDCAN
   template <typename T>
   static uint8_t ResolveTxElmtMaxBytes(const T& hcan)
   {
-    if constexpr (HasMessageRAMOffset<T>::value && HasTxFifoQueueElmtsNbr<T>::value &&
-                  HasTxElmtSize<T>::value)
+    if constexpr (HasTxElmtSize<T>::value)
     {
       return FDCAN_ElmtDataBytes(hcan->Init.TxElmtSize);
     }
@@ -170,6 +158,18 @@ class STM32CANFD : public FDCAN
       return 64U;
     }
   }
+
+ public:
+  template <typename, typename = void>
+  struct HasMessageRAMOffset : std::false_type
+  {
+  };
+
+  template <typename T>
+  struct HasMessageRAMOffset<
+      T, std::void_t<decltype(std::declval<T>()->Init.MessageRAMOffset)>> : std::true_type
+  {
+  };
 
   /**
    * @brief 无 MessageRAMOffset 字段芯片上的空检查回退 / No-op check fallback when

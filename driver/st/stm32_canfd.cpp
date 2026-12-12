@@ -652,11 +652,7 @@ ErrorCode STM32CANFD::AddMessage(const FDPack& pack)
     return ErrorCode::ARG_ERR;
   }
 
-  if (pack.len > 64u)
-  {
-    return ErrorCode::SIZE_ERR;
-  }
-  if (DlcToBytes(BytesToDlc(pack.len)) > tx_elmt_max_bytes_)
+  if (pack.len > tx_elmt_max_bytes_)
   {
     return ErrorCode::SIZE_ERR;
   }
@@ -769,7 +765,7 @@ void STM32CANFD::TxService(bool in_isr)
 
           if (has_fd)
           {
-            DEV_ASSERT(DlcToBytes(BytesToDlc(pfd.len)) <= tx_elmt_max_bytes_);
+            DEV_ASSERT(pfd.len <= tx_elmt_max_bytes_);
             FDCAN_TxHeaderTypeDef hdr{};
             BuildTxHeader(pfd, hdr);
 
