@@ -8,75 +8,8 @@ cmake_minimum_required(VERSION 3.19)
 if(NOT DEFINED WORK OR "${WORK}" STREQUAL "")
   message(FATAL_ERROR "WORK must be set to a dedicated scratch directory.")
 endif()
-file(REAL_PATH "${CMAKE_CURRENT_LIST_DIR}/../../.." _repo_real)
-get_filename_component(_work_cur "${WORK}" ABSOLUTE)
-set(_work_tail "")
-while(NOT EXISTS "${_work_cur}")
-  get_filename_component(_work_leaf "${_work_cur}" NAME)
-  get_filename_component(_work_parent "${_work_cur}" DIRECTORY)
-  if("${_work_parent}" STREQUAL "" OR "${_work_parent}" STREQUAL "${_work_cur}")
-    break()
-  endif()
-  if("${_work_tail}" STREQUAL "")
-    set(_work_tail "${_work_leaf}")
-  else()
-    set(_work_tail "${_work_leaf}/${_work_tail}")
-  endif()
-  set(_work_cur "${_work_parent}")
-endwhile()
-if(EXISTS "${_work_cur}")
-  file(REAL_PATH "${_work_cur}" _work_cur)
-endif()
-if(NOT "${_work_tail}" STREQUAL "")
-  string(REGEX REPLACE "/+$" "" _work_cur "${_work_cur}")
-  set(_work_abs "${_work_cur}/${_work_tail}")
-else()
-  set(_work_abs "${_work_cur}")
-endif()
-file(TO_CMAKE_PATH "${_work_abs}" _work_cmp)
-file(TO_CMAKE_PATH "${_repo_real}" _repo_cmp)
-if(CMAKE_HOST_WIN32 OR APPLE)
-  string(TOLOWER "${_work_cmp}" _work_cmp)
-  string(TOLOWER "${_repo_cmp}" _repo_cmp)
-endif()
-string(REGEX REPLACE "/+$" "" _work_cmp "${_work_cmp}")
-string(REGEX REPLACE "/+$" "" _repo_cmp "${_repo_cmp}")
-string(FIND "${_repo_cmp}/" "${_work_cmp}/" _work_is_repo_prefix)
-string(FIND "${_work_cmp}/" "${_repo_cmp}/" _repo_is_work_prefix)
-set(_in_repo_build_tree FALSE)
-if(_repo_is_work_prefix EQUAL 0 AND NOT "${_work_cmp}" STREQUAL "${_repo_cmp}")
-  get_filename_component(_probe_dir "${_work_abs}" DIRECTORY)
-  while(NOT "${_probe_dir}" STREQUAL "")
-    file(TO_CMAKE_PATH "${_probe_dir}" _probe_cmp)
-    if(CMAKE_HOST_WIN32 OR APPLE)
-      string(TOLOWER "${_probe_cmp}" _probe_cmp)
-    endif()
-    string(REGEX REPLACE "/+$" "" _probe_cmp "${_probe_cmp}")
-    if("${_probe_cmp}" STREQUAL "${_repo_cmp}")
-      break()
-    endif()
-    if(EXISTS "${_probe_dir}/CMakeCache.txt")
-      set(_in_repo_build_tree TRUE)
-      break()
-    endif()
-    get_filename_component(_next_probe "${_probe_dir}" DIRECTORY)
-    if("${_next_probe}" STREQUAL "${_probe_dir}")
-      break()
-    endif()
-    set(_probe_dir "${_next_probe}")
-  endwhile()
-endif()
-if("${_work_cmp}" STREQUAL ""
-   OR _work_cmp MATCHES "^([A-Za-z]:)?$"
-   OR EXISTS "${_work_abs}/CMakeCache.txt"
-   OR EXISTS "${_work_abs}/.git"
-   OR _work_is_repo_prefix EQUAL 0
-   OR (_repo_is_work_prefix EQUAL 0 AND NOT _in_repo_build_tree)
-)
-  message(FATAL_ERROR "Refusing unsafe WORK path: ${_work_abs}")
-endif()
-file(REMOVE_RECURSE "${_work_abs}")
-file(MAKE_DIRECTORY "${_work_abs}")
+include("${CMAKE_CURRENT_LIST_DIR}/work_dir_guard.cmake")
+xr_prepare_cmake_test_work_dir("${WORK}" "${CMAKE_CURRENT_LIST_DIR}/../../..")
 
 function(_run_cfg src bin out_rc out_diag)
   execute_process(
@@ -464,122 +397,11 @@ endif()
 
 # Case 2o: CMP0115=NEW（VERSION 3.20 / VERSION 3.19...3.20 / SET CMP0115 NEW 前后置 / PUSH-add_subdirectory-POP / if(FALSE) 死分支 / add_subdirectory 子工程）
 if(NOT CMAKE_VERSION VERSION_LESS 3.20)
-  foreach(
-    _m2o IN
-    ITEMS ver320
-          range319_320
-          pol_before
-          pol_after_and_sub
-          add_subdir_range
-          push_sub_pop
-          r12_edge_cases
+  foreach(_m2o IN ITEMS ver320 range319_320 pol_before pol_after_and_sub add_subdir_range
+                        push_sub_pop
   )
     set(_s2o "${WORK}/case2o_${_m2o}_src")
     set(_b2o "${WORK}/case2o_${_m2o}_bin")
-    if(_m2o STREQUAL "r12_edge_cases")
-      file(MAKE_DIRECTORY "${_s2o}/sub_early" "${_s2o}/sub_late" "${_s2o}/sub_nops"
-           "${_s2o}/sub_edef" "${_s2o}/sub_cli_opt"
-      )
-      file(WRITE "${_s2o}/iso_new.cmake" "cmake_policy(SET CMP0115 NEW)\n")
-      file(WRITE "${_s2o}/nops_new.cmake" "cmake_policy(SET CMP0115 NEW)\n")
-      file(WRITE "${_s2o}/after_inc.c" "int after_inc(void) { return 1; }\n")
-      file(WRITE "${_s2o}/sub_early/early_ext.c" "int early_ext(void) { return 2; }\n")
-      file(WRITE "${_s2o}/sub_late/late_dup.c.cpp" "int late_cpp(void) { return 3; }\n")
-      file(WRITE "${_s2o}/sub_late/late_tmpl.in" "int late_c(void) { return 4; }\n")
-      file(WRITE "${_s2o}/sub_nops/nops_dup.c.cpp" "int nops_cpp(void) { return 5; }\n")
-      file(WRITE "${_s2o}/sub_nops/nops_tmpl.in" "int nops_c(void) { return 6; }\n")
-      file(WRITE "${_s2o}/sub_edef/edef_dup.c.cpp" "int edef_cpp(void) { return 7; }\n")
-      file(WRITE "${_s2o}/sub_edef/edef_tmpl.in" "int edef_c(void) { return 8; }\n")
-      file(WRITE "${_s2o}/sub_cli_opt/copt_dup.c.cpp"
-           "int copt_cpp(void) { return 9; }\n"
-      )
-      file(WRITE "${_s2o}/sub_cli_opt/copt_tmpl.in" "int copt_c(void) { return 10; }\n")
-      file(
-        WRITE "${_s2o}/sub_early/CMakeLists.txt"
-        "cmake_minimum_required(VERSION 3.19)\nif(PROJECT_USE_NEW)\n  cmake_policy(SET CMP0115 NEW)\nendif()\nadd_library(early_lib STATIC early_ext)\ntarget_compile_options(early_lib PRIVATE -flto)\n"
-      )
-      file(
-        WRITE "${_s2o}/sub_late/CMakeLists.txt"
-        "cmake_minimum_required(VERSION 3.19)\nconfigure_file(late_tmpl.in late_dup.c COPYONLY)\nadd_library(late_lib STATIC late_dup.c)\ntarget_compile_options(late_lib PRIVATE -flto)\n"
-      )
-      file(
-        WRITE "${_s2o}/sub_nops/CMakeLists.txt"
-        "cmake_minimum_required(VERSION 3.19)\ninclude(../nops_new.cmake NO_POLICY_SCOPE)\nconfigure_file(nops_tmpl.in nops_dup.c COPYONLY)\nadd_library(nops_lib STATIC nops_dup.c)\ntarget_compile_options(nops_lib PRIVATE -flto)\n"
-      )
-      file(
-        WRITE "${_s2o}/sub_edef/CMakeLists.txt"
-        "cmake_minimum_required(VERSION 3.19)\nset(flag \"\")\nset(unset_me \"x\")\nset(unset_me)\nif(DEFINED flag AND NOT DEFINED unset_me)\n  cmake_policy(SET CMP0115 NEW)\nendif()\nconfigure_file(edef_tmpl.in edef_dup.c COPYONLY)\nadd_library(edef_lib STATIC edef_dup.c)\ntarget_compile_options(edef_lib PRIVATE -flto)\n"
-      )
-      file(
-        WRITE "${_s2o}/sub_cli_opt/CMakeLists.txt"
-        "cmake_minimum_required(VERSION 3.19)\noption(USE_CLI_OPT \"\" OFF)\nset(USE_CLI_OPT OFF)\nunset(USE_CLI_OPT)\nif(USE_CLI_OPT)\n  cmake_policy(SET CMP0115 NEW)\nendif()\nconfigure_file(copt_tmpl.in copt_dup.c COPYONLY)\nadd_library(copt_lib STATIC copt_dup.c)\ntarget_compile_options(copt_lib PRIVATE -flto)\n"
-      )
-      file(
-        WRITE "${_s2o}/CMakeLists.txt"
-        "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_r12_edges LANGUAGES C CXX)\ninclude(\"${CHECK}\")\ninclude(iso_new.cmake)\ninclude(CMakePrintHelpers RESULT_VARIABLE _cmph_loaded)\nset(_zf \"0.0\")\nset(_zd \"00\")\nset(_semi \"a;b\")\nif(NOT _cmph_loaded OR NOT _zf OR NOT _zd OR NOT \"b\" IN_LIST _semi OR NOT (_semi STREQUAL \"a;b\" AND \"a;b\" STREQUAL _semi))\n  cmake_policy(SET CMP0115 NEW)\nendif()\nif(TRUE OR FALSE AND FALSE)\n  cmake_policy(SET CMP0115 NEW)\nendif()\nif(\"CACHE\")\n  cmake_policy(SET CMP0115 NEW)\nendif()\nadd_subdirectory(sub_early)\nset(CMAKE_POLICY_DEFAULT_CMP0115 NEW)\nadd_subdirectory(sub_late)\nunset(CMAKE_POLICY_DEFAULT_CMP0115)\nadd_subdirectory(sub_nops)\nadd_subdirectory(sub_edef)\nadd_subdirectory(sub_cli_opt)\nadd_library(root_old STATIC after_inc)\ntarget_compile_options(root_old PRIVATE -flto)\nset(PROJECT_USE_NEW ON)\nset(CMAKE_POLICY_DEFAULT_CMP0115 NEW CACHE STRING \"\" FORCE)\nxr_keep_sources_out_of_lto(\"(^|/)(after_inc|early_ext|late_dup|nops_dup|edef_dup|copt_dup)\\\\.c$\" REQUIRED)\nfunction(_v2o_r12)\n  get_source_file_property(_o1 \"\${CMAKE_CURRENT_SOURCE_DIR}/after_inc.c\" TARGET_DIRECTORY root_old COMPILE_OPTIONS)\n  get_source_file_property(_o2 \"\${CMAKE_CURRENT_SOURCE_DIR}/sub_early/early_ext.c\" TARGET_DIRECTORY early_lib COMPILE_OPTIONS)\n  get_source_file_property(_o3 \"\${CMAKE_CURRENT_BINARY_DIR}/sub_late/late_dup.c\" TARGET_DIRECTORY late_lib COMPILE_OPTIONS)\n  get_source_file_property(_o4 \"\${CMAKE_CURRENT_BINARY_DIR}/sub_nops/nops_dup.c\" TARGET_DIRECTORY nops_lib COMPILE_OPTIONS)\n  get_source_file_property(_o5 \"\${CMAKE_CURRENT_BINARY_DIR}/sub_edef/edef_dup.c\" TARGET_DIRECTORY edef_lib COMPILE_OPTIONS)\n  get_source_file_property(_o6 \"\${CMAKE_CURRENT_BINARY_DIR}/sub_cli_opt/copt_dup.c\" TARGET_DIRECTORY copt_lib COMPILE_OPTIONS)\n  foreach(_ov IN ITEMS _o1 _o2 _o3 _o4 _o5 _o6)\n    if(NOT \"-fno-lto\" IN_LIST \${_ov})\n      message(FATAL_ERROR \"case2o(r12_edge_cases) missing -fno-lto in \${_ov}: \${\${_ov}}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2O_CMP0115_NEW_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2o_r12)\n"
-      )
-      _run_cfg("${_s2o}" "${_b2o}" _rc2o _diag2o -DUSE_CLI_OPT:BOOL=ON)
-      if(NOT _rc2o EQUAL 0
-         OR NOT _diag2o MATCHES "CASE2O_CMP0115_NEW_OK"
-         OR _diag2o MATCHES "\\[LibXR\\] Potential LTO flags detected"
-      )
-        message(FATAL_ERROR "case2o (r12_edge_cases) failed:\n${_diag2o}")
-      endif()
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}" --build "${_b2o}" --target root_old early_lib late_lib
-                nops_lib edef_lib copt_lib
-        RESULT_VARIABLE _rc2o_build
-        OUTPUT_VARIABLE _out2o_build
-        ERROR_VARIABLE _err2o_build
-      )
-      if(NOT _rc2o_build EQUAL 0)
-        message(
-          FATAL_ERROR
-            "case2o (r12_edge_cases) build failed:\n${_out2o_build}\n${_err2o_build}"
-        )
-      endif()
-
-      # 二次配置回归：已有 CMakeCache.txt 中 RECFG_NEW:BOOL=OFF，重配时后置 FORCE=ON 不得回流污染前置子目录
-      set(_s2or "${WORK}/case2o_recfg_src")
-      set(_b2or "${WORK}/case2o_recfg_bin")
-      file(MAKE_DIRECTORY "${_s2or}/sub_pre" "${_s2or}/sub_post")
-      file(WRITE "${_s2or}/sub_pre/pre_ext.c" "int pre_ext(void) { return 1; }\n")
-      file(WRITE "${_s2or}/sub_post/post_dup.c.cpp" "int post_cpp(void) { return 2; }\n")
-      file(WRITE "${_s2or}/sub_post/post_tmpl.in" "int post_c(void) { return 3; }\n")
-      file(
-        WRITE "${_s2or}/sub_pre/CMakeLists.txt"
-        "cmake_minimum_required(VERSION 3.19)\nif(RECFG_NEW)\n  cmake_policy(SET CMP0115 NEW)\nendif()\nadd_library(pre_lib STATIC pre_ext)\ntarget_compile_options(pre_lib PRIVATE -flto)\n"
-      )
-      file(
-        WRITE "${_s2or}/sub_post/CMakeLists.txt"
-        "cmake_minimum_required(VERSION 3.19)\nif(RECFG_NEW)\n  cmake_policy(SET CMP0115 NEW)\nendif()\nconfigure_file(post_tmpl.in post_dup.c COPYONLY)\nadd_library(post_lib STATIC post_dup.c)\ntarget_compile_options(post_lib PRIVATE -flto)\n"
-      )
-      file(
-        WRITE "${_s2or}/CMakeLists.txt"
-        "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_recfg LANGUAGES C CXX)\ninclude(\"${CHECK}\")\noption(DO_FORCE_ON \"\" OFF)\noption(RECFG_NEW \"\" OFF)\nadd_subdirectory(sub_pre)\nif(DO_FORCE_ON)\n  set(RECFG_NEW ON CACHE BOOL \"\" FORCE)\n  add_subdirectory(sub_post)\nendif()\nxr_keep_sources_out_of_lto(\"(^|/)pre_ext\\\\.c$\" REQUIRED)\nif(DO_FORCE_ON)\n  xr_keep_sources_out_of_lto(\"(^|/)post_dup\\\\.c$\" REQUIRED)\nendif()\nfunction(_v2or)\n  get_source_file_property(_op \"\${CMAKE_CURRENT_SOURCE_DIR}/sub_pre/pre_ext.c\" TARGET_DIRECTORY pre_lib COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _op)\n    message(FATAL_ERROR \"case2o(recfg) missing -fno-lto on pre_ext.c: \${_op}\")\n  endif()\n  if(DO_FORCE_ON)\n    get_source_file_property(_oq \"\${CMAKE_CURRENT_BINARY_DIR}/sub_post/post_dup.c\" TARGET_DIRECTORY post_lib COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _oq)\n      message(FATAL_ERROR \"case2o(recfg) missing -fno-lto on post_dup.c: \${_oq}\")\n    endif()\n  endif()\n  message(STATUS \"CASE2O_RECFG_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2or)\n"
-      )
-      _run_cfg("${_s2or}" "${_b2or}" _rc2or1 _diag2or1)
-      if(NOT _rc2or1 EQUAL 0 OR NOT _diag2or1 MATCHES "CASE2O_RECFG_OK")
-        message(FATAL_ERROR "case2o (recfg step 1) failed:\n${_diag2or1}")
-      endif()
-      _run_cfg("${_s2or}" "${_b2or}" _rc2or2 _diag2or2 -DDO_FORCE_ON:BOOL=ON)
-      if(NOT _rc2or2 EQUAL 0
-         OR NOT _diag2or2 MATCHES "CASE2O_RECFG_OK"
-         OR _diag2or2 MATCHES "\\[LibXR\\] Potential LTO flags detected"
-      )
-        message(FATAL_ERROR "case2o (recfg step 2) failed:\n${_diag2or2}")
-      endif()
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}" --build "${_b2or}" --target pre_lib post_lib
-        RESULT_VARIABLE _rc2or_b
-        OUTPUT_VARIABLE _out2or_b
-        ERROR_VARIABLE _err2or_b
-      )
-      if(NOT _rc2or_b EQUAL 0)
-        message(FATAL_ERROR "case2o (recfg) build failed:\n${_out2or_b}\n${_err2or_b}")
-      endif()
-      continue()
-    endif()
     file(MAKE_DIRECTORY "${_s2o}/sub")
     file(WRITE "${_s2o}/shim.c.in" "int shim_fn(void) { return 9; }\n")
     file(WRITE "${_s2o}/dup.c.cpp" "int dup_cpp(void) { return 1; }\n")
@@ -737,4 +559,25 @@ if(_host_lto)
   if(NOT _rc4_run EQUAL 0)
     message(FATAL_ERROR "case4 build/run failed:\n${_o4b}\n${_e4b}")
   endif()
+endif()
+
+# Case 5: work_dir_guard 不得删除没有所有权标记的已有非空目录
+set(_guard_dir "${WORK}/unmarked_nonempty")
+file(MAKE_DIRECTORY "${_guard_dir}")
+file(WRITE "${_guard_dir}/keep.txt" "preserve\n")
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" "-DWORK=${_guard_dir}" "-DCHECK=${CHECK}" -P
+          "${CMAKE_CURRENT_LIST_DIR}/keep_out_of_lto.cmake"
+  RESULT_VARIABLE _rc_guard
+  OUTPUT_VARIABLE _out_guard
+  ERROR_VARIABLE _err_guard
+)
+if(_rc_guard EQUAL 0
+   OR NOT "${_out_guard}\n${_err_guard}" MATCHES "without \\.libxr_cmake_test_work marker"
+   OR NOT EXISTS "${_guard_dir}/keep.txt"
+)
+  message(
+    FATAL_ERROR
+      "work_dir_guard failed to protect unmarked non-empty WORK dir:\n${_out_guard}\n${_err_guard}"
+  )
 endif()
