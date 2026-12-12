@@ -98,6 +98,11 @@ class STM32GPIO final : public GPIO
 
   ErrorCode DisableInterrupt();
 
+  /**
+   * @brief 查询本引脚中断是否处于软件启用状态 / Query whether this pin interrupt is
+   * enabled.
+   * @return bool 已启用返回 true / Returns true when enabled.
+   */
   bool IsIrqEnabled() const
   {
 #if defined(EXTI) || defined(EXTI_D1) || defined(EXTI_D2)
@@ -107,6 +112,10 @@ class STM32GPIO final : public GPIO
 #endif
   }
 
+  /**
+   * @brief 获取本引脚对应的 NVIC 中断号 / Get the NVIC IRQn associated with this pin.
+   * @return IRQn_Type 关联的 NVIC 中断号 / Associated NVIC IRQn.
+   */
   IRQn_Type Irq() const { return irq_; }
 
   inline ErrorCode SetConfig(Configuration config)

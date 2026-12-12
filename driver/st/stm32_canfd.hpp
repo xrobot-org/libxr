@@ -149,6 +149,13 @@ class STM32CANFD : public FDCAN
     return 2U + static_cast<uint32_t>(FDCAN_ElmtDataBytes(sz)) / 4U;
   }
 
+  /**
+   * @brief 解析 FDCAN 发送缓冲区单元素的最大数据字节数 /
+   *        Resolve the maximum payload bytes per FDCAN TX Message RAM element.
+   * @tparam T FDCAN 句柄指针类型 / FDCAN handle pointer type.
+   * @param hcan FDCAN 句柄 / FDCAN handle.
+   * @return uint8_t 单元素最大载荷字节数 / Maximum payload bytes per TX element.
+   */
   template <typename T>
   static uint8_t ResolveTxElmtMaxBytes(const T& hcan)
   {
