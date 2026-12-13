@@ -742,6 +742,70 @@ void CheckRttUartOperationModes()
 }
 
 // d. Stream、STDIO::Printf/Print 与 Terminal 命令执行集成测试。
+// ISR 仅提交，任务按 FIFO 结算；覆盖回调重入、端口饱和与探针恢复。
+// Only task context drains deferred writes, including reentry and host recovery.
+void CheckDeferredTx(TxFullPolicy policy)
+{
+  SeggerRtt::Reset();
+  ConfigureTestChannel();
+  RttUart uart(0u, 0u, 16u, 8u, 2u, policy, RttUart::IsrTxPolicy::DEFER_TO_POLL);
+  struct Context
+  {
+    RttUart& uart;
+    unsigned calls = 0;
+  } ctx{uart};
+  auto callback = LibXR::Callback<ErrorCode>::Create(
+      [](bool in_isr, Context* self, ErrorCode result)
+      {
+        TEST_ASSERT(result == ErrorCode::OK && !in_isr);
+        ++self->calls;
+        WriteOperation followup;
+        TEST_ASSERT(self->uart.Write(ConstRawData{"C", 1u}, followup, in_isr) ==
+                    ErrorCode::OK);
+      },
+      &ctx);
+  WriteOperation cb(callback);
+  std::atomic<PollingStatus> status{PollingStatus::READY};
+  WriteOperation poll(status);
+  WriteOperation none;
+  char byte = 'A';
+  TEST_ASSERT(uart.Write(ConstRawData{&byte, 1u}, cb, true) == ErrorCode::OK);
+  byte = 'B';
+  TEST_ASSERT(uart.Write(ConstRawData{&byte, 1u}, poll, true) == ErrorCode::OK);
+  TEST_ASSERT(uart.Write(ConstRawData{"X", 1u}, none, true) == ErrorCode::FULL);
+  std::atomic<PollingStatus> zero{PollingStatus::READY};
+  WriteOperation empty(zero);
+  TEST_ASSERT(uart.Write(ConstRawData{&byte, 0u}, empty, true) == ErrorCode::OK);
+  TEST_ASSERT(zero == PollingStatus::DONE);
+  TEST_ASSERT(MockProbe::InjectDownString(0u, "x") == 1u);
+  uart.Poll(true);
+  TEST_ASSERT(uart.read_port_->Size() == 1u);
+  TEST_ASSERT(ctx.calls == 0 && status == PollingStatus::RUNNING);
+  TEST_ASSERT(MockProbe::DrainUpString(0u).empty());
+  RttUart::PollTask(&uart);
+  TEST_ASSERT(ctx.calls == 1 && status == PollingStatus::DONE);
+  TEST_ASSERT(MockProbe::DrainUpString(0u) == "ABC");
+
+  TEST_ASSERT(uart.Write(ConstRawData{"D", 1u}, none, true) == ErrorCode::OK);
+  TEST_ASSERT(uart.Write(ConstRawData{"E", 1u}, none) == ErrorCode::OK);
+  TEST_ASSERT(MockProbe::DrainUpString(0u) == "DE");
+
+  auto& up = _SEGGER_RTT.up[0];
+  up.wr_off = up.size - 1u;
+  up.rd_off = 0u;
+  TEST_ASSERT(uart.Write(ConstRawData{"FG", 2u}, poll, true) == ErrorCode::OK);
+  uart.Poll(true);
+  TEST_ASSERT(status == PollingStatus::RUNNING && uart.GetTxDroppedBytes() == 0u);
+  uart.Poll();
+  const bool drop = policy == TxFullPolicy::DROP_ON_FULL;
+  TEST_ASSERT(status == (drop ? PollingStatus::DONE : PollingStatus::RUNNING));
+  TEST_ASSERT(uart.GetTxDroppedBytes() == (drop ? 2u : 0u));
+  up.rd_off = up.wr_off;
+  uart.Poll();
+  TEST_ASSERT(MockProbe::DrainUpString(0u) == (drop ? "" : "FG"));
+  TEST_ASSERT(ctx.calls == 1 && status == PollingStatus::DONE);
+}
+
 // d. Stream, STDIO::Printf/Print, and Terminal command execution over RttUart.
 void CheckStreamStdioAndTerminal()
 {
@@ -2542,6 +2606,8 @@ void test_segger_rtt()
   CheckControlBlockAbiAndInit();
   CheckRingBufferCoreOperations();
   CheckRttUartOperationModes();
+  CheckDeferredTx(TxFullPolicy::DROP_ON_FULL);
+  CheckDeferredTx(TxFullPolicy::BACKPRESSURE);
   CheckStreamStdioAndTerminal();
   CheckDropOnFullOverloadAndRecovery();
   CheckBackpressurePolicy();

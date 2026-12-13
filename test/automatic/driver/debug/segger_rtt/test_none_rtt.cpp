@@ -98,10 +98,15 @@ void CheckBlockingRead(RttUart& rtt)
   Injection injection;
   auto poll_task = Timer::CreateTask(RttUart::PollTask, &rtt, 1u);
   auto inject_task = Timer::CreateTask(Injection::Tick, &injection, 1u);
-  Timer::Add(poll_task);
-  Timer::Add(inject_task);
   Timer::Start(poll_task);
+  Timer::Add(poll_task);
   Timer::Start(inject_task);
+  Timer::Add(inject_task);
+
+  WriteOperation deferred;
+  TEST_ASSERT(rtt.Write(ConstRawData{"irq", 3u}, deferred, true) == ErrorCode::OK);
+  rtt.Poll(true);
+  ExpectUp("");
 
   std::array<char, 7> received{};
   Semaphore sem(0u);
@@ -111,6 +116,7 @@ void CheckBlockingRead(RttUart& rtt)
   TEST_ASSERT(rtt.Read(RawData{received.data(), received.size()}, block) ==
               ErrorCode::OK);
   advance_clock = false;
+  ExpectUp("irq");
   TEST_ASSERT(injection.ticks >= injection.target_tick);
   TEST_ASSERT(std::memcmp(received.data(), "idle-rx", received.size()) == 0);
   TEST_ASSERT(sem.Value() == 0u);
@@ -192,7 +198,8 @@ int main()
               ErrorCode::OK);
   TEST_ASSERT(SeggerRtt::ConfigDownBuffer(0u, "Test", down.data(), down.size()) ==
               ErrorCode::OK);
-  RttUart rtt;
+  RttUart rtt(0u, 0u, 128u, 512u, 8u, RttUart::TxFullPolicy::DROP_ON_FULL,
+              RttUart::IsrTxPolicy::DEFER_TO_POLL);
   CheckTxRx(rtt);
   CheckBlockingRead(rtt);
   CheckStdio(rtt);

@@ -7,6 +7,7 @@
  * non-printable input.
  */
 
+#include <atomic>
 #include <cstring>
 #include <vector>
 
@@ -16,8 +17,71 @@
 #include "test.hpp"
 #include "test_assert.hpp"
 
+namespace
+{
+void CheckPollingContention()
+{
+  using namespace LibXR;
+  using Status = ReadOperation::OperationPollingStatus;
+  RamFS ramfs;
+  Pipe input(16);
+  Pipe output(256);
+  auto& port = input.GetReadPort();
+  Terminal<> terminal(ramfs, nullptr, &port, &output.GetWritePort());
+  int calls = 0;
+  auto command = RamFS::CreateCommand<int*>(
+      "go",
+      [](int* count, int, char**)
+      {
+        ++*count;
+        return 0;
+      },
+      &calls);
+  ramfs.Add(command);
+  auto feed = [&](const char* data)
+  {
+    WriteOperation op;
+    TEST_ASSERT(input.GetWritePort()(ConstRawData{data, std::strlen(data)}, op) ==
+                ErrorCode::OK);
+  };
+
+  terminal.read_status_ = Status::ERROR;
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(terminal.read_status_ == Status::READY);
+
+  uint8_t other_byte = 0;
+  std::atomic<Status> other_status{Status::READY};
+  ReadOperation other(other_status);
+  TEST_ASSERT(port(RawData{&other_byte, 1u}, other) == ErrorCode::OK);
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(terminal.read_status_ == Status::READY);
+  feed("!");
+  TEST_ASSERT(other_status == Status::DONE && other_byte == '!');
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(terminal.read_status_ == Status::RUNNING);
+  feed("\ngo\n");
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(terminal.read_status_ == Status::DONE);
+
+  // Another reader wins the port between completion and resubmission.
+  uint8_t more[4]{};
+  TEST_ASSERT(port(RawData{more, sizeof(more)}, other) == ErrorCode::OK);
+  feed("abc");
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(calls == 1);
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(calls == 1);
+  TEST_ASSERT(terminal.read_status_ == Status::READY);
+  feed("?go\n");
+  TEST_ASSERT(other_status == Status::DONE && more[3] == '?');
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(calls == 2 && terminal.read_status_ == Status::RUNNING);
+}
+}  // namespace
+
 void test_terminal()
 {
+  CheckPollingContention();
   LibXR::RamFS ramfs;
   LibXR::Pipe input(64);
   LibXR::Pipe output(256);
