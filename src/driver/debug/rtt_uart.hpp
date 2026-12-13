@@ -76,12 +76,12 @@ class RttReadPort : public LibXR::ReadPort
  *       `WritePort::WriteQueue::PopWithWriter` 零中转写入 RTT 上行环，接收路径经
  *       `ReadPort::ReadQueue::PushWithWriter` 零中转读取 RTT 下行环。由于调试探针通过
  *       SWD/JTAG 直接读写内存且不触发 MCU 中断，调用方需周期性调用 `Poll()`（或注册
- *       `PollTask`）驱动下行接收以及 `BACKPRESSURE` 策略下的续传。
+ *       `PollTask`）驱动接收、延后发送和反压续传。
  *       TX drains directly from `WritePort` into the RTT up-buffer via `PopWithWriter`,
  *       and RX pulls directly from the RTT down-buffer into `ReadPort` via
  *       `PushWithWriter`. Because debug probes access memory without raising an MCU IRQ,
  *       callers must invoke `Poll()` periodically (or schedule `PollTask`) to advance RX
- *       and resume `BACKPRESSURE` TX after the host advances `rd_off`.
+ *       and drain deferred or backpressured TX.
  * @note 裸机（system/none）无后台轮询线程：在主循环中调用 Poll()；或创建
  *       LibXR::Timer::CreateTask(RttUart::PollTask, &rtt_uart, period_ms)，在初始化时
  *       通过 LibXR::Timer::Start 与 LibXR::Timer::Add 启用并注册任务，再在主循环中
@@ -91,6 +91,13 @@ class RttReadPort : public LibXR::ReadPort
  *       LibXR::Timer::CreateTask(RttUart::PollTask, &rtt_uart, period_ms), enable and
  *       register it with LibXR::Timer::Start and LibXR::Timer::Add during initialization,
  *       then call LibXR::Timer::RefreshTimerInIdle() repeatedly from the main loop.
+ * @note ISR 必须传 in_isr=true，禁止 BLOCK。裸机主循环和 FreeRTOS 普通任务仅在
+ *       等待期间仍能推进 Timer 和 Poll 时可使用 BLOCK。裸机定时器回调和共享 Timer
+ *       线程不得等待自身推进的操作，应使用 POLLING 或 CALLBACK。
+ *       ISRs must pass in_isr=true and never use BLOCK. Bare-metal main loops and
+ *       FreeRTOS tasks may block only if timers and polling can still progress.
+ *       In bare-metal timer callbacks and shared timer threads, use POLLING or
+ *       CALLBACK for operations that depend on the same execution context.
  * @pre 同一 RTT 上行或下行通道不得被多个并发实例同时操作。实例须在所有挂起读写请求、
  *      回调与 `PollTask` 调度结束前保持有效。
  *      Do not bind two active `RttUart` instances to the same RTT channel. Keep the
@@ -115,6 +122,15 @@ class RttUart : public LibXR::UART
     /// Retain unaccepted front bytes for later `Poll()` resumption once the host drains
     /// the up-buffer; saturation surfaces native `WritePort` `FULL`/`TIMEOUT` semantics.
     BACKPRESSURE = 1,
+  };
+
+  /**
+   * @brief 中断发送策略 / TX service policy for interrupts.
+   */
+  enum class IsrTxPolicy : uint8_t
+  {
+    IMMEDIATE,      ///< 中断可推进发送（默认） / Allow ISR TX progress (default).
+    DEFER_TO_POLL,  ///< 中断只入队，任务推进发送 / Enqueue in ISR, drain in task context.
   };
 
   /**
@@ -146,6 +162,26 @@ class RttUart : public LibXR::UART
                    size_t tx_queue_size = 8u,
                    TxFullPolicy tx_full_policy = TxFullPolicy::DROP_ON_FULL);
 
+  /**
+   * @brief 指定中断发送策略，其余参数与默认构造方式相同。
+   *        Select ISR TX handling with the same channel and queue requirements.
+   * @param up_channel 上行通道索引 / Up-channel index.
+   * @param down_channel 下行通道索引 / Down-channel index.
+   * @param rx_buffer_size 接收容量（字节） / RX capacity in bytes.
+   * @param tx_buffer_size 发送容量（字节） / TX capacity in bytes.
+   * @param tx_queue_size 发送请求槽数 / TX request slots.
+   * @param tx_full_policy 上行满策略 / Up-buffer overflow policy.
+   * @param isr_tx_policy 中断发送策略 / ISR TX service policy.
+   * @note DEFER_TO_POLL 仍在中断中复制非空请求。两种满策略均需定期 Poll(false)；
+   *       普通任务写入也可推进队列。完成回调使用实际执行上下文，零长写仍立即完成。
+   *       DEFER_TO_POLL still copies nonempty writes in the ISR. Schedule Poll(false)
+   *       for either overflow policy. Task writes may also drain the FIFO. Completion
+   *       uses the service owner's context. Zero-length writes still complete inline.
+   */
+  RttUart(uint32_t up_channel, uint32_t down_channel, size_t rx_buffer_size,
+          size_t tx_buffer_size, size_t tx_queue_size, TxFullPolicy tx_full_policy,
+          IsrTxPolicy isr_tx_policy);
+
   RttUart(const RttUart&) = delete;
   RttUart& operator=(const RttUart&) = delete;
   RttUart(RttUart&&) = delete;
@@ -168,6 +204,8 @@ class RttUart : public LibXR::UART
    *        down-buffer.
    * @param in_isr 当前调用是否位于中断上下文。完成通知使用实际执行服务的上下文。
    *        Whether called in an ISR. Completions use the service owner's context.
+   * @note DEFER_TO_POLL 下 Poll(true) 仅推进接收。
+   *       With DEFER_TO_POLL, Poll(true) only advances RX.
    * @note 已有执行者时仅合并通知，返回不代表服务已完成。
    *       A concurrent owner coalesces the event. Return does not imply completion.
    * @note 严格非阻塞，可安全在任务、定时器回调或中断中调用；与 `WriteFun` 和
@@ -223,6 +261,7 @@ class RttUart : public LibXR::UART
   const uint32_t up_channel_;          ///< RTT 上行通道索引 / RTT up-channel index.
   const uint32_t down_channel_;        ///< RTT 下行通道索引 / RTT down-channel index.
   const TxFullPolicy tx_full_policy_;  ///< 上行满处理策略 / Up-buffer full policy.
+  const IsrTxPolicy isr_tx_policy_;    ///< 中断发送策略 / ISR TX policy.
 
   RttReadPort read_port_rtt_;        ///< RTT 接收端口 / RTT read port.
   LibXR::WritePort write_port_rtt_;  ///< RTT 发送端口 / RTT write port.

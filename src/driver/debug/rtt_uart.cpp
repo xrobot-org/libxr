@@ -12,10 +12,19 @@ void RttReadPort::OnReadQueueSpaceAvailable(bool in_isr) { owner_.RequestRx(in_i
 
 RttUart::RttUart(uint32_t up_channel, uint32_t down_channel, size_t rx_buffer_size,
                  size_t tx_buffer_size, size_t tx_queue_size, TxFullPolicy tx_full_policy)
+    : RttUart(up_channel, down_channel, rx_buffer_size, tx_buffer_size, tx_queue_size,
+              tx_full_policy, IsrTxPolicy::IMMEDIATE)
+{
+}
+
+RttUart::RttUart(uint32_t up_channel, uint32_t down_channel, size_t rx_buffer_size,
+                 size_t tx_buffer_size, size_t tx_queue_size, TxFullPolicy tx_full_policy,
+                 IsrTxPolicy isr_tx_policy)
     : LibXR::UART(&read_port_rtt_, &write_port_rtt_),
       up_channel_(up_channel),
       down_channel_(down_channel),
       tx_full_policy_(tx_full_policy),
+      isr_tx_policy_(isr_tx_policy),
       read_port_rtt_(rx_buffer_size, *this),
       write_port_rtt_(tx_queue_size, tx_buffer_size)
 {
@@ -39,10 +48,9 @@ ErrorCode RttUart::SetConfig([[maybe_unused]] UART::Configuration config,
 
 void RttUart::Poll(bool in_isr)
 {
-  // New WritePort submissions notify RequestTx directly via WriteFun; Poll only needs to
-  // resume queued BACKPRESSURE bytes after the host advances rd_off.
-  if (tx_full_policy_ == TxFullPolicy::BACKPRESSURE && write_port_rtt_.Size() != 0u)
-      [[unlikely]]
+  if ((tx_full_policy_ == TxFullPolicy::BACKPRESSURE ||
+       isr_tx_policy_ == IsrTxPolicy::DEFER_TO_POLL) &&
+      write_port_rtt_.Size() != 0u) [[unlikely]]
   {
     RequestTx(in_isr);
   }
@@ -75,6 +83,10 @@ void RttUart::WriteFun(WritePort& port, bool in_isr)
 
 void RttUart::RequestTx(bool in_isr)
 {
+  if (in_isr && isr_tx_policy_ == IsrTxPolicy::DEFER_TO_POLL)
+  {
+    return;
+  }
   tx_service_.Invoke(1u, in_isr,
                      [this](uint32_t, bool owner_in_isr) { ServiceTx(owner_in_isr); });
 }
@@ -101,12 +113,12 @@ void RttUart::ServiceTx(bool in_isr)
   while (true)
   {
     auto queue = write_port_rtt_.GetWriteQueue(in_isr);
-    if (queue.Empty())
+    const size_t available = queue.AvailableSize();
+    if (available == 0u)
     {
       return;
     }
 
-    const size_t available = queue.AvailableSize();
     if (tx_full_policy_ == TxFullPolicy::DROP_ON_FULL)
     {
       // Whole-message skip prevents truncated logs and settles oversized or unconsumed
