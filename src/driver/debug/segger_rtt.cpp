@@ -399,8 +399,9 @@ LIBXR_ALWAYS_INLINE bool PutCharImpl(uint32_t up_index, char ch) noexcept
   }
 
   UpBufferDesc* const desc = &_SEGGER_RTT.up[up_index];
+  char* const ring = desc->buffer;
   const uint32_t buf_size = desc->size;
-  if (desc->buffer == nullptr || buf_size < 2u) [[unlikely]]
+  if (ring == nullptr || buf_size < 2u) [[unlikely]]
   {
     return false;
   }
@@ -436,7 +437,6 @@ LIBXR_ALWAYS_INLINE bool PutCharImpl(uint32_t up_index, char ch) noexcept
 
   AcquireAfterHostOffsetForWrite();
 
-  char* const ring = desc->buffer;
   ring[wr_off] = ch;
   CleanCacheIf(ring + wr_off, 1u);
   std::atomic_thread_fence(std::memory_order_release);
@@ -551,8 +551,10 @@ bool HasRingData(const Desc (&table)[COUNT], uint32_t index) noexcept
     return false;
   }
   const Desc& desc = table[index];
-  const uint32_t size = desc.size;
-  if (desc.buffer == nullptr || size < 2u) [[unlikely]]
+  // Without cache hooks, compare offsets before looking up the payload.
+  const auto configured = [&desc]() { return desc.buffer != nullptr && desc.size >= 2u; };
+#if LIBXR_RTT_ENABLE_CACHE_OPS
+  if (!configured()) [[unlikely]]
   {
     return false;
   }
@@ -564,14 +566,21 @@ bool HasRingData(const Desc (&table)[COUNT], uint32_t index) noexcept
   {
     InvalidateCacheIf(const_cast<const uint32_t*>(&desc.wr_off), sizeof(desc.wr_off));
   }
+#endif
   const uint32_t rd = desc.rd_off;
   const uint32_t wr = desc.wr_off;
-  if (rd == wr || rd >= size) [[unlikely]]
+  if (rd == wr) [[likely]]
   {
     return false;
   }
   std::atomic_signal_fence(std::memory_order_acq_rel);
-  return wr < size;
+#if !LIBXR_RTT_ENABLE_CACHE_OPS
+  if (!configured()) [[unlikely]]
+  {
+    return false;
+  }
+#endif
+  return rd < desc.size && wr < desc.size;
 }
 
 LIBXR_ALWAYS_INLINE size_t WriteWithOverwriteImpl(uint32_t up_index, const void* data,
@@ -947,8 +956,14 @@ size_t SeggerRtt::WriteNoLock(uint32_t up_index, const void* data, size_t size) 
 size_t SeggerRtt::WriteSkipNoLock(uint32_t up_index, const void* data,
                                   size_t size) noexcept
 {
-  return WriteUpSpans(up_index, static_cast<const uint8_t*>(data), size, nullptr, 0u,
-                      Mode::NO_BLOCK_SKIP);
+  EnsureInit();
+  if (up_index >= MAX_NUM_UP_BUFFERS) [[unlikely]]
+  {
+    return 0u;
+  }
+  // Constant span count and mode let the compiler discard split and trim handling.
+  return WriteSpans(_SEGGER_RTT.up[up_index], static_cast<const uint8_t*>(data), size,
+                    nullptr, 0u, static_cast<uint32_t>(Mode::NO_BLOCK_SKIP));
 }
 
 size_t SeggerRtt::WriteTrimNoLock(uint32_t up_index, const void* data,
@@ -960,7 +975,13 @@ size_t SeggerRtt::WriteTrimNoLock(uint32_t up_index, const void* data,
 
 size_t SeggerRtt::ReadNoLock(uint32_t down_index, void* buffer, size_t size) noexcept
 {
-  return ReadDownToSpans(down_index, static_cast<uint8_t*>(buffer), size, nullptr, 0u);
+  EnsureInit();
+  if (down_index >= MAX_NUM_DOWN_BUFFERS) [[unlikely]]
+  {
+    return 0u;
+  }
+  return ReadSpans(_SEGGER_RTT.down[down_index], static_cast<uint8_t*>(buffer), size,
+                   nullptr, 0u);
 }
 
 bool SeggerRtt::PutCharNoLock(uint32_t up_index, char ch) noexcept
