@@ -109,7 +109,7 @@ class Terminal
         write_op_(write_status_),
         read_port_(read_port),
         write_port_(write_port),
-        write_stream_(write_port_, write_op_),
+        write_stream_(write_port_, write_op_, false),
         ramfs_(ramfs),
         current_dir_(current_dir ? current_dir : &ramfs_.root_)
   {
