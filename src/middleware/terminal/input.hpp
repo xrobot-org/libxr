@@ -109,12 +109,6 @@ void HandleAnsiCharacter(char data)
  */
 void HandleControlCharacter(char data)
 {
-  if (data != '\r' && data != '\n')
-  {
-    linefeed_flag_ = false;
-    linefeed_char_ = '\0';
-  }
-
   switch (data)
   {
     case '\n':
@@ -169,6 +163,12 @@ void HandleControlCharacter(char data)
  */
 void HandleCharacter(char data)
 {
+  if (data != '\r' && data != '\n')
+  {
+    linefeed_flag_ = false;
+    linefeed_char_ = '\0';
+  }
+
   if (flag_ansi_)
   {
     HandleAnsiCharacter(data);

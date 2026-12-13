@@ -82,6 +82,25 @@ void TestInputCrLfAndHistory()
   TEST_ASSERT(two_count == 3);
 }
 
+void TestMixedLineEndings()
+{
+  TerminalFixture fixture;
+  int calls = 0;
+  CommandState state{"run", &calls};
+  auto command = LibXR::RamFS::CreateCommand<CommandState*>("run", CountCommand, &state);
+  fixture.ramfs.Add(command);
+
+  // 只合并相邻的换行字节，跨读取边界也一样。
+  // Only adjacent line endings form a pair, even across read boundaries.
+  fixture.SendText("run\r");
+  fixture.SendText("run\n");
+  TEST_ASSERT(calls == 2);
+  TEST_ASSERT(fixture.SendText("\r").empty());
+  fixture.SendText("run\nrun\r");
+  TEST_ASSERT(calls == 4);
+  TEST_ASSERT(fixture.SendText("\n").empty());
+}
+
 void TestOverlongLineNotice()
 {
   // 超过 MAX_LINE_SIZE（默认 32）的字符不回显；回车时先输出截断提示，再执行保留的部分。
@@ -114,6 +133,7 @@ void TestOverlongLineNotice()
 void test_terminal_input()
 {
   TestInputCrLfAndHistory();
+  TestMixedLineEndings();
   TestMidLineInputEditing();
   TestOverlongLineNotice();
 }
