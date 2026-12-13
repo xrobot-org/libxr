@@ -296,13 +296,23 @@ class WritePort
   {
    public:
     /**
-     * @brief 构造流并尝试取得写入权 / Construct a stream and try to acquire the port.
+     * @brief 构造流并尝试获取写入权 / Construct a stream and try to acquire the port.
+     * @param port 目标写端口 / Target write port.
+     * @param op 每批完成通知 / Completion descriptor for each batch.
+     */
+    Stream(WritePort* port, WriteOperation op);
+
+    /**
+     * @brief 构造流并可选地取得写入权。
+     *        Construct a stream and optionally acquire the port.
      * @param port 目标写端口 / Target write port.
      * @param op 每个批次使用的完成通知描述符 / Completion descriptor used for each batch.
+     * @param auto_acquire 是否在构造时尝试取得写入权。
+     *                     Whether to try acquiring the port during construction.
      * @note 构造不报告 Acquire 失败；可显式调用 Acquire 检查或重试。
      *       Construction hides acquisition failure; call Acquire to check or retry.
      */
-    Stream(WritePort* port, WriteOperation op);
+    Stream(WritePort* port, WriteOperation op, bool auto_acquire);
 
     /**
      * @brief 提交剩余批次并结束流 / Submit the remaining batch and destroy the stream.

@@ -24,6 +24,33 @@ void test_terminal()
   LibXR::Terminal<> terminal(ramfs, nullptr, &input.GetReadPort(),
                              &output.GetWritePort());
 
+  // 构造终端不应占用输出端口；探测字节须读完，避免混入后续终端输出。
+  // Terminal construction leaves output available; drain the probe before later output.
+  {
+    static const uint8_t DIRECT_TX[] = {0x31, 0x32, 0x33};
+    uint8_t received[sizeof(DIRECT_TX)] = {};
+    LibXR::WriteOperation write_op;
+    LibXR::ReadOperation read_op;
+    TEST_ASSERT(output.GetWritePort()(LibXR::ConstRawData{DIRECT_TX, sizeof(DIRECT_TX)},
+                                      write_op) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(output.GetReadPort().Size() == sizeof(DIRECT_TX));
+    TEST_ASSERT(output.GetReadPort()(LibXR::RawData{received, sizeof(received)},
+                                     read_op) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(std::memcmp(received, DIRECT_TX, sizeof(DIRECT_TX)) == 0);
+    TEST_ASSERT(output.GetReadPort().Size() == 0U);
+  }
+
+  // 空格式化也应成功；检查结果前先恢复全局写端口。
+  // Empty formatting also succeeds; restore the global write port before checking.
+  {
+    auto* saved_write = LibXR::STDIO::write_;
+    LibXR::STDIO::write_ = &output.GetWritePort();
+    const int result = LibXR::STDIO::Printf<"">();
+    LibXR::STDIO::write_ = saved_write;
+    TEST_ASSERT(result == 0);
+    TEST_ASSERT(output.GetReadPort().Size() == 0U);
+  }
+
   auto dir_1 = LibXR::RamFS::CreateDir("dir1");
   auto dir_2 = LibXR::RamFS::CreateDir("dir2");
   auto dir_3 = LibXR::RamFS::CreateDir("dir3");
