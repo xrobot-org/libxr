@@ -1212,6 +1212,32 @@ void CheckDisabledRxNotification()
   SeggerRtt::Reset();
 }
 
+void CheckDownChannelShortWrite()
+{
+  SeggerRtt::Reset();
+  ConfigureTestChannel();
+  RttUart rtt;
+  constexpr char LINE[] = "read sensor 10000 10\r";
+  std::array<char, sizeof(LINE) - 1u> received{};
+  std::atomic<PollingStatus> status{PollingStatus::READY};
+  ReadOperation op(status);
+  TEST_ASSERT(rtt.Read(RawData{received.data(), received.size()}, op) == ErrorCode::OK);
+
+  // 16 字节环保留一个空位，探针只重试未写入的后缀。
+  // A 16-byte ring reserves one slot. Retry only the suffix across wraparound.
+  const size_t accepted = MockProbe::InjectDownString(0u, LINE);
+  TEST_ASSERT(accepted == 15u);
+  TEST_ASSERT(MockProbe::InjectDownString(0u, LINE + accepted) == 0u);
+  rtt.Poll();
+  TEST_ASSERT(status.load() == PollingStatus::RUNNING);
+  TEST_ASSERT(MockProbe::InjectDownString(0u, LINE + accepted) ==
+              received.size() - accepted);
+  rtt.Poll();
+  TEST_ASSERT(status.load() == PollingStatus::DONE);
+  TEST_ASSERT(std::memcmp(received.data(), LINE, received.size()) == 0);
+  TEST_ASSERT(rtt.read_port_->Size() == 0u && !SeggerRtt::HasData(0u));
+}
+
 // Inject an ISR poll while a dequeue is refilling the RX queue. Descriptor cache
 // callbacks must never overlap, even when a poll interrupts the current owner.
 void CheckRxPollDuringRefill()
@@ -2612,6 +2638,7 @@ void test_segger_rtt()
   CheckDropOnFullOverloadAndRecovery();
   CheckBackpressurePolicy();
   CheckDisabledRxNotification();
+  CheckDownChannelShortWrite();
   CheckRxPollDuringRefill();
   CheckRxBackpressureZeroLoss();
   CheckLockFreeHelpersAndEdgeCases();
