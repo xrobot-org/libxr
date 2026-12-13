@@ -180,7 +180,18 @@ int main()
 {
   SeggerRtt::SetCacheOps({[](const void*, size_t) { ++clean_calls; },
                           [](const void*, size_t) { ++invalidate_calls; }});
+  // A retained NOLOAD block may have a valid ID and obsolete buffer addresses.
+  static char stale[8];
+  std::memcpy(_SEGGER_RTT.id, "SEGGER RTT", 10u);
+  _SEGGER_RTT.up[0].buffer = stale;
+  _SEGGER_RTT.up[0].size = sizeof(stale);
+  _SEGGER_RTT.down[0].buffer = stale;
+  _SEGGER_RTT.down[0].size = sizeof(stale);
+  TEST_ASSERT(!SeggerRtt::IsInitialized());
   SeggerRtt::Init();
+  TEST_ASSERT(SeggerRtt::IsInitialized());
+  TEST_ASSERT(_SEGGER_RTT.up[0].buffer != stale);
+  TEST_ASSERT(_SEGGER_RTT.down[0].buffer != stale);
 #if LIBXR_RTT_UP0_BUFFER_SIZE == 0 && LIBXR_RTT_DOWN0_BUFFER_SIZE == 0
   CheckZeroStorage();
 #else

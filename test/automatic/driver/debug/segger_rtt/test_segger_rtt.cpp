@@ -1996,6 +1996,12 @@ struct P2BothLock : P2VoidLock
 void CheckP2LockPolicies()
 {
   using namespace LibXR::Debug;
+  struct IntStatusLock
+  {
+    int Lock() { return -1; }
+    void Unlock() {}
+  };
+  static_assert(!RttBasicLock<IntStatusLock> && !RttScopedStateLock<IntStatusLock>);
   static_assert(RttBasicLock<Mutex> && !RttScopedStateLock<Mutex>);
   static_assert(RttBasicLock<P2BothLock> && !RttScopedStateLock<P2BothLock>);
   static_assert(RttScopedStateLock<P2StateLock> && !RttBasicLock<P2StateLock>);
