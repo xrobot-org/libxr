@@ -56,6 +56,7 @@ void test_shared_resource();
 void test_semaphore();
 void test_jtag_general_gpio();
 void test_jtag_protocol();
+void test_segger_rtt();
 void test_mutex();
 void test_swd_general_gpio();
 void test_swd_protocol();
@@ -247,6 +248,7 @@ constexpr GroupedTestCase kMainTestCases[] = {
     {"usb_tests", {"usb_fsdev", &RunVoidEntry<test_usb_fsdev>, false}},
     {"debug_tests", {"jtag_general_gpio", &RunVoidEntry<test_jtag_general_gpio>, false}},
     {"debug_tests", {"jtag_protocol", &RunVoidEntry<test_jtag_protocol>, false}},
+    {"debug_tests", {"segger_rtt", &RunVoidEntry<test_segger_rtt>, true, false}},
     {"debug_tests", {"swd_general_gpio", &RunVoidEntry<test_swd_general_gpio>, false}},
     {"debug_tests", {"swd_protocol", &RunVoidEntry<test_swd_protocol>, false}},
     {"core_tests", {"assert", &RunVoidEntry<test_assert>, true, false}},
