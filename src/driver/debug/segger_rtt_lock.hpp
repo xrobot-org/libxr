@@ -11,10 +11,16 @@
 namespace LibXR::Debug
 {
 
-/** @brief 无状态配对锁接口 / Lock with parameterless acquire and release. */
+/**
+ * @brief 无状态配对锁接口 / Lock with parameterless acquire and release.
+ * @note Lock 返回 void 表示必定成功；bool 仅 true 成功；ErrorCode 仅 OK 成功。
+ *       Lock succeeds unconditionally for void, on true for bool, or on ErrorCode::OK.
+ */
 template <typename Lock>
 concept RttBasicLock = requires(Lock& lock) {
-  { lock.Lock() };
+  requires std::same_as<decltype(lock.Lock()), void> ||
+               std::same_as<decltype(lock.Lock()), bool> ||
+               std::same_as<decltype(lock.Lock()), ErrorCode>;
   { lock.Unlock() };
 };
 

@@ -186,6 +186,12 @@ extern "C" void libxr_fatal_error_and_print(const char* file, uint32_t line, boo
 int main()
 {
   SeggerRtt::Reset();
+  std::array<char, 64> up{};
+  std::array<char, 16> down{};
+  TEST_ASSERT(SeggerRtt::ConfigUpBuffer(0u, "Test", up.data(), up.size()) ==
+              ErrorCode::OK);
+  TEST_ASSERT(SeggerRtt::ConfigDownBuffer(0u, "Test", down.data(), down.size()) ==
+              ErrorCode::OK);
   RttUart rtt;
   CheckTxRx(rtt);
   CheckBlockingRead(rtt);

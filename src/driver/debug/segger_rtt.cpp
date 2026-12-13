@@ -49,6 +49,8 @@ struct alignas(LIBXR_RTT_CACHE_LINE_SIZE) RttRuntimeState
 {
   SeggerRtt::CacheOps cache_ops{};
   uint8_t active_terminal = 0u;
+  // Ordinary zero-initialized RAM, independent of the probe's NOLOAD section.
+  bool initialized = false;
 };
 
 RttRuntimeState g_rtt_state = {};
@@ -232,11 +234,13 @@ LIBXR_NOINLINE void DoInit() noexcept
   id[0] = REVERSED_ID[sizeof(_SEGGER_RTT.id) - 1u];
   std::atomic_thread_fence(std::memory_order_release);
   CleanCacheIf(_SEGGER_RTT.id, sizeof(_SEGGER_RTT.id));
+  g_rtt_state.initialized = true;
 }
 
 LIBXR_ALWAYS_INLINE bool IsReady() noexcept
 {
-  return static_cast<const volatile char*>(_SEGGER_RTT.id)[0] == 'S';
+  return g_rtt_state.initialized &&
+         static_cast<const volatile char*>(_SEGGER_RTT.id)[0] == 'S';
 }
 
 LIBXR_ALWAYS_INLINE void EnsureInit() noexcept

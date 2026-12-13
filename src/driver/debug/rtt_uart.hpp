@@ -166,8 +166,10 @@ class RttUart : public LibXR::UART
    * @brief 驱动一次 RTT 发送续传与下行接收搬运。
    *        Advance pending RTT TX draining and pull available RX bytes from the
    *        down-buffer.
-   * @param in_isr 当前调用是否位于中断上下文；透传给本次触发的读写完成通知 /
-   *        Whether called in an ISR context; propagated to completion notifications.
+   * @param in_isr 当前调用是否位于中断上下文。完成通知使用实际执行服务的上下文。
+   *        Whether called in an ISR. Completions use the service owner's context.
+   * @note 已有执行者时仅合并通知，返回不代表服务已完成。
+   *       A concurrent owner coalesces the event. Return does not imply completion.
    * @note 严格非阻塞，可安全在任务、定时器回调或中断中调用；与 `WriteFun` 和
    *       `OnReadQueueSpaceAvailable` 分别通过独立 `SerializedService` 串行化。
    *       Strictly non-blocking and safe from tasks, timer callbacks, or ISRs; serialized
@@ -191,6 +193,8 @@ class RttUart : public LibXR::UART
    * @note 使用原子宽松读取，可在任意线程安全查询，不改变驱动状态。
    *       Uses a relaxed atomic load; safe to query from any context without side
    *       effects.
+   * @note 计数按 2^32 回绕，返回时转换为 size_t。
+   *       The counter wraps modulo 2^32 and is returned as size_t.
    */
   [[nodiscard]] size_t GetTxDroppedBytes() const noexcept;
 
@@ -201,6 +205,8 @@ class RttUart : public LibXR::UART
    * @note 使用原子宽松读取，可在任意线程安全查询，不改变驱动状态。
    *       Uses a relaxed atomic load; safe to query from any context without side
    *       effects.
+   * @note 计数按 2^32 回绕，返回时转换为 size_t。
+   *       The counter wraps modulo 2^32 and is returned as size_t.
    */
   [[nodiscard]] size_t GetTxDroppedRequests() const noexcept;
 
@@ -224,8 +230,9 @@ class RttUart : public LibXR::UART
   LibXR::SerializedService tx_service_;  ///< 发送路径串行化服务 / TX serialization.
   LibXR::SerializedService rx_service_;  ///< 接收路径串行化服务 / RX serialization.
 
-  std::atomic<size_t> tx_dropped_bytes_{0u};  ///< 累计丢弃发送字节数 / Dropped TX bytes.
-  std::atomic<size_t> tx_dropped_requests_{
+  std::atomic<uint32_t> tx_dropped_bytes_{
+      0u};  ///< 累计丢弃发送字节数 / Dropped TX bytes.
+  std::atomic<uint32_t> tx_dropped_requests_{
       0u};  ///< 累计跳过发送请求数 / Dropped TX requests.
 };
 

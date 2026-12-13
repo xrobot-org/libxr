@@ -188,6 +188,17 @@ std::vector<uint8_t> MakePattern(size_t length, uint8_t seed = 0x10u)
 
 // a. ControlBlock 二进制 ABI、逆序魔数初始化、幂等性与 CacheOps 钩子。
 // a. ControlBlock ABI layout, reverse magic init, idempotency, and CacheOps hook.
+// I/O cases need room for their payloads even with small or disabled default rings.
+void ConfigureTestChannel()
+{
+  alignas(LIBXR_RTT_CACHE_LINE_SIZE) static std::array<char, 1024> up{};
+  alignas(LIBXR_RTT_CACHE_LINE_SIZE) static std::array<char, 16> down{};
+  TEST_ASSERT(SeggerRtt::ConfigUpBuffer(0u, "Test", up.data(), up.size()) ==
+              ErrorCode::OK);
+  TEST_ASSERT(SeggerRtt::ConfigDownBuffer(0u, "Test", down.data(), down.size()) ==
+              ErrorCode::OK);
+}
+
 void CheckControlBlockAbiAndInit()
 {
   static_assert(std::is_standard_layout_v<UpBufferDesc>);
@@ -227,30 +238,27 @@ void CheckControlBlockAbiAndInit()
   TEST_ASSERT(_SEGGER_RTT.max_num_down_buffers ==
               static_cast<int32_t>(SeggerRtt::MAX_NUM_DOWN_BUFFERS));
 
-  TEST_ASSERT(_SEGGER_RTT.up[0].name != nullptr);
-  TEST_ASSERT(std::strcmp(_SEGGER_RTT.up[0].name, "Terminal") == 0);
-  TEST_ASSERT(_SEGGER_RTT.up[0].buffer != nullptr);
-  TEST_ASSERT(_SEGGER_RTT.up[0].size == SeggerRtt::UP0_BUFFER_SIZE);
-  TEST_ASSERT(_SEGGER_RTT.up[0].wr_off == 0u);
-  TEST_ASSERT(_SEGGER_RTT.up[0].rd_off == 0u);
-  TEST_ASSERT(SeggerRtt::GetUpBufferCapacity(0u) == SeggerRtt::UP0_BUFFER_SIZE - 1u);
-
-  TEST_ASSERT(_SEGGER_RTT.down[0].name != nullptr);
-  TEST_ASSERT(std::strcmp(_SEGGER_RTT.down[0].name, "Terminal") == 0);
-  TEST_ASSERT(_SEGGER_RTT.down[0].buffer != nullptr);
-  TEST_ASSERT(_SEGGER_RTT.down[0].size == SeggerRtt::DOWN0_BUFFER_SIZE);
-  TEST_ASSERT(_SEGGER_RTT.down[0].wr_off == 0u);
-  TEST_ASSERT(_SEGGER_RTT.down[0].rd_off == 0u);
-  TEST_ASSERT(SeggerRtt::GetDownBufferCapacity(0u) == SeggerRtt::DOWN0_BUFFER_SIZE - 1u);
-
-  // 验证 _SEGGER_RTT 及默认通道 0 缓冲区按缓存行对齐。
-  // Verify _SEGGER_RTT and default channel-0 buffers are cache-line aligned.
-  TEST_ASSERT((reinterpret_cast<uintptr_t>(&_SEGGER_RTT) % LIBXR_RTT_CACHE_LINE_SIZE) ==
+  const auto check_default = [](const auto& desc, uint32_t size, size_t capacity)
+  {
+    TEST_ASSERT(desc.size == size);
+    TEST_ASSERT(desc.wr_off == 0u && desc.rd_off == 0u);
+    if (size == 0u)
+    {
+      TEST_ASSERT(!desc.name && !desc.buffer && capacity == 0u);
+      return;
+    }
+    TEST_ASSERT(desc.name && std::strcmp(desc.name, "Terminal") == 0);
+    TEST_ASSERT(desc.buffer && capacity == size - 1u);
+    TEST_ASSERT(reinterpret_cast<uintptr_t>(desc.buffer) % LIBXR_RTT_CACHE_LINE_SIZE ==
+                0u);
+  };
+  TEST_ASSERT(reinterpret_cast<uintptr_t>(&_SEGGER_RTT) % LIBXR_RTT_CACHE_LINE_SIZE ==
               0u);
-  TEST_ASSERT((reinterpret_cast<uintptr_t>(_SEGGER_RTT.up[0].buffer) %
-               LIBXR_RTT_CACHE_LINE_SIZE) == 0u);
-  TEST_ASSERT((reinterpret_cast<uintptr_t>(_SEGGER_RTT.down[0].buffer) %
-               LIBXR_RTT_CACHE_LINE_SIZE) == 0u);
+  check_default(_SEGGER_RTT.up[0], SeggerRtt::UP0_BUFFER_SIZE,
+                SeggerRtt::GetUpBufferCapacity(0u));
+  check_default(_SEGGER_RTT.down[0], SeggerRtt::DOWN0_BUFFER_SIZE,
+                SeggerRtt::GetDownBufferCapacity(0u));
+  ConfigureTestChannel();
 
   // 幂等性：再次调用 Init() 不会清空已有偏移或已分配通道。
   // Idempotency: a second Init() must preserve existing offsets and extra channels.
@@ -277,6 +285,7 @@ void CheckControlBlockAbiAndInit()
         [](const void*, size_t) { invalidate_calls.fetch_add(1u); },
     });
     SeggerRtt::Reset();
+    ConfigureTestChannel();
 #if LIBXR_RTT_ENABLE_CACHE_OPS
     TEST_ASSERT(clean_calls.load() > 0u);
 
@@ -350,6 +359,7 @@ void CheckControlBlockAbiAndInit()
 void CheckRingBufferCoreOperations()
 {
   SeggerRtt::Reset();
+  ConfigureTestChannel();
 
   // 参数校验与 AllocUpBuffer / AllocDownBuffer 槽位分配。
   // Argument validation and AllocUpBuffer / AllocDownBuffer slot exhaustion.
@@ -501,6 +511,7 @@ void CheckRingBufferCoreOperations()
   // SetTerminal 与 TerminalOut 测试（正常切换、还原、越界、SKIP/TRIM 空间边界）。
   // SetTerminal and TerminalOut checks (switch, restore, bounds, SKIP/TRIM edge cases).
   SeggerRtt::Reset();
+  ConfigureTestChannel();
   TEST_ASSERT(SeggerRtt::SetTerminal(16u) == ErrorCode::OUT_OF_RANGE);
   TEST_ASSERT(SeggerRtt::TerminalOut(16u, "x") == -1);
   TEST_ASSERT(SeggerRtt::TerminalOut(0u, nullptr) == -1);
@@ -562,6 +573,7 @@ void CheckRingBufferCoreOperations()
 void CheckRttUartOperationModes()
 {
   SeggerRtt::Reset();
+  ConfigureTestChannel();
   RttUart rtt(0u, 0u, 128u, 256u, 8u, TxFullPolicy::DROP_ON_FULL);
   UART& uart = rtt;
 
@@ -734,6 +746,7 @@ void CheckRttUartOperationModes()
 void CheckStreamStdioAndTerminal()
 {
   SeggerRtt::Reset();
+  ConfigureTestChannel();
   RttUart rtt(0u, 0u, 128u, 512u, 8u, TxFullPolicy::DROP_ON_FULL);
 
   // WritePort::Stream 分段拼接提交到 RTT 上行缓冲。
@@ -1057,25 +1070,40 @@ void CheckBackpressurePolicy()
   TEST_ASSERT(rtt.write_port_->Size() == 0u);
   TEST_ASSERT(block_sem.Value() == 0u);
 
-  // BACKPRESSURE 下跨线程 BLOCK 写阻塞，待探针消费 + Poll() 后成功唤醒送达。
-  // Cross-thread BACKPRESSURE BLOCK write wakes and completes on probe drain + Poll().
+  // Pause the TX owner in the preceding request's completion. The two semaphore
+  // handoffs order all descriptor accesses, including when Poll only posts an event.
   TEST_ASSERT(rtt.Write(ConstRawData{filler.data(), filler.size()}, fill_op) ==
               ErrorCode::OK);
   TEST_ASSERT(SeggerRtt::GetAvailWriteSpace(1u) == 0u);
+  struct Handoff
+  {
+    Semaphore published;
+    Semaphore drained;
+  } handoff;
+  auto marker_callback = LibXR::Callback<ErrorCode>::Create(
+      [](bool in_isr, Handoff* sync, ErrorCode result)
+      {
+        TEST_ASSERT(!in_isr && result == ErrorCode::OK);
+        sync->published.Post();
+        TEST_ASSERT(sync->drained.Wait(1000u) == ErrorCode::OK);
+      },
+      &handoff);
+  WriteOperation marker_op(marker_callback);
+  const uint8_t marker = 0xAAu;
+  TEST_ASSERT(rtt.Write(ConstRawData{&marker, 1u}, marker_op) == ErrorCode::OK);
+  TEST_ASSERT(rtt.write_port_->Size() == 1u);
+  TEST_ASSERT(MockProbe::DrainUp(1u, 1u) == std::vector<uint8_t>{filler.front()});
 
   struct BlockTxCtx
   {
     RttUart* rtt;
-    Semaphore* started;
     Semaphore* done;
     const std::vector<uint8_t>* payload;
     ErrorCode result = ErrorCode::FAILED;
   };
   const auto wake_payload = MakePattern(14u, 0xA5u);
-  Semaphore tx_started;
   Semaphore tx_done;
-  BlockTxCtx tx_ctx{&rtt, &tx_started, &tx_done, &wake_payload};
-
+  BlockTxCtx tx_ctx{&rtt, &tx_done, &wake_payload};
   Thread writer;
   writer.Create<BlockTxCtx*>(
       &tx_ctx,
@@ -1083,7 +1111,6 @@ void CheckBackpressurePolicy()
       {
         Semaphore sem;
         WriteOperation op(sem, 1000u);
-        ctx->started->Post();
         ctx->result =
             ctx->rtt->Write(ConstRawData{ctx->payload->data(), ctx->payload->size()}, op);
         TEST_ASSERT(sem.Value() == 0u);
@@ -1091,19 +1118,14 @@ void CheckBackpressurePolicy()
       },
       "rtt_block_tx", 4096u, Thread::Priority::MEDIUM);
 
-  TEST_ASSERT(tx_started.Wait(1000u) == ErrorCode::OK);
-  for (unsigned wait_ms = 0u;
-       wait_ms < 200u && rtt.write_port_->Size() < wake_payload.size(); ++wait_ms)
-  {
-    Thread::Sleep(1u);
-  }
+  TEST_ASSERT(handoff.published.Wait(1000u) == ErrorCode::OK);
   TEST_ASSERT(rtt.write_port_->Size() == wake_payload.size());
-  // 与后台线程的首次 ServiceTx 串行化同步后再模拟探针排空，避免与阻塞前的 rd_off
-  // 读取竞态。 Synchronize with the worker's initial ServiceTx before simulating probe
-  // drain.
+  auto remaining = std::vector<uint8_t>(filler.begin() + 1, filler.end());
+  remaining.push_back(marker);
+  TEST_ASSERT(MockProbe::DrainUp(1u) == remaining);
   rtt.Poll(false);
-  TEST_ASSERT(MockProbe::DrainUp(1u) == filler);
-  rtt.Poll(false);
+  TEST_ASSERT(rtt.write_port_->Size() == wake_payload.size());
+  handoff.drained.Post();
   TEST_ASSERT(tx_done.Wait(1000u) == ErrorCode::OK);
   TEST_ASSERT(writer.Join() == ErrorCode::OK);
   TEST_ASSERT(tx_ctx.result == ErrorCode::OK);
@@ -1115,6 +1137,7 @@ void CheckBackpressurePolicy()
 void CheckDisabledRxNotification()
 {
   SeggerRtt::Reset();
+  ConfigureTestChannel();
   RttUart disabled(0u, 0u, 0u, 0u, 0u);
   LibXR::Debug::RttReadPort port(2u, disabled);
   const uint8_t byte = 42u;
@@ -1130,6 +1153,7 @@ void CheckDisabledRxNotification()
 void CheckRxPollDuringRefill()
 {
   SeggerRtt::Reset();
+  ConfigureTestChannel();
   RttUart uart(0u, 0u, 2u, 0u, 0u);
   const uint8_t bytes[] = {1u, 2u, 3u, 4u};
   TEST_ASSERT(MockProbe::InjectDown(0u, bytes, sizeof(bytes)) == sizeof(bytes));
@@ -1307,6 +1331,7 @@ void CheckRxBackpressureZeroLoss()
 void CheckLockFreeHelpersAndEdgeCases()
 {
   SeggerRtt::Reset();
+  ConfigureTestChannel();
 
   // 1) WriteSkipNoLock / HasData / PutCharNoLock / WriteStringNoLock / GetKeyNoLock
   TEST_ASSERT(!SeggerRtt::HasData(0u));
@@ -2011,6 +2036,7 @@ void CheckP2LockPolicies()
       std::is_nothrow_constructible_v<SeggerRttLockedGuard<P2VoidLock>, P2VoidLock&>);
   static_assert(!std::is_nothrow_constructible_v<SeggerRttLockedGuard<Mutex>, Mutex&>);
   SeggerRtt::Reset();
+  ConfigureTestChannel();
   P2ErrorLock error;
   TEST_ASSERT(WriteLocked(0u, error, "x", 1u) == 0u);
   TEST_ASSERT(error.locks == 1u && error.unlocks == 0u);
@@ -2194,22 +2220,25 @@ void CheckP2ColdInitialization()
 {
   CacheOpsScope no_cache({});
   char out{};
+  constexpr bool HAS_UP = SeggerRtt::UP0_BUFFER_SIZE != 0u;
+  constexpr bool HAS_DOWN = SeggerRtt::DOWN0_BUFFER_SIZE != 0u;
   _SEGGER_RTT.id[0] = '\0';
   TEST_ASSERT(!SeggerRtt::HasDataUp());
   TEST_ASSERT(SeggerRtt::IsInitialized());
   _SEGGER_RTT.id[0] = '\0';
-  TEST_ASSERT(SeggerRtt::WriteWithOverwriteNoLock(0u, "x", 1u) == 1u);
+  TEST_ASSERT(SeggerRtt::WriteWithOverwriteNoLock(0u, "x", 1u) == size_t{HAS_UP});
   _SEGGER_RTT.id[0] = '\0';
   TEST_ASSERT(SeggerRtt::ReadUpBufferNoLock(0u, &out, 1u) == 0u);
   _SEGGER_RTT.id[0] = '\0';
-  TEST_ASSERT(SeggerRtt::WriteDownBufferNoLock(0u, "x", 1u) == 1u);
-  TEST_ASSERT(SeggerRtt::ReadNoLock(0u, &out, 1u) == 1u && out == 'x');
+  TEST_ASSERT(SeggerRtt::WriteDownBufferNoLock(0u, "x", 1u) == size_t{HAS_DOWN});
+  TEST_ASSERT(SeggerRtt::ReadNoLock(0u, &out, 1u) == size_t{HAS_DOWN});
+  TEST_ASSERT(!HAS_DOWN || out == 'x');
   _SEGGER_RTT.id[0] = '\0';
   TEST_ASSERT(SeggerRtt::SetUpBufferMode(0u, SeggerRtt::Mode::NO_BLOCK_TRIM) ==
-              ErrorCode::OK);
+              (HAS_UP ? ErrorCode::OK : ErrorCode::STATE_ERR));
   _SEGGER_RTT.id[0] = '\0';
   TEST_ASSERT(SeggerRtt::SetDownBufferMode(0u, SeggerRtt::Mode::NO_BLOCK_TRIM) ==
-              ErrorCode::OK);
+              (HAS_DOWN ? ErrorCode::OK : ErrorCode::STATE_ERR));
   SeggerRtt::Reset();
 }
 

@@ -349,10 +349,11 @@ class SeggerRtt
    *      Complete `SeggerRtt::Init()` during single-threaded startup before enabling
    *      interrupts or concurrent multi-threaded access to any channel (including
    *      lock-free per-channel separation); lazy initialization is not concurrency-safe.
-   * @note 仅当 `id[0] != 'S'` 时执行初始化；魔数从逆序字面量反向写入以避免在 Flash 中
-   *       出现可被探针误匹配的 `"SEGGER RTT"` 字面串。
-   *       Initializes only when `id[0] != 'S'`; writes the magic string backwards from a
-   *       reversed literal so Flash never contains a false `"SEGGER RTT"` match.
+   * @note 首次初始化重建控制块，忽略 NOLOAD 段残留的标识与指针。启动代码须清零普通
+   *       .bss。此后重复调用保留通道配置和偏移，除非标识首字节已失效。
+   *       First use rebuilds the control block even if a NOLOAD section retains a valid
+   *       ID and stale pointers. Startup must clear ordinary .bss. Later calls preserve
+   *       channels and offsets unless the first ID byte has been invalidated.
    */
   static void Init() noexcept;
 

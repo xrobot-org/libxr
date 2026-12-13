@@ -125,7 +125,8 @@ void RttUart::ServiceTx(bool in_isr)
                                               SeggerRtt::Mode::NO_BLOCK_SKIP);
             if (written < total) [[unlikely]]
             {
-              tx_dropped_bytes_.fetch_add(total - written, std::memory_order_relaxed);
+              tx_dropped_bytes_.fetch_add(static_cast<uint32_t>(total - written),
+                                          std::memory_order_relaxed);
               tx_dropped_requests_.fetch_add(1u, std::memory_order_relaxed);
             }
             return total;
