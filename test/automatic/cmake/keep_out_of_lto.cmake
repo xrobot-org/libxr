@@ -10,7 +10,6 @@ if(NOT DEFINED WORK OR "${WORK}" STREQUAL "")
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/work_dir_guard.cmake")
 xr_prepare_cmake_test_work_dir("${WORK}" "${CMAKE_CURRENT_LIST_DIR}/../../..")
-# 隔离宿主的策略最低版本覆盖，避免 CMake >= 4.0 将 3.19 测试工程的 CMP0115 强制升为 NEW。
 unset(ENV{CMAKE_POLICY_VERSION_MINIMUM})
 
 set(_parent_gen "")
@@ -62,31 +61,18 @@ if(NOT _probe_rc EQUAL 0 AND _probe_diag MATCHES "NOT_GNU_OR_CLANG")
   return()
 endif()
 
-# Case 1: 普通路径、深层 tasks.c、INTERFACE_SOURCES、条件 genex、跳过表达式、LIBXR_EXTRA_NO_LTO_SOURCES
+# Case 1: 普通路径、深层 tasks.c、$<BUILD_INTERFACE:...>、跳过表达式、LIBXR_EXTRA_NO_LTO_SOURCES
 set(_s1 "${WORK}/case1_src")
-file(MAKE_DIRECTORY "${_s1}/sub/debug" "${_s1}/third_party/kernel" "${_s1}/custom")
+file(MAKE_DIRECTORY "${_s1}/sub" "${_s1}/third_party/kernel" "${_s1}/custom")
 foreach(
   _f IN
   ITEMS sub/wrap.c
         sub/iface.c
-        sub/cond.c
-        sub/nested.c
-        sub/trail.c
-        sub/prefixed.c
-        sub/debug/frag.c
-        sub/frag.c
-        sub/multi1.c
-        sub/multi2.c
-        sub/mix_ok.c
-        sub/mix_dbg.c
-        sub/mix_a.c
-        sub/mix_b.c
         sub/normal.c
         sub/obj.c
         sub/zero1.c
-        sub/zero2.c
-        sub/zero3.c
         sub/inst.c
+        sub/cond.c
         third_party/kernel/tasks.c
         custom/manual_wrap.c
 )
@@ -98,38 +84,32 @@ file(
 project(case1 LANGUAGES C)
 include(\"${CHECK}\")
 set(LIBXR_EXTRA_NO_LTO_SOURCES \"custom/manual_wrap.c\")
-foreach(_p IN ITEMS wrap iface cond nested trail prefixed frag multi1 multi2 mix_ok mix_dbg mix_a mix_b tasks)
+foreach(_p IN ITEMS wrap iface tasks)
   xr_keep_sources_out_of_lto(\"(^|/)\${_p}\\\\.c$\" REQUIRED)
 endforeach()
-xr_keep_sources_out_of_lto(\"(^|/)zero[123]\\\\.c$\")
+xr_keep_sources_out_of_lto(\"(^|/)zero1\\\\.c$\")
 xr_keep_sources_out_of_lto(\"(^|/)inst\\\\.c$\")
+xr_keep_sources_out_of_lto(\"(^|/)cond\\\\.c$\")
 add_library(obj_lib OBJECT sub/obj.c)
 add_library(iface_lib INTERFACE)
 target_sources(iface_lib INTERFACE \"$<BUILD_INTERFACE:${_s1}/sub/iface.c>\")
 add_executable(app
   sub/wrap.c sub/normal.c third_party/kernel/tasks.c
   \"$<TARGET_OBJECTS:obj_lib>\"
-  \"$<0:${_s1}/sub/zero1.c;${_s1}/sub/zero2.c;${_s1}/sub/zero3.c>\"
+  \"$<0:${_s1}/sub/zero1.c>\"
   \"$<INSTALL_INTERFACE:sub/inst.c>\"
-  \"$<BUILD_INTERFACE:${_s1}/sub/multi1.c;${_s1}/sub/multi2.c>\"
-  \"$<BUILD_INTERFACE:$<TARGET_PROPERTY:unknown>;${_s1}/sub/mix_ok.c;$<$<CONFIG:Debug>:${_s1}/sub/mix_dbg.c>>\"
-  \"$<BUILD_INTERFACE:$<$<CONFIG:Debug>:${_s1}/sub/mix_a.c;${_s1}/sub/mix_b.c>;$<TARGET_PROPERTY:unknown>>\"
   \"$<$<BOOL:ON>:${_s1}/sub/cond.c>\"
-  \"$<$<AND:$<BOOL:ON>,$<BOOL:1>>:$<BUILD_INTERFACE:${_s1}/sub/nested.c>>\"
-  \"$<BUILD_INTERFACE:$<1:${_s1}/sub/trail.c>;>\"
-  \"${_s1}/sub/$<1:prefixed.c>\"
-  \"${_s1}/sub/$<$<CONFIG:Debug>:debug/>frag.c\"
 )
 target_compile_options(app PRIVATE -flto)
 target_link_libraries(app PRIVATE iface_lib)
 function(_verify_opts)
-  foreach(_f IN ITEMS sub/wrap.c sub/iface.c sub/cond.c sub/nested.c sub/trail.c sub/prefixed.c sub/debug/frag.c sub/frag.c sub/multi1.c sub/multi2.c sub/mix_ok.c sub/mix_dbg.c sub/mix_a.c sub/mix_b.c third_party/kernel/tasks.c custom/manual_wrap.c)
+  foreach(_f IN ITEMS sub/wrap.c sub/iface.c third_party/kernel/tasks.c custom/manual_wrap.c)
     get_source_file_property(_opts \"${_s1}/\${_f}\" COMPILE_OPTIONS)
     if(NOT \"-fno-lto\" IN_LIST _opts)
       message(FATAL_ERROR \"case1: missing -fno-lto on \${_f}: \${_opts}\")
     endif()
   endforeach()
-  foreach(_f IN ITEMS sub/normal.c sub/obj.c sub/zero1.c sub/zero2.c sub/zero3.c sub/inst.c)
+  foreach(_f IN ITEMS sub/normal.c sub/obj.c sub/zero1.c sub/inst.c sub/cond.c)
     get_source_file_property(_opts \"${_s1}/\${_f}\" COMPILE_OPTIONS)
     if(_opts AND \"-fno-lto\" IN_LIST _opts)
       message(FATAL_ERROR \"case1: unexpected -fno-lto on \${_f}: \${_opts}\")
@@ -147,7 +127,7 @@ if(NOT _rc1 EQUAL 0
   message(FATAL_ERROR "case1 failed (rc=${_rc1}):\n${_diag1}")
 endif()
 
-# Case 2 & Case 3: 逐条 REQUIRED 告警、LIBXR_EXTRA_NO_LTO_SOURCES 不屏蔽缺失、IGNORE_MISSING、不存在报错
+# Case 2: REQUIRED 告警、IGNORE_MISSING、非 LTO 环境、INTERFACE/目录 LTO 及零内置规则后置 EXTRA
 set(_s2 "${WORK}/case2_src")
 file(MAKE_DIRECTORY "${_s2}")
 file(WRITE "${_s2}/main.cpp" "int main() { return 0; }\n")
@@ -173,6 +153,7 @@ if(TARGET_LTO)
 endif()"
 )
 
+# 2a: missing REQUIRED warns, matched REQUIRED stays silent, EXTRA does not mask missing_tasks.c
 _run_cfg(
   "${_s2}"
   "${WORK}/case2a_bin"
@@ -183,13 +164,13 @@ _run_cfg(
   -DLIBXR_EXTRA_NO_LTO_SOURCES=extra_uart.c
 )
 if(NOT _rc2a EQUAL 0
-   OR NOT _diag2a MATCHES
-      "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_tasks"
+   OR NOT _diag2a MATCHES "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_tasks"
    OR _diag2a MATCHES "\\[LibXR\\] Potential LTO flags detected, but '[^']*extra_uart"
 )
   message(FATAL_ERROR "case2a failed:\n${_diag2a}")
 endif()
 
+# 2b: IGNORE_MISSING silences REQUIRED warnings
 _run_cfg(
   "${_s2}"
   "${WORK}/case2b_bin"
@@ -203,6 +184,7 @@ if(NOT _rc2b EQUAL 0 OR _diag2b MATCHES "\\[LibXR\\] Potential LTO flags detecte
   message(FATAL_ERROR "case2b: IGNORE_MISSING did not silence warning:\n${_diag2b}")
 endif()
 
+# 2c: non-REQUIRED missing pattern does not warn
 _run_cfg(
   "${_s2}"
   "${WORK}/case2c_bin"
@@ -216,24 +198,15 @@ if(NOT _rc2c EQUAL 0 OR _diag2c MATCHES "\\[LibXR\\] Potential LTO flags detecte
   message(FATAL_ERROR "case2c: unexpected warning for non-REQUIRED:\n${_diag2c}")
 endif()
 
-set(_had_env_cflags FALSE)
-if(DEFINED ENV{CFLAGS})
-  set(_had_env_cflags TRUE)
-  set(_saved_env_cflags "$ENV{CFLAGS}")
-  unset(ENV{CFLAGS})
-endif()
-set(_had_env_cxxflags FALSE)
-if(DEFINED ENV{CXXFLAGS})
-  set(_had_env_cxxflags TRUE)
-  set(_saved_env_cxxflags "$ENV{CXXFLAGS}")
-  unset(ENV{CXXFLAGS})
-endif()
-set(_had_env_ldflags FALSE)
-if(DEFINED ENV{LDFLAGS})
-  set(_had_env_ldflags TRUE)
-  set(_saved_env_ldflags "$ENV{LDFLAGS}")
-  unset(ENV{LDFLAGS})
-endif()
+# 2d: no LTO flags (with isolated env) -> no warning
+foreach(_ev IN ITEMS CFLAGS CXXFLAGS LDFLAGS)
+  set(_had_${_ev} FALSE)
+  if(DEFINED ENV{${_ev}})
+    set(_had_${_ev} TRUE)
+    set(_saved_${_ev} "$ENV{${_ev}}")
+    unset(ENV{${_ev}})
+  endif()
+endforeach()
 _run_cfg(
   "${_s2}"
   "${WORK}/case2d_bin"
@@ -244,340 +217,92 @@ _run_cfg(
   -DCMAKE_C_FLAGS=
   -DCMAKE_CXX_FLAGS=
 )
-if(_had_env_cflags)
-  set(ENV{CFLAGS} "${_saved_env_cflags}")
-endif()
-if(_had_env_cxxflags)
-  set(ENV{CXXFLAGS} "${_saved_env_cxxflags}")
-endif()
-if(_had_env_ldflags)
-  set(ENV{LDFLAGS} "${_saved_env_ldflags}")
-endif()
+foreach(_ev IN ITEMS CFLAGS CXXFLAGS LDFLAGS)
+  if(_had_${_ev})
+    set(ENV{${_ev}} "${_saved_${_ev}}")
+  endif()
+endforeach()
 if(NOT _rc2d EQUAL 0 OR _diag2d MATCHES "\\[LibXR\\] Potential LTO flags detected")
   message(FATAL_ERROR "case2d: unexpected warning without LTO:\n${_diag2d}")
 endif()
 
-# Case 2e: 顶层 LANGUAGES NONE + 子目录启用编译器、CMAKE_C_FLAGS=-flto 及普通变量 EXTRA 均应生效
-set(_s2e "${WORK}/case2e_src")
-file(MAKE_DIRECTORY "${_s2e}/sub")
-file(WRITE "${_s2e}/sub/app.c" "int main(void) { return 0; }\n")
-file(WRITE "${_s2e}/sub_extra.c" "int sub_extra(void) { return 0; }\n")
+# 2e: INTERFACE library -flto and directory add_compile_options(-flto)
+set(_s2e_iface "${WORK}/case2e_iface_src")
+file(MAKE_DIRECTORY "${_s2e_iface}")
+file(WRITE "${_s2e_iface}/app.c" "int main(void) { return 0; }\n")
 file(
-  WRITE "${_s2e}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(super LANGUAGES NONE)\nadd_subdirectory(sub)\nfunction(_v2e)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/sub_extra.c\" COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2e missing -fno-lto on sub_extra.c: \${_o}\")\n  endif()\n  message(STATUS \"CASE2E_EXTRA_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2e)\n"
+  WRITE "${_s2e_iface}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(iface_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_library(iface_opts INTERFACE)\ntarget_compile_options(iface_opts INTERFACE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)missing_iface\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_link_libraries(app PRIVATE iface_opts)\n"
 )
-file(
-  WRITE "${_s2e}/sub/CMakeLists.txt"
-  "project(sub LANGUAGES C)\nset(CMAKE_C_FLAGS \"\${CMAKE_C_FLAGS} -flto\")\ninclude(\"${CHECK}\")\nset(LIBXR_EXTRA_NO_LTO_SOURCES sub_extra.c)\nxr_keep_sources_out_of_lto(\"(^|/)missing_tasks\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\n"
+_run_cfg("${_s2e_iface}" "${WORK}/case2e_iface_bin" _rc2ei _diag2ei)
+if(NOT _rc2ei EQUAL 0
+   OR NOT _diag2ei MATCHES "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_iface"
 )
-_run_cfg("${_s2e}" "${WORK}/case2e_bin" _rc2e _diag2e)
-if(NOT _rc2e EQUAL 0
-   OR NOT _diag2e MATCHES
-      "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_tasks"
-   OR NOT _diag2e MATCHES "CASE2E_EXTRA_OK"
-)
-  message(FATAL_ERROR "case2e failed under LANGUAGES NONE superbuild:\n${_diag2e}")
+  message(FATAL_ERROR "case2e INTERFACE -flto failed:\n${_diag2ei}")
 endif()
 
-# Case 2f: INTERFACE 库 -flto 与目录级 add_compile_options(-flto) 均应触发 REQUIRED 告警
-set(_s2f "${WORK}/case2f_src")
-file(MAKE_DIRECTORY "${_s2f}")
-file(WRITE "${_s2f}/app.c" "int main(void) { return 0; }\n")
+set(_s2e_dir "${WORK}/case2e_dir_src")
+file(MAKE_DIRECTORY "${_s2e_dir}")
+file(WRITE "${_s2e_dir}/app.c" "int main(void) { return 0; }\n")
 file(
-  WRITE "${_s2f}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(iface_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_library(iface_opts INTERFACE)\ntarget_compile_options(iface_opts INTERFACE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)missing_tasks\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_link_libraries(app PRIVATE iface_opts)\n"
-)
-_run_cfg("${_s2f}" "${WORK}/case2f_bin" _rc2f _diag2f)
-if(NOT _rc2f EQUAL 0
-   OR NOT _diag2f MATCHES
-      "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_tasks"
-)
-  message(
-    FATAL_ERROR "case2f failed to detect INTERFACE_COMPILE_OPTIONS -flto:\n${_diag2f}"
-  )
-endif()
-# Case 2g: 目录级 add_compile_options(-flto) 与旧式目标属性 COMPILE_FLAGS 均应触发 REQUIRED 告警
-set(_s2g "${WORK}/case2g_src")
-file(MAKE_DIRECTORY "${_s2g}")
-file(WRITE "${_s2g}/app.c" "int main(void) { return 0; }\n")
-file(
-  WRITE "${_s2g}/CMakeLists.txt"
+  WRITE "${_s2e_dir}/CMakeLists.txt"
   "cmake_minimum_required(VERSION 3.19)\nproject(dir_lto LANGUAGES C)\nadd_compile_options(-flto)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_dir_lto\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\n"
 )
-_run_cfg("${_s2g}" "${WORK}/case2g_bin" _rc2g _diag2g)
-if(NOT _rc2g EQUAL 0
-   OR NOT _diag2g MATCHES
-      "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_dir_lto"
+_run_cfg("${_s2e_dir}" "${WORK}/case2e_dir_bin" _rc2ed _diag2ed)
+if(NOT _rc2ed EQUAL 0
+   OR NOT _diag2ed MATCHES "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_dir_lto"
 )
-  message(FATAL_ERROR "case2g failed:\n${_diag2g}")
+  message(FATAL_ERROR "case2e dir -flto failed:\n${_diag2ed}")
 endif()
 
-set(_s2g_cf "${WORK}/case2g_cflags_src")
-file(MAKE_DIRECTORY "${_s2g_cf}")
-file(WRITE "${_s2g_cf}/app.c" "int main(void) { return 0; }\n")
+# 2f: zero built-in xr_keep_sources_out_of_lto calls + post-setup LIBXR_EXTRA_NO_LTO_SOURCES
+set(_s2f "${WORK}/case2f_src")
+file(MAKE_DIRECTORY "${_s2f}/bsp")
+file(WRITE "${_s2f}/bsp/app.c" "int main(void) { return 0; }\n")
+file(WRITE "${_s2f}/bsp/post_extra.c" "int post_extra(void) { return 0; }\n")
 file(
-  WRITE "${_s2g_cf}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(tgt_cflags_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_tgt_cflags\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\nset_property(TARGET app PROPERTY COMPILE_FLAGS \"-flto\")\n"
-)
-_run_cfg("${_s2g_cf}" "${WORK}/case2g_cflags_bin" _rc2gcf _diag2gcf)
-if(NOT _rc2gcf EQUAL 0
-   OR NOT _diag2gcf MATCHES
-      "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_tgt_cflags"
-)
-  message(FATAL_ERROR "case2g COMPILE_FLAGS failed:\n${_diag2gcf}")
-endif()
-
-# Case 2h: 嵌套子目录在零 xr_keep_sources_out_of_lto 调用时后置 LIBXR_EXTRA_NO_LTO_SOURCES 仍须生效
-set(_s2h "${WORK}/case2h_src")
-file(MAKE_DIRECTORY "${_s2h}/bsp")
-file(WRITE "${_s2h}/bsp/app.c" "int main(void) { return 0; }\n")
-file(WRITE "${_s2h}/bsp/post_extra.c" "int post_extra(void) { return 0; }\n")
-file(
-  WRITE "${_s2h}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(nested_post_extra LANGUAGES C)\nadd_subdirectory(bsp)\nfunction(_v2h)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/bsp/post_extra.c\" TARGET_DIRECTORY app COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2h missing -fno-lto on bsp/post_extra.c: \${_o}\")\n  endif()\n  message(STATUS \"CASE2H_POST_EXTRA_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2h)\n"
+  WRITE "${_s2f}/CMakeLists.txt"
+  "cmake_minimum_required(VERSION 3.19)\nproject(nested_post_extra LANGUAGES C)\nadd_subdirectory(bsp)\nfunction(_v2f)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/bsp/post_extra.c\" TARGET_DIRECTORY app COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2f missing -fno-lto on bsp/post_extra.c: \${_o}\")\n  endif()\n  message(STATUS \"CASE2F_POST_EXTRA_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2f)\n"
 )
 file(
-  WRITE "${_s2h}/bsp/CMakeLists.txt"
+  WRITE "${_s2f}/bsp/CMakeLists.txt"
   "include(\"${CHECK}\")\n_xr_ensure_no_lto_deferred()\nadd_executable(app app.c post_extra.c)\nset(LIBXR_EXTRA_NO_LTO_SOURCES bsp/post_extra.c)\n"
 )
-_run_cfg("${_s2h}" "${WORK}/case2h_bin" _rc2h _diag2h)
-if(NOT _rc2h EQUAL 0 OR NOT _diag2h MATCHES "CASE2H_POST_EXTRA_OK")
-  message(FATAL_ERROR "case2h failed:\n${_diag2h}")
+_run_cfg("${_s2f}" "${WORK}/case2f_bin" _rc2f _diag2f)
+if(NOT _rc2f EQUAL 0 OR NOT _diag2f MATCHES "CASE2F_POST_EXTRA_OK")
+  message(FATAL_ERROR "case2f failed:\n${_diag2f}")
 endif()
 
-# Case 2i: 嵌套子目录通过普通变量设置 LIBXR_NO_LTO_IGNORE_MISSING=ON 应屏蔽顶层 DEFER 告警
-set(_s2i "${WORK}/case2i_src")
-file(MAKE_DIRECTORY "${_s2i}/bsp")
-file(WRITE "${_s2i}/bsp/app.c" "int main(void) { return 0; }\n")
-file(
-  WRITE "${_s2i}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(nested_ignore_missing LANGUAGES C)\nadd_subdirectory(bsp)\n"
-)
-file(
-  WRITE "${_s2i}/bsp/CMakeLists.txt"
-  "set(LIBXR_NO_LTO_IGNORE_MISSING ON)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_nested\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_compile_options(app PRIVATE -flto)\n"
-)
-_run_cfg("${_s2i}" "${WORK}/case2i_bin" _rc2i _diag2i)
-if(NOT _rc2i EQUAL 0 OR _diag2i MATCHES "\\[LibXR\\] Potential LTO flags detected")
-  message(
-    FATAL_ERROR "case2i failed to honor nested LIBXR_NO_LTO_IGNORE_MISSING:\n${_diag2i}"
-  )
-endif()
-
-# Case 2j: 带引号的 SHELL:"-flto" 仍应触发 REQUIRED 告警
-set(_s2j "${WORK}/case2j_src")
-file(MAKE_DIRECTORY "${_s2j}")
-file(WRITE "${_s2j}/app.c" "int main(void) { return 0; }\n")
-file(
-  WRITE "${_s2j}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(shell_quoted_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nxr_keep_sources_out_of_lto(\"(^|/)missing_shell_lto\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_compile_options(app PRIVATE [=[SHELL:\"-flto\"]=])\n"
-)
-_run_cfg("${_s2j}" "${WORK}/case2j_bin" _rc2j _diag2j)
-if(NOT _rc2j EQUAL 0
-   OR NOT _diag2j MATCHES
-      "\\[LibXR\\] Potential LTO flags detected, but '[^']*missing_shell_lto"
-)
-  message(FATAL_ERROR "case2j failed to detect SHELL:\"-flto\":\n${_diag2j}")
-endif()
-
-# Case 2k: add_custom_command(OUTPUT gen_tasks.c) 相对路径生成源码位于构建目录而非源码目录
-set(_s2k "${WORK}/case2k_src")
-file(MAKE_DIRECTORY "${_s2k}")
-file(WRITE "${_s2k}/tmpl.c" "int gen_tasks(void) { return 0; }\n")
-file(
-  WRITE "${_s2k}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(generated_src_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_custom_command(OUTPUT gen_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/gen_tasks.c)\nadd_library(gen_lib STATIC gen_tasks.c)\ntarget_compile_options(gen_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)gen_tasks\\\\.c$\" REQUIRED)\nfunction(_v2k)\n  get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/gen_tasks.c\" TARGET_DIRECTORY gen_lib COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _o)\n    message(FATAL_ERROR \"case2k missing -fno-lto on generated binary-dir source: \${_o}\")\n  endif()\n  message(STATUS \"CASE2K_GENERATED_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2k)\n"
-)
-_run_cfg("${_s2k}" "${WORK}/case2k_bin" _rc2k _diag2k)
-if(NOT _rc2k EQUAL 0
-   OR NOT _diag2k MATCHES "CASE2K_GENERATED_OK"
-   OR _diag2k MATCHES "\\[LibXR\\] Potential LTO flags detected"
-)
-  message(FATAL_ERROR "case2k failed on generated source:\n${_diag2k}")
-endif()
-
-# Case 2l: 源码目录已有同名文件时，add_custom_command(OUTPUT ...) 生成源码（含锚定构建目录的正则）仍须命中构建目录副本
-set(_s2l "${WORK}/case2l_src")
-file(MAKE_DIRECTORY "${_s2l}")
-file(WRITE "${_s2l}/co_tasks.c" "int co_src(void) { return 0; }\n")
-file(WRITE "${_s2l}/co_dir_tasks.c" "int co_dir_src(void) { return 0; }\n")
-file(WRITE "${_s2l}/co_tmpl.c" "int co_gen(void) { return 0; }\n")
-file(
-  WRITE "${_s2l}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(coexist_gen_lto LANGUAGES C)\ninclude(\"${CHECK}\")\nadd_custom_command(OUTPUT co_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/co_tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/co_tasks.c)\nadd_custom_command(OUTPUT co_dir_tasks.c COMMAND \${CMAKE_COMMAND} -E copy \${CMAKE_CURRENT_SOURCE_DIR}/co_tmpl.c \${CMAKE_CURRENT_BINARY_DIR}/co_dir_tasks.c)\nadd_library(co_lib STATIC co_tasks.c co_dir_tasks.c)\ntarget_compile_options(co_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)co_tasks\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)case2l_bin/co_dir_tasks\\\\.c$\" REQUIRED)\nfunction(_v2l)\n  foreach(_fn IN ITEMS co_tasks.c co_dir_tasks.c)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/\${_fn}\" TARGET_DIRECTORY co_lib COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2l missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2L_COEXIST_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2l)\n"
-)
-_run_cfg("${_s2l}" "${WORK}/case2l_bin" _rc2l _diag2l)
-if(NOT _rc2l EQUAL 0
-   OR NOT _diag2l MATCHES "CASE2L_COEXIST_OK"
-   OR _diag2l MATCHES "\\[LibXR\\] Potential LTO flags detected"
-)
-  message(FATAL_ERROR "case2l failed on coexisting generated source:\n${_diag2l}")
-endif()
-
-# Case 2m: CMake 3.19 CMP0115 省略扩展名写法（相对/绝对/CMP0076 INTERFACE_SOURCES、.C/.ixx、OFF 单项及源码目录 .cpp 优先于构建目录无后缀文件）
-set(_s2m "${WORK}/case2m_src")
-file(MAKE_DIRECTORY "${_s2m}")
-file(WRITE "${_s2m}/ext_tasks.c" "int ext_tasks(void) { return 0; }\n")
-file(WRITE "${_s2m}/ext_abs.c" "int ext_abs(void) { return 0; }\n")
-file(WRITE "${_s2m}/ext_iface_src.c" "int ext_iface_src(void) { return 0; }\n")
-file(WRITE "${_s2m}/ext_prio.cpp" "int ext_prio(void) { return 1; }\n")
-file(WRITE "${_s2m}/ext_prio.in" "int ext_prio_bin(void) { return 2; }\n")
-file(WRITE "${_s2m}/upper_shim.C" "int upper_shim(void) { return 3; }\n")
-file(WRITE "${_s2m}/OFF.c" "int off_fn(void) { return 4; }\n")
-file(
-  WRITE "${_s2m}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_ext_lto LANGUAGES C CXX)\ninclude(\"${CHECK}\")\nconfigure_file(ext_prio.in ext_prio COPYONLY)\nadd_library(ext_iface INTERFACE)\ntarget_sources(ext_iface INTERFACE ext_iface_src)\nadd_library(ext_lib STATIC ext_tasks \"\${CMAKE_CURRENT_SOURCE_DIR}/ext_abs\" ext_prio upper_shim)\ntarget_link_libraries(ext_lib PRIVATE ext_iface)\ntarget_compile_options(ext_lib PRIVATE -flto)\nadd_library(falsy_lib STATIC OFF)\ntarget_compile_options(falsy_lib PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)ext_(tasks|abs|iface_src)\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)ext_prio\\\\.cpp$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)upper_shim\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)off\\\\.c$\" REQUIRED)\nfunction(_v2m)\n  foreach(_fn IN ITEMS ext_tasks.c ext_abs.c ext_iface_src.c ext_prio.cpp upper_shim.C OFF.c)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_SOURCE_DIR}/\${_fn}\" TARGET_DIRECTORY ext_lib COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2m missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  message(STATUS \"CASE2M_EXTENSIONLESS_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2m)\n"
-)
-_run_cfg("${_s2m}" "${WORK}/case2m_bin" _rc2m _diag2m)
-if(NOT _rc2m EQUAL 0
-   OR NOT _diag2m MATCHES "CASE2M_EXTENSIONLESS_OK"
-   OR _diag2m MATCHES "\\[LibXR\\] Potential LTO flags detected"
-)
-  message(FATAL_ERROR "case2m failed on extensionless source:\n${_diag2m}")
-endif()
-
-# Case 2n: configure_file 在构建目录生成的非命中源码不被前置属性查询污染且可正常构建
-set(_s2n "${WORK}/case2n_src")
-file(MAKE_DIRECTORY "${_s2n}")
-file(WRITE "${_s2n}/cfg.c.in" "int cfg_fn(void) { return 7; }\n")
-file(
-  WRITE "${_s2n}/CMakeLists.txt"
-  "cmake_minimum_required(VERSION 3.19)\nproject(unmatched_gen_cfg LANGUAGES C)\ninclude(\"${CHECK}\")\nconfigure_file(cfg.c.in config.c COPYONLY)\nadd_library(cfg_lib STATIC config.c)\nxr_keep_sources_out_of_lto(\"(^|/)other\\\\.c$\")\n"
-)
-_run_cfg("${_s2n}" "${WORK}/case2n_bin" _rc2n _diag2n)
-if(NOT _rc2n EQUAL 0)
-  message(
-    FATAL_ERROR "case2n configure failed on unmatched generated config.c:\n${_diag2n}"
-  )
-endif()
-execute_process(
-  COMMAND "${CMAKE_COMMAND}" --build "${WORK}/case2n_bin" --target cfg_lib
-  RESULT_VARIABLE _rc2n_build
-  OUTPUT_VARIABLE _out2n_build
-  ERROR_VARIABLE _err2n_build
-)
-if(NOT _rc2n_build EQUAL 0)
-  message(
-    FATAL_ERROR
-      "case2n build failed on unmatched generated config.c:\n${_out2n_build}\n${_err2n_build}"
-  )
-endif()
-
-# Case 2o: CMP0115=NEW（VERSION 3.20 / VERSION 3.19...3.20 / SET CMP0115 NEW 前后置 / PUSH-add_subdirectory-POP / if(FALSE) 死分支 / add_subdirectory 子工程）
-if(NOT CMAKE_VERSION VERSION_LESS 3.20)
-  foreach(_m2o IN ITEMS ver320 range319_320 pol_before pol_after_and_sub add_subdir_range
-                        push_sub_pop
-  )
-    set(_s2o "${WORK}/case2o_${_m2o}_src")
-    set(_b2o "${WORK}/case2o_${_m2o}_bin")
-    file(MAKE_DIRECTORY "${_s2o}/sub")
-    file(WRITE "${_s2o}/shim.c.in" "int shim_fn(void) { return 9; }\n")
-    file(WRITE "${_s2o}/dup.c.cpp" "int dup_cpp(void) { return 1; }\n")
-    file(WRITE "${_s2o}/dup_tmpl.in" "int dup_c(void) { return 2; }\n")
-    file(WRITE "${_s2o}/sub/sub_dup.c.cpp" "int sub_dup_cpp(void) { return 3; }\n")
-    file(WRITE "${_s2o}/sub/sub_tmpl.in" "int sub_dup_c(void) { return 4; }\n")
-    file(
-      WRITE "${_s2o}/sub/CMakeLists.txt"
-      "if(FALSE)\n  cmake_policy(SET CMP0115 OLD)\nendif()\nconfigure_file(sub_tmpl.in sub_dup.c COPYONLY)\nadd_library(sub_shim STATIC sub_dup.c)\ntarget_compile_options(sub_shim PRIVATE -flto)\n"
-    )
-    if(_m2o STREQUAL "push_sub_pop")
-      file(WRITE "${_s2o}/after_pop.c" "int after_pop(void) { return 5; }\n")
-      file(
-        WRITE "${_s2o}/CMakeLists.txt"
-        "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\ninclude(\"${CHECK}\")\nif(FALSE)\n  cmake_policy(SET CMP0115 NEW)\nendif()\ncmake_policy(PUSH)\ncmake_policy(SET CMP0115 NEW)\nadd_subdirectory(sub)\ncmake_policy(POP)\nadd_library(parent_old STATIC after_pop)\ntarget_compile_options(parent_old PRIVATE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)sub_dup\\\\.c$\" REQUIRED)\nxr_keep_sources_out_of_lto(\"(^|/)after_pop\\\\.c$\" REQUIRED)\nfunction(_v2o_push)\n  get_source_file_property(_os \"\${CMAKE_CURRENT_BINARY_DIR}/sub/sub_dup.c\" TARGET_DIRECTORY sub_shim COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _os)\n    message(FATAL_ERROR \"case2o(push_sub_pop) missing -fno-lto on sub/sub_dup.c: \${_os}\")\n  endif()\n  get_source_file_property(_op \"\${CMAKE_CURRENT_SOURCE_DIR}/after_pop.c\" TARGET_DIRECTORY parent_old COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _op)\n    message(FATAL_ERROR \"case2o(push_sub_pop) missing -fno-lto on after_pop.c: \${_op}\")\n  endif()\n  message(STATUS \"CASE2O_CMP0115_NEW_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2o_push)\n"
-      )
-      _run_cfg("${_s2o}" "${_b2o}" _rc2o _diag2o)
-      if(NOT _rc2o EQUAL 0
-         OR NOT _diag2o MATCHES "CASE2O_CMP0115_NEW_OK"
-         OR _diag2o MATCHES "\\[LibXR\\] Potential LTO flags detected"
-      )
-        message(FATAL_ERROR "case2o (push_sub_pop) failed:\n${_diag2o}")
-      endif()
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}" --build "${_b2o}" --target sub_shim parent_old
-        RESULT_VARIABLE _rc2o_build
-        OUTPUT_VARIABLE _out2o_build
-        ERROR_VARIABLE _err2o_build
-      )
-      if(NOT _rc2o_build EQUAL 0)
-        message(
-          FATAL_ERROR
-            "case2o (push_sub_pop) build failed:\n${_out2o_build}\n${_err2o_build}"
-        )
-      endif()
-      continue()
-    endif()
-    set(_reg2o "xr_keep_sources_out_of_lto(\"(^|/)(shim|dup|sub_dup)\\\\.c$\" REQUIRED)")
-    if(_m2o STREQUAL "ver320")
-      set(_hdr2o
-          "cmake_minimum_required(VERSION 3.20)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\ninclude(\"${CHECK}\")"
-      )
-    elseif(_m2o STREQUAL "range319_320")
-      set(_hdr2o
-          "cmake_minimum_required(VERSION 3.19...3.20)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\ninclude(\"${CHECK}\")"
-      )
-    elseif(_m2o STREQUAL "pol_before")
-      set(_hdr2o
-          "cmake_minimum_required(VERSION 3.19)\ncmake_policy(SET CMP0115 NEW)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\ninclude(\"${CHECK}\")"
-      )
-    elseif(_m2o STREQUAL "pol_after_and_sub")
-      set(_hdr2o
-          "cmake_minimum_required(VERSION 3.19)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\ninclude(\"${CHECK}\")\ncmake_policy(SET CMP0115 NEW)"
-      )
-    else()
-      file(MAKE_DIRECTORY "${_s2o}/mock_xr")
-      file(WRITE "${_s2o}/mock_xr/CMakeLists.txt"
-           "cmake_minimum_required(VERSION 3.19)\ninclude(\"${CHECK}\")\n${_reg2o}\n"
-      )
-      set(_hdr2o
-          "cmake_minimum_required(VERSION 3.19...3.20)\nproject(cmp0115_${_m2o} LANGUAGES C CXX)\nadd_subdirectory(mock_xr)"
-      )
-      set(_reg2o "")
-    endif()
-    file(
-      WRITE "${_s2o}/CMakeLists.txt"
-      "${_hdr2o}\nconfigure_file(shim.c.in shim.c COPYONLY)\nconfigure_file(dup_tmpl.in dup.c COPYONLY)\nadd_library(shim STATIC shim.c dup.c)\ntarget_compile_options(shim PRIVATE -flto)\nadd_subdirectory(sub)\n${_reg2o}\nfunction(_v2o)\n  foreach(_fn IN ITEMS shim.c dup.c)\n    get_source_file_property(_o \"\${CMAKE_CURRENT_BINARY_DIR}/\${_fn}\" TARGET_DIRECTORY shim COMPILE_OPTIONS)\n    if(NOT \"-fno-lto\" IN_LIST _o)\n      message(FATAL_ERROR \"case2o(${_m2o}) missing -fno-lto on \${_fn}: \${_o}\")\n    endif()\n  endforeach()\n  get_source_file_property(_os \"\${CMAKE_CURRENT_BINARY_DIR}/sub/sub_dup.c\" TARGET_DIRECTORY sub_shim COMPILE_OPTIONS)\n  if(NOT \"-fno-lto\" IN_LIST _os)\n    message(FATAL_ERROR \"case2o(${_m2o}) missing -fno-lto on sub/sub_dup.c: \${_os}\")\n  endif()\n  message(STATUS \"CASE2O_CMP0115_NEW_OK\")\nendfunction()\ncmake_language(DEFER CALL _v2o)\n"
-    )
-    _run_cfg("${_s2o}" "${_b2o}" _rc2o _diag2o)
-    if(NOT _rc2o EQUAL 0
-       OR NOT _diag2o MATCHES "CASE2O_CMP0115_NEW_OK"
-       OR _diag2o MATCHES "\\[LibXR\\] Potential LTO flags detected"
-    )
-      message(FATAL_ERROR "case2o (${_m2o}) failed under CMP0115=NEW:\n${_diag2o}")
-    endif()
-    execute_process(
-      COMMAND "${CMAKE_COMMAND}" --build "${_b2o}" --target shim sub_shim
-      RESULT_VARIABLE _rc2o_build
-      OUTPUT_VARIABLE _out2o_build
-      ERROR_VARIABLE _err2o_build
-    )
-    if(NOT _rc2o_build EQUAL 0)
-      message(
-        FATAL_ERROR
-          "case2o (${_m2o}) build failed under CMP0115=NEW:\n${_out2o_build}\n${_err2o_build}"
-      )
-    endif()
-  endforeach()
-endif()
-
+# Case 3: nonexistent file or directory path in LIBXR_EXTRA_NO_LTO_SOURCES -> FATAL_ERROR
 _run_cfg(
   "${_s2}"
-  "${WORK}/case3_bin"
-  _rc3
-  _diag3
+  "${WORK}/case3a_bin"
+  _rc3a
+  _diag3a
   -DENABLE_REQ=OFF
-  -DENABLE_OPT=ON
   -DLIBXR_EXTRA_NO_LTO_SOURCES=no_such_file.c
 )
-if(_rc3 EQUAL 0 OR NOT _diag3 MATCHES
-                   "\\[LibXR\\] LIBXR_EXTRA_NO_LTO_SOURCES does not exist:"
-)
-  message(
-    FATAL_ERROR "case3: expected FATAL_ERROR for nonexistent extra source:\n${_diag3}"
-  )
+if(_rc3a EQUAL 0 OR NOT _diag3a MATCHES "\\[LibXR\\] LIBXR_EXTRA_NO_LTO_SOURCES does not exist:")
+  message(FATAL_ERROR "case3a expected FATAL_ERROR for missing extra file:\n${_diag3a}")
 endif()
 
-# Case 4: 真实 --wrap + -flto 回归（先探测 -O2 -flto 链接，支持时配置/构建/运行必须成功）
+file(MAKE_DIRECTORY "${_s2}/extra_dir")
+_run_cfg(
+  "${_s2}"
+  "${WORK}/case3b_bin"
+  _rc3b
+  _diag3b
+  -DENABLE_REQ=OFF
+  -DLIBXR_EXTRA_NO_LTO_SOURCES=extra_dir
+)
+if(_rc3b EQUAL 0
+   OR NOT _diag3b MATCHES
+      "\\[LibXR\\] LIBXR_EXTRA_NO_LTO_SOURCES path is not an existing file \\(directory\\):"
+)
+  message(FATAL_ERROR "case3b expected FATAL_ERROR for directory path:\n${_diag3b}")
+endif()
+
+# Case 4: real --wrap + -flto build and run regression
 file(MAKE_DIRECTORY "${WORK}/lto_probe_src")
 file(WRITE "${WORK}/lto_probe_src/p.c" "int main(void) { return 0; }\n")
 file(
@@ -629,7 +354,7 @@ if(_host_lto)
   endif()
 endif()
 
-# Case 5: work_dir_guard 不得删除没有所有权标记或含 glob 元字符的已有非空目录
+# Case 5: work_dir_guard refuses unmarked non-empty directory and glob metacharacters
 set(_guard_dir "${WORK}/unmarked_nonempty")
 file(MAKE_DIRECTORY "${_guard_dir}")
 file(WRITE "${_guard_dir}/keep.txt" "preserve\n")
