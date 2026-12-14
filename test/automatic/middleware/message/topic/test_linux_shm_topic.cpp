@@ -8,6 +8,7 @@
  */
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -694,6 +695,200 @@ void RunConcurrentAttachDetachPublishScenario()
   UNUSED(SharedTopic::Remove(topic_name));
 }
 
+void RunPthreadExitLeaderLiveWorkerScenario()
+{
+  char topic_name[96] = {};
+  MakeTopicName(topic_name, sizeof(topic_name), "linux_shm_pthread_exit");
+  UNUSED(SharedTopic::Remove(topic_name));
+
+  {
+    LibXR::LinuxSharedTopicConfig config;
+    config.slot_num = 1;
+    config.subscriber_num = 1;
+    config.queue_num = 2;
+
+    SharedTopic publisher(topic_name, config);
+    TEST_ASSERT(publisher.Valid());
+
+    int ack_pipe[2] = {-1, -1};
+    TEST_ASSERT(pipe(ack_pipe) == 0);
+
+    pid_t child = fork();
+    TEST_ASSERT(child >= 0);
+
+    if (child == 0)
+    {
+      close(ack_pipe[0]);
+
+      struct WorkerCtx
+      {
+        SharedSubscriber sub;
+        SharedData held;
+        int ack_fd = -1;
+      };
+      auto* ctx = new WorkerCtx{SharedSubscriber(topic_name), SharedData(), ack_pipe[1]};
+      if (!ctx->sub.Valid() ||
+          ctx->sub.Wait(ctx->held, LONG_WAIT_MS) != LibXR::ErrorCode::OK)
+      {
+        _exit(81);
+      }
+
+      pthread_t worker;
+      auto fn = [](void* arg) -> void*
+      {
+        auto* c = static_cast<WorkerCtx*>(arg);
+        uint8_t ack = 1U;
+        if (write(c->ack_fd, &ack, sizeof(ack)) != static_cast<ssize_t>(sizeof(ack)))
+        {
+          _exit(83);
+        }
+        usleep(120000);
+        c->held.Reset();
+        c->sub.Reset();
+        delete c;
+        return nullptr;
+      };
+      if (pthread_create(&worker, nullptr, fn, ctx) != 0)
+      {
+        _exit(82);
+      }
+      pthread_detach(worker);
+      pthread_exit(nullptr);
+    }
+
+    close(ack_pipe[1]);
+    WaitForSubscriberNum(publisher, 1);
+
+    IPCFrame frame = {};
+    FillFrame(frame, 950);
+    TEST_ASSERT(publisher.Publish(frame) == LibXR::ErrorCode::OK);
+
+    uint8_t ack = 0;
+    TEST_ASSERT(read(ack_pipe[0], &ack, sizeof(ack)) ==
+                static_cast<ssize_t>(sizeof(ack)));
+    // Give leader time to enter 'Z' while worker thread stays alive.
+    usleep(40000);
+
+    SharedData probe;
+    TEST_ASSERT(publisher.CreateData(probe) == LibXR::ErrorCode::FULL);
+
+    ExpectChildExit(child, 0);
+    VerifyAllSlotsReclaimable(publisher, config.slot_num);
+    close(ack_pipe[0]);
+  }
+
+  UNUSED(SharedTopic::Remove(topic_name));
+}
+
+void RunBoundedWaitUnderDropContentionScenario()
+{
+  char topic_name[96] = {};
+  MakeTopicName(topic_name, sizeof(topic_name), "linux_shm_bounded_wait");
+  UNUSED(SharedTopic::Remove(topic_name));
+
+  {
+    LibXR::LinuxSharedTopicConfig config;
+    config.slot_num = 4;
+    config.subscriber_num = 1;
+    config.queue_num = 2;
+
+    SharedTopic publisher(topic_name, config);
+    TEST_ASSERT(publisher.Valid());
+
+    SharedSubscriber subscriber(topic_name,
+                                LibXR::LinuxSharedSubscriberMode::BROADCAST_DROP_OLD);
+    TEST_ASSERT(subscriber.Valid());
+
+    std::atomic<uint32_t> stop{0U};
+    std::thread producer(
+        [&]()
+        {
+          IPCFrame tx = {};
+          uint32_t seq = 1U;
+          while (stop.load(std::memory_order_acquire) == 0U)
+          {
+            FillFrame(tx, seq++);
+            (void)publisher.Publish(tx);
+          }
+        });
+
+    for (int iter = 0; iter < 100; ++iter)
+    {
+      SharedData item;
+      const LibXR::ErrorCode ans = subscriber.Wait(item, (iter % 2 == 0) ? 0U : 2U);
+      TEST_ASSERT(ans == LibXR::ErrorCode::OK || ans == LibXR::ErrorCode::TIMEOUT);
+      if (ans == LibXR::ErrorCode::OK)
+      {
+        AssertFrame(*item.GetData(), item.GetData()->seq);
+      }
+    }
+
+    stop.store(1U, std::memory_order_release);
+    producer.join();
+    subscriber.Reset();
+    VerifyAllSlotsReclaimable(publisher, config.slot_num);
+  }
+
+  UNUSED(SharedTopic::Remove(topic_name));
+}
+
+void RunMultiReclaimerContentionScenario()
+{
+  char topic_name[96] = {};
+  MakeTopicName(topic_name, sizeof(topic_name), "linux_shm_multi_reclaim");
+  UNUSED(SharedTopic::Remove(topic_name));
+
+  {
+    LibXR::LinuxSharedTopicConfig config;
+    config.slot_num = 2;
+    config.subscriber_num = 2;
+    config.queue_num = 2;
+
+    SharedTopic publisher(topic_name, config);
+    TEST_ASSERT(publisher.Valid());
+
+    for (int c = 0; c < 2; ++c)
+    {
+      pid_t pid = fork();
+      TEST_ASSERT(pid >= 0);
+      if (pid == 0)
+      {
+        SharedSubscriber sub(topic_name);
+        _exit(sub.Valid() ? 0 : 91);
+      }
+      ExpectChildExit(pid, 0);
+    }
+
+    std::atomic<uint32_t> start{0U};
+    std::vector<std::thread> attachers;
+    std::vector<LibXR::ErrorCode> results(2, LibXR::ErrorCode::FAILED);
+    for (int t = 0; t < 2; ++t)
+    {
+      attachers.emplace_back(
+          [&, t]()
+          {
+            while (start.load(std::memory_order_acquire) == 0U)
+            {
+              std::this_thread::yield();
+            }
+            SharedSubscriber sub(topic_name);
+            results[t] = sub.Valid() ? LibXR::ErrorCode::OK : LibXR::ErrorCode::FULL;
+          });
+    }
+
+    start.store(1U, std::memory_order_release);
+    for (auto& th : attachers)
+    {
+      th.join();
+    }
+
+    TEST_ASSERT(results[0] == LibXR::ErrorCode::OK && results[1] == LibXR::ErrorCode::OK);
+    VerifyAllSlotsReclaimable(publisher, config.slot_num);
+  }
+
+  UNUSED(SharedTopic::Remove(topic_name));
+}
+
 }  // namespace
 }  // namespace LinuxShmTopicTest
 
@@ -709,4 +904,7 @@ void test_linux_shm_topic()
   LinuxShmTopicTest::RunMultiWaitDeadSubscriberReclaimScenario();
   LinuxShmTopicTest::RunConcurrentCreatorConvergenceAndStaleInitScenario();
   LinuxShmTopicTest::RunConcurrentAttachDetachPublishScenario();
+  LinuxShmTopicTest::RunPthreadExitLeaderLiveWorkerScenario();
+  LinuxShmTopicTest::RunBoundedWaitUnderDropContentionScenario();
+  LinuxShmTopicTest::RunMultiReclaimerContentionScenario();
 }
