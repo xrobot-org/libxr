@@ -45,14 +45,20 @@ if(NOT _xr_system)
   message(FATAL_ERROR "No system selected.")
 endif()
 
+# LIBXR_SINGLE_CORE 默认跟随目标系统：用户未显式设置时，每次配置都按当前 _xr_system 重新计算
+# （linux/webots/windows 关闭，其余开启），作为普通变量不写入缓存，防止同一构建目录切换后端时
+# 沿用上一次缓存；用 -DLIBXR_SINGLE_CORE=ON/OFF 显式设置后则保持用户的值。
+# LIBXR_SINGLE_CORE defaults to the active system: when unset, recompute on every configure
+# without writing to cache so switching backends in one build directory does not inherit
+# stale cache; explicit -DLIBXR_SINGLE_CORE=ON/OFF overrides and remains cached.
 if(NOT DEFINED LIBXR_SINGLE_CORE)
-  if(_xr_system STREQUAL "linux" OR _xr_system STREQUAL "webots" OR
-     _xr_system STREQUAL "windows")
-    set(LIBXR_SINGLE_CORE OFF CACHE BOOL
-        "Use single-core concurrency alignment policy")
+  if(_xr_system STREQUAL "linux"
+     OR _xr_system STREQUAL "webots"
+     OR _xr_system STREQUAL "windows"
+  )
+    set(LIBXR_SINGLE_CORE OFF)
   else()
-    set(LIBXR_SINGLE_CORE ON CACHE BOOL
-        "Use single-core concurrency alignment policy")
+    set(LIBXR_SINGLE_CORE ON)
   endif()
 endif()
 

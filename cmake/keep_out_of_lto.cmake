@@ -1,85 +1,206 @@
-# --wrap replaces a symbol when the linker resolves it. With link-time optimization the
-# compiler can bind a call to the wrapped function before the linker sees it (a direct
-# call or inlined code), and the wrapper is skipped for that call; which calls are
-# affected changes with the project and the optimization level. Both the source that
-# defines a wrapped function and the __wrap_* wrapper translation unit itself are
-# compiled without LTO in every target of the project, leaving every reference and the
-# wrap glue to the linker.
+# Keep wrapped definitions and __wrap_* units out of LTO (-fno-lto).
 #
-# xr_keep_sources_out_of_lto(<regex>): every source of the project whose normalized
-# absolute path matches <regex> (case-insensitively) gets -fno-lto. The patterns are
-# collected and applied once, at the end of the configuration (CMake 3.19), so that
-# targets created after LibXR are seen as well.
+# Calls to xr_keep_sources_out_of_lto(<regex> [REQUIRED]) are deferred until the end of
+# configure (CMake >= 3.19) so targets created after LibXR are covered too.
+#
+# Matching scope: normal source paths (in the source directory or existing files in the
+# binary directory) and single $<BUILD_INTERFACE:...> wrappers. Complex/nested generator
+# expressions ($<...>) and extensionless (CMP0115 OLD) source names are skipped — pass
+# LIBXR_EXTRA_NO_LTO_SOURCES (existing at configure end) for non-standard layouts or
+# configure-time generated/renamed files, and set LIBXR_NO_LTO_IGNORE_MISSING=ON to
+# silence missing REQUIRED warnings.
+option(LIBXR_NO_LTO_IGNORE_MISSING "Ignore missing REQUIRED no-LTO warnings" OFF)
 
-function(_xr_apply_no_lto)
-  get_property(_supported GLOBAL PROPERTY XR_NO_LTO_SUPPORTED)
-  if(NOT _supported AND NOT (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang"
-                             OR CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  )
-    return()
+function(_xr_project_uses_lto dirs targets out_var)
+  set(_hit FALSE)
+  set(_lto_rx "(^|[: \t;\"'])-flto([= \t>;\"']|$)")
+  string(TOUPPER "${CMAKE_BUILD_TYPE};${CMAKE_CONFIGURATION_TYPES}" _cfgs)
+  list(REMOVE_ITEM _cfgs "")
+
+  set(_flag_vars CMAKE_C_FLAGS CMAKE_CXX_FLAGS)
+  if(NOT _cfgs AND CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+    set(_hit TRUE)
   endif()
-  get_property(_patterns GLOBAL PROPERTY XR_NO_LTO_PATTERNS)
-  if(NOT _patterns)
-    return()
-  endif()
-
-  # Every directory of the project, starting at the top.
-  set(_dirs "${CMAKE_SOURCE_DIR}")
-  set(_pending "${CMAKE_SOURCE_DIR}")
-  while(_pending)
-    list(GET _pending 0 _dir)
-    list(REMOVE_AT _pending 0)
-    get_property(
-      _subdirs
-      DIRECTORY "${_dir}"
-      PROPERTY SUBDIRECTORIES
-    )
-    list(APPEND _dirs ${_subdirs})
-    list(APPEND _pending ${_subdirs})
-  endwhile()
-
-  # The matching sources, in whichever target the project compiles them.
-  set(_files "")
-  foreach(_dir IN LISTS _dirs)
-    get_property(
-      _targets
-      DIRECTORY "${_dir}"
-      PROPERTY BUILDSYSTEM_TARGETS
-    )
-    foreach(_target IN LISTS _targets)
-      get_target_property(_type ${_target} TYPE)
-      set(_sources "")
-      if(NOT _type STREQUAL "INTERFACE_LIBRARY")
-        get_target_property(_own ${_target} SOURCES)
-        if(_own)
-          list(APPEND _sources ${_own})
-        endif()
+  foreach(_cfg IN LISTS _cfgs)
+    list(APPEND _flag_vars CMAKE_C_FLAGS_${_cfg} CMAKE_CXX_FLAGS_${_cfg})
+    if(DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION_${_cfg})
+      if(CMAKE_INTERPROCEDURAL_OPTIMIZATION_${_cfg})
+        set(_hit TRUE)
       endif()
-      get_target_property(_interface ${_target} INTERFACE_SOURCES)
-      if(_interface)
-        list(APPEND _sources ${_interface})
+    elseif(CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+      set(_hit TRUE)
+    endif()
+  endforeach()
+
+  foreach(_var IN LISTS _flag_vars)
+    if(NOT _hit AND "${${_var}}" MATCHES "${_lto_rx}")
+      set(_hit TRUE)
+    endif()
+  endforeach()
+
+  foreach(_dir IN LISTS dirs)
+    get_directory_property(_dir_opts DIRECTORY "${_dir}" COMPILE_OPTIONS)
+    if(NOT _hit AND "${_dir_opts}" MATCHES "${_lto_rx}")
+      set(_hit TRUE)
+    endif()
+    foreach(_var IN LISTS _flag_vars)
+      get_directory_property(_dir_flags DIRECTORY "${_dir}" DEFINITION ${_var})
+      if(NOT _hit AND "${_dir_flags}" MATCHES "${_lto_rx}")
+        set(_hit TRUE)
       endif()
-      foreach(_source IN LISTS _sources)
-        if(_source MATCHES "^\\$<BUILD_INTERFACE:(.*)>$")
-          set(_source "${CMAKE_MATCH_1}")
-        endif()
-        if(_source MATCHES "^\\$<")
-          continue()
-        endif()
-        get_filename_component(_file "${_source}" ABSOLUTE BASE_DIR "${_dir}")
-        string(REPLACE "\\" "/" _file_norm "${_file}")
-        string(TOLOWER "${_file_norm}" _file_lower)
-        foreach(_pattern IN LISTS _patterns)
-          string(TOLOWER "${_pattern}" _pat_lower)
-          if(_file_lower MATCHES "${_pat_lower}")
-            list(APPEND _files "${_file}")
-          endif()
-        endforeach()
-      endforeach()
     endforeach()
   endforeach()
 
-  if(_files)
+  foreach(_target IN LISTS targets)
+    if(_hit)
+      break()
+    endif()
+    get_target_property(_type ${_target} TYPE)
+    set(_opt_props INTERFACE_COMPILE_OPTIONS)
+    if(NOT _type STREQUAL "INTERFACE_LIBRARY")
+      get_target_property(_ipo ${_target} INTERPROCEDURAL_OPTIMIZATION)
+      if(NOT _cfgs AND _ipo)
+        set(_hit TRUE)
+      endif()
+      foreach(_cfg IN LISTS _cfgs)
+        get_target_property(_cfg_ipo ${_target} INTERPROCEDURAL_OPTIMIZATION_${_cfg})
+        if(_cfg_ipo OR (_cfg_ipo MATCHES "-NOTFOUND$" AND _ipo))
+          set(_hit TRUE)
+        endif()
+      endforeach()
+      list(APPEND _opt_props COMPILE_OPTIONS COMPILE_FLAGS)
+    endif()
+    foreach(_prop IN LISTS _opt_props)
+      get_target_property(_val ${_target} ${_prop})
+      if(_val AND "${_val}" MATCHES "${_lto_rx}")
+        set(_hit TRUE)
+      endif()
+    endforeach()
+  endforeach()
+
+  set(${out_var}
+      ${_hit}
+      PARENT_SCOPE
+  )
+endfunction()
+
+function(_xr_apply_no_lto)
+  get_property(_supported GLOBAL PROPERTY XR_NO_LTO_SUPPORTED)
+  if(NOT _supported AND NOT "${CMAKE_C_COMPILER_ID};${CMAKE_CXX_COMPILER_ID}" MATCHES "GNU|Clang")
+    return()
+  endif()
+
+  get_property(_patterns GLOBAL PROPERTY XR_NO_LTO_PATTERNS)
+  get_property(_required_patterns GLOBAL PROPERTY XR_NO_LTO_REQUIRED_PATTERNS)
+  get_property(_saved_extra GLOBAL PROPERTY XR_NO_LTO_EXTRA_SOURCES)
+  get_property(_ignore_missing GLOBAL PROPERTY XR_NO_LTO_IGNORE_MISSING)
+  if(LIBXR_NO_LTO_IGNORE_MISSING)
+    set(_ignore_missing TRUE)
+  endif()
+
+  set(_dirs "${CMAKE_SOURCE_DIR}")
+  set(_pending "${CMAKE_SOURCE_DIR}")
+  set(_dir_extra "")
+  while(NOT "${_pending}" STREQUAL "")
+    list(GET _pending 0 _dir)
+    list(REMOVE_AT _pending 0)
+    get_directory_property(_subdirs DIRECTORY "${_dir}" SUBDIRECTORIES)
+    list(APPEND _dirs ${_subdirs})
+    list(APPEND _pending ${_subdirs})
+    get_directory_property(_d_extra DIRECTORY "${_dir}" DEFINITION LIBXR_EXTRA_NO_LTO_SOURCES)
+    list(APPEND _dir_extra ${_d_extra})
+    get_directory_property(_d_ignore DIRECTORY "${_dir}" DEFINITION LIBXR_NO_LTO_IGNORE_MISSING)
+    if(_d_ignore)
+      set(_ignore_missing TRUE)
+    endif()
+  endwhile()
+
+  set(_extra_sources ${_saved_extra} ${_dir_extra} ${LIBXR_EXTRA_NO_LTO_SOURCES})
+  if("${_patterns}" STREQUAL "" AND "${_extra_sources}" STREQUAL "")
+    return()
+  endif()
+
+  set(_targets "")
+  set(_candidates "")
+  if(NOT "${_patterns}" STREQUAL "")
+    foreach(_dir IN LISTS _dirs)
+      get_directory_property(_bin_dir DIRECTORY "${_dir}" BINARY_DIR)
+      get_directory_property(_dir_targets DIRECTORY "${_dir}" BUILDSYSTEM_TARGETS)
+      foreach(_target IN LISTS _dir_targets)
+        get_target_property(_type ${_target} TYPE)
+        if(_type STREQUAL "UTILITY")
+          continue()
+        endif()
+        list(APPEND _targets "${_target}")
+        set(_src_props INTERFACE_SOURCES)
+        if(NOT _type STREQUAL "INTERFACE_LIBRARY")
+          list(APPEND _src_props SOURCES)
+        endif()
+        foreach(_prop IN LISTS _src_props)
+          get_target_property(_sources ${_target} ${_prop})
+          if(_sources MATCHES "-NOTFOUND$" OR "${_sources}" STREQUAL "")
+            continue()
+          endif()
+          foreach(_source IN LISTS _sources)
+            if(_source MATCHES "^\\$<BUILD_INTERFACE:(.*)>$")
+              set(_source "${CMAKE_MATCH_1}")
+            endif()
+            if(_source MATCHES "\\$<")
+              continue()
+            endif()
+            if(IS_ABSOLUTE "${_source}")
+              get_filename_component(_file "${_source}" ABSOLUTE)
+            else()
+              get_filename_component(_file "${_source}" ABSOLUTE BASE_DIR "${_dir}")
+              if(NOT EXISTS "${_file}")
+                get_filename_component(_bin_file "${_source}" ABSOLUTE BASE_DIR "${_bin_dir}")
+                if(EXISTS "${_bin_file}")
+                  set(_file "${_bin_file}")
+                endif()
+              endif()
+            endif()
+            list(APPEND _candidates "${_file}")
+          endforeach()
+        endforeach()
+      endforeach()
+    endforeach()
+  endif()
+
+  set(_files "")
+  if(NOT "${_extra_sources}" STREQUAL "")
+    list(REMOVE_DUPLICATES _extra_sources)
+    foreach(_extra IN LISTS _extra_sources)
+      get_filename_component(_file "${_extra}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+      if(IS_DIRECTORY "${_file}")
+        message(
+          FATAL_ERROR
+            "[LibXR] LIBXR_EXTRA_NO_LTO_SOURCES path is not an existing file (directory): ${_file}."
+        )
+      elseif(NOT EXISTS "${_file}")
+        message(FATAL_ERROR "[LibXR] LIBXR_EXTRA_NO_LTO_SOURCES does not exist: ${_file}.")
+      endif()
+      list(APPEND _files "${_file}")
+      list(APPEND _candidates "${_file}")
+    endforeach()
+  endif()
+
+  if(NOT "${_candidates}" STREQUAL "")
+    list(REMOVE_DUPLICATES _candidates)
+  endif()
+  set(_matched_patterns "")
+  foreach(_file IN LISTS _candidates)
+    string(REPLACE "\\" "/" _file_norm "${_file}")
+    string(TOLOWER "${_file_norm}" _file_lower)
+    foreach(_pat IN LISTS _patterns)
+      string(TOLOWER "${_pat}" _pat_lower)
+      if(_file_lower MATCHES "${_pat_lower}")
+        list(APPEND _files "${_file}")
+        list(APPEND _matched_patterns "${_pat}")
+      endif()
+    endforeach()
+  endforeach()
+
+  if(NOT "${_files}" STREQUAL "")
     list(REMOVE_DUPLICATES _files)
     set_property(
       SOURCE ${_files}
@@ -88,29 +209,49 @@ function(_xr_apply_no_lto)
       PROPERTY COMPILE_OPTIONS "-fno-lto"
     )
   endif()
+
+  if(NOT "${_required_patterns}" STREQUAL "" AND NOT _ignore_missing)
+    list(REMOVE_DUPLICATES _required_patterns)
+    _xr_project_uses_lto("${_dirs}" "${_targets}" _uses_lto)
+    if(_uses_lto)
+      foreach(_pat IN LISTS _required_patterns)
+        if(NOT "${_pat}" IN_LIST _matched_patterns)
+          message(
+            WARNING
+              "[LibXR] Potential LTO flags detected, but '${_pat}' matched no target sources. Use LIBXR_EXTRA_NO_LTO_SOURCES / LIBXR_NO_LTO_IGNORE_MISSING=ON."
+          )
+        endif()
+      endforeach()
+    endif()
+  endif()
 endfunction()
 
 function(xr_keep_sources_out_of_lto pattern)
-  # The source property of another directory needs CMake 3.18.
-  if(CMAKE_VERSION VERSION_LESS 3.18)
-    if(CMAKE_INTERPROCEDURAL_OPTIMIZATION OR "${CMAKE_C_FLAGS}" MATCHES "-flto")
-      message(
-        FATAL_ERROR
-          "LibXR wraps functions with --wrap, which link-time optimization bypasses. "
-          "Use CMake 3.18 or newer, or compile the sources matching '${pattern}' with "
-          "-fno-lto."
-      )
-    endif()
-    return()
+  if(CMAKE_VERSION VERSION_LESS 3.19)
+    message(FATAL_ERROR "[LibXR] xr_keep_sources_out_of_lto requires CMake >= 3.19.")
+  endif()
+  cmake_parse_arguments(PARSE_ARGV 1 _ARG "REQUIRED" "" "")
+  if(DEFINED _ARG_UNPARSED_ARGUMENTS)
+    message(FATAL_ERROR "[LibXR] Unexpected arguments: ${_ARG_UNPARSED_ARGUMENTS}")
   endif()
   set_property(GLOBAL APPEND PROPERTY XR_NO_LTO_PATTERNS "${pattern}")
-  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  if(_ARG_REQUIRED)
+    set_property(GLOBAL APPEND PROPERTY XR_NO_LTO_REQUIRED_PATTERNS "${pattern}")
+  endif()
+  _xr_ensure_no_lto_deferred()
+endfunction()
+
+function(_xr_ensure_no_lto_deferred)
+  if("${CMAKE_C_COMPILER_ID};${CMAKE_CXX_COMPILER_ID}" MATCHES "GNU|Clang")
     set_property(GLOBAL PROPERTY XR_NO_LTO_SUPPORTED TRUE)
   endif()
-  if(CMAKE_VERSION VERSION_LESS 3.19)
-    _xr_apply_no_lto()
-    return()
+  if(LIBXR_NO_LTO_IGNORE_MISSING)
+    set_property(GLOBAL PROPERTY XR_NO_LTO_IGNORE_MISSING TRUE)
   endif()
+  foreach(_extra IN LISTS LIBXR_EXTRA_NO_LTO_SOURCES)
+    get_filename_component(_file "${_extra}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+    set_property(GLOBAL APPEND PROPERTY XR_NO_LTO_EXTRA_SOURCES "${_file}")
+  endforeach()
   get_property(_deferred GLOBAL PROPERTY XR_NO_LTO_DEFERRED)
   if(NOT _deferred)
     set_property(GLOBAL PROPERTY XR_NO_LTO_DEFERRED TRUE)

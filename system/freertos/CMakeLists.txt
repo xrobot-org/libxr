@@ -16,6 +16,6 @@ if(NOT _xr_driver STREQUAL "esp")
   target_link_options(${PROJECT_NAME} INTERFACE "-Wl,--wrap=xTaskIncrementTick")
   # tasks.c defines the wrapped function and tick.cpp defines the wrapper (see
   # cmake/keep_out_of_lto.cmake).
-  xr_keep_sources_out_of_lto("FreeRTOS.*/tasks\\.c$")
-  xr_keep_sources_out_of_lto("system/freertos/tick\\.cpp$")
+  xr_keep_sources_out_of_lto("(^|/)tasks\\.c$" REQUIRED)
+  xr_keep_sources_out_of_lto("system/freertos/tick\\.cpp$" REQUIRED)
 endif()
