@@ -86,190 +86,105 @@ if(NOT "${_parent_gen}" STREQUAL "")
   endif()
 endif()
 
-# ----------------------------------------------------------------------------
+function(_run_cfg label bin multi_config out_defs)
+  if(multi_config)
+    set(_mc_types "-DCMAKE_CONFIGURATION_TYPES=Debug;Release")
+    execute_process(
+      COMMAND
+        "${CMAKE_COMMAND}" -S "${_consumer}" -B "${bin}" -G "Ninja Multi-Config"
+        "-DCMAKE_MAKE_PROGRAM=${_ninja_exe}" "${_mc_types}" ${ARGN}
+      RESULT_VARIABLE _rc
+      OUTPUT_VARIABLE _out
+      ERROR_VARIABLE _err
+    )
+  else()
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${bin}" ${_single_gen_args} ${ARGN}
+      RESULT_VARIABLE _rc
+      OUTPUT_VARIABLE _out
+      ERROR_VARIABLE _err
+    )
+  endif()
+  if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "${label} configure failed:\n${_out}\n${_err}")
+  endif()
+  file(READ "${bin}/xr_defs.txt" _defs)
+  set(${out_defs} "${_defs}" PARENT_SCOPE)
+endfunction()
+
+function(_run_build label bin cfg)
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" --build "${bin}" --config "${cfg}" --target probe -j 4
+    RESULT_VARIABLE _rc
+    OUTPUT_VARIABLE _out
+    ERROR_VARIABLE _err
+  )
+  if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "${label} (${cfg}) build failed:\n${_out}\n${_err}")
+  endif()
+endfunction()
+
 # Case 1: 同一构建目录先 none 再切换 linux，LIBXR_SINGLE_CORE 必须重算为 0。
-# ----------------------------------------------------------------------------
 set(_b1 "${WORK}/b_switch_single_core")
-execute_process(
-  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b1}" ${_single_gen_args}
-          -DLIBXR_SYSTEM=none -DLIBXR_DRIVER=linux
-  RESULT_VARIABLE _rc1a
-  OUTPUT_VARIABLE _out1a
-  ERROR_VARIABLE _err1a
-)
-if(NOT _rc1a EQUAL 0)
-  message(FATAL_ERROR "case1a configure none failed:\n${_out1a}\n${_err1a}")
-endif()
-file(READ "${_b1}/xr_defs.txt" _defs1a)
+_run_cfg(case1a "${_b1}" OFF _defs1a -DLIBXR_SYSTEM=none -DLIBXR_DRIVER=linux)
 if(NOT _defs1a MATCHES "LIBXR_SINGLE_CORE=\\$<BOOL:ON>")
   message(FATAL_ERROR "case1a: expected LIBXR_SINGLE_CORE ON for none, got: ${_defs1a}")
 endif()
-
-execute_process(
-  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b1}" ${_single_gen_args}
-          -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux
-  RESULT_VARIABLE _rc1b
-  OUTPUT_VARIABLE _out1b
-  ERROR_VARIABLE _err1b
-)
-if(NOT _rc1b EQUAL 0)
-  message(FATAL_ERROR "case1b reconfigure linux failed:\n${_out1b}\n${_err1b}")
-endif()
-file(READ "${_b1}/xr_defs.txt" _defs1b)
+_run_cfg(case1b "${_b1}" OFF _defs1b -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux)
 if(NOT _defs1b MATCHES "LIBXR_SINGLE_CORE=\\$<BOOL:OFF>")
-  message(
-    FATAL_ERROR "case1b: stale LIBXR_SINGLE_CORE leaked after none->linux: ${_defs1b}"
-  )
+  message(FATAL_ERROR "case1b: stale LIBXR_SINGLE_CORE after none->linux: ${_defs1b}")
 endif()
 
-# ----------------------------------------------------------------------------
 # Case 2: 显式传入 -DLIBXR_SINGLE_CORE=ON 时应保持缓存并继续生效。
-# ----------------------------------------------------------------------------
 set(_b2 "${WORK}/b_explicit_single_core")
-execute_process(
-  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b2}" ${_single_gen_args}
-          -DLIBXR_SYSTEM=none -DLIBXR_DRIVER=linux -DLIBXR_SINGLE_CORE=ON
-  RESULT_VARIABLE _rc2a
-  OUTPUT_QUIET ERROR_QUIET
+_run_cfg(
+  case2a "${_b2}" OFF _defs2a -DLIBXR_SYSTEM=none -DLIBXR_DRIVER=linux -DLIBXR_SINGLE_CORE=ON
 )
-if(NOT _rc2a EQUAL 0)
-  message(FATAL_ERROR "case2a explicit configure failed")
-endif()
-execute_process(
-  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b2}" ${_single_gen_args}
-          -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux
-  RESULT_VARIABLE _rc2b
-  OUTPUT_QUIET ERROR_QUIET
-)
-if(NOT _rc2b EQUAL 0)
-  message(FATAL_ERROR "case2b explicit reconfigure failed")
-endif()
-file(READ "${_b2}/xr_defs.txt" _defs2b)
+_run_cfg(case2b "${_b2}" OFF _defs2b -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux)
 if(NOT _defs2b MATCHES "LIBXR_SINGLE_CORE=\\$<BOOL:ON>")
-  message(
-    FATAL_ERROR "case2b: explicit LIBXR_SINGLE_CORE=ON lost on reconfigure: ${_defs2b}"
-  )
+  message(FATAL_ERROR "case2b: explicit LIBXR_SINGLE_CORE=ON lost on reconfigure: ${_defs2b}")
 endif()
 
-# ----------------------------------------------------------------------------
 # Case 3: 单配置生成器 Debug <-> Release 重配，LIBXR_DEBUG_BUILD 必须同步切换。
-# ----------------------------------------------------------------------------
 set(_b3 "${WORK}/b_single_debug")
-execute_process(
-  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b3}" ${_single_gen_args}
-          -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DCMAKE_BUILD_TYPE=Debug
-  RESULT_VARIABLE _rc3a
-  OUTPUT_QUIET ERROR_QUIET
+_run_cfg(
+  case3a "${_b3}" OFF _defs3a -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DCMAKE_BUILD_TYPE=Debug
 )
-file(READ "${_b3}/xr_defs.txt" _defs3a)
-if(NOT _rc3a EQUAL 0 OR NOT _defs3a MATCHES "(^|;)LIBXR_DEBUG_BUILD(;|$)")
+if(NOT _defs3a MATCHES "(^|;)LIBXR_DEBUG_BUILD(;|$)")
   message(FATAL_ERROR "case3a: expected LIBXR_DEBUG_BUILD on Debug: ${_defs3a}")
 endif()
-execute_process(
-  COMMAND "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b3}" ${_single_gen_args}
-          -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DCMAKE_BUILD_TYPE=Release
-  RESULT_VARIABLE _rc3b
-  OUTPUT_QUIET ERROR_QUIET
+_run_cfg(
+  case3b "${_b3}" OFF _defs3b -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DCMAKE_BUILD_TYPE=Release
 )
-file(READ "${_b3}/xr_defs.txt" _defs3b)
-if(NOT _rc3b EQUAL 0 OR _defs3b MATCHES "LIBXR_DEBUG_BUILD")
-  message(
-    FATAL_ERROR "case3b: unexpected LIBXR_DEBUG_BUILD after Debug->Release: ${_defs3b}"
-  )
+if(_defs3b MATCHES "LIBXR_DEBUG_BUILD")
+  message(FATAL_ERROR "case3b: unexpected LIBXR_DEBUG_BUILD after Debug->Release: ${_defs3b}")
 endif()
 
-# ----------------------------------------------------------------------------
-# Case 4: 多配置生成器（Ninja Multi-Config）默认使用 $<CONFIG:Debug> 且轻量编译单文件验证。
-# ----------------------------------------------------------------------------
+# Case 4-6: Ninja Multi-Config 默认 $<CONFIG:Debug> 及显式 OFF/ON 覆盖与单文件编译验证。
 if(NOT _ninja_exe)
   message(STATUS "Skipping Ninja Multi-Config checks: ninja executable not found")
 else()
   set(_b4 "${WORK}/b_multi_config")
-  execute_process(
-    COMMAND
-      "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b4}" -G "Ninja Multi-Config"
-      "-DCMAKE_MAKE_PROGRAM=${_ninja_exe}" "-DCMAKE_CONFIGURATION_TYPES=Debug;Release"
-      -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux
-    RESULT_VARIABLE _rc4_cfg
-    OUTPUT_VARIABLE _out4
-    ERROR_VARIABLE _err4
-  )
-  if(NOT _rc4_cfg EQUAL 0)
-    message(FATAL_ERROR "case4 Ninja Multi-Config configure failed:\n${_out4}\n${_err4}")
-  endif()
-  file(READ "${_b4}/xr_defs.txt" _defs4)
+  _run_cfg(case4 "${_b4}" ON _defs4 -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux)
   if(NOT _defs4 MATCHES "\\$<\\$<CONFIG:Debug>:LIBXR_DEBUG_BUILD>")
     message(FATAL_ERROR "case4: expected multi-config genex in xr_defs: ${_defs4}")
   endif()
-  execute_process(
-    COMMAND "${CMAKE_COMMAND}" --build "${_b4}" --config Debug --target probe -j 4
-    RESULT_VARIABLE _rc4_dbg
-    OUTPUT_VARIABLE _o4d
-    ERROR_VARIABLE _e4d
-  )
-  if(NOT _rc4_dbg EQUAL 0)
-    message(FATAL_ERROR "case4 Debug build failed:\n${_o4d}\n${_e4d}")
-  endif()
-  execute_process(
-    COMMAND "${CMAKE_COMMAND}" --build "${_b4}" --config Release --target probe -j 4
-    RESULT_VARIABLE _rc4_rel
-    OUTPUT_VARIABLE _o4r
-    ERROR_VARIABLE _e4r
-  )
-  if(NOT _rc4_rel EQUAL 0)
-    message(FATAL_ERROR "case4 Release build failed:\n${_o4r}\n${_e4r}")
-  endif()
+  _run_build(case4 "${_b4}" Debug)
+  _run_build(case4 "${_b4}" Release)
 
-  # Verify explicit -DLIBXR_DEBUG_BUILD=OFF overrides multi-config Debug too.
   set(_b5 "${WORK}/b_multi_explicit_off")
-  execute_process(
-    COMMAND
-      "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b5}" -G "Ninja Multi-Config"
-      "-DCMAKE_MAKE_PROGRAM=${_ninja_exe}" "-DCMAKE_CONFIGURATION_TYPES=Debug;Release"
-      -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=OFF
-    RESULT_VARIABLE _rc5
-    OUTPUT_QUIET ERROR_QUIET
-  )
-  file(READ "${_b5}/xr_defs.txt" _defs5)
-  if(NOT _rc5 EQUAL 0 OR _defs5 MATCHES "LIBXR_DEBUG_BUILD")
-    message(
-      FATAL_ERROR
-        "case5: explicit LIBXR_DEBUG_BUILD=OFF ignored in multi-config: ${_defs5}"
-    )
+  _run_cfg(case5 "${_b5}" ON _defs5 -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=OFF)
+  if(_defs5 MATCHES "LIBXR_DEBUG_BUILD")
+    message(FATAL_ERROR "case5: explicit LIBXR_DEBUG_BUILD=OFF ignored in multi-config: ${_defs5}")
   endif()
 
-  # Verify explicit -DLIBXR_DEBUG_BUILD=ON keeps LIBXR_DEBUG_BUILD defined under --config Release.
   set(_b6 "${WORK}/b_multi_explicit_on")
-  execute_process(
-    COMMAND
-      "${CMAKE_COMMAND}" -S "${_consumer}" -B "${_b6}" -G "Ninja Multi-Config"
-      "-DCMAKE_MAKE_PROGRAM=${_ninja_exe}" "-DCMAKE_CONFIGURATION_TYPES=Debug;Release"
-      -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=ON
-      -DPROBE_EXPECT_DEBUG_IN_RELEASE=ON
-    RESULT_VARIABLE _rc6_cfg
-    OUTPUT_VARIABLE _o6c
-    ERROR_VARIABLE _e6c
+  _run_cfg(
+    case6 "${_b6}" ON _defs6 -DLIBXR_SYSTEM=linux -DLIBXR_DRIVER=linux -DLIBXR_DEBUG_BUILD=ON
+    -DPROBE_EXPECT_DEBUG_IN_RELEASE=ON
   )
-  if(NOT _rc6_cfg EQUAL 0)
-    message(FATAL_ERROR "case6 explicit ON configure failed:\n${_o6c}\n${_e6c}")
-  endif()
-  file(READ "${_b6}/xr_defs.txt" _defs6)
   if(NOT _defs6 MATCHES "(^|;)LIBXR_DEBUG_BUILD(;|$)")
-    message(
-      FATAL_ERROR
-        "case6: explicit LIBXR_DEBUG_BUILD=ON ignored in multi-config: ${_defs6}"
-    )
+    message(FATAL_ERROR "case6: explicit LIBXR_DEBUG_BUILD=ON ignored in multi-config: ${_defs6}")
   endif()
-  execute_process(
-    COMMAND "${CMAKE_COMMAND}" --build "${_b6}" --config Release --target probe -j 4
-    RESULT_VARIABLE _rc6_rel
-    OUTPUT_VARIABLE _o6r
-    ERROR_VARIABLE _e6r
-  )
-  if(NOT _rc6_rel EQUAL 0)
-    message(
-      FATAL_ERROR
-        "case6 Release build with LIBXR_DEBUG_BUILD=ON failed:\n${_o6r}\n${_e6r}"
-    )
-  endif()
+  _run_build(case6 "${_b6}" Release)
 endif()
