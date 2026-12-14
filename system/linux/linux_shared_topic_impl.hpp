@@ -542,7 +542,7 @@ class LinuxSharedTopic : public Topic
         bool entered_detaching = false;
         while (SubStateOf(cur) == SUB_ACTIVE)
         {
-          const uint64_t next = PackLifecycle(SUB_DETACHING, SubGenOf(cur),
+          const uint64_t next = PackLifecycle(SUB_DETACHING, true, SubGenOf(cur),
                                               SubInflightOf(cur), SubPidOf(cur));
           if (control.lifecycle.compare_exchange_weak(
                   cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
@@ -581,14 +581,18 @@ class LinuxSharedTopic : public Topic
             mapping->ClearSubscriberSlotBit(subscriber_index_, current_slot_index_);
           }
 
-          mapping->TransferBorrowGroupToDetached(borrow_group_, topic_->self_identity_);
-
-          control.mode.store(
-              static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
-              std::memory_order_release);
-          control.owner_starttime.store(0, std::memory_order_release);
-          control.lifecycle.store(PackLifecycle(SUB_FREE, SubGenOf(cur), 0U, 0U),
-                                  std::memory_order_release);
+          if (mapping->TransferBorrowGroupToDetached(borrow_group_,
+                                                     topic_->self_identity_))
+          {
+            control.mode.store(
+                static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
+                std::memory_order_release);
+            uint64_t expected_detaching =
+                PackLifecycle(SUB_DETACHING, true, SubGenOf(cur), 0U, SubPidOf(cur));
+            (void)control.lifecycle.compare_exchange_strong(
+                expected_detaching, PackLifecycle(SUB_FREE, false, SubGenOf(cur), 0U, 0U),
+                std::memory_order_acq_rel, std::memory_order_relaxed);
+          }
         }
       }
 
@@ -631,7 +635,7 @@ class LinuxSharedTopic : public Topic
 
           const uint32_t next_gen = NextGeneration(SubGenOf(expected));
           const uint64_t attaching =
-              PackLifecycle(SUB_ATTACHING, next_gen, 0U, topic.self_identity_.pid);
+              PackLifecycle(SUB_ATTACHING, false, next_gen, 0U, topic.self_identity_.pid);
           if (!control.lifecycle.compare_exchange_strong(expected, attaching,
                                                          std::memory_order_acq_rel,
                                                          std::memory_order_relaxed))
@@ -656,8 +660,7 @@ class LinuxSharedTopic : public Topic
               control.mode.store(
                   static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
                   std::memory_order_release);
-              control.owner_starttime.store(0, std::memory_order_release);
-              control.lifecycle.store(PackLifecycle(SUB_FREE, next_gen, 0U, 0U),
+              control.lifecycle.store(PackLifecycle(SUB_FREE, false, next_gen, 0U, 0U),
                                       std::memory_order_release);
               return join_ans;
             }
@@ -667,7 +670,7 @@ class LinuxSharedTopic : public Topic
           borrow_group_->subscriber_index = i;
 
           control.lifecycle.store(
-              PackLifecycle(SUB_ACTIVE, next_gen, 0U, topic.self_identity_.pid),
+              PackLifecycle(SUB_ACTIVE, true, next_gen, 0U, topic.self_identity_.pid),
               std::memory_order_release);
 
           topic_ = &topic;
@@ -1288,8 +1291,9 @@ class LinuxSharedTopic : public Topic
   static constexpr uint32_t INIT_POLL_US = 200;
 
   static constexpr uint64_t SUB_STATE_MASK = 0x7ULL;
-  static constexpr uint32_t SUB_INFLIGHT_SHIFT = 3U;
-  static constexpr uint64_t SUB_INFLIGHT_MASK = 0x1FFFULL;
+  static constexpr uint64_t SUB_OWNER_READY_BIT = 0x8ULL;
+  static constexpr uint32_t SUB_INFLIGHT_SHIFT = 4U;
+  static constexpr uint64_t SUB_INFLIGHT_MASK = 0xFFFULL;
   static constexpr uint64_t SUB_INFLIGHT_ONE = (1ULL << SUB_INFLIGHT_SHIFT);
   static constexpr uint32_t SUB_GEN_SHIFT = 16U;
   static constexpr uint64_t SUB_GEN_MASK = 0xFFFFULL;
@@ -1299,14 +1303,17 @@ class LinuxSharedTopic : public Topic
   static constexpr uint32_t HEAD_INDEX_SHIFT = 1U;
 
   static constexpr uint64_t DETACHED_STATE_MASK = 0x3ULL;
-  static constexpr uint32_t DETACHED_GEN_SHIFT = 2U;
-  static constexpr uint64_t DETACHED_GEN_MASK = 0x3FFFFFFFULL;
+  static constexpr uint64_t DETACHED_OWNER_READY_BIT = 0x4ULL;
+  static constexpr uint32_t DETACHED_GEN_SHIFT = 3U;
+  static constexpr uint64_t DETACHED_GEN_MASK = 0x1FFFFFFFULL;
   static constexpr uint32_t DETACHED_PID_SHIFT = 32U;
 
   static uint32_t SubStateOf(uint64_t val)
   {
     return static_cast<uint32_t>(val & SUB_STATE_MASK);
   }
+
+  static bool SubOwnerReady(uint64_t val) { return (val & SUB_OWNER_READY_BIT) != 0ULL; }
 
   static uint32_t SubInflightOf(uint64_t val)
   {
@@ -1323,10 +1330,11 @@ class LinuxSharedTopic : public Topic
     return static_cast<uint32_t>(val >> SUB_PID_SHIFT);
   }
 
-  static uint64_t PackLifecycle(uint32_t state, uint32_t gen, uint32_t inflight,
-                                uint32_t pid)
+  static uint64_t PackLifecycle(uint32_t state, bool owner_ready, uint32_t gen,
+                                uint32_t inflight, uint32_t pid)
   {
     return (static_cast<uint64_t>(state) & SUB_STATE_MASK) |
+           (owner_ready ? SUB_OWNER_READY_BIT : 0ULL) |
            ((static_cast<uint64_t>(inflight) & SUB_INFLIGHT_MASK) << SUB_INFLIGHT_SHIFT) |
            ((static_cast<uint64_t>(gen) & SUB_GEN_MASK) << SUB_GEN_SHIFT) |
            (static_cast<uint64_t>(pid) << SUB_PID_SHIFT);
@@ -1355,6 +1363,11 @@ class LinuxSharedTopic : public Topic
     return static_cast<uint32_t>(claim & DETACHED_STATE_MASK);
   }
 
+  static bool DetachedOwnerReady(uint64_t claim)
+  {
+    return (claim & DETACHED_OWNER_READY_BIT) != 0ULL;
+  }
+
   static uint32_t DetachedGenOf(uint64_t claim)
   {
     return static_cast<uint32_t>((claim >> DETACHED_GEN_SHIFT) & DETACHED_GEN_MASK);
@@ -1365,9 +1378,11 @@ class LinuxSharedTopic : public Topic
     return static_cast<uint32_t>(claim >> DETACHED_PID_SHIFT);
   }
 
-  static uint64_t PackDetached(uint32_t state, uint32_t gen, uint32_t pid)
+  static uint64_t PackDetached(uint32_t state, bool owner_ready, uint32_t gen,
+                               uint32_t pid)
   {
     return (static_cast<uint64_t>(state) & DETACHED_STATE_MASK) |
+           (owner_ready ? DETACHED_OWNER_READY_BIT : 0ULL) |
            ((static_cast<uint64_t>(gen) & DETACHED_GEN_MASK) << DETACHED_GEN_SHIFT) |
            (static_cast<uint64_t>(pid) << DETACHED_PID_SHIFT);
   }
@@ -1472,20 +1487,20 @@ class LinuxSharedTopic : public Topic
 
         const uint32_t gen = DetachedGenOf(claim);
         const uint32_t pid = DetachedPidOf(claim);
-        const uint64_t starttime =
-            detached_borrows[d].owner_starttime.load(std::memory_order_acquire);
         ProcessLiveness live = ProcessLiveness::ALIVE;
         if (pid == 0U)
         {
           live = ProcessLiveness::DEAD;
         }
-        else if (state == DETACHED_CLAIMING && starttime == 0U)
+        else if (!DetachedOwnerReady(claim))
         {
           ProcessIdentity cur = {};
           live = ReadProcessIdentity(pid, cur);
         }
         else
         {
+          const uint64_t starttime =
+              detached_borrows[d].owner_starttime.load(std::memory_order_acquire);
           live = ProbeProcessLiveness({pid, starttime});
         }
 
@@ -1495,7 +1510,7 @@ class LinuxSharedTopic : public Topic
         }
 
         const uint64_t freed =
-            PackDetached(DETACHED_FREE, NextDetachedGeneration(gen), 0U);
+            PackDetached(DETACHED_FREE, false, NextDetachedGeneration(gen), 0U);
         (void)detached_borrows[d].claim.compare_exchange_strong(
             claim, freed, std::memory_order_acq_rel, std::memory_order_relaxed);
       }
@@ -1504,7 +1519,8 @@ class LinuxSharedTopic : public Topic
     bool TryClaimDetachedBorrow(uint32_t slot_index, const ProcessIdentity& self_identity,
                                 uint32_t& out_index, uint32_t& out_gen) const
     {
-      for (int pass = 0; pass < 4; ++pass)
+      const uint64_t deadline_ms = NowMonotonicMs() + INIT_WAIT_TIMEOUT_MS;
+      while (true)
       {
         for (uint32_t d = 0; d < detached_capacity; ++d)
         {
@@ -1516,7 +1532,7 @@ class LinuxSharedTopic : public Topic
 
           const uint32_t next_gen = NextDetachedGeneration(DetachedGenOf(expected));
           const uint64_t claiming =
-              PackDetached(DETACHED_CLAIMING, next_gen, self_identity.pid);
+              PackDetached(DETACHED_CLAIMING, false, next_gen, self_identity.pid);
           if (!detached_borrows[d].claim.compare_exchange_strong(
                   expected, claiming, std::memory_order_acq_rel,
                   std::memory_order_relaxed))
@@ -1527,28 +1543,42 @@ class LinuxSharedTopic : public Topic
           detached_borrows[d].slot_index.store(slot_index, std::memory_order_release);
           detached_borrows[d].owner_starttime.store(self_identity.starttime,
                                                     std::memory_order_release);
-          detached_borrows[d].claim.store(
-              PackDetached(DETACHED_ACTIVE, next_gen, self_identity.pid),
-              std::memory_order_release);
+
+          uint64_t expected_claiming = claiming;
+          const uint64_t active =
+              PackDetached(DETACHED_ACTIVE, true, next_gen, self_identity.pid);
+          if (!detached_borrows[d].claim.compare_exchange_strong(
+                  expected_claiming, active, std::memory_order_acq_rel,
+                  std::memory_order_relaxed))
+          {
+            continue;
+          }
           out_index = d;
           out_gen = next_gen;
           return true;
         }
 
         ReclaimDeadDetachedBorrows();
+        if (NowMonotonicMs() >= deadline_ms)
+        {
+          return false;
+        }
+        MonotonicTime::BlockingWaitGuard wait_guard;
+        (void)wait_guard;
+        usleep(INIT_POLL_US);
       }
-      return false;
     }
 
-    void TransferBorrowGroupToDetached(const std::shared_ptr<BorrowGroup>& group,
+    bool TransferBorrowGroupToDetached(const std::shared_ptr<BorrowGroup>& group,
                                        const ProcessIdentity& self_identity)
     {
       if (group == nullptr)
       {
-        return;
+        return true;
       }
 
       std::lock_guard<std::mutex> lock(group->mutex);
+      std::vector<BorrowEntry*> remaining;
       for (BorrowEntry* entry : group->active_entries)
       {
         uint32_t detached_idx = INVALID_INDEX;
@@ -1558,14 +1588,15 @@ class LinuxSharedTopic : public Topic
         {
           entry->detached_index = detached_idx;
           entry->detached_gen = detached_gen;
+          ClearSubscriberSlotBit(group->subscriber_index, entry->slot_index);
         }
         else
         {
-          DEV_ASSERT(false);
+          remaining.push_back(entry);
         }
       }
-      group->active_entries.clear();
-      ZeroSubscriberSlotMask(group->subscriber_index);
+      group->active_entries.swap(remaining);
+      return group->active_entries.empty();
     }
 
     void ReleaseBorrowEntry(BorrowEntry& entry)
@@ -1597,9 +1628,9 @@ class LinuxSharedTopic : public Topic
       while (DetachedStateOf(expected) == DETACHED_ACTIVE &&
              DetachedGenOf(expected) == entry.detached_gen)
       {
-        const uint64_t freed = PackDetached(DETACHED_FREE, entry.detached_gen, 0U);
-        if (borrow.claim.compare_exchange_weak(expected, freed, std::memory_order_acq_rel,
-                                               std::memory_order_acquire))
+        const uint64_t freed = PackDetached(DETACHED_FREE, false, entry.detached_gen, 0U);
+        if (borrow.claim.compare_exchange_strong(
+                expected, freed, std::memory_order_acq_rel, std::memory_order_acquire))
         {
           break;
         }
@@ -2110,7 +2141,7 @@ class LinuxSharedTopic : public Topic
 
     for (uint32_t i = 0; i < state->subscriber_capacity; ++i)
     {
-      state->subscribers[i].lifecycle.store(PackLifecycle(SUB_FREE, 0U, 0U, 0U),
+      state->subscribers[i].lifecycle.store(PackLifecycle(SUB_FREE, false, 0U, 0U, 0U),
                                             std::memory_order_release);
       state->subscribers[i].mode.store(
           static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
@@ -2126,7 +2157,7 @@ class LinuxSharedTopic : public Topic
 
     for (uint32_t d = 0; d < state->detached_capacity; ++d)
     {
-      state->detached_borrows[d].claim.store(PackDetached(DETACHED_FREE, 0U, 0U),
+      state->detached_borrows[d].claim.store(PackDetached(DETACHED_FREE, false, 0U, 0U),
                                              std::memory_order_release);
       state->detached_borrows[d].owner_starttime.store(0, std::memory_order_release);
       state->detached_borrows[d].slot_index.store(INVALID_INDEX,
@@ -2525,7 +2556,7 @@ class LinuxSharedTopic : public Topic
     uint64_t cur = control.lifecycle.load(std::memory_order_acquire);
     while (SubStateOf(cur) == SUB_ACTIVE)
     {
-      const uint64_t next = PackLifecycle(SUB_ACTIVE, SubGenOf(cur),
+      const uint64_t next = PackLifecycle(SUB_ACTIVE, true, SubGenOf(cur),
                                           SubInflightOf(cur) + 1U, SubPidOf(cur));
       if (control.lifecycle.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
                                                   std::memory_order_acquire))
@@ -2546,16 +2577,15 @@ class LinuxSharedTopic : public Topic
   ProcessLiveness CheckSubscriberLiveness(uint32_t subscriber_index,
                                           uint64_t lifecycle_val) const
   {
-    const uint32_t state = SubStateOf(lifecycle_val);
     const uint32_t pid = SubPidOf(lifecycle_val);
-    const uint64_t starttime =
-        mapping_->subscribers[subscriber_index].owner_starttime.load(
-            std::memory_order_acquire);
-    if (state == SUB_ATTACHING && starttime == 0U)
+    if (!SubOwnerReady(lifecycle_val))
     {
       ProcessIdentity cur = {};
       return ReadProcessIdentity(pid, cur);
     }
+    const uint64_t starttime =
+        mapping_->subscribers[subscriber_index].owner_starttime.load(
+            std::memory_order_acquire);
     return ProbeProcessLiveness({pid, starttime});
   }
 
@@ -2614,15 +2644,14 @@ class LinuxSharedTopic : public Topic
     while (true)
     {
       const uint32_t state = SubStateOf(cur);
-      if (state == SUB_FREE || state == SUB_RECLAIMING || SubGenOf(cur) != expected_gen ||
-          SubInflightOf(cur) != 0U)
+      if (state == SUB_FREE || SubGenOf(cur) != expected_gen || SubInflightOf(cur) != 0U)
       {
         return false;
       }
 
       reclaimed_gen = NextGeneration(expected_gen);
       const uint64_t next =
-          PackLifecycle(SUB_RECLAIMING, reclaimed_gen, 0U, SubPidOf(cur));
+          PackLifecycle(SUB_RECLAIMING, false, reclaimed_gen, 0U, self_identity_.pid);
       if (control.lifecycle.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
                                                   std::memory_order_acquire))
       {
@@ -2636,11 +2665,13 @@ class LinuxSharedTopic : public Topic
     control.queue_tail.store(0, std::memory_order_release);
     control.ready_signal.store(0, std::memory_order_release);
     control.dropped_messages.store(0, std::memory_order_release);
-    control.owner_starttime.store(0, std::memory_order_release);
     control.mode.store(static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
                        std::memory_order_release);
-    control.lifecycle.store(PackLifecycle(SUB_FREE, reclaimed_gen, 0U, 0U),
-                            std::memory_order_release);
+    uint64_t expected_reclaiming =
+        PackLifecycle(SUB_RECLAIMING, false, reclaimed_gen, 0U, self_identity_.pid);
+    (void)control.lifecycle.compare_exchange_strong(
+        expected_reclaiming, PackLifecycle(SUB_FREE, false, reclaimed_gen, 0U, 0U),
+        std::memory_order_acq_rel, std::memory_order_relaxed);
     return true;
   }
 
@@ -2726,8 +2757,7 @@ class LinuxSharedTopic : public Topic
     {
       const uint64_t val =
           mapping_->subscribers[i].lifecycle.load(std::memory_order_acquire);
-      const uint32_t state = SubStateOf(val);
-      if (state == SUB_FREE || state == SUB_RECLAIMING)
+      if (SubStateOf(val) == SUB_FREE)
       {
         continue;
       }
