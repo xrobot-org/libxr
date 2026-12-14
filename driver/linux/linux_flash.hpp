@@ -28,16 +28,17 @@ namespace LibXR
  * @tparam FLASH_SIZE 闪存容量（字节） / Flash size in bytes
  * @note 指向同一镜像的写/擦须由单一所有者串行发起；仅支持本地常规文件或指向常规文件的
  *       符号链接（不支持悬空链接与非文件目标），构造时固定父目录描述符。`Write()`/`Erase()`
- *       经同目录临时文件 + `fsync(fd)` + `renameat()` 原子替换，保留模式位（`fchmod`）并
- *       尽力保留属组（`fchown`，已匹配或 `EPERM` 跳过）；不保留异主 UID、ACL、`xattr`、
- *       硬链接及旧 inode 租约，父目录 `fsync` 尽力而为。
+ *       通过同目录临时文件 + `fsync(fd)` + `renameat()` 原子替换，保留基础 POSIX 权限位
+ *       （`fchmod`，特殊位受内核写入规则约束）并尽力保留属组（`fchown`，已匹配或
+ *       `EPERM` 跳过）；不保留异主 UID、ACL、`xattr`、硬链接及旧 inode 租约，父目录
+ *       `fsync` 尽力而为。
  *       Write/erase calls on one image must be serialized by a single owner. Supports
  *       local regular files or existing symlinks to them (dangling/non-regular targets
  *       fail), pinning the parent-dir fd on construction. `Write()`/`Erase()` atomically
- *       replace via temp file + `fsync(fd)` + `renameat()`, preserving mode (`fchmod`)
- *       and best-effort group (`fchown`, skip if matched/`EPERM`); foreign UID/ACL/
- *       `xattr`, hard links, and old-inode leases are not preserved; parent `fsync` is
- *       best-effort.
+ *       replace via temp file + `fsync(fd)` + `renameat()`, preserving basic POSIX mode
+ *       bits (`fchmod`; special bits follow kernel write rules) and best-effort group
+ *       (`fchown`, skip if matched/`EPERM`); foreign UID/ACL/`xattr`/hard-links/
+ *       old-inode leases are not preserved; parent `fsync` is best-effort.
  */
 template <size_t FLASH_SIZE>
 class LinuxBinaryFileFlash : public Flash
@@ -62,7 +63,7 @@ class LinuxBinaryFileFlash : public Flash
   }
 
   /// 析构并关闭固定的父目录描述符 / Destruct and close pinned parent-directory fd
-  ~LinuxBinaryFileFlash() { ResetPinnedTarget(); }
+  ~LinuxBinaryFileFlash() = default;
 
   /// 禁止拷贝构造 / Copy construction disabled.
   LinuxBinaryFileFlash(const LinuxBinaryFileFlash&) = delete;
@@ -73,11 +74,23 @@ class LinuxBinaryFileFlash : public Flash
   /// 禁止移动赋值（基类持有内部缓冲区地址） / Move assignment disabled.
   LinuxBinaryFileFlash& operator=(LinuxBinaryFileFlash&&) = delete;
 
-  /// @brief 初始化成功时从内存缓存读取数据，否则返回 `FAILED` /
-  ///        Read from in-memory buffer when initialized, else `FAILED`
+  /// @brief 初始化成功时检查边界并从内存缓存读取数据 /
+  ///        Validate bounds and read from in-memory buffer when initialized
   ErrorCode Read(size_t offset, RawData data) override
   {
-    return IsInitialized() ? Flash::Read(offset, data) : ErrorCode::FAILED;
+    if (!IsInitialized())
+    {
+      return ErrorCode::FAILED;
+    }
+    if (!InRange(offset, data.size_))
+    {
+      return ErrorCode::OUT_OF_RANGE;
+    }
+    if (data.size_ > 0 && data.addr_ == nullptr)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+    return (data.size_ == 0U) ? ErrorCode::OK : Flash::Read(offset, data);
   }
 
   /// @brief 擦除闪存区域并原子落盘 / Erase flash area and commit atomically

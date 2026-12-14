@@ -211,13 +211,23 @@ void TestFailuresBoundsAndReadOnlyTarget()
     TEST_ASSERT(flash.Write(0U, LibXR::ConstRawData{nullptr, kWriteSize}) ==
                 LibXR::ErrorCode::ARG_ERR);
     TEST_ASSERT(WriteFilled(flash, 1U, kWriteSize, 0x5AU) == LibXR::ErrorCode::FAILED);
+    TEST_ASSERT(WriteFilled(flash, 0U, kWriteSize - 1U, 0x5AU) ==
+                LibXR::ErrorCode::FAILED);
+    std::array<uint8_t, kWriteSize> rbuf{};
+    TEST_ASSERT(flash.Read(std::numeric_limits<size_t>::max() - 8U,
+                           LibXR::RawData{rbuf.data(), kWriteSize}) ==
+                LibXR::ErrorCode::OUT_OF_RANGE);
+    TEST_ASSERT(flash.Read(kFlashSize, LibXR::RawData{rbuf.data(), kWriteSize}) ==
+                LibXR::ErrorCode::OUT_OF_RANGE);
+    TEST_ASSERT(flash.Read(0U, LibXR::RawData{nullptr, kWriteSize}) ==
+                LibXR::ErrorCode::ARG_ERR);
+    TEST_ASSERT(flash.Read(0U, LibXR::RawData{nullptr, 0U}) == LibXR::ErrorCode::OK);
 
     const std::array<uint8_t, kFlashSize> all_ff = MakeErasedImage();
     ExpectImageMatches(flash, path, all_ff.data());
 
     LibXR::LinuxBinaryFileFlash<kFlashSize> bad_flash("/dev/null/flash_bad.bin",
                                                       kEraseSize, kWriteSize);
-    std::array<uint8_t, kWriteSize> rbuf{};
     TEST_ASSERT(bad_flash.Read(0U, LibXR::RawData{rbuf.data(), rbuf.size()}) ==
                 LibXR::ErrorCode::FAILED);
     TEST_ASSERT(WriteFilled(bad_flash, 0U, kWriteSize, 0x5AU) ==
