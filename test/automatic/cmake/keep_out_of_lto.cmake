@@ -179,28 +179,28 @@ if(NOT _rc2d EQUAL 0 OR "${_o2d}\n${_e2d}" MATCHES "${_lto_warn}")
 endif()
 
 # 2e: INTERFACE library -flto and directory add_compile_options(-flto)
-foreach(
-  _e IN
-  ITEMS
-    "iface|missing_iface|add_library(iface_opts INTERFACE)\ntarget_compile_options(iface_opts INTERFACE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)missing_iface\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_link_libraries(app PRIVATE iface_opts)"
-    "dir|missing_dir_lto|add_compile_options(-flto)\nxr_keep_sources_out_of_lto(\"(^|/)missing_dir_lto\\\\.c$\" REQUIRED)\nadd_executable(app app.c)"
-)
-  string(REPLACE "|" ";" _ep "${_e}")
-  list(GET _ep 0 _tag)
-  list(GET _ep 1 _miss)
-  list(GET _ep 2 _body)
-  set(_esrc "${WORK}/case2e_${_tag}_src")
+function(_check_2e tag miss body)
+  set(_esrc "${WORK}/case2e_${tag}_src")
   file(MAKE_DIRECTORY "${_esrc}")
   file(WRITE "${_esrc}/app.c" "int main(void) { return 0; }\n")
   file(
     WRITE "${_esrc}/CMakeLists.txt"
-    "cmake_minimum_required(VERSION 3.19)\nproject(lto_${_tag} LANGUAGES C)\ninclude(\"${CHECK}\")\n${_body}\n"
+    "cmake_minimum_required(VERSION 3.19)\nproject(lto_${tag} LANGUAGES C)\ninclude(\"${CHECK}\")\n${body}\n"
   )
   _check_cfg(
-    "case2e_${_tag}" "${_esrc}" "${WORK}/case2e_${_tag}_bin"
-    MATCH "${_lto_warn}, but '[^']*${_miss}"
+    "case2e_${tag}" "${_esrc}" "${WORK}/case2e_${tag}_bin"
+    MATCH "${_lto_warn}, but '[^']*${miss}"
   )
-endforeach()
+endfunction()
+
+_check_2e(
+  iface missing_iface
+  "add_library(iface_opts INTERFACE)\ntarget_compile_options(iface_opts INTERFACE -flto)\nxr_keep_sources_out_of_lto(\"(^|/)missing_iface\\\\.c$\" REQUIRED)\nadd_executable(app app.c)\ntarget_link_libraries(app PRIVATE iface_opts)"
+)
+_check_2e(
+  dir missing_dir_lto
+  "add_compile_options(-flto)\nxr_keep_sources_out_of_lto(\"(^|/)missing_dir_lto\\\\.c$\" REQUIRED)\nadd_executable(app app.c)"
+)
 
 # 2f: zero built-in xr_keep_sources_out_of_lto calls + post-setup LIBXR_EXTRA_NO_LTO_SOURCES
 set(_s2f "${WORK}/case2f_src")
