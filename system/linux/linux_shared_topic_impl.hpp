@@ -2638,6 +2638,8 @@ class LinuxSharedTopic : public Topic
   {
     SubscriberControl& control = mapping_->subscribers[subscriber_index];
     const uint32_t expected_gen = SubGenOf(expected_lifecycle);
+    const uint64_t expected_base =
+        expected_lifecycle & ~(SUB_INFLIGHT_MASK << SUB_INFLIGHT_SHIFT);
     uint64_t cur = control.lifecycle.load(std::memory_order_acquire);
     uint32_t reclaimed_gen = expected_gen;
 
@@ -2645,6 +2647,11 @@ class LinuxSharedTopic : public Topic
     {
       const uint32_t state = SubStateOf(cur);
       if (state == SUB_FREE || SubGenOf(cur) != expected_gen || SubInflightOf(cur) != 0U)
+      {
+        return false;
+      }
+      if (cur != expected_base &&
+          CheckSubscriberLiveness(subscriber_index, cur) != ProcessLiveness::DEAD)
       {
         return false;
       }
