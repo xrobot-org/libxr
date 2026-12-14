@@ -8,6 +8,7 @@
  */
 
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -15,6 +16,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -91,7 +93,7 @@ void RunQueueNumTwoWraparoundStressScenario()
     AssertFrame(*recv_data.GetData(), 300);
     recv_data.Reset();
 
-    std::atomic<bool> producer_done{false};
+    std::atomic<uint32_t> producer_done{0U};
     std::thread producer(
         [&]()
         {
@@ -101,11 +103,11 @@ void RunQueueNumTwoWraparoundStressScenario()
             FillFrame(tx, seq);
             TEST_ASSERT(publisher.Publish(tx) == LibXR::ErrorCode::OK);
           }
-          producer_done.store(true, std::memory_order_release);
+          producer_done.store(1U, std::memory_order_release);
         });
 
     uint32_t last_seq = 300;
-    while (!producer_done.load(std::memory_order_acquire) ||
+    while (producer_done.load(std::memory_order_acquire) == 0U ||
            subscriber.GetPendingNum() > 0)
     {
       TEST_ASSERT(subscriber.GetPendingNum() <= 1);
@@ -139,6 +141,7 @@ void RunSharedDataOutlivesNameSubscriberScenario()
   MakeTopicName(topic_name, sizeof(topic_name), "linux_shm_data_lifetime");
   UNUSED(SharedTopic::Remove(topic_name));
 
+  // 1. Name-opened Subscriber destruction + move of SharedData.
   {
     LibXR::LinuxSharedTopicConfig config;
     config.slot_num = 1;
@@ -163,7 +166,6 @@ void RunSharedDataOutlivesNameSubscriberScenario()
       TEST_ASSERT(held.Valid());
     }
 
-    // Name-opened Subscriber and its owned_topic_ are now destroyed.
     SharedData moved_held = std::move(held);
     TEST_ASSERT(!held.Valid());
     TEST_ASSERT(moved_held.Valid());
@@ -180,10 +182,80 @@ void RunSharedDataOutlivesNameSubscriberScenario()
     VerifyAllSlotsReclaimable(publisher, config.slot_num);
   }
 
+  // 2. Duplicate broadcast borrow of the same slot by two subscribers in one process,
+  // both destroyed before either SharedData handle is reset.
+  UNUSED(SharedTopic::Remove(topic_name));
+  MakeTopicName(topic_name, sizeof(topic_name), "linux_shm_dup_detached");
+  UNUSED(SharedTopic::Remove(topic_name));
+  {
+    LibXR::LinuxSharedTopicConfig config;
+    config.slot_num = 1;
+    config.subscriber_num = 2;
+    config.queue_num = 2;
+
+    SharedTopic publisher(topic_name, config);
+    TEST_ASSERT(publisher.Valid());
+
+    SharedData held_a;
+    SharedData held_b;
+    {
+      SharedSubscriber sub_a(topic_name);
+      SharedSubscriber sub_b(topic_name);
+      TEST_ASSERT(sub_a.Valid());
+      TEST_ASSERT(sub_b.Valid());
+
+      IPCFrame frame = {};
+      FillFrame(frame, 702);
+      TEST_ASSERT(publisher.Publish(frame) == LibXR::ErrorCode::OK);
+
+      TEST_ASSERT(sub_a.Wait(held_a, SHORT_WAIT_MS) == LibXR::ErrorCode::OK);
+      TEST_ASSERT(sub_b.Wait(held_b, SHORT_WAIT_MS) == LibXR::ErrorCode::OK);
+    }
+
+    SharedData probe;
+    TEST_ASSERT(publisher.CreateData(probe) == LibXR::ErrorCode::FULL);
+    held_a.Reset();
+    TEST_ASSERT(publisher.CreateData(probe) == LibXR::ErrorCode::FULL);
+    AssertFrame(*held_b.GetData(), 702);
+    held_b.Reset();
+    VerifyAllSlotsReclaimable(publisher, config.slot_num);
+  }
+
+  // 3. Detached table must hold all slot_num * subscriber_num simultaneous borrows
+  // without blocking (e.g. slot_num=17, subscriber_num=1).
+  UNUSED(SharedTopic::Remove(topic_name));
+  MakeTopicName(topic_name, sizeof(topic_name), "linux_shm_detached_17");
+  UNUSED(SharedTopic::Remove(topic_name));
+  {
+    LibXR::LinuxSharedTopicConfig config;
+    config.slot_num = 17;
+    config.subscriber_num = 1;
+    config.queue_num = 2;
+
+    SharedTopic publisher(topic_name, config);
+    TEST_ASSERT(publisher.Valid());
+
+    std::vector<SharedData> detached_handles(config.slot_num);
+    for (uint32_t i = 0; i < config.slot_num; ++i)
+    {
+      SharedSubscriber sub(topic_name);
+      TEST_ASSERT(sub.Valid());
+      IPCFrame frame = {};
+      FillFrame(frame, 710U + i);
+      TEST_ASSERT(publisher.Publish(frame) == LibXR::ErrorCode::OK);
+      TEST_ASSERT(sub.Wait(detached_handles[i], SHORT_WAIT_MS) == LibXR::ErrorCode::OK);
+    }
+
+    SharedData full_probe;
+    TEST_ASSERT(publisher.CreateData(full_probe) == LibXR::ErrorCode::FULL);
+    detached_handles.clear();
+    VerifyAllSlotsReclaimable(publisher, config.slot_num);
+  }
+
+  // 4. Child process dies after destroying Subscriber while keeping SharedData alive.
   UNUSED(SharedTopic::Remove(topic_name));
   MakeTopicName(topic_name, sizeof(topic_name), "linux_shm_detached_dead");
   UNUSED(SharedTopic::Remove(topic_name));
-
   {
     LibXR::LinuxSharedTopicConfig config;
     config.slot_num = 1;
@@ -224,7 +296,6 @@ void RunSharedDataOutlivesNameSubscriberScenario()
           _exit(53);
         }
       }
-      // Subscriber is destroyed while detached_hold still pins the slot.
       uint8_t go = 0;
       if (read(go_pipe[0], &go, sizeof(go)) != static_cast<ssize_t>(sizeof(go)))
       {
@@ -241,7 +312,7 @@ void RunSharedDataOutlivesNameSubscriberScenario()
                 static_cast<ssize_t>(sizeof(ready)));
 
     IPCFrame frame = {};
-    FillFrame(frame, 702);
+    FillFrame(frame, 750);
     TEST_ASSERT(publisher.Publish(frame) == LibXR::ErrorCode::OK);
 
     uint8_t go = 1;
@@ -259,7 +330,7 @@ void RunSharedDataOutlivesNameSubscriberScenario()
 void RunMultiWaitDeadSubscriberReclaimScenario()
 {
   auto run_case = [](const char* prefix, uint32_t slot_num, uint32_t hold_first_idx,
-                     uint32_t hold_second_idx, uint32_t total_publishes)
+                     uint32_t hold_second_idx, uint32_t total_publishes, bool use_sigkill)
   {
     char topic_name[96] = {};
     MakeTopicName(topic_name, sizeof(topic_name), prefix);
@@ -341,10 +412,25 @@ void RunMultiWaitDeadSubscriberReclaimScenario()
       TEST_ASSERT(read(ack_pipe[0], &ack, sizeof(ack)) ==
                   static_cast<ssize_t>(sizeof(ack)));
 
-      uint8_t cmd = 1;
-      TEST_ASSERT(write(cmd_pipe[1], &cmd, sizeof(cmd)) ==
-                  static_cast<ssize_t>(sizeof(cmd)));
-      ExpectChildExit(child);
+      if (use_sigkill)
+      {
+        TEST_ASSERT(kill(child, SIGKILL) == 0);
+        int status = 0;
+        TEST_ASSERT(waitpid(child, &status, 0) == child);
+        TEST_ASSERT(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+      }
+      else
+      {
+        uint8_t cmd = 1;
+        TEST_ASSERT(write(cmd_pipe[1], &cmd, sizeof(cmd)) ==
+                    static_cast<ssize_t>(sizeof(cmd)));
+        ExpectChildExit(child);
+      }
+
+      // Even a new Attach() must succeed when slots aren't full.
+      SharedSubscriber reattached(topic_name);
+      TEST_ASSERT(reattached.Valid());
+      reattached.Reset();
 
       VerifyAllSlotsReclaimable(publisher, slot_num);
       TEST_ASSERT(publisher.GetSubscriberNum() == 0);
@@ -356,8 +442,8 @@ void RunMultiWaitDeadSubscriberReclaimScenario()
     UNUSED(SharedTopic::Remove(topic_name));
   };
 
-  run_case("linux_shm_multi_hold", 3, 0, 1, 2);
-  run_case("linux_shm_multi_word", 80, 1, 70, 72);
+  run_case("linux_shm_multi_hold", 3, 0, 1, 2, true);
+  run_case("linux_shm_multi_word", 80, 1, 70, 72, false);
 }
 
 void RunConcurrentCreatorConvergenceAndStaleInitScenario()
@@ -374,52 +460,45 @@ void RunConcurrentCreatorConvergenceAndStaleInitScenario()
     config.queue_num = 4;
 
     constexpr int THREAD_NUM = 4;
-    std::atomic<int> ready_count{0};
-    std::atomic<bool> start_flag{false};
-    std::atomic<int> success_count{0};
-    std::atomic<int> busy_count{0};
-
+    std::atomic<uint32_t> start_flag{0U};
+    std::vector<std::unique_ptr<SharedTopic>> results(THREAD_NUM);
     std::vector<std::thread> threads;
-    std::unique_ptr<SharedTopic> winner;
-    std::mutex winner_mutex;
 
     for (int t = 0; t < THREAD_NUM; ++t)
     {
       threads.emplace_back(
-          [&]()
+          [&, t]()
           {
-            ready_count.fetch_add(1, std::memory_order_acq_rel);
-            while (!start_flag.load(std::memory_order_acquire))
+            while (start_flag.load(std::memory_order_acquire) == 0U)
             {
               std::this_thread::yield();
             }
-            auto candidate = std::make_unique<SharedTopic>(topic_name, config);
-            if (candidate->Valid())
-            {
-              success_count.fetch_add(1, std::memory_order_relaxed);
-              std::lock_guard<std::mutex> lock(winner_mutex);
-              winner = std::move(candidate);
-            }
-            else
-            {
-              TEST_ASSERT(candidate->GetError() == LibXR::ErrorCode::BUSY);
-              busy_count.fetch_add(1, std::memory_order_relaxed);
-            }
+            results[t] = std::make_unique<SharedTopic>(topic_name, config);
           });
     }
 
-    while (ready_count.load(std::memory_order_acquire) < THREAD_NUM)
-    {
-      std::this_thread::yield();
-    }
-    start_flag.store(true, std::memory_order_release);
+    start_flag.store(1U, std::memory_order_release);
     for (auto& th : threads)
     {
       th.join();
     }
 
-    TEST_ASSERT(success_count.load() == 1);
-    TEST_ASSERT(busy_count.load() == THREAD_NUM - 1);
+    std::unique_ptr<SharedTopic> winner;
+    int success_count = 0;
+    for (auto& candidate : results)
+    {
+      if (candidate->Valid())
+      {
+        ++success_count;
+        winner = std::move(candidate);
+      }
+      else
+      {
+        TEST_ASSERT(candidate->GetError() == LibXR::ErrorCode::BUSY);
+      }
+    }
+
+    TEST_ASSERT(success_count == 1);
     TEST_ASSERT(winner != nullptr && winner->Valid());
 
     SharedSubscriber subscriber(topic_name);
@@ -442,24 +521,28 @@ void RunConcurrentCreatorConvergenceAndStaleInitScenario()
     config.subscriber_num = 2;
     config.queue_num = 4;
 
-    int go_pipe[2] = {-1, -1};
+    int start_pipe[2] = {-1, -1};
+    int exit_pipe[2] = {-1, -1};
     int done_pipe[2] = {-1, -1};
-    TEST_ASSERT(pipe(go_pipe) == 0);
+    TEST_ASSERT(pipe(start_pipe) == 0);
+    TEST_ASSERT(pipe(exit_pipe) == 0);
     TEST_ASSERT(pipe(done_pipe) == 0);
 
-    auto spawn_creator = [&](int idx) -> pid_t
+    auto spawn_creator = [&]() -> pid_t
     {
       pid_t pid = fork();
       TEST_ASSERT(pid >= 0);
       if (pid == 0)
       {
-        close(go_pipe[1]);
+        close(start_pipe[1]);
+        close(exit_pipe[1]);
         close(done_pipe[0]);
-        uint8_t go = 0;
-        if (read(go_pipe[0], &go, sizeof(go)) != static_cast<ssize_t>(sizeof(go)))
+
+        uint8_t byte = 0;
+        while (read(start_pipe[0], &byte, sizeof(byte)) > 0)
         {
-          _exit(71);
         }
+
         SharedTopic pub(topic_name, config);
         uint8_t status = pub.Valid() ? 1U : 2U;
         if (!pub.Valid() && pub.GetError() != LibXR::ErrorCode::BUSY)
@@ -471,24 +554,23 @@ void RunConcurrentCreatorConvergenceAndStaleInitScenario()
         {
           _exit(72);
         }
-        uint8_t hold = 0;
-        if (read(go_pipe[0], &hold, sizeof(hold)) < 0)
+
+        while (read(exit_pipe[0], &byte, sizeof(byte)) > 0)
         {
-          _exit(73);
         }
-        _exit(idx);
+        _exit(0);
       }
       return pid;
     };
 
-    pid_t p0 = spawn_creator(0);
-    pid_t p1 = spawn_creator(0);
-    close(go_pipe[0]);
+    pid_t p0 = spawn_creator();
+    pid_t p1 = spawn_creator();
+    close(start_pipe[0]);
+    close(exit_pipe[0]);
     close(done_pipe[1]);
 
-    uint8_t go_bytes[2] = {1U, 1U};
-    TEST_ASSERT(write(go_pipe[1], go_bytes, sizeof(go_bytes)) ==
-                static_cast<ssize_t>(sizeof(go_bytes)));
+    // Broadcast start to both children via EOF on start_pipe.
+    close(start_pipe[1]);
 
     uint8_t s0 = 0;
     uint8_t s1 = 0;
@@ -496,7 +578,7 @@ void RunConcurrentCreatorConvergenceAndStaleInitScenario()
     TEST_ASSERT(read(done_pipe[0], &s1, sizeof(s1)) == static_cast<ssize_t>(sizeof(s1)));
     TEST_ASSERT((s0 == 1U && s1 == 2U) || (s0 == 2U && s1 == 1U));
 
-    close(go_pipe[1]);
+    close(exit_pipe[1]);
     close(done_pipe[0]);
     ExpectChildExit(p0, 0);
     ExpectChildExit(p1, 0);
@@ -560,10 +642,11 @@ void RunConcurrentAttachDetachPublishScenario()
     SharedTopic publisher(topic_name, config);
     TEST_ASSERT(publisher.Valid());
 
-    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> stop{0U};
+    std::atomic<uint64_t> received_total{0ULL};
     auto churn_worker = [&](LibXR::LinuxSharedSubscriberMode mode)
     {
-      while (!stop.load(std::memory_order_acquire))
+      while (stop.load(std::memory_order_acquire) == 0U)
       {
         SharedSubscriber sub(topic_name, mode);
         if (!sub.Valid())
@@ -578,6 +661,7 @@ void RunConcurrentAttachDetachPublishScenario()
             const IPCFrame* frame = item.GetData();
             TEST_ASSERT(frame != nullptr);
             AssertFrame(*frame, frame->seq);
+            received_total.fetch_add(1ULL, std::memory_order_relaxed);
           }
         }
       }
@@ -588,17 +672,22 @@ void RunConcurrentAttachDetachPublishScenario()
     std::thread t_rr(churn_worker, LibXR::LinuxSharedSubscriberMode::BALANCE_RR);
 
     IPCFrame frame = {};
-    for (uint32_t seq = 1; seq <= 250; ++seq)
+    for (uint32_t seq = 1; seq <= 400; ++seq)
     {
       FillFrame(frame, seq);
       const LibXR::ErrorCode pub_ans = publisher.Publish(frame);
       TEST_ASSERT(pub_ans == LibXR::ErrorCode::OK || pub_ans == LibXR::ErrorCode::FULL);
+      if ((seq % 20U) == 0U)
+      {
+        usleep(500);
+      }
     }
 
-    stop.store(true, std::memory_order_release);
+    stop.store(1U, std::memory_order_release);
     t_drop.join();
     t_rr.join();
 
+    TEST_ASSERT(received_total.load(std::memory_order_acquire) > 0ULL);
     VerifyAllSlotsReclaimable(publisher, config.slot_num);
   }
 
