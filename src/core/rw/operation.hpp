@@ -168,9 +168,14 @@ class Operation
  * Timeout detaches the caller. A late completion clears the state without waking it.
  *
  * @note 不得在前一次已超时分离（`DETACHED`）或已取消（`Cancel()`）的操作仍可能调用
- *       `TryPost()` 时复用（`Start()`）或销毁本对象。
+ *       `TryPost()` 时复用（`Start()`）或销毁本对象；每次 `Start()` 须传入独占且初始
+ *       计数为零的信号量。`Cancel()` 直接写回 `IDLE`，不能撤销已进入 `CLAIMED` 的通知，
+ *       因此须与完成方串行或确保无迟到 `TryPost()` 后再取消或复用。
  *       Must NOT be reused (`Start()`) or destroyed while a previously `DETACHED` or
- *       `Cancel()`ed operation can still invoke `TryPost()`.
+ *       `Cancel()`ed operation can still invoke `TryPost()`. Each `Start()` requires a
+ *       dedicated semaphore with zero initial tokens. `Cancel()` stores `IDLE` directly
+ *       and cannot retract an already-`CLAIMED` completion, so serialize `Cancel()` with
+ *       completion or ensure no late `TryPost()` can arrive before canceling or reusing.
  */
 class AsyncBlockWait
 {
@@ -186,7 +191,8 @@ class AsyncBlockWait
 
   /**
    * @brief 绑定信号量并开始等待 / Bind a semaphore and start waiting.
-   * @param sem 本次等待使用的信号量 / Semaphore for this wait.
+   * @param sem 本次等待使用的信号量（独占且初始无残留计数） / Semaphore for this wait
+   *            (dedicated, zero initial count).
    * @pre 当前必须处于 `IDLE` 状态；不得在前一次已 `DETACHED` 或 `Cancel()`
    *      的操作仍可能调用 `TryPost()` 时调用 `Start()` 复用本等待器。
    *      Must be in `IDLE` state; must NOT reuse this waiter via `Start()` while a
@@ -202,8 +208,9 @@ class AsyncBlockWait
 
   /**
    * @brief 清除等待状态，不发送通知 / Clear the wait state without posting.
-   * @note 仅在确认不会再有迟到 `TryPost()` 时才可随后调用 `Start()`。
-   *       Subsequent `Start()` is valid only once no late `TryPost()` can still arrive.
+   * @note 仅在不会再有并发或迟到 `TryPost()` 时调用，且须确认无滞留后才可再次 `Start()`。
+   *       Call only when no concurrent or late `TryPost()` can still arrive, and verify
+   *       none remains before calling `Start()` again.
    */
   void Cancel() { state_.store(State::IDLE, std::memory_order_release); }
 

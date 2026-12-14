@@ -190,5 +190,15 @@ void test_terminal()
   }
   TEST_ASSERT(command_not_found_count == 2);
 
+  // 结束前满足最后一笔挂起读请求，保证销毁 Terminal 和 Pipe 时没有在途异步读。
+  // Settle the final pending read before ~Terminal() and ~Pipe() run.
+  {
+    LibXR::WriteOperation settle_op;
+    TEST_ASSERT(input.GetWritePort()(LibXR::ConstRawData{"\n", 1U}, settle_op) ==
+                LibXR::ErrorCode::OK);
+    TEST_ASSERT(terminal.read_status_.load(std::memory_order_acquire) ==
+                LibXR::ReadOperation::OperationPollingStatus::DONE);
+  }
+
   TestTerminalDestructorUnbindsStdioStream();
 }

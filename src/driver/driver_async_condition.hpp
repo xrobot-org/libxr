@@ -132,13 +132,15 @@ class DriverAsyncCondition
    * 1`， 见 `system/freertos/libxr_system.cpp` 静态断言）。通用节拍层仍支持整毫秒周期
    *       （`configTICK_RATE_HZ` 整除 1000 且不大于 1000）：节拍不是 1 kHz 时
    * `elapsed_ms` 为节拍周期，等待按整节拍计，只会变长，不会变短（例如 100 Hz 时 5 ms
-   * 实际为 10~20 ms）。tickless idle 跳过的节拍不经 OnTick，等待推迟到下一次唤醒。
+   * 实际为 10~20 ms）。tickless idle 跳过的节拍不经 OnTick，唤醒后仅继续按实际传入的
+   * `elapsed_ms` 推进，不会补回跳过期间的时间。
    *       `system/freertos` enforces `configTICK_RATE_HZ == 1000` (`portTICK_PERIOD_MS ==
    * 1`, static_assert in `system/freertos/libxr_system.cpp`). The generic tick layer
    *       supports whole-millisecond periods (`configTICK_RATE_HZ` divides 1000 and is at
    *       most 1000): at rates below 1 kHz `elapsed_ms` is the tick period and waits
    * count whole ticks (longer, never shorter; e.g. 10 to 20 ms for 5 ms at 100 Hz). Ticks
-   * skipped by tickless idle do not pass OnTick; waits end at next wake-up.
+   * skipped by tickless idle do not pass OnTick; after wake-up, waits resume advancing
+   * only by subsequent `elapsed_ms` deliveries without compensating skipped time.
    */
   static void OnTick(uint32_t elapsed_ms = 1);
 

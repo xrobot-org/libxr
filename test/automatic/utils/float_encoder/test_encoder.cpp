@@ -6,13 +6,35 @@
  * Check quantization error, endpoints, clamping, zero, one-bit encoding and infinities.
  */
 
+#include <cfenv>
 #include <cfloat>
 #include <cmath>
+#include <limits>
 
 #include "float_encoder.hpp"
 #include "libxr_def.hpp"
 #include "test.hpp"
 #include "test_assert.hpp"
+
+namespace
+{
+
+template <int BITS, typename Scalar>
+void VerifyExtremeRange()
+{
+  constexpr Scalar MAX_VAL = std::numeric_limits<Scalar>::max();
+  const LibXR::FloatEncoder<BITS, Scalar> enc(-MAX_VAL, MAX_VAL);
+  TEST_ASSERT(enc.Encode(-MAX_VAL) == 0U);
+  TEST_ASSERT(enc.Encode(MAX_VAL) == enc.MaxInt());
+  const uint32_t mid_code = enc.Encode(Scalar(0));
+  TEST_ASSERT(mid_code >= (enc.MaxInt() / 2U) - 1U &&
+              mid_code <= (enc.MaxInt() / 2U) + 1U);
+  TEST_ASSERT(enc.Decode(0U) == -MAX_VAL);
+  TEST_ASSERT(enc.Decode(enc.MaxInt()) == MAX_VAL);
+  TEST_ASSERT(std::isfinite(enc.Decode(mid_code)));
+}
+
+}  // namespace
 
 void test_float_encoder()
 {
@@ -151,23 +173,18 @@ void test_float_encoder()
     UNUSED(decoded_nan && decoded_inf && decoded_ninf);
   }
 
-  // 9. Extreme finite ranges (max - min overflows Scalar): no inf/NaN
+  // 9. Extreme finite ranges (default & FE_TOWARDZERO rounding): no inf/NaN/saturation
   {
-    FloatEncoder<BITS> extreme_float(-FLT_MAX, FLT_MAX);
-    TEST_ASSERT(extreme_float.Encode(-FLT_MAX) == 0U);
-    TEST_ASSERT(extreme_float.Encode(FLT_MAX) == extreme_float.MaxInt());
-    const uint32_t mid_code = extreme_float.Encode(0.0f);
-    TEST_ASSERT(mid_code <= extreme_float.MaxInt());
-    TEST_ASSERT(extreme_float.Decode(0U) == -FLT_MAX);
-    TEST_ASSERT(extreme_float.Decode(extreme_float.MaxInt()) == FLT_MAX);
-    TEST_ASSERT(std::isfinite(extreme_float.Decode(mid_code)));
+    VerifyExtremeRange<BITS, float>();
+    VerifyExtremeRange<BITS, double>();
 
-    FloatEncoder<BITS, double> extreme_double(-DBL_MAX, DBL_MAX);
-    TEST_ASSERT(extreme_double.Encode(-DBL_MAX) == 0U);
-    TEST_ASSERT(extreme_double.Encode(DBL_MAX) == extreme_double.MaxInt());
-    TEST_ASSERT(extreme_double.Decode(0U) == -DBL_MAX);
-    TEST_ASSERT(extreme_double.Decode(extreme_double.MaxInt()) == DBL_MAX);
-    TEST_ASSERT(std::isfinite(extreme_double.Decode(extreme_double.Encode(0.0))));
+    const int prev_round = std::fegetround();
+    if (std::fesetround(FE_TOWARDZERO) == 0)
+    {
+      VerifyExtremeRange<BITS, float>();
+      VerifyExtremeRange<BITS, double>();
+      TEST_ASSERT(std::fesetround(prev_round) == 0);
+    }
   }
 
   // 10. Asymmetric finite range where max - min rounds up in binary32

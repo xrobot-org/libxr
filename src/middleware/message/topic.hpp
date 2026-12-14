@@ -58,15 +58,18 @@ constexpr void CheckTopicPayload()
  *       注册或查找表里保存原始名称字符串，也不执行字符串逐字节比对（以保持零动态
  *       字符串开销并与 `Topic::Server` 线缆协议头键一致）。调用方须保证同一域内各
  *       topic 名称以及全局各 domain 名称的 CRC32 互不碰撞；若不同名称发生偶然
- *       CRC32 碰撞，系统会将其视作同一 topic/domain（类型或发布者契约不同时在所有
- *       构建类型中触发致命错误；契约恰好一致时将共享同一实例）。
+ *       CRC32 碰撞，系统会将其视作同一 topic/domain（类型契约不同或原为单发布者却请求
+ *       `multi_publisher = true` 时在所有构建类型中触发致命错误；契约兼容时将共享同一
+ *       实例）。
  *       Identity contract: `Topic` and `Topic::Domain` identify names solely by their
  *       32-bit CRC32 key without storing original name strings or performing string
  *       comparisons at registration or lookup (keeping zero string overhead and matching
  *       `Topic::Server` wire header keys). Callers must ensure topic names within a
  *       domain and domain names globally have distinct CRC32 keys; an accidental CRC32
  *       collision is treated as the same topic/domain (raising a fatal contract error
- *       in every build type on mismatched contracts, or aliasing if contracts match).
+ *       in every build type on mismatched type contracts or requesting
+ *       `multi_publisher = true` on an existing single-publisher topic, or aliasing if
+ *       contracts are compatible).
  */
 class Topic
 {

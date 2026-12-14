@@ -38,7 +38,13 @@ class FloatEncoder
    * @pre `min` 与 `max` 均为有限值且满足 `min < max` / `min` and `max` must be finite
    *      with `min < max`.
    */
-  FloatEncoder(Scalar min, Scalar max) : min_(min), max_(max), range_(max - min) {}
+  FloatEncoder(Scalar min, Scalar max)
+      : min_(min),
+        max_(max),
+        range_(UseHalfScale(min, max) ? (max * Scalar(0.5) - min * Scalar(0.5))
+                                      : (max - min))
+  {
+  }
 
   /**
    * @brief 编码：将浮点数映射为无符号整数。
@@ -51,16 +57,9 @@ class FloatEncoder
   uint32_t Encode(Scalar value) const
   {
     Scalar clamped = std::fmin(std::fmax(value, min_), max_);
-    Scalar norm{};
-    if (std::isfinite(range_))
-    {
-      norm = (clamped - min_) / range_;
-    }
-    else
-    {
-      const Scalar half_range = max_ * Scalar(0.5) - min_ * Scalar(0.5);
-      norm = (clamped * Scalar(0.5) - min_ * Scalar(0.5)) / half_range;
-    }
+    Scalar norm = UseHalfScale(min_, max_)
+                      ? ((clamped * Scalar(0.5) - min_ * Scalar(0.5)) / range_)
+                      : ((clamped - min_) / range_);
 
     const uint32_t encoded = static_cast<uint32_t>(std::round(norm * MaxInt()));
     if constexpr (Bits > std::numeric_limits<Scalar>::digits)
@@ -91,23 +90,29 @@ class FloatEncoder
 
     Scalar norm = static_cast<Scalar>(encoded) / MaxInt();
     Scalar decoded{};
-    if (std::isfinite(range_))
+    if (UseHalfScale(min_, max_))
     {
-      decoded = min_ + norm * range_;
+      const Scalar step = norm * range_;
+      decoded = (min_ + step) + step;
     }
     else
     {
-      const Scalar half_range = max_ * Scalar(0.5) - min_ * Scalar(0.5);
-      const Scalar step = norm * half_range;
-      decoded = (min_ + step) + step;
+      decoded = min_ + norm * range_;
     }
     return std::fmin(std::fmax(decoded, min_), max_);
   }
 
  private:
+  static constexpr bool UseHalfScale(Scalar min, Scalar max) noexcept
+  {
+    return min < Scalar(0) && max > Scalar(0) &&
+           (max * Scalar(0.5) - min * Scalar(0.5)) >
+               (std::numeric_limits<Scalar>::max() * Scalar(0.5));
+  }
+
   Scalar min_;    ///< 浮点区间最小值
   Scalar max_;    ///< 浮点区间最大值
-  Scalar range_;  ///< 区间范围（max - min），极端对称大区间溢出时退回半跨度计算
+  Scalar range_;  ///< 区间跨度（常规为 max - min；极端大区间下为半跨度）
 };
 
 }  // namespace LibXR

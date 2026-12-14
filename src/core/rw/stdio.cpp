@@ -56,31 +56,32 @@ LibXR::Mutex* STDIO::EnsureWriteMutex()
 {
   static_assert(alignof(decltype(write_mutex_)) >=
                 std::atomic_ref<LibXR::Mutex*>::required_alignment);
-  auto* const creating =
+  auto* const CREATING =
       reinterpret_cast<LibXR::Mutex*>(static_cast<uintptr_t>(1));  // NOLINT
   std::atomic_ref<LibXR::Mutex*> mutex_ref(write_mutex_);
 
   for (;;)
   {
     LibXR::Mutex* mutex = mutex_ref.load(std::memory_order_acquire);
-    if (mutex != nullptr && mutex != creating)
+    if (mutex != nullptr && mutex != CREATING)
     {
       return mutex;
     }
 
-    if (mutex == nullptr)
+    if (mutex == nullptr &&
+        mutex_ref.compare_exchange_strong(mutex, CREATING, std::memory_order_acq_rel,
+                                          std::memory_order_acquire))
     {
-      LibXR::Mutex* expected = nullptr;
-      if (mutex_ref.compare_exchange_strong(expected, creating, std::memory_order_acq_rel,
-                                            std::memory_order_acquire))
-      {
-        mutex = new LibXR::Mutex();
-        mutex_ref.store(mutex, std::memory_order_release);
-        return mutex;
-      }
+      mutex = new LibXR::Mutex();
+      mutex_ref.store(mutex, std::memory_order_release);
+      return mutex;
     }
 
-    Thread::Yield();
+    // 固定优先级 RTOS
+    // 下必须挂起等待至少一个节拍，避免高优先级任务空转饿死低优先级创建者。 Fixed-priority
+    // RTOS backends require sleeping so a high-priority waiter cannot starve a
+    // lower-priority creator preempted before publishing the mutex.
+    Thread::Sleep(1U);
   }
 }
 

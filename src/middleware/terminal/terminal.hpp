@@ -106,7 +106,6 @@ class Terminal
       : read_status_(ReadOperation::OperationPollingStatus::READY),
         write_status_(WriteOperation::OperationPollingStatus::READY),
         MODE(MODE),
-        write_op_(),
         read_port_(read_port),
         write_port_(write_port),
         write_stream_(write_port_, write_op_),
@@ -121,9 +120,12 @@ class Terminal
     if (write_port == STDIO::write_)
     {
       write_mutex_ = STDIO::EnsureWriteMutex();
-      write_mutex_->Lock();
-      STDIO::write_stream_ = &write_stream_;
-      write_mutex_->Unlock();
+      if (write_mutex_->Lock() == ErrorCode::OK)
+      {
+        STDIO::write_stream_ = &write_stream_;
+        bound_stdio_ = true;
+        write_mutex_->Unlock();
+      }
     }
     else
     {
@@ -142,27 +144,32 @@ class Terminal
    */
   ~Terminal()
   {
-    if (write_mutex_ != nullptr)
+    if (bound_stdio_ && write_mutex_ != nullptr)
     {
-      write_mutex_->Lock();
+      const bool locked = (write_mutex_->Lock() == ErrorCode::OK);
       if (STDIO::write_stream_ == &write_stream_)
       {
         STDIO::write_stream_ = nullptr;
         (void)write_stream_.Commit();
       }
-      write_mutex_->Unlock();
+      if (locked)
+      {
+        write_mutex_->Unlock();
+      }
     }
   }
 
   /// 读完成方发布、轮询入口读取的状态 / Read completion status used by the polling entry.
   std::atomic<ReadOperation::OperationPollingStatus> read_status_;
-  /// 写完成方发布的轮询状态 / Polling status published by write completion.
+  /// 保留的写轮询状态字段（默认 `write_op_` 为 `NONE`，不会由流完成自动更新）/
+  /// Retained write polling status field (default `write_op_` uses `NONE`, so stream
+  /// completions do not update it automatically).
   std::atomic<WriteOperation::OperationPollingStatus> write_status_;
 
-  const Mode MODE;                  ///< 终端换行模式 / Terminal line feed mode
-  WriteOperation write_op_;         ///< 终端写操作 / Terminal write operation
-  ReadPort* read_port_;             ///< 读取端口 / Read port
-  WritePort* write_port_;           ///< 写入端口 / Write port
+  const Mode MODE;           ///< 终端换行模式 / Terminal line feed mode
+  WriteOperation write_op_;  ///< 终端写操作（默认 `NONE`）/ Terminal write op (`NONE`)
+  ReadPort* read_port_;      ///< 读取端口 / Read port
+  WritePort* write_port_;    ///< 写入端口 / Write port
   WritePort::Stream write_stream_;  ///< 写入流 / Write stream
 
   LibXR::Mutex* write_mutex_ = nullptr;  ///< 写入端口互斥锁 / Write port mutex
@@ -189,6 +196,8 @@ class Terminal
   char linefeed_char_ = '\0';   ///< 上一个换行字符 / Previous line feed character
   bool line_truncated_ =
       false;  ///< 当前输入行丢弃过超长字符 / Characters beyond MAX_LINE_SIZE were dropped
+  bool bound_stdio_ = false;  ///< 构造时是否绑定了全局 STDIO 写流 / Bound global STDIO
+                              ///< write stream at init
 
   /**
    * @brief 行编辑、显示与历史记录实现 / Line editing, display, and command history.

@@ -271,15 +271,11 @@ ErrorCode WritePort::CommitQueued(size_t size, WriteOperation& op, bool in_isr)
   DEV_ASSERT_FROM_CALLBACK(push_result == ErrorCode::OK, in_isr);
   request.op.MarkAsRunning();
 
-  PublishQueuedRequest(request.op.type == WriteOperation::OperationType::BLOCK
-                           ? Phase::BLOCK_WAITING
-                           : Phase::IDLE,
-                       in_isr);
+  const bool is_block = request.op.type == WriteOperation::OperationType::BLOCK;
+  PublishQueuedRequest(is_block ? Phase::BLOCK_WAITING : Phase::IDLE, in_isr);
   NotifyBackend(in_isr);
 
-  return request.op.type == WriteOperation::OperationType::BLOCK
-             ? WaitForBlock(request.op)
-             : ErrorCode::OK;
+  return is_block ? WaitForBlock(request.op) : ErrorCode::OK;
 }
 
 ErrorCode WritePort::CommitAdmission([[maybe_unused]] size_t size, WriteOperation& op,

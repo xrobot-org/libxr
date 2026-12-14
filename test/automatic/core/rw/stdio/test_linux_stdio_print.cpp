@@ -312,15 +312,65 @@ void TestStdioTruncation()
 
 void TestStdioConcurrentLazyMutexInit()
 {
-  // 多个线程在 write_mutex_ 为空时并发首次调用 STDIO::Print，必须共用同一把延迟创建的
-  // 互斥锁并完整写出全部消息，不发生重复解锁或数据损坏。
-  // Concurrent first STDIO::Print calls with null write_mutex_ must share one lazily
-  // created mutex and write every message intact without mutex corruption.
+  // 多个线程在 write_mutex_ 为空时并发首次初始化或打印，必须共用同一把延迟创建的
+  // 互斥锁并完整写出全部消息，不发生重复分配或数据损坏。
+  // Concurrent first EnsureWriteMutex() / STDIO::Print calls with null write_mutex_ must
+  // publish one shared mutex across all threads and write every message intact.
   constexpr uint32_t THREADS = 4U;
+  constexpr uint32_t ROUNDS = 8U;
 
   auto* old_write = LibXR::STDIO::write_;
   auto* old_mutex = LibXR::STDIO::write_mutex_;
   auto* old_stream = LibXR::STDIO::write_stream_;
+
+  for (uint32_t round = 0; round < ROUNDS; ++round)
+  {
+    LibXR::STDIO::write_mutex_ = nullptr;
+    std::atomic<uint32_t> ready{0U};
+    std::atomic<uint32_t> start{0U};
+    std::array<LibXR::Mutex*, THREADS> seen{};
+    std::vector<std::thread> workers;
+    workers.reserve(THREADS);
+
+    for (uint32_t i = 0; i < THREADS; ++i)
+    {
+      workers.emplace_back(
+          [i, &ready, &start, &seen]()
+          {
+            ready.fetch_add(1U, std::memory_order_release);
+            while (start.load(std::memory_order_acquire) == 0U)
+            {
+              std::this_thread::yield();
+            }
+            seen[i] = LibXR::STDIO::EnsureWriteMutex();
+          });
+    }
+
+    while (ready.load(std::memory_order_acquire) != THREADS)
+    {
+      std::this_thread::yield();
+    }
+    start.store(1U, std::memory_order_release);
+    for (auto& w : workers)
+    {
+      w.join();
+    }
+
+    LibXR::Mutex* published = LibXR::STDIO::write_mutex_;
+    if (published == nullptr)
+    {
+      Fail("concurrent EnsureWriteMutex left write_mutex_ null");
+    }
+    for (uint32_t i = 0; i < THREADS; ++i)
+    {
+      if (seen[i] != published)
+      {
+        Fail("concurrent EnsureWriteMutex returned distinct mutex instances");
+      }
+    }
+    delete published;
+    LibXR::STDIO::write_mutex_ = nullptr;
+  }
 
   LibXR::Pipe pipe(256);
   LibXR::STDIO::write_ = &pipe.GetWritePort();

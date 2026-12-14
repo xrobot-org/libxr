@@ -38,9 +38,10 @@ class STDIO
    *       调用方（绝不销毁已分配互斥锁，兼容 FreeRTOS `heap_1`）。不得与外部测试代码
    *       对 `STDIO::write_mutex_` 的非同步重绑并发执行。
    *       When `write_mutex_` is initially null, exactly one caller allocates and
-   *       publishes the mutex while concurrent callers wait (never deletes an allocated
-   *       mutex, preserving FreeRTOS `heap_1` compatibility). Must not race with
-   *       unsynchronized test-harness rebinding of `STDIO::write_mutex_`.
+   *       publishes the mutex while concurrent callers sleep briefly until published
+   *       (never deletes an allocated mutex, preserving FreeRTOS `heap_1`
+   *       compatibility). Must not race with unsynchronized test-harness rebinding of
+   *       `STDIO::write_mutex_`.
    */
   [[nodiscard]] static LibXR::Mutex* EnsureWriteMutex();
 
@@ -78,20 +79,6 @@ class STDIO
      * current session
      */
     [[nodiscard]] size_t RetainedSize() const { return retained_size_; }
-
-    /**
-     * @brief 获取或并发安全地懒初始化全局 `write_mutex_` / Get or thread-safely
-     * lazy-initialize the global `write_mutex_`
-     * @return 已就绪的全局写互斥锁指针 / Ready global write mutex pointer
-     * @note 若首次调用时 `write_mutex_` 为空，仅允许一个调用方分配全局互斥锁并发布给其余
-     *       调用方（绝不销毁已分配互斥锁，兼容 FreeRTOS `heap_1`）。不得与外部测试代码
-     *       对 `STDIO::write_mutex_` 的非同步重绑并发执行。
-     *       When `write_mutex_` is initially null, exactly one caller allocates and
-     *       publishes the mutex while concurrent callers wait (never deletes an allocated
-     *       mutex, preserving FreeRTOS `heap_1` compatibility). Must not race with
-     *       unsynchronized test-harness rebinding of `STDIO::write_mutex_`.
-     */
-    [[nodiscard]] static LibXR::Mutex* EnsureWriteMutex();
 
    private:
     WritePort::Stream& stream_;  ///< 接收保留字节的活动流会话。
