@@ -13,12 +13,24 @@
  * @brief 获取数据库中的键值
  *        Retrieve the key's value from the database.
  * @param key 需要获取的键 / Key to retrieve.
- * @return 操作结果，如果找到则返回 `ErrorCode::OK`，否则返回 `ErrorCode::NOT_FOUND`
- *         Operation result, returns `ErrorCode::OK` if found, otherwise
- *         `ErrorCode::NOT_FOUND`.
+ * @return 找到且记录大小一致返回 `ErrorCode::OK`；键不存在或键名超过
+ *         `MAX_KEY_NAME_LENGTH` 返回 `ErrorCode::NOT_FOUND`；记录大小不一致返回
+ *         `ErrorCode::FAILED`；键名为空指针返回 `ErrorCode::ARG_ERR`。
+ *         Returns `ErrorCode::OK` if found with a matching size, `ErrorCode::NOT_FOUND`
+ *         if absent or name exceeds `MAX_KEY_NAME_LENGTH`, `ErrorCode::FAILED` if stored
+ *         size differs, and `ErrorCode::ARG_ERR` if `key.name_` is null.
  */
 ErrorCode Get(Database::KeyBase& key) override
 {
+  if (key.name_ == nullptr)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  if (std::strlen(key.name_) > MAX_KEY_NAME_LENGTH)
+  {
+    return ErrorCode::NOT_FOUND;
+  }
+
   auto ans = SearchKey(key.name_);
   if (!ans)
   {
@@ -43,7 +55,13 @@ ErrorCode Get(Database::KeyBase& key) override
  *        Set the key's value in the database.
  * @param key 目标键 / Target key.
  * @param data 需要存储的新值 / New value to store.
- * @return 操作结果 / Operation result.
+ * @return 成功返回 `ErrorCode::OK`；键名为空、长度超限或数据尺寸超限返回
+ *         `ErrorCode::ARG_ERR`；键不存在或尺寸不匹配返回 `ErrorCode::FAILED`；主块空间
+ *         不足返回 `ErrorCode::FULL`。
+ *         Returns `ErrorCode::OK` on success, `ErrorCode::ARG_ERR` if `key.name_` is
+ *         null or exceeds `MAX_KEY_NAME_LENGTH` or `data.size_` exceeds format limits,
+ *         `ErrorCode::FAILED` if missing or size mismatches, and `ErrorCode::FULL` if
+ *         storage is full.
  */
 ErrorCode Set(KeyBase& key, RawData data) override
 {
@@ -53,7 +71,13 @@ ErrorCode Set(KeyBase& key, RawData data) override
 /**
  * @brief 添加新键到数据库 / Add a new key to the database.
  * @param key 需要添加的键 / Key to add.
- * @return 操作结果 / Operation result.
+ * @return 成功返回 `ErrorCode::OK`；键名为空、长度超限或数据尺寸超限返回
+ *         `ErrorCode::ARG_ERR`；空间不足返回 `ErrorCode::FULL`；同名已存在且尺寸不同返回
+ *         `ErrorCode::FAILED`。
+ *         Returns `ErrorCode::OK` on success, `ErrorCode::ARG_ERR` if `key.name_` is
+ *         null or exceeds `MAX_KEY_NAME_LENGTH` or payload exceeds format limits,
+ *         `ErrorCode::FULL` if storage is full, and `ErrorCode::FAILED` if an existing
+ *         key has a different size.
  */
 ErrorCode Add(KeyBase& key) override
 {

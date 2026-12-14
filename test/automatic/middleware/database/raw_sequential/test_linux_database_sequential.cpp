@@ -9,6 +9,7 @@
  */
 
 #include <memory>
+#include <string>
 
 #include "middleware/database/linux_database_test_common.hpp"
 #include "test_assert.hpp"
@@ -115,12 +116,76 @@ void TestDatabaseSequentialSaveCurrentValue()
   TEST_ASSERT(ReopenSequentialDatabaseValue(path, 0, "seq") == 2);
 }
 
+void TestDatabaseSequentialKeyNameBoundaries()
+{
+  const char* path = "/tmp/flash_test_seq_key_name_bounds.bin";
+  const std::string max_name(DatabaseRawSequential::MAX_KEY_NAME_LENGTH, 'k');
+  const std::string too_long_name(DatabaseRawSequential::MAX_KEY_NAME_LENGTH + 1U, 'x');
+  const char* utf8_name = "\xE4\xB8\xAD\xE6\x96\x87_seq";
+
+  {
+    LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash(path, 512, 8, true, true);
+    DatabaseRawSequential db(flash);
+    db.Restore();
+
+    DatabaseRawSequential::Key<uint32_t> k_max(db, max_name.c_str(), 1111U);
+    TEST_ASSERT(k_max.Set(2222U) == ErrorCode::OK);
+
+    DatabaseRawSequential::Key<uint32_t> k_utf8(db, utf8_name, 0xABCDEF01U);
+    TEST_ASSERT(k_utf8.Set(0x2468ACE0U) == ErrorCode::OK);
+
+    uint32_t dummy = 0U;
+    Database::KeyBase bad_key(too_long_name.c_str(), RawData(dummy));
+    TEST_ASSERT(db.Get(bad_key) == ErrorCode::NOT_FOUND);
+    TEST_ASSERT(db.Add(bad_key) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(db.Set(bad_key, RawData(dummy)) == ErrorCode::ARG_ERR);
+
+    TEST_ASSERT(k_max.Load() == ErrorCode::OK && k_max.data_ == 2222U);
+  }
+
+  TEST_ASSERT(ReopenSequentialDatabaseValue(path, 0U, max_name.c_str()) == 2222U);
+  TEST_ASSERT(ReopenSequentialDatabaseValue(path, 0U, utf8_name) == 0x2468ACE0U);
+}
+
+void TestDatabaseSequentialOddEraseBlocks()
+{
+  constexpr size_t ODD_FLASH_SIZE = 3U * 512U;
+  const char* path = "/tmp/flash_test_seq_odd_blocks.bin";
+
+  {
+    LinuxBinaryFileFlash<ODD_FLASH_SIZE> flash(path, 512U, 8U, true, true);
+    TEST_ASSERT(flash.Erase(0U, ODD_FLASH_SIZE) == ErrorCode::OK);
+    DatabaseRawSequential db(flash, 512U);
+    db.Restore();
+    DatabaseRawSequential::Key<uint32_t> k(db, "odd", 42U);
+    TEST_ASSERT(k.Set(99U) == ErrorCode::OK);
+  }
+
+  {
+    LinuxBinaryFileFlash<ODD_FLASH_SIZE> flash(path, 512U, 8U, true, true);
+    DatabaseRawSequential db(flash, 512U);
+    DatabaseRawSequential::Key<uint32_t> k(db, "odd", 0U);
+    TEST_ASSERT(k.data_ == 99U);
+
+    // 第三块（[1024, 1536)）以及主备尾字节位置均不可互相覆盖。
+    // The unused 3rd block [1024, 1536) must stay erased and backup header intact.
+    std::array<uint8_t, 512U> third_block{};
+    TEST_ASSERT(flash.Read(1024U, RawData(third_block)) == ErrorCode::OK);
+    for (uint8_t b : third_block)
+    {
+      TEST_ASSERT(b == 0xFFU);
+    }
+  }
+}
+
 }  // namespace
 
 void RunLinuxDatabaseSequentialSmokeTests()
 {
   TestLinuxDatabaseSequentialSmoke();
   TestDatabaseSequentialSaveCurrentValue();
+  TestDatabaseSequentialKeyNameBoundaries();
+  TestDatabaseSequentialOddEraseBlocks();
 }
 
 namespace
@@ -173,11 +238,45 @@ void TestDatabaseSequentialEraseFailureRequires()
 
 }  // namespace
 
+void TestDatabaseSequentialLongNameRequires()
+{
+  ExpectFatalExit(XR_DB_FATAL_KEY_ADD,
+                  []
+                  {
+                    const std::string too_long_name(
+                        DatabaseRawSequential::MAX_KEY_NAME_LENGTH + 1U, 'x');
+                    FailingFlash flash;
+                    DatabaseRawSequential db(flash);
+                    DatabaseRawSequential::Key<uint32_t> key(db, too_long_name.c_str(),
+                                                             123U);
+                    UNUSED(key);
+                  });
+}
+
+void TestDatabaseSequentialOversizedBufferRequires()
+{
+  auto check = [](size_t buffer_size)
+  {
+    ExpectFatalExit(XR_DB_FATAL_SEQ_ERASE,
+                    [buffer_size]
+                    {
+                      LinuxBinaryFileFlash<3U * 512U> flash(
+                          "/tmp/flash_test_seq_odd_fail.bin", 512U, 8U, true, true);
+                      DatabaseRawSequential db(flash, buffer_size);
+                      UNUSED(db);
+                    });
+  };
+  check(768U);
+  check(8U);
+}
+
 void RunLinuxDatabaseSequentialFailureTests()
 {
   TestDatabaseSequentialReadFailureRequires();
   TestDatabaseSequentialWriteFailureRequires();
   TestDatabaseSequentialEraseFailureRequires();
+  TestDatabaseSequentialLongNameRequires();
+  TestDatabaseSequentialOversizedBufferRequires();
 }
 
 namespace

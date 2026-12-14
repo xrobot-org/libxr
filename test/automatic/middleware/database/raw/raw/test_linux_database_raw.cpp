@@ -9,6 +9,7 @@
  */
 
 #include <memory>
+#include <string>
 
 #include "middleware/database/linux_database_test_common.hpp"
 #include "test_assert.hpp"
@@ -229,6 +230,38 @@ void TestDatabaseRawRecyclesImmediatelyWhenFull()
   TEST_ASSERT(ReopenDatabaseValue(path, 0U, "seq") == expected_value);
 }
 
+void TestDatabaseRawKeyNameBoundaries()
+{
+  const char* path = "/tmp/flash_test_raw_key_name_bounds.bin";
+  const std::string max_name(DatabaseRaw<16>::MAX_KEY_NAME_LENGTH, 'k');
+  const std::string too_long_name(DatabaseRaw<16>::MAX_KEY_NAME_LENGTH + 1U, 'x');
+  const char* utf8_name = "\xE4\xB8\xAD\xE6\x96\x87_key";
+
+  {
+    LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash(path, XR_DB_MIN_ERASE_SIZE,
+                                                 XR_DB_MIN_WRITE_SIZE, false, true);
+    DatabaseRaw<16> db(flash, 5);
+    db.Restore();
+
+    DatabaseRaw<16>::Key<uint32_t> k_max(db, max_name.c_str(), 1234U);
+    TEST_ASSERT(k_max.Set(5678U) == ErrorCode::OK);
+
+    DatabaseRaw<16>::Key<uint32_t> k_utf8(db, utf8_name, 0xCAFEBABEU);
+    TEST_ASSERT(k_utf8.Set(0x13572468U) == ErrorCode::OK);
+
+    uint32_t dummy = 0U;
+    Database::KeyBase bad_key(too_long_name.c_str(), RawData(dummy));
+    TEST_ASSERT(db.Get(bad_key) == ErrorCode::NOT_FOUND);
+    TEST_ASSERT(db.Add(bad_key) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(db.Set(bad_key, RawData(dummy)) == ErrorCode::ARG_ERR);
+
+    TEST_ASSERT(k_max.Load() == ErrorCode::OK && k_max.data_ == 5678U);
+  }
+
+  TEST_ASSERT(ReopenDatabaseValue(path, 0U, max_name.c_str()) == 5678U);
+  TEST_ASSERT(ReopenDatabaseValue(path, 0U, utf8_name) == 0x13572468U);
+}
+
 }  // namespace
 
 void RunLinuxDatabaseRawSmokeTests()
@@ -239,6 +272,7 @@ void RunLinuxDatabaseRawSmokeTests()
   TestDatabaseRawRequiresExactStoredSize();
   TestDatabaseRawDefersThresholdRecycleUntilReopen();
   TestDatabaseRawRecyclesImmediatelyWhenFull();
+  TestDatabaseRawKeyNameBoundaries();
 }
 
 namespace
@@ -263,6 +297,22 @@ void TestDatabaseKeyAddFailureRequires()
                     } db;
 
                     Database::Key<uint32_t> key(db, "mock", 123);
+                    UNUSED(key);
+                  });
+}
+
+void TestDatabaseKeyAddLongNameRequires()
+{
+  ExpectFatalExit(XR_DB_FATAL_KEY_ADD,
+                  []
+                  {
+                    const std::string too_long_name(
+                        DatabaseRaw<XR_DB_MIN_WRITE_SIZE>::MAX_KEY_NAME_LENGTH + 1U, 'x');
+                    FailingFlash flash(XR_DB_MIN_ERASE_SIZE, XR_DB_MIN_WRITE_SIZE);
+                    DatabaseRaw<XR_DB_MIN_WRITE_SIZE> db(flash, 5);
+                    db.Restore();
+                    DatabaseRaw<XR_DB_MIN_WRITE_SIZE>::Key<uint32_t> key(
+                        db, too_long_name.c_str(), 123U);
                     UNUSED(key);
                   });
 }
@@ -308,6 +358,7 @@ void TestDatabaseRawEraseFailureRequires()
 void RunLinuxDatabaseRawFailureTests()
 {
   TestDatabaseKeyAddFailureRequires();
+  TestDatabaseKeyAddLongNameRequires();
   TestDatabaseRawReadFailureRequires();
   TestDatabaseRawWriteFailureRequires();
   TestDatabaseRawEraseFailureRequires();

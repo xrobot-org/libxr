@@ -122,13 +122,17 @@ class CDCBase : public DeviceClass
                              uint8_t first_interface, ConstRawData& block) override;
 
   /**
-   * @brief 取三个端点、Configure、比较包长、装回调 / Take the three endpoints,
-   *        configure them, compare the sizes, install the callbacks
-   * @return OK；NOT_FOUND：Get 失败；CHECK_ERR：读回的包长与描述符不同；其他：Configure
-   *         的错误。失败时已取的端点留在成员里，由随后的 UnbindEndpoints 收回。
+   * @brief 取三个端点、Configure、比较包长与通知容量、装回调 / Take the three endpoints,
+   *        configure them, check packet sizes and notification capacity, and install
+   *        callbacks
+   * @return OK；NOT_FOUND：Get 失败；CHECK_ERR：读回的包长与描述符不同；NO_BUFF：通知端点
+   *         最大传输长度小于 SERIAL_STATE 通知大小（10 字节）；其他：Configure 的错误。
+   *         失败时已取的端点立即交回，不保留半绑定状态。
    *         OK; NOT_FOUND: a Get failed; CHECK_ERR: a size read back differs from the
-   *         descriptor; otherwise the error of Configure. On failure the endpoints taken
-   *         stay in the members and the following UnbindEndpoints takes them back.
+   *         descriptor; NO_BUFF: the notification endpoint's MaxTransferSize() is smaller
+   *         than a SERIAL_STATE notification (10 bytes); otherwise the error of
+   *         Configure. On failure any endpoints already taken are rolled back immediately
+   *         so nothing remains partially bound.
    * @note 派生类重写时先调用本函数，OK 后再挂接收、开始发送。
    *       A derived override calls this first and arms receives or starts sending only
    *       on OK.

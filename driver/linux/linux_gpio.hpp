@@ -1,8 +1,9 @@
 #pragma once
 
-#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 #include "gpio.hpp"
@@ -21,6 +22,11 @@ namespace LibXR
  * @note 当前运行级验证聚焦在 chardev v2；v1 fallback 目前仅作为兼容路径保留。
  * @note Runtime validation currently focuses on chardev v2; the v1 fallback is kept as a
  *       compatibility path.
+ * @note 必须在 `EnableInterrupt()` 前通过 `RegisterCallback()` 注册回调，并确保回调对象
+ *       生命周期覆盖 `LinuxGPIO`；禁止在中断回调内部销毁 `LinuxGPIO` 实例。
+ *       `RegisterCallback()` must be called before `EnableInterrupt()` with a callback
+ *       whose lifetime covers `LinuxGPIO`, and `~LinuxGPIO()` must not run from inside
+ *       the interrupt callback.
  */
 class LinuxGPIO : public GPIO
 {
@@ -62,37 +68,48 @@ class LinuxGPIO : public GPIO
     EVENT = 2,
   };
 
+  struct ScopedInterruptPause
+  {
+    LinuxGPIO& owner;
+    ScopedInterruptPause(LinuxGPIO& gpio, std::unique_lock<std::mutex>& lock);
+    ~ScopedInterruptPause();
+    ScopedInterruptPause(const ScopedInterruptPause&) = delete;
+    ScopedInterruptPause& operator=(const ScopedInterruptPause&) = delete;
+  };
+
   std::string chip_path_;
   unsigned int line_offset_ = 0U;
+  std::mutex state_mutex_;
+  std::condition_variable state_cv_;
   int chip_fd_ = -1;
-  std::atomic<int> request_fd_{-1};
-  std::atomic<AbiVersion> abi_version_{AbiVersion::UNKNOWN};
-  std::atomic<RequestKind> request_kind_{RequestKind::NONE};
+  int request_fd_ = -1;
+  AbiVersion abi_version_ = AbiVersion::UNKNOWN;
+  RequestKind request_kind_ = RequestKind::NONE;
   Configuration current_config_ = {Direction::INPUT, Pull::NONE};
   bool has_config_ = false;
-  std::atomic<bool> interrupt_enabled_{false};
-  std::atomic<bool> interrupt_thread_started_{false};
-  std::atomic<bool> interrupt_thread_exit_{false};
-  std::atomic<bool> interrupt_poll_active_{false};
+  bool interrupt_enabled_ = false;
+  bool interrupt_thread_started_ = false;
+  bool interrupt_thread_exit_ = false;
+  bool interrupt_polling_ = false;
+  uint32_t interrupt_pause_requests_ = 0U;
+  uint32_t event_generation_ = 0U;
   Thread interrupt_thread_;
   int interrupt_wake_pipe_[2] = {-1, -1};
 
   ErrorCode OpenChip();
   void CloseChip();
-  void CloseRequest();
+  void CloseRequestLocked();
   ErrorCode InitInterruptWakePipe();
   void CloseInterruptWakePipe();
   void NotifyInterruptThread();
-  void WaitForInterruptLoopIdle();
-  void WaitForInterruptThreadStopped();
   ErrorCode DetectAbiVersion();
+  ErrorCode ApplyRequestConfig(Configuration config);
   ErrorCode ReopenRequest(Configuration config);
   ErrorCode OpenRequestV2(Configuration config);
   ErrorCode ReconfigureRequestV2(Configuration config);
   ErrorCode OpenRequestV1(Configuration config);
   ErrorCode ReconfigureRequestV1(Configuration config);
-  ErrorCode PumpEventQueue(int fd, AbiVersion abi_version, size_t& event_count,
-                           int timeout_ms) const;
+  ErrorCode PumpEventQueue(int fd, AbiVersion abi_version, size_t& event_count) const;
   ErrorCode ReadEventsV2(int fd, size_t& event_count) const;
   ErrorCode ReadEventsV1(int fd, size_t& event_count) const;
   void StartInterruptThread();

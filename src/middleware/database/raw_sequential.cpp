@@ -9,16 +9,21 @@
 using namespace LibXR;
 
 DatabaseRawSequential::DatabaseRawSequential(Flash& flash, size_t max_buffer_size)
-    : flash_(flash), max_buffer_size_(max_buffer_size)
+    : flash_(flash)
 {
-  ASSERT(flash.MinEraseSize() * 2 <= flash.Size());
-  ASSERT(max_buffer_size <= flash.Size() / 2);
-  auto block_num = static_cast<size_t>(flash.Size() / flash.MinEraseSize());
-  block_size_ = block_num / 2 * flash.MinEraseSize();
+  const size_t min_erase_size = flash.MinEraseSize();
+  REQUIRE(min_erase_size > 0U);
+  const size_t block_num = static_cast<size_t>(flash.Size() / min_erase_size);
+  const size_t block_size = (block_num / 2U) * min_erase_size;
+  REQUIRE(max_buffer_size > sizeof(FlashInfo) && max_buffer_size <= block_size);
+  block_size_ = static_cast<uint32_t>(block_size);
+  max_buffer_size_ = static_cast<uint32_t>(max_buffer_size);
   buffer_ = new uint8_t[max_buffer_size];
 
   Init();
 }
+
+DatabaseRawSequential::~DatabaseRawSequential() { delete[] buffer_; }
 
 DatabaseRawSequential::KeyInfo::KeyInfo() : raw_data(0xFFFFFFFF) {}
 
@@ -135,6 +140,15 @@ void DatabaseRawSequential::Restore()
 
 ErrorCode DatabaseRawSequential::Get(Database::KeyBase& key)
 {
+  if (key.name_ == nullptr)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  if (std::strlen(key.name_) > MAX_KEY_NAME_LENGTH)
+  {
+    return ErrorCode::NOT_FOUND;
+  }
+
   auto ans = SearchKey(key.name_);
   if (!ans)
   {
@@ -285,7 +299,7 @@ bool DatabaseRawSequential::KeyNameCompare(size_t offset, const char* name)
   {
     uint8_t data_buffer;
     ReadFlashOrExit(offset + sizeof(KeyInfo) + i, data_buffer);
-    if (data_buffer != name[i])
+    if (data_buffer != static_cast<uint8_t>(name[i]))
     {
       return true;
     }
@@ -295,18 +309,27 @@ bool DatabaseRawSequential::KeyNameCompare(size_t offset, const char* name)
 
 ErrorCode DatabaseRawSequential::AddKey(const char* name, const void* data, size_t size)
 {
+  if (name == nullptr)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  const size_t name_str_len = std::strlen(name);
+  if (name_str_len > MAX_KEY_NAME_LENGTH || size > MAX_DATA_SIZE)
+  {
+    return ErrorCode::ARG_ERR;
+  }
   if (auto ans = SearchKey(name))
   {
     return SetKey(ans, data, size);
   }
 
-  const uint32_t NAME_LEN = strlen(name) + 1;
+  const uint32_t NAME_LEN = static_cast<uint32_t>(name_str_len + 1U);
   size_t last_key_offset = GetLastKey(BlockType::MAIN);
   size_t key_buf_offset =
       last_key_offset ? GetNextKey(last_key_offset) : LibXR::OffsetOf(&FlashInfo::key);
 
-  size_t end_pos_offset = key_buf_offset + sizeof(KeyInfo) + NAME_LEN + size;
-  if (end_pos_offset > max_buffer_size_ - 1)
+  const size_t entry_prefix = key_buf_offset + sizeof(KeyInfo) + NAME_LEN;
+  if (entry_prefix >= max_buffer_size_ || size > (max_buffer_size_ - 1U) - entry_prefix)
   {
     return ErrorCode::FULL;
   }
@@ -328,6 +351,10 @@ ErrorCode DatabaseRawSequential::AddKey(const char* name, const void* data, size
 
 ErrorCode DatabaseRawSequential::SetKey(const char* name, const void* data, size_t size)
 {
+  if (name == nullptr || std::strlen(name) > MAX_KEY_NAME_LENGTH || size > MAX_DATA_SIZE)
+  {
+    return ErrorCode::ARG_ERR;
+  }
   if (size_t key_offset = SearchKey(name))
   {
     return SetKey(key_offset, data, size);

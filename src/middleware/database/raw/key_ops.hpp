@@ -137,7 +137,8 @@ void WriteKeyHeader(size_t key_offset, size_t name_len, size_t size)
   KeyInfo key;
   key.SetNameLength(static_cast<uint8_t>(name_len));
   key.SetDataSize(static_cast<uint32_t>(size));
-  WriteFlashOrExit(key_offset + LibXR::OffsetOf(&KeyInfo::raw_info), key.raw_info);
+  const uint32_t raw_info = key.raw_info;
+  WriteFlashOrExit(key_offset + LibXR::OffsetOf(&KeyInfo::raw_info), raw_info);
 }
 
 /**
@@ -239,7 +240,7 @@ bool KeyNameCompare(size_t offset, const char* name)
   {
     uint8_t data_buffer = 0;
     ReadFlashOrExit(offset + AlignSize(sizeof(KeyInfo)) + i, data_buffer);
-    if (data_buffer != name[i])
+    if (data_buffer != static_cast<uint8_t>(name[i]))
     {
       return true;
     }
@@ -338,12 +339,21 @@ ErrorCode ReserveKey(size_t name_len, size_t size, size_t& last_key_offset)
  */
 ErrorCode AddKey(const char* name, const void* data, size_t size)
 {
+  if (name == nullptr)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  const size_t name_str_len = std::strlen(name);
+  if (name_str_len > MAX_KEY_NAME_LENGTH || size > MAX_DATA_SIZE)
+  {
+    return ErrorCode::ARG_ERR;
+  }
   if (SearchKey(name))
   {
     return SetKey(name, data, size);
   }
 
-  const size_t name_len = strlen(name) + 1;
+  const size_t name_len = name_str_len + 1U;
   size_t last_key_offset = 0;
   const ErrorCode ec = ReserveKey(name_len, size, last_key_offset);
   if (ec != ErrorCode::OK)
@@ -383,6 +393,10 @@ ErrorCode AddKey(const char* name, const void* data, size_t size)
  */
 ErrorCode SetKey(const char* name, const void* data, size_t size, bool recycle = true)
 {
+  if (name == nullptr || std::strlen(name) > MAX_KEY_NAME_LENGTH || size > MAX_DATA_SIZE)
+  {
+    return ErrorCode::ARG_ERR;
+  }
   const size_t key_offset = SearchKey(name);
   if (!key_offset)
   {
