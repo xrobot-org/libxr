@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <semaphore.h>
 
+#include <atomic>
 #include <cstdint>
 #include <webots/Robot.hpp>
 
@@ -10,7 +11,7 @@
  * @brief  Webots 仿真时间计数变量
  *         Webots simulation time counter variable in milliseconds
  */
-extern uint64_t _libxr_webots_time_count;  // NOLINT
+extern std::atomic<uint64_t> _libxr_webots_time_count;  // NOLINT
 
 /**
  * @brief  Webots 机器人句柄
@@ -115,5 +116,26 @@ void WebotsAdvanceStepEpoch();
  * @brief  等待除当前线程外的所有 REALTIME 线程挂起
  */
 void WebotsWaitUntilRealtimeThreadsParked();
+
+/**
+ * @brief  Webots 实时线程挂起状态 RAII 守卫
+ *         RAII guard for Webots realtime thread parked state
+ * @pre 禁止在当前线程已处于挂起态的作用域内嵌套构造；析构时会无条件恢复运行态。
+ *      Must not be nested while the current thread is already parked; destruction
+ *      unconditionally marks the thread running again.
+ */
+class WebotsRealtimeParkGuard
+{
+ public:
+  explicit WebotsRealtimeParkGuard(bool waiting_for_step = false) noexcept
+  {
+    WebotsMarkCurrentRealtimeThreadParked(waiting_for_step);
+  }
+
+  ~WebotsRealtimeParkGuard() noexcept { WebotsMarkCurrentRealtimeThreadRunning(); }
+
+  WebotsRealtimeParkGuard(const WebotsRealtimeParkGuard&) = delete;
+  WebotsRealtimeParkGuard& operator=(const WebotsRealtimeParkGuard&) = delete;
+};
 
 }  // namespace LibXR

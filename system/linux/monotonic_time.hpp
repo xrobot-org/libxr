@@ -78,5 +78,13 @@ inline int64_t ElapsedMicroseconds(const timespec& start)
 
 inline uint32_t WaitSliceMilliseconds(uint32_t remaining_ms) { return remaining_ms; }
 
+/**
+ * @brief 阻塞等待期间的平台守卫（Linux 宿主机空实现） /
+ *        Platform guard around blocking waits (no-op on Linux host).
+ */
+struct BlockingWaitGuard
+{
+};
+
 }  // namespace MonotonicTime
 }  // namespace LibXR

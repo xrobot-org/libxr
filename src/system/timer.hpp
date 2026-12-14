@@ -79,9 +79,13 @@ class Timer
    * @details
    * 该方法创建一个新的周期性任务，任务将在 `cycle` 毫秒的周期内运行。
    * 若 `cycle` 小于等于 0，则会触发 `ASSERT` 断言。
+   * 在 WebAsm 等需经由 `RefreshTimerInIdle()` 驱动的平台上，追赶与积压处理语义见
+   * `RefreshTimerInIdle()` 说明。
    *
    * This method creates a new periodic task that runs in a cycle of `cycle` milliseconds.
-   * If `cycle` is less than or equal to 0, it triggers an `ASSERT` assertion.
+   * If `cycle` is less than or equal to 0, it triggers an `ASSERT` assertion. On targets
+   * driven via `RefreshTimerInIdle()` (such as WebAsm and `none`), idle catch-up
+   * behavior follows `RefreshTimerInIdle()`.
    */
   template <typename ArgType>
   [[nodiscard]] static TimerHandle CreateTask(void (*fun)(ArgType), ArgType arg,
@@ -204,8 +208,26 @@ class Timer
    */
   static void Refresh();
   /**
-   * @brief  在空闲时刷新定时器
-   *         Refreshes the timer during idle time
+   * @brief  在空闲时刷新定时器 / Refreshes the timer during idle time
+   *
+   * @details
+   * 在 WebAsm 平台（`system/webasm/libxr_system.cpp`）上，单次调用最多执行 `50` 次
+   * 逐 tick `Timer::Refresh()`；当流逝时间超过 `50` ms 时，超出的 `elapsed - 50` ms 会
+   * 累加进各已启用任务的 `count_` 并饱和到 `cycle_ - 1`（未跨越到期点的任务准确保留
+   * 已流逝进度；已超期任务在尾部首个 tick 仅补发一次并丢弃跨过到期点后的多余余量，
+   * 不保证保留原始相位或历史多次逾期回调，以避免挂起恢复后回调风暴；`cycle_ <= 50`
+   * 的任务可在尾部 `50` tick 内按周期继续触发）；在 `none` 平台
+   * （`system/none/libxr_system.cpp`）上，每次调用仅推进 `1` 个欠下的 tick
+   * 并保留其余积压由后续调用逐步追赶。
+   * On WebAsm (`system/webasm/libxr_system.cpp`), each call executes up to `50`
+   * trailing per-tick `Timer::Refresh()` calls; when `elapsed > 50` ms, the skipped
+   * `elapsed - 50` ms is added to each enabled task's `count_` saturated at `cycle_ - 1`
+   * (preserving exact progress for tasks that have not yet reached expiry, while overdue
+   * tasks fire once on the first trailing tick without preserving post-expiry remainder
+   * phase or replaying multiple missed cycles to prevent callback storms; `cycle_ <= 50`
+   * tasks run during the trailing `50` ticks); on `none`
+   * (`system/none/libxr_system.cpp`), each call advances `1` overdue tick and retains
+   * remaining backlog across subsequent calls.
    */
   static void RefreshTimerInIdle();
 

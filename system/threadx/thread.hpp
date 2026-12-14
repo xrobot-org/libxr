@@ -1,5 +1,9 @@
 #pragma once
 
+#include <algorithm>
+#include <limits>
+
+#include "libxr_assert.hpp"
 #include "libxr_system.hpp"
 #include "libxr_time.hpp"
 #include "tx_api.h"
@@ -79,13 +83,24 @@ class Thread
       ArgType arg_;
     };
 
+    constexpr size_t WORD_BYTES = sizeof(ULONG);
+    constexpr size_t MAX_RAW_BYTES =
+        std::min<size_t>(std::numeric_limits<size_t>::max(),
+                         static_cast<size_t>(std::numeric_limits<ULONG>::max()));
+    constexpr size_t MAX_ALIGNED_BYTES = MAX_RAW_BYTES - (MAX_RAW_BYTES % WORD_BYTES);
+    REQUIRE(stack_depth > 0U && stack_depth <= MAX_ALIGNED_BYTES);
+
+    const size_t stack_words = (stack_depth + WORD_BYTES - 1U) / WORD_BYTES;
+    const ULONG aligned_stack_bytes = static_cast<ULONG>(stack_words * WORD_BYTES);
+    REQUIRE(aligned_stack_bytes >= TX_MINIMUM_STACK);
+
     auto* block = new ThreadBlock(function, arg);
-    auto stack_buffer = new ULONG[stack_depth / sizeof(ULONG)];
+    auto stack_buffer = new ULONG[stack_words];
     thread_handle_ = new TX_THREAD;
 
     UINT status = tx_thread_create(
         thread_handle_, const_cast<char*>(name), ThreadBlock::Port, ULONG(block),
-        stack_buffer, stack_depth, static_cast<UINT>(priority),
+        stack_buffer, aligned_stack_bytes, static_cast<UINT>(priority),
         static_cast<UINT>(priority), TX_NO_TIME_SLICE, TX_AUTO_START);
     REQUIRE(status == TX_SUCCESS);
   }

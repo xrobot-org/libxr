@@ -2,6 +2,7 @@
 
 #include <time.h>
 
+#include <atomic>
 #include <cstdint>
 
 #include "libxr_def.hpp"
@@ -10,16 +11,22 @@
 /**
  * @brief Webots 等待轮询片长（毫秒） / Webots timed-wait polling slice in milliseconds
  */
-extern uint32_t _libxr_webots_poll_period_ms;  // NOLINT
+extern std::atomic<uint32_t> _libxr_webots_poll_period_ms;  // NOLINT
 
 namespace LibXR
 {
 namespace MonotonicTime
 {
 
-inline uint64_t NowMilliseconds() { return _libxr_webots_time_count; }
+inline uint64_t NowMilliseconds()
+{
+  return _libxr_webots_time_count.load(std::memory_order_acquire);
+}
 
-inline uint64_t NowMicroseconds() { return _libxr_webots_time_count * 1000ULL; }
+inline uint64_t NowMicroseconds()
+{
+  return _libxr_webots_time_count.load(std::memory_order_acquire) * 1000ULL;
+}
 
 inline uint64_t XrToSharedMicroseconds(uint64_t timestamp_us) { return timestamp_us; }
 
@@ -42,8 +49,9 @@ inline uint32_t WaitSliceMilliseconds(uint32_t remaining_ms)
     return 0;
   }
 
-  const uint32_t poll_ms =
-      _libxr_webots_poll_period_ms != 0 ? _libxr_webots_poll_period_ms : 1U;
+  const uint32_t raw_poll_ms =
+      _libxr_webots_poll_period_ms.load(std::memory_order_acquire);
+  const uint32_t poll_ms = raw_poll_ms != 0U ? raw_poll_ms : 1U;
   return remaining_ms < poll_ms ? remaining_ms : poll_ms;
 }
 
@@ -60,6 +68,16 @@ inline timespec RealtimeDeadlineFromNow(uint32_t milliseconds)
   }
   return ts;
 }
+
+/**
+ * @brief 阻塞等待期间的平台守卫（Webots 下挂起当前实时线程以允许仿真步进） /
+ *        Platform guard around blocking waits (parks Webots realtime thread so steps
+ *        advance).
+ */
+struct BlockingWaitGuard
+{
+  WebotsRealtimeParkGuard park_guard{false};
+};
 
 }  // namespace MonotonicTime
 }  // namespace LibXR

@@ -14,6 +14,7 @@ Thread Thread::Current(void) { return Thread(pthread_self()); }
 
 ErrorCode Thread::Join()
 {
+  WebotsRealtimeParkGuard park_guard(false);
   return pthread_join(thread_handle_, nullptr) == 0 ? ErrorCode::OK : ErrorCode::FAILED;
 }
 

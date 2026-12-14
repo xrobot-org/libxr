@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -25,8 +26,8 @@
 #include "webots/Robot.hpp"
 #include "webots_timebase.hpp"
 
-uint64_t _libxr_webots_time_count = 0;
-uint32_t _libxr_webots_poll_period_ms = 1;
+std::atomic<uint64_t> _libxr_webots_time_count{0};
+std::atomic<uint32_t> _libxr_webots_poll_period_ms{1};
 webots::Robot* _libxr_webots_robot_handle = nullptr;  // NOLINT
 static uint32_t basic_time_step_ms = 1;
 static uint64_t step_interval_ns = 1000000ULL;
@@ -306,13 +307,6 @@ void LibXR::PlatformInit(webots::Robot* robot, uint32_t timer_pri,
     tcsetattr(STDIN_FILENO, TCSANOW, &tty);  // 立即生效 / Apply immediately.
   }
 
-  LibXR::Thread stdi_thread, stdo_thread;
-  stdi_thread.Create<LibXR::ReadPort*>(LibXR::STDIO::read_, StdiThread, "STDIO.read_",
-                                       1024, LibXR::Thread::Priority::MEDIUM);
-
-  stdo_thread.Create<LibXR::WritePort*>(LibXR::STDIO::write_, StdoThread, "STDIO.write_",
-                                        1024, LibXR::Thread::Priority::MEDIUM);
-
   if (robot == nullptr)
   {
     _libxr_webots_robot_handle = new webots::Robot();
@@ -342,12 +336,22 @@ void LibXR::PlatformInit(webots::Robot* robot, uint32_t timer_pri,
     sim_flow_rate = 1.0;
   }
 
+  _libxr_webots_time_count.store(0, std::memory_order_release);
   basic_time_step_ms =
       static_cast<uint32_t>(LibXR::max(1LL, std::llround(basic_time_step)));
-  _libxr_webots_poll_period_ms = static_cast<uint32_t>(
-      LibXR::max(1LL, std::llround(basic_time_step / sim_flow_rate)));
+  _libxr_webots_poll_period_ms.store(
+      static_cast<uint32_t>(
+          LibXR::max(1LL, std::llround(basic_time_step / sim_flow_rate))),
+      std::memory_order_release);
   step_interval_ns = static_cast<uint64_t>(
       LibXR::max(1LL, std::llround(basic_time_step * 1000000.0 / sim_flow_rate)));
+
+  LibXR::Thread stdi_thread, stdo_thread;
+  stdi_thread.Create<LibXR::ReadPort*>(LibXR::STDIO::read_, StdiThread, "STDIO.read_",
+                                       1024, LibXR::Thread::Priority::MEDIUM);
+
+  stdo_thread.Create<LibXR::WritePort*>(LibXR::STDIO::write_, StdoThread, "STDIO.write_",
+                                        1024, LibXR::Thread::Priority::MEDIUM);
 
   auto webots_timebase_thread_fun = [](void*)
   {
@@ -363,7 +367,7 @@ void LibXR::PlatformInit(webots::Robot* robot, uint32_t timer_pri,
         std::exit(EXIT_SUCCESS);
       }
 
-      _libxr_webots_time_count += basic_time_step_ms;
+      _libxr_webots_time_count.fetch_add(basic_time_step_ms, std::memory_order_release);
       LibXR::WebotsAdvanceStepEpoch();
       pthread_mutex_lock(&_libxr_webots_time_notify->mutex);
       pthread_cond_broadcast(&_libxr_webots_time_notify->cond);
