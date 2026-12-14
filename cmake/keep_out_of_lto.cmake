@@ -6,8 +6,9 @@
 # Matching scope: normal source paths (in the source directory or existing files in the
 # binary directory) and single $<BUILD_INTERFACE:...> wrappers. Complex/nested generator
 # expressions ($<...>) and extensionless (CMP0115 OLD) source names are skipped — pass
-# LIBXR_EXTRA_NO_LTO_SOURCES for non-standard layouts or renamed/generated files, and set
-# LIBXR_NO_LTO_IGNORE_MISSING=ON to silence missing REQUIRED warnings.
+# LIBXR_EXTRA_NO_LTO_SOURCES (existing at configure end) for non-standard layouts or
+# configure-time generated/renamed files, and set LIBXR_NO_LTO_IGNORE_MISSING=ON to
+# silence missing REQUIRED warnings.
 option(LIBXR_NO_LTO_IGNORE_MISSING "Ignore missing REQUIRED no-LTO warnings" OFF)
 
 function(_xr_project_uses_lto dirs targets out_var)
