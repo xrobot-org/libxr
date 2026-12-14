@@ -19,6 +19,10 @@
  *         Returns `ErrorCode::OK` if found with a matching size, `ErrorCode::NOT_FOUND`
  *         if absent or name exceeds `MAX_KEY_NAME_LENGTH`, `ErrorCode::FAILED` if stored
  *         size differs, and `ErrorCode::ARG_ERR` if `key.name_` is null.
+ * @note 对空指针键名返回 `ErrorCode::ARG_ERR` 时，`Database::Key` 构造函数不会调用
+ *       `Add()`，而是直接使用默认值。
+ *       When `Get()` returns `ErrorCode::ARG_ERR` for a null key name, `Database::Key`
+ *       constructors keep the default value without invoking `Add()`.
  */
 ErrorCode Get(Database::KeyBase& key) override
 {
@@ -55,7 +59,7 @@ ErrorCode Get(Database::KeyBase& key) override
  *        Set the key's value in the database.
  * @param key 目标键 / Target key.
  * @param data 需要存储的新值 / New value to store.
- * @return 成功返回 `ErrorCode::OK`；键名为空、长度超限或数据尺寸超限返回
+ * @return 成功返回 `ErrorCode::OK`；键名为空指针、长度超限或数据尺寸超限返回
  *         `ErrorCode::ARG_ERR`；键不存在或尺寸不匹配返回 `ErrorCode::FAILED`；主块空间
  *         不足返回 `ErrorCode::FULL`。
  *         Returns `ErrorCode::OK` on success, `ErrorCode::ARG_ERR` if `key.name_` is
@@ -71,7 +75,7 @@ ErrorCode Set(KeyBase& key, RawData data) override
 /**
  * @brief 添加新键到数据库 / Add a new key to the database.
  * @param key 需要添加的键 / Key to add.
- * @return 成功返回 `ErrorCode::OK`；键名为空、长度超限或数据尺寸超限返回
+ * @return 成功返回 `ErrorCode::OK`；键名为空指针、长度超限或数据尺寸超限返回
  *         `ErrorCode::ARG_ERR`；空间不足返回 `ErrorCode::FULL`；同名已存在且尺寸不同返回
  *         `ErrorCode::FAILED`。
  *         Returns `ErrorCode::OK` on success, `ErrorCode::ARG_ERR` if `key.name_` is

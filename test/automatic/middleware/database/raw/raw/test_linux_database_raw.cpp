@@ -255,6 +255,15 @@ void TestDatabaseRawKeyNameBoundaries()
     TEST_ASSERT(db.Add(bad_key) == ErrorCode::ARG_ERR);
     TEST_ASSERT(db.Set(bad_key, RawData(dummy)) == ErrorCode::ARG_ERR);
 
+    Database::KeyBase null_key(nullptr, RawData(dummy));
+    TEST_ASSERT(db.Get(null_key) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(db.Add(null_key) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(db.Set(null_key, RawData(dummy)) == ErrorCode::ARG_ERR);
+
+    Database::KeyBase huge_key("huge", RawData(&dummy, (1ULL << 25U)));
+    TEST_ASSERT(db.Add(huge_key) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(db.Set(huge_key, RawData(&dummy, (1ULL << 25U))) == ErrorCode::ARG_ERR);
+
     TEST_ASSERT(k_max.Load() == ErrorCode::OK && k_max.data_ == 5678U);
   }
 

@@ -38,6 +38,15 @@ namespace
 {
 constexpr const char* LINUX_GPIO_CONSUMER = "LinuxGPIO";
 
+int PosixOpen(void*, const char* path, int flags) { return ::open(path, flags); }
+
+int PosixIoctl(void*, int fd, unsigned long req, void* arg)
+{
+  return ::ioctl(fd, req, arg);
+}
+
+int PosixClose(void*, int fd) { return ::close(fd); }
+
 LibXR::GPIO::Configuration ResolveRequestConfig(LibXR::GPIO::Configuration desired,
                                                 bool interrupt_enabled)
 {
@@ -182,12 +191,6 @@ void DrainInterruptWakeFd(int fd)
     {
       continue;
     }
-
-    if ((bytes < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)))
-    {
-      return;
-    }
-
     return;
   }
 }
@@ -243,27 +246,16 @@ PollReadableResult PollReadable(int fd, int wake_fd)
 
 bool IsKnownGPIOEvent(uint32_t event_id)
 {
-  if (event_id == GPIOEVENT_EVENT_RISING_EDGE)
-  {
-    return true;
-  }
-
-  if (event_id == GPIOEVENT_EVENT_FALLING_EDGE)
-  {
-    return true;
-  }
-
 #if XR_LINUX_GPIO_HAS_V2
-  if (event_id == GPIO_V2_LINE_EVENT_RISING_EDGE)
-  {
-    return true;
-  }
-
-  if (event_id == GPIO_V2_LINE_EVENT_FALLING_EDGE)
-  {
-    return true;
-  }
+  static_assert(GPIOEVENT_EVENT_RISING_EDGE == GPIO_V2_LINE_EVENT_RISING_EDGE &&
+                    GPIOEVENT_EVENT_FALLING_EDGE == GPIO_V2_LINE_EVENT_FALLING_EDGE,
+                "v1 and v2 edge event IDs diverged");
 #endif
+  if ((event_id == GPIOEVENT_EVENT_RISING_EDGE) ||
+      (event_id == GPIOEVENT_EVENT_FALLING_EDGE))
+  {
+    return true;
+  }
 
   XR_LOG_WARN("Unknown GPIO event id: %u", event_id);
   return false;
@@ -274,16 +266,28 @@ bool IsKnownGPIOEvent(uint32_t event_id)
 namespace LibXR
 {
 
+const LinuxGPIO::IoOps& LinuxGPIO::DefaultIoOps()
+{
+  static constexpr IoOps POSIX_OPS = {&PosixOpen, &PosixIoctl, &PosixClose, nullptr};
+  return POSIX_OPS;
+}
+
 LinuxGPIO::ScopedInterruptPause::ScopedInterruptPause(LinuxGPIO& gpio,
                                                       std::unique_lock<std::mutex>& lock)
     : owner(gpio)
 {
   ++owner.interrupt_pause_requests_;
+  const bool on_worker = std::this_thread::get_id() == owner.interrupt_thread_id_;
   if (owner.interrupt_polling_)
   {
     owner.NotifyInterruptThread();
-    owner.state_cv_.wait(lock, [&gpio] { return !gpio.interrupt_polling_; });
   }
+  owner.state_cv_.wait(lock,
+                       [&owner = owner, on_worker]
+                       {
+                         return !owner.interrupt_polling_ &&
+                                (on_worker || !owner.interrupt_dispatching_);
+                       });
 }
 
 LinuxGPIO::ScopedInterruptPause::~ScopedInterruptPause()
@@ -293,7 +297,13 @@ LinuxGPIO::ScopedInterruptPause::~ScopedInterruptPause()
 }
 
 LinuxGPIO::LinuxGPIO(const std::string& chip_path, unsigned int line_offset)
-    : chip_path_(chip_path), line_offset_(line_offset)
+    : LinuxGPIO(chip_path, line_offset, DefaultIoOps())
+{
+}
+
+LinuxGPIO::LinuxGPIO(const std::string& chip_path, unsigned int line_offset,
+                     const IoOps& ops)
+    : chip_path_(chip_path), line_offset_(line_offset), ops_(ops)
 {
   UNUSED(InitInterruptWakePipe());
   UNUSED(OpenChip());
@@ -306,8 +316,6 @@ LinuxGPIO::~LinuxGPIO()
     std::lock_guard<std::mutex> lock(state_mutex_);
     interrupt_thread_exit_ = true;
     interrupt_enabled_ = false;
-    request_kind_ = RequestKind::NONE;
-    ++event_generation_;
     should_join = interrupt_thread_started_;
     if (interrupt_polling_)
     {
@@ -342,7 +350,7 @@ bool LinuxGPIO::Read()
 #if XR_LINUX_GPIO_HAS_V2
     gpio_v2_line_values values = {};
     values.mask = 1ULL;
-    if (ioctl(request_fd_, GPIO_V2_LINE_GET_VALUES_IOCTL, &values) < 0)
+    if (ops_.ioctl_fn(ops_.ctx, request_fd_, GPIO_V2_LINE_GET_VALUES_IOCTL, &values) < 0)
     {
       XR_LOG_ERROR("Failed to read GPIO value: %s", std::strerror(errno));
       return false;
@@ -354,7 +362,7 @@ bool LinuxGPIO::Read()
   }
 
   gpiohandle_data values = {};
-  if (ioctl(request_fd_, GPIOHANDLE_GET_LINE_VALUES_IOCTL, &values) < 0)
+  if (ops_.ioctl_fn(ops_.ctx, request_fd_, GPIOHANDLE_GET_LINE_VALUES_IOCTL, &values) < 0)
   {
     XR_LOG_ERROR("Failed to read GPIO value: %s", std::strerror(errno));
     return false;
@@ -377,7 +385,7 @@ void LinuxGPIO::Write(bool value)
     gpio_v2_line_values values = {};
     values.mask = 1ULL;
     values.bits = value ? 1ULL : 0ULL;
-    if (ioctl(request_fd_, GPIO_V2_LINE_SET_VALUES_IOCTL, &values) < 0)
+    if (ops_.ioctl_fn(ops_.ctx, request_fd_, GPIO_V2_LINE_SET_VALUES_IOCTL, &values) < 0)
     {
       XR_LOG_WARN("Failed to write GPIO value: %s", std::strerror(errno));
     }
@@ -389,7 +397,7 @@ void LinuxGPIO::Write(bool value)
 
   gpiohandle_data values = {};
   values.values[0] = value ? 1U : 0U;
-  if (ioctl(request_fd_, GPIOHANDLE_SET_LINE_VALUES_IOCTL, &values) < 0)
+  if (ops_.ioctl_fn(ops_.ctx, request_fd_, GPIOHANDLE_SET_LINE_VALUES_IOCTL, &values) < 0)
   {
     XR_LOG_WARN("Failed to write GPIO value: %s", std::strerror(errno));
   }
@@ -398,9 +406,17 @@ void LinuxGPIO::Write(bool value)
 ErrorCode LinuxGPIO::EnableInterrupt()
 {
   std::unique_lock<std::mutex> lock(state_mutex_);
-  if (interrupt_thread_exit_)
+  if (interrupt_thread_exit_ || (EnsureConfigured() != ErrorCode::OK))
   {
     return ErrorCode::STATE_ERR;
+  }
+  if (!IsInterruptDirection(current_config_.direction))
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  if (interrupt_enabled_)
+  {
+    return ErrorCode::OK;
   }
 
   ScopedInterruptPause pause(*this, lock);
@@ -408,12 +424,10 @@ ErrorCode LinuxGPIO::EnableInterrupt()
   {
     return ErrorCode::STATE_ERR;
   }
-
   if (!IsInterruptDirection(current_config_.direction))
   {
     return ErrorCode::ARG_ERR;
   }
-
   if (interrupt_enabled_)
   {
     return ErrorCode::OK;
@@ -431,7 +445,7 @@ ErrorCode LinuxGPIO::EnableInterrupt()
     return ec;
   }
 
-  has_config_ = true;
+  active_callback_ = callback_;
   interrupt_enabled_ = true;
   ++event_generation_;
   StartInterruptThread();
@@ -441,9 +455,17 @@ ErrorCode LinuxGPIO::EnableInterrupt()
 ErrorCode LinuxGPIO::DisableInterrupt()
 {
   std::unique_lock<std::mutex> lock(state_mutex_);
-  if (interrupt_thread_exit_)
+  if (interrupt_thread_exit_ || (EnsureConfigured() != ErrorCode::OK))
   {
     return ErrorCode::STATE_ERR;
+  }
+  if (!IsInterruptDirection(current_config_.direction))
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  if (!interrupt_enabled_)
+  {
+    return ErrorCode::OK;
   }
 
   ScopedInterruptPause pause(*this, lock);
@@ -451,12 +473,10 @@ ErrorCode LinuxGPIO::DisableInterrupt()
   {
     return ErrorCode::STATE_ERR;
   }
-
   if (!IsInterruptDirection(current_config_.direction))
   {
     return ErrorCode::ARG_ERR;
   }
-
   if (!interrupt_enabled_)
   {
     return ErrorCode::OK;
@@ -469,7 +489,6 @@ ErrorCode LinuxGPIO::DisableInterrupt()
     return ec;
   }
 
-  has_config_ = true;
   interrupt_enabled_ = false;
   ++event_generation_;
   return ErrorCode::OK;
@@ -497,15 +516,6 @@ ErrorCode LinuxGPIO::SetConfig(Configuration config)
 
   const bool keep_interrupt_enabled =
       interrupt_enabled_ && IsInterruptDirection(config.direction);
-  if (keep_interrupt_enabled)
-  {
-    const ErrorCode pipe_ec = InitInterruptWakePipe();
-    if (pipe_ec != ErrorCode::OK)
-    {
-      return pipe_ec;
-    }
-  }
-
   const Configuration request_config =
       ResolveRequestConfig(config, keep_interrupt_enabled);
   const ErrorCode ec = ApplyRequestConfig(request_config);
@@ -515,13 +525,8 @@ ErrorCode LinuxGPIO::SetConfig(Configuration config)
   }
 
   current_config_ = config;
-  has_config_ = true;
   interrupt_enabled_ = keep_interrupt_enabled;
   ++event_generation_;
-  if (keep_interrupt_enabled)
-  {
-    StartInterruptThread();
-  }
   return ErrorCode::OK;
 }
 
@@ -540,6 +545,11 @@ void LinuxGPIO::StartInterruptThread()
 
 void LinuxGPIO::InterruptLoop()
 {
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    interrupt_thread_id_ = std::this_thread::get_id();
+  }
+
   while (true)
   {
     int fd = -1;
@@ -552,7 +562,6 @@ void LinuxGPIO::InterruptLoop()
                      {
                        return interrupt_thread_exit_ ||
                               ((interrupt_pause_requests_ == 0U) && interrupt_enabled_ &&
-                               (request_kind_ == RequestKind::EVENT) &&
                                (request_fd_ >= 0));
                      });
       if (interrupt_thread_exit_)
@@ -579,15 +588,23 @@ void LinuxGPIO::InterruptLoop()
     {
       for (size_t i = 0U; i < event_count; ++i)
       {
+        GPIO::Callback cb;
         {
           std::lock_guard<std::mutex> lock(state_mutex_);
           if (interrupt_thread_exit_ || !interrupt_enabled_ ||
-              (request_kind_ != RequestKind::EVENT) || (event_generation_ != generation))
+              (event_generation_ != generation))
           {
             break;
           }
+          cb = active_callback_;
+          interrupt_dispatching_ = true;
         }
-        callback_.Run(false);
+        cb.Run(false);
+        {
+          std::lock_guard<std::mutex> lock(state_mutex_);
+          interrupt_dispatching_ = false;
+        }
+        state_cv_.notify_all();
       }
       continue;
     }
@@ -603,10 +620,10 @@ ErrorCode LinuxGPIO::OpenChip()
 {
   if (chip_fd_ >= 0)
   {
-    return DetectAbiVersion();
+    return ErrorCode::OK;
   }
 
-  chip_fd_ = open(chip_path_.c_str(), O_RDONLY | O_CLOEXEC);
+  chip_fd_ = ops_.open_fn(ops_.ctx, chip_path_.c_str(), O_RDONLY | O_CLOEXEC);
   if (chip_fd_ < 0)
   {
     XR_LOG_ERROR("Failed to open GPIO chip: %s (%s)", chip_path_.c_str(),
@@ -626,7 +643,7 @@ void LinuxGPIO::CloseChip()
 {
   if (chip_fd_ >= 0)
   {
-    close(chip_fd_);
+    ops_.close_fn(ops_.ctx, chip_fd_);
     chip_fd_ = -1;
   }
   abi_version_ = AbiVersion::UNKNOWN;
@@ -636,13 +653,11 @@ void LinuxGPIO::CloseRequestLocked()
 {
   if (request_fd_ >= 0)
   {
-    close(request_fd_);
+    ops_.close_fn(ops_.ctx, request_fd_);
     request_fd_ = -1;
   }
 
-  request_kind_ = RequestKind::NONE;
   interrupt_enabled_ = false;
-  has_config_ = false;
   ++event_generation_;
 }
 
@@ -653,18 +668,9 @@ ErrorCode LinuxGPIO::InitInterruptWakePipe()
     return ErrorCode::OK;
   }
 
-  if (pipe(interrupt_wake_pipe_) < 0)
+  if (pipe2(interrupt_wake_pipe_, O_NONBLOCK | O_CLOEXEC) < 0)
   {
     XR_LOG_ERROR("Failed to create GPIO interrupt wake pipe: %s", std::strerror(errno));
-    return ErrorCode::INIT_ERR;
-  }
-
-  if ((SetNonBlocking(interrupt_wake_pipe_[0]) < 0) ||
-      (SetNonBlocking(interrupt_wake_pipe_[1]) < 0))
-  {
-    XR_LOG_ERROR("Failed to configure GPIO interrupt wake pipe: %s",
-                 std::strerror(errno));
-    CloseInterruptWakePipe();
     return ErrorCode::INIT_ERR;
   }
 
@@ -716,13 +722,8 @@ void LinuxGPIO::NotifyInterruptThread()
 
 ErrorCode LinuxGPIO::DetectAbiVersion()
 {
-  if (abi_version_ != AbiVersion::UNKNOWN)
-  {
-    return ErrorCode::OK;
-  }
-
   gpiochip_info chip_info = {};
-  if (ioctl(chip_fd_, GPIO_GET_CHIPINFO_IOCTL, &chip_info) < 0)
+  if (ops_.ioctl_fn(ops_.ctx, chip_fd_, GPIO_GET_CHIPINFO_IOCTL, &chip_info) < 0)
   {
     XR_LOG_ERROR("Failed to read GPIO chip info: %s", std::strerror(errno));
     return ErrorCode::FAILED;
@@ -737,7 +738,7 @@ ErrorCode LinuxGPIO::DetectAbiVersion()
 #if XR_LINUX_GPIO_HAS_V2
   gpio_v2_line_info info = {};
   info.offset = (line_offset_ < chip_info.lines) ? line_offset_ : 0U;
-  if (ioctl(chip_fd_, GPIO_V2_GET_LINEINFO_IOCTL, &info) == 0)
+  if (ops_.ioctl_fn(ops_.ctx, chip_fd_, GPIO_V2_GET_LINEINFO_IOCTL, &info) == 0)
   {
     abi_version_ = AbiVersion::V2;
     return ErrorCode::OK;
@@ -799,7 +800,7 @@ ErrorCode LinuxGPIO::OpenRequestV2(Configuration config)
   CopyConsumer(request.consumer, LINUX_GPIO_CONSUMER);
   request.config.flags = BuildLineFlagsV2(config);
 
-  if (ioctl(chip_fd_, GPIO_V2_GET_LINE_IOCTL, &request) < 0)
+  if (ops_.ioctl_fn(ops_.ctx, chip_fd_, GPIO_V2_GET_LINE_IOCTL, &request) < 0)
   {
     XR_LOG_ERROR("Failed to request GPIO line (v2): %s", std::strerror(errno));
     return ErrorCode::FAILED;
@@ -810,13 +811,11 @@ ErrorCode LinuxGPIO::OpenRequestV2(Configuration config)
   {
     XR_LOG_ERROR("Failed to enable non-blocking GPIO request fd: %s",
                  std::strerror(errno));
-    close(fd);
+    ops_.close_fn(ops_.ctx, fd);
     return ErrorCode::FAILED;
   }
 
   request_fd_ = fd;
-  request_kind_ =
-      IsInterruptDirection(config.direction) ? RequestKind::EVENT : RequestKind::HANDLE;
   return ErrorCode::OK;
 #else
   (void)config;
@@ -830,14 +829,13 @@ ErrorCode LinuxGPIO::ReconfigureRequestV2(Configuration config)
   gpio_v2_line_config line_config = {};
   line_config.flags = BuildLineFlagsV2(config);
 
-  if (ioctl(request_fd_, GPIO_V2_LINE_SET_CONFIG_IOCTL, &line_config) < 0)
+  if (ops_.ioctl_fn(ops_.ctx, request_fd_, GPIO_V2_LINE_SET_CONFIG_IOCTL, &line_config) <
+      0)
   {
     XR_LOG_ERROR("Failed to reconfigure GPIO line (v2): %s", std::strerror(errno));
     return ErrorCode::FAILED;
   }
 
-  request_kind_ =
-      IsInterruptDirection(config.direction) ? RequestKind::EVENT : RequestKind::HANDLE;
   return ErrorCode::OK;
 #else
   (void)config;
@@ -848,7 +846,6 @@ ErrorCode LinuxGPIO::ReconfigureRequestV2(Configuration config)
 ErrorCode LinuxGPIO::OpenRequestV1(Configuration config)
 {
   int fd = -1;
-  RequestKind kind = RequestKind::NONE;
 
   if (IsInterruptDirection(config.direction))
   {
@@ -858,14 +855,13 @@ ErrorCode LinuxGPIO::OpenRequestV1(Configuration config)
     request.eventflags = BuildEventFlagsV1(config.direction);
     CopyConsumer(request.consumer_label, LINUX_GPIO_CONSUMER);
 
-    if (ioctl(chip_fd_, GPIO_GET_LINEEVENT_IOCTL, &request) < 0)
+    if (ops_.ioctl_fn(ops_.ctx, chip_fd_, GPIO_GET_LINEEVENT_IOCTL, &request) < 0)
     {
       XR_LOG_ERROR("Failed to request GPIO event line (v1): %s", std::strerror(errno));
       return ErrorCode::FAILED;
     }
 
     fd = request.fd;
-    kind = RequestKind::EVENT;
   }
   else
   {
@@ -875,40 +871,34 @@ ErrorCode LinuxGPIO::OpenRequestV1(Configuration config)
     request.flags = BuildHandleFlagsV1(config);
     CopyConsumer(request.consumer_label, LINUX_GPIO_CONSUMER);
 
-    if (ioctl(chip_fd_, GPIO_GET_LINEHANDLE_IOCTL, &request) < 0)
+    if (ops_.ioctl_fn(ops_.ctx, chip_fd_, GPIO_GET_LINEHANDLE_IOCTL, &request) < 0)
     {
       XR_LOG_ERROR("Failed to request GPIO handle line (v1): %s", std::strerror(errno));
       return ErrorCode::FAILED;
     }
 
     fd = request.fd;
-    kind = RequestKind::HANDLE;
   }
 
   if (SetNonBlocking(fd) < 0)
   {
     XR_LOG_ERROR("Failed to enable non-blocking GPIO request fd: %s",
                  std::strerror(errno));
-    close(fd);
+    ops_.close_fn(ops_.ctx, fd);
     return ErrorCode::FAILED;
   }
 
   request_fd_ = fd;
-  request_kind_ = kind;
   return ErrorCode::OK;
 }
 
 ErrorCode LinuxGPIO::ReconfigureRequestV1(Configuration config)
 {
-  if (request_kind_ != RequestKind::HANDLE)
-  {
-    return ReopenRequest(config);
-  }
-
 #if XR_LINUX_GPIO_V1_HAS_SET_CONFIG
   gpiohandle_config handle_config = {};
   handle_config.flags = BuildHandleFlagsV1(config);
-  if (ioctl(request_fd_, GPIOHANDLE_SET_CONFIG_IOCTL, &handle_config) < 0)
+  if (ops_.ioctl_fn(ops_.ctx, request_fd_, GPIOHANDLE_SET_CONFIG_IOCTL, &handle_config) <
+      0)
   {
     XR_LOG_ERROR("Failed to reconfigure GPIO line (v1): %s", std::strerror(errno));
     return ErrorCode::FAILED;
@@ -923,10 +913,7 @@ ErrorCode LinuxGPIO::ReconfigureRequestV1(Configuration config)
 ErrorCode LinuxGPIO::PumpEventQueue(int fd, AbiVersion abi_version,
                                     size_t& event_count) const
 {
-  if (fd < 0)
-  {
-    return ErrorCode::STATE_ERR;
-  }
+  DEV_ASSERT(fd >= 0);
 
   const PollReadableResult ready = PollReadable(fd, interrupt_wake_pipe_[0]);
   if (ready == PollReadableResult::ERROR)
@@ -994,7 +981,6 @@ ErrorCode LinuxGPIO::ReadEventsV2(int fd, size_t& event_count) const
 
 ErrorCode LinuxGPIO::ReadEventsV1(int fd, size_t& event_count) const
 {
-  bool received = false;
   for (size_t i = 0U; i < EVENT_BUFFER_CAPACITY; ++i)
   {
     gpioevent_data event = {};
@@ -1021,21 +1007,18 @@ ErrorCode LinuxGPIO::ReadEventsV1(int fd, size_t& event_count) const
       return ErrorCode::FAILED;
     }
 
-    if (!IsKnownGPIOEvent(event.id))
+    if (IsKnownGPIOEvent(event.id))
     {
-      continue;
+      ++event_count;
     }
-
-    ++event_count;
-    received = true;
   }
 
-  return received ? ErrorCode::OK : ErrorCode::EMPTY;
+  return (event_count > 0U) ? ErrorCode::OK : ErrorCode::EMPTY;
 }
 
 ErrorCode LinuxGPIO::EnsureConfigured() const
 {
-  if (!has_config_ || (request_fd_ < 0))
+  if (request_fd_ < 0)
   {
     XR_LOG_ERROR("GPIO is not configured");
     return ErrorCode::STATE_ERR;
@@ -1058,21 +1041,19 @@ bool LinuxGPIO::NeedsRequestReopen(Configuration config) const
     return true;
   }
 
-  const bool old_interrupt =
-      interrupt_enabled_ && IsInterruptDirection(current_config_.direction);
+  const bool old_interrupt = interrupt_enabled_;
   const bool new_interrupt = IsInterruptDirection(config.direction);
 
   if (abi_version_ == AbiVersion::V2)
   {
-    return old_interrupt != new_interrupt;
+    if (old_interrupt != new_interrupt)
+    {
+      return true;
+    }
+    return new_interrupt && (config.direction != current_config_.direction);
   }
 
-  if (new_interrupt || old_interrupt)
-  {
-    return true;
-  }
-
-  return request_kind_ != RequestKind::HANDLE;
+  return new_interrupt || old_interrupt;
 }
 
 }  // namespace LibXR

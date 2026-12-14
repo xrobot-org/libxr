@@ -16,8 +16,8 @@ DatabaseRawSequential::DatabaseRawSequential(Flash& flash, size_t max_buffer_siz
   const size_t block_num = static_cast<size_t>(flash.Size() / min_erase_size);
   const size_t block_size = (block_num / 2U) * min_erase_size;
   REQUIRE(max_buffer_size > sizeof(FlashInfo) && max_buffer_size <= block_size);
-  block_size_ = static_cast<uint32_t>(block_size);
-  max_buffer_size_ = static_cast<uint32_t>(max_buffer_size);
+  block_size_ = block_size;
+  max_buffer_size_ = max_buffer_size;
   buffer_ = new uint8_t[max_buffer_size];
 
   Init();
@@ -92,12 +92,14 @@ void DatabaseRawSequential::Init()
   flash_data_->key = {0, 0, 0};
   buffer_[max_buffer_size_ - 1] = CHECKSUM_BYTE;
 
-  if (!IsBlockInited(BlockType::BACKUP) || IsBlockError(BlockType::BACKUP))
+  if (!IsBlockInited(BlockType::BACKUP) || IsBlockError(BlockType::BACKUP) ||
+      !IsBlockLayoutValid(BlockType::BACKUP))
   {
     InitBlock(BlockType::BACKUP);
   }
 
-  if (IsBlockError(BlockType::MAIN))
+  if (!IsBlockInited(BlockType::MAIN) || IsBlockError(BlockType::MAIN) ||
+      !IsBlockLayoutValid(BlockType::MAIN))
   {
     if (IsBlockEmpty(BlockType::BACKUP))
     {
@@ -230,6 +232,56 @@ bool DatabaseRawSequential::IsBlockError(BlockType block)
   uint8_t checksum_byte = 0;
   ReadFlashOrExit(offset + max_buffer_size_ / sizeof(CHECKSUM_BYTE) - 1, checksum_byte);
   return checksum_byte != CHECKSUM_BYTE;
+}
+
+bool DatabaseRawSequential::IsBlockLayoutValid(BlockType block)
+{
+  const size_t base = (block == BlockType::BACKUP) ? block_size_ : 0U;
+  FlashInfo flash_data;
+  ReadFlashOrExit(base, flash_data);
+  if (flash_data.header != FLASH_HEADER)
+  {
+    return false;
+  }
+  if (flash_data.key.GetNameLength() == 0U)
+  {
+    return (flash_data.key.GetDataSize() == 0U) && !flash_data.key.GetNextKeyExist();
+  }
+
+  size_t offset = LibXR::OffsetOf(&FlashInfo::key);
+  while (true)
+  {
+    KeyInfo key;
+    ReadFlashOrExit(base + offset, key);
+    const size_t name_len = key.GetNameLength();
+    const size_t data_size = key.GetDataSize();
+    if (name_len == 0U || name_len > MAX_KEY_NAME_LENGTH + 1U)
+    {
+      return false;
+    }
+    const size_t entry_prefix = offset + sizeof(KeyInfo) + name_len;
+    if (entry_prefix > max_buffer_size_ - 1U ||
+        data_size > (max_buffer_size_ - 1U) - entry_prefix)
+    {
+      return false;
+    }
+    uint8_t name_nul = 0xFFU;
+    ReadFlashOrExit(base + offset + sizeof(KeyInfo) + name_len - 1U, name_nul);
+    if (name_nul != 0U)
+    {
+      return false;
+    }
+    if (!key.GetNextKeyExist())
+    {
+      return true;
+    }
+    const size_t next_offset = entry_prefix + data_size;
+    if (next_offset + sizeof(KeyInfo) > max_buffer_size_ - 1U)
+    {
+      return false;
+    }
+    offset = next_offset;
+  }
 }
 
 bool DatabaseRawSequential::HasLastKey(size_t offset)

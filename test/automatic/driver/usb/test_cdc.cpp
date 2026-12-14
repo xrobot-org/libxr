@@ -52,10 +52,12 @@ struct Hw : FakeHw
 {
   /// data_slots：数据端点的槽数，0 为核心默认 / data_slots: slot count of the data
   /// endpoints, 0 for the core default
-  explicit Hw(uint8_t data_slots = 0U)
+  explicit Hw(uint8_t data_slots = 0U, size_t comm_bytes = 128U)
       : ep1_in{EPNumber::EP1, Direction::IN, {mem[0].bytes, 1024U}, data_slots},
-        ep2_out{EPNumber::EP2, Direction::OUT, {mem[1].bytes, 1024U}, data_slots}
+        ep2_out{EPNumber::EP2, Direction::OUT, {mem[1].bytes, 1024U}, data_slots},
+        ep3_in{EPNumber::EP3, Direction::IN, {ep3_mem.bytes, comm_bytes}}
   {
+    TEST_ASSERT(comm_bytes <= sizeof(ep3_mem.bytes));
     Add(ep1_in);
     Add(ep2_out);
     Add(ep3_in);
@@ -65,7 +67,7 @@ struct Hw : FakeHw
   AlignedMemory<128U> ep3_mem;
   FakeEp ep1_in;
   FakeEp ep2_out;
-  FakeEp ep3_in{EPNumber::EP3, Direction::IN, {ep3_mem.bytes, 128U}};
+  FakeEp ep3_in;
 };
 
 // ---- CDC 请求 / CDC requests ----
@@ -996,23 +998,8 @@ void TestBindFailure()
   // Notification endpoint MaxTransferSize() < 10 B: rejected with NO_BUFF and
   // already-bound endpoints are rolled back cleanly inside BindEndpoints.
   {
-    struct SmallCommHw : FakeHw
     {
-      SmallCommHw()
-      {
-        Add(ep1_in);
-        Add(ep2_out);
-        Add(ep3_in);
-      }
-      AlignedMemory<1024U> mem[2];
-      AlignedMemory<16U> ep3_mem;
-      FakeEp ep1_in{EPNumber::EP1, Direction::IN, {mem[0].bytes, 1024U}};
-      FakeEp ep2_out{EPNumber::EP2, Direction::OUT, {mem[1].bytes, 1024U}};
-      FakeEp ep3_in{EPNumber::EP3, Direction::IN, {ep3_mem.bytes, 16U}};  // 2 x 8 B slots
-    };
-
-    {
-      SmallCommHw hw;
+      Hw hw(0U, 16U);  // 2 x 8 B slots
       CDCUart cdc(EPNumber::EP1, EPNumber::EP2, EPNumber::EP3);
       FakeUsb dev(hw, {{&cdc}});
       dev.Init(false);
@@ -1045,7 +1032,7 @@ void TestBindFailure()
         void OnDataInComplete(bool, const Endpoint::Completion&) override {}
       };
 
-      SmallCommHw hw;
+      Hw hw(0U, 16U);
       ProbeCdc cdc(EPNumber::EP1, EPNumber::EP2, EPNumber::EP3);
       FakeUsb dev(hw, {{&cdc}});
       dev.Init(false);
@@ -1059,11 +1046,16 @@ void TestBindFailure()
       {
         TEST_ASSERT(ep->GetState() == Endpoint::State::DISABLED && ep->closes == 1U);
       }
-      // 端点已全部交回池，可再次被池取出。
-      // All endpoints were released back to the pool and can be acquired again.
-      Endpoint* ep = nullptr;
-      TEST_ASSERT(hw.pool.Get(ep, Direction::IN, EPNumber::EP1) == ErrorCode::OK);
-      TEST_ASSERT(hw.pool.Release(ep) == ErrorCode::OK);
+      // 全部三个端点已交回池，可再次被池取出。
+      // All three endpoints were released back to the pool and can be acquired again.
+      for (auto spec : {std::pair{Direction::IN, EPNumber::EP1},
+                        std::pair{Direction::OUT, EPNumber::EP2},
+                        std::pair{Direction::IN, EPNumber::EP3}})
+      {
+        Endpoint* ep = nullptr;
+        TEST_ASSERT(hw.pool.Get(ep, spec.first, spec.second) == ErrorCode::OK);
+        TEST_ASSERT(hw.pool.Release(ep) == ErrorCode::OK);
+      }
     }
   }
 }

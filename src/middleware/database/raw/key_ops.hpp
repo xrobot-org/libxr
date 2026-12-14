@@ -348,9 +348,9 @@ ErrorCode AddKey(const char* name, const void* data, size_t size)
   {
     return ErrorCode::ARG_ERR;
   }
-  if (SearchKey(name))
+  if (const size_t existing_offset = SearchKey(name))
   {
-    return SetKey(name, data, size);
+    return SetKeyAt(existing_offset, name, data, size, true);
   }
 
   const size_t name_len = name_str_len + 1U;
@@ -391,18 +391,9 @@ ErrorCode AddKey(const char* name, const void* data, size_t size)
  *       The old version is marked dead only after the new one is committed,
  *       so a power loss leaves either the old or the new value.
  */
-ErrorCode SetKey(const char* name, const void* data, size_t size, bool recycle = true)
+ErrorCode SetKeyAt(size_t key_offset, const char* name, const void* data, size_t size,
+                   bool recycle)
 {
-  if (name == nullptr || std::strlen(name) > MAX_KEY_NAME_LENGTH || size > MAX_DATA_SIZE)
-  {
-    return ErrorCode::ARG_ERR;
-  }
-  const size_t key_offset = SearchKey(name);
-  if (!key_offset)
-  {
-    return ErrorCode::FAILED;
-  }
-
   KeyInfo key;
   ReadFlashOrExit(key_offset, key);
   if (key.GetDataSize() != size)
@@ -423,7 +414,12 @@ ErrorCode SetKey(const char* name, const void* data, size_t size, bool recycle =
       return ErrorCode::FULL;
     }
     Recycle();
-    return SetKey(name, data, size, false);
+    const size_t relocated_offset = SearchKey(name);
+    if (!relocated_offset)
+    {
+      return ErrorCode::FAILED;
+    }
+    return SetKeyAt(relocated_offset, name, data, size, false);
   }
 
   const size_t last_key_offset = GetLastKey(BlockType::MAIN);
@@ -436,6 +432,20 @@ ErrorCode SetKey(const char* name, const void* data, size_t size, bool recycle =
   ClearKeyFlag(key_offset, &KeyInfo::available_flag);
   LinkKey(BlockType::MAIN, last_key_offset);
   return ErrorCode::OK;
+}
+
+ErrorCode SetKey(const char* name, const void* data, size_t size)
+{
+  if (name == nullptr || std::strlen(name) > MAX_KEY_NAME_LENGTH || size > MAX_DATA_SIZE)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  const size_t key_offset = SearchKey(name);
+  if (!key_offset)
+  {
+    return ErrorCode::FAILED;
+  }
+  return SetKeyAt(key_offset, name, data, size, true);
 }
 
 /**

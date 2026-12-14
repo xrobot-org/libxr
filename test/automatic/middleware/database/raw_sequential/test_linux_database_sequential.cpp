@@ -140,11 +140,62 @@ void TestDatabaseSequentialKeyNameBoundaries()
     TEST_ASSERT(db.Add(bad_key) == ErrorCode::ARG_ERR);
     TEST_ASSERT(db.Set(bad_key, RawData(dummy)) == ErrorCode::ARG_ERR);
 
+    Database::KeyBase null_key(nullptr, RawData(dummy));
+    TEST_ASSERT(db.Get(null_key) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(db.Add(null_key) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(db.Set(null_key, RawData(dummy)) == ErrorCode::ARG_ERR);
+
+    Database::KeyBase huge_key("huge", RawData(&dummy, (1ULL << 24U)));
+    TEST_ASSERT(db.Add(huge_key) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(db.Set(huge_key, RawData(&dummy, (1ULL << 24U))) == ErrorCode::ARG_ERR);
+
     TEST_ASSERT(k_max.Load() == ErrorCode::OK && k_max.data_ == 2222U);
   }
 
   TEST_ASSERT(ReopenSequentialDatabaseValue(path, 0U, max_name.c_str()) == 2222U);
   TEST_ASSERT(ReopenSequentialDatabaseValue(path, 0U, utf8_name) == 0x2468ACE0U);
+}
+
+void TestDatabaseSequentialCapacityAndShrunkReopen()
+{
+  const char* path = "/tmp/flash_test_seq_cap_shrunk.bin";
+  {
+    LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash(path, 512U, 8U, true, true);
+    DatabaseRawSequential db(flash, 64U);
+    db.Restore();
+
+    // Header (4) + KeyInfo (4) + "fit\0" (4) = 12 B; checksum at byte 63 leaves 51 B.
+    std::array<uint8_t, 52U> too_big{};
+    Database::KeyBase over_key("fit", RawData(too_big));
+    TEST_ASSERT(db.Add(over_key) == ErrorCode::FULL);
+
+    std::array<uint8_t, 51U> exact{};
+    exact.fill(0x33U);
+    DatabaseRawSequential::Key<std::array<uint8_t, 51U>> k_exact(db, "fit", exact);
+    TEST_ASSERT(k_exact.Load() == ErrorCode::OK);
+    TEST_ASSERT(k_exact.data_ == exact);
+  }
+
+  // 缩小缓冲区重开时（旧记录第 15 字节恰好等于 0x56），Init() 必须校验记录跨度，
+  // 不得在后续 Set() 时发生堆越界。
+  // Reopen with a smaller buffer where byte 15 happens to equal CHECKSUM_BYTE (0x56):
+  // Init() must reject the incompatible layout rather than overflowing on Set().
+  {
+    LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash(path, 512U, 8U, true, true);
+    DatabaseRawSequential db(flash, 256U);
+    db.Restore();
+    std::array<uint8_t, 16U> fill_56{};
+    fill_56.fill(0x56U);
+    DatabaseRawSequential::Key<std::array<uint8_t, 16U>> k(db, "a", fill_56);
+  }
+  {
+    LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash(path, 512U, 8U, true, true);
+    DatabaseRawSequential db(flash, 16U);
+    std::array<uint8_t, 16U> probe{};
+    Database::KeyBase k("a", RawData(probe));
+    TEST_ASSERT(db.Get(k) == ErrorCode::NOT_FOUND);
+    TEST_ASSERT(db.Set(k, RawData(probe)) == ErrorCode::FAILED);
+  }
 }
 
 void TestDatabaseSequentialOddEraseBlocks()
@@ -163,18 +214,24 @@ void TestDatabaseSequentialOddEraseBlocks()
 
   {
     LinuxBinaryFileFlash<ODD_FLASH_SIZE> flash(path, 512U, 8U, true, true);
-    DatabaseRawSequential db(flash, 512U);
-    DatabaseRawSequential::Key<uint32_t> k(db, "odd", 0U);
-    TEST_ASSERT(k.data_ == 99U);
-
-    // 第三块（[1024, 1536)）以及主备尾字节位置均不可互相覆盖。
-    // The unused 3rd block [1024, 1536) must stay erased and backup header intact.
-    std::array<uint8_t, 512U> third_block{};
-    TEST_ASSERT(flash.Read(1024U, RawData(third_block)) == ErrorCode::OK);
-    for (uint8_t b : third_block)
+    std::array<uint8_t, 512U> block{};
+    for (const size_t part_base : {size_t{0U}, size_t{512U}})
+    {
+      TEST_ASSERT(flash.Read(part_base, RawData(block)) == ErrorCode::OK);
+      uint32_t hdr = 0U;
+      std::memcpy(&hdr, block.data(), sizeof(hdr));
+      TEST_ASSERT(hdr == XR_DB_FLASH_HEADER);
+      TEST_ASSERT(block[511U] == XR_DB_SEQ_CHECKSUM);
+    }
+    TEST_ASSERT(flash.Read(1024U, RawData(block)) == ErrorCode::OK);
+    for (uint8_t b : block)
     {
       TEST_ASSERT(b == 0xFFU);
     }
+
+    DatabaseRawSequential db(flash, 512U);
+    DatabaseRawSequential::Key<uint32_t> k(db, "odd", 0U);
+    TEST_ASSERT(k.data_ == 99U);
   }
 }
 
@@ -185,6 +242,7 @@ void RunLinuxDatabaseSequentialSmokeTests()
   TestLinuxDatabaseSequentialSmoke();
   TestDatabaseSequentialSaveCurrentValue();
   TestDatabaseSequentialKeyNameBoundaries();
+  TestDatabaseSequentialCapacityAndShrunkReopen();
   TestDatabaseSequentialOddEraseBlocks();
 }
 
@@ -255,14 +313,44 @@ void TestDatabaseSequentialLongNameRequires()
 
 void TestDatabaseSequentialOversizedBufferRequires()
 {
+  class CountingFlash : public Flash
+  {
+   public:
+    CountingFlash() : Flash(512U, 8U, RawData(area_.data(), area_.size()))
+    {
+      area_.fill(0xFFU);
+    }
+
+    ErrorCode Read(size_t offset, RawData data) override
+    {
+      ++io_ops;
+      return Flash::Read(offset, data);
+    }
+
+    ErrorCode Erase(size_t, size_t) override
+    {
+      ++io_ops;
+      return ErrorCode::OK;
+    }
+
+    ErrorCode Write(size_t, ConstRawData) override
+    {
+      ++io_ops;
+      return ErrorCode::OK;
+    }
+
+    size_t io_ops = 0U;
+    std::array<uint8_t, 3U * 512U> area_{};
+  };
+
   auto check = [](size_t buffer_size)
   {
     ExpectFatalExit(XR_DB_FATAL_SEQ_ERASE,
                     [buffer_size]
                     {
-                      LinuxBinaryFileFlash<3U * 512U> flash(
-                          "/tmp/flash_test_seq_odd_fail.bin", 512U, 8U, true, true);
+                      CountingFlash flash;
                       DatabaseRawSequential db(flash, buffer_size);
+                      TEST_ASSERT(flash.io_ops == 0U);
                       UNUSED(db);
                     });
   };
