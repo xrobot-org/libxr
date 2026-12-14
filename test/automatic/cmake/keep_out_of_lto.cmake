@@ -298,7 +298,7 @@ _run_cfg(
 )
 if(_rc3b EQUAL 0
    OR NOT _diag3b MATCHES
-      "\\[LibXR\\] LIBXR_EXTRA_NO_LTO_SOURCES path is not an existing file \\(directory\\):"
+      "\\[LibXR\\] LIBXR_EXTRA_NO_LTO_SOURCES path is not an existing file[ \r\n]+\\(directory\\):"
 )
   message(FATAL_ERROR "case3b expected FATAL_ERROR for directory path:\n${_diag3b}")
 endif()
