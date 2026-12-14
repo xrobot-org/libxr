@@ -90,10 +90,13 @@ class LatestSnapshot
    * @brief 把最新的完整值拷入 output / Copy the latest complete value into output
    *
    * 有新的发布时先取得它；没有时 output 得到消费者上一次取得的值。只能
-   * 由唯一的消费者串行调用。
+   * 由唯一的消费者串行调用。实现通过预读加至多一次原子交换完成交接，算法层无重试循环
+   * （无新发布时不执行 RMW）。
    *
    * A newer publication is acquired first; without one, output receives the value the
    * consumer acquired last. Only the single consumer may call it, one call at a time.
+   * Uses a pre-read and at most one atomic exchange with no retry loop in the algorithm
+   * (zero RMW when no new publication exists).
    *
    * @param output 接收值的对象 / Object receiving the value
    * @return 本次取得了新的发布时为 true，否则为 false / true when this call acquired a
@@ -102,18 +105,12 @@ class LatestSnapshot
   bool LoadLatest(T& output) noexcept(std::is_nothrow_copy_assignable_v<T>)
   {
     bool updated = false;
-    uint32_t observed = state_.load(std::memory_order_acquire);
-
-    while (HasNew(observed))
+    if (HasNew(state_.load(std::memory_order_relaxed)))
     {
-      const uint32_t desired = Pack(front_, false);
-      if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
-                                       std::memory_order_acquire))
-      {
-        front_ = Index(observed);
-        updated = true;
-        break;
-      }
+      const uint32_t previous =
+          state_.exchange(Pack(front_, false), std::memory_order_acq_rel);
+      front_ = Index(previous);
+      updated = true;
     }
 
     output = slots_[front_];

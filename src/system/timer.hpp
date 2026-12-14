@@ -76,6 +76,16 @@ class Timer
    * @param  cycle 任务周期（毫秒） / Task execution cycle (milliseconds)
    * @return 任务句柄 / TimerHandle pointing to the created task
    *
+   * @note 在 `none` 裸机平台上，所有定时器回调均在同一协作式 `Timer::Refresh()` 循环中
+   *       串行执行（`RefreshTimerInIdle()` 具有重入保护）；因此禁止在定时器回调内部等待
+   *       仅由其他定时器回调释放的信号量，否则 `Refresh()` 无法推进，调用将一直等到
+   *       `timeout` 到期。
+   *       On the `none` bare-metal target, all timer callbacks run sequentially inside
+   *       one cooperative `Timer::Refresh()` loop (guarded against reentry in
+   *       `RefreshTimerInIdle()`); waiting inside a timer callback on a `Semaphore`
+   *       posted only by another timer callback cannot advance `Refresh()` and will
+   *       wait until `timeout` expires.
+   *
    * @details
    * 该方法创建一个新的周期性任务，任务将在 `cycle` 毫秒的周期内运行。
    * 若 `cycle` 小于等于 0，则会触发 `ASSERT` 断言。
@@ -153,6 +163,16 @@ class Timer
    *         Timer management thread function
    * @param  unused 未使用参数 / Unused parameter
    *
+   * @note 在 `none` 裸机平台上，所有定时器回调均在同一协作式 `Timer::Refresh()` 循环中
+   *       串行执行（`RefreshTimerInIdle()` 具有重入保护）；因此禁止在定时器回调内部等待
+   *       仅由其他定时器回调释放的信号量，否则 `Refresh()` 无法推进，调用将一直等到
+   *       `timeout` 到期。
+   *       On the `none` bare-metal target, all timer callbacks run sequentially inside
+   *       one cooperative `Timer::Refresh()` loop (guarded against reentry in
+   *       `RefreshTimerInIdle()`); waiting inside a timer callback on a `Semaphore`
+   *       posted only by another timer callback cannot advance `Refresh()` and will
+   *       wait until `timeout` expires.
+   *
    * @details
    * 该线程持续运行，定期刷新任务列表，并确保任务按时执行。
    * `Thread::SleepUntil` 方式用于精确调度。
@@ -195,6 +215,16 @@ class Timer
    *      scheduling, once the first `Add()` starts `libxr_timer_task`, `Refresh()` must
    *      only be called exclusively by that management thread.
    *
+   * @note 在 `none` 裸机平台上，所有定时器回调均在同一协作式 `Timer::Refresh()` 循环中
+   *       串行执行（`RefreshTimerInIdle()` 具有重入保护）；因此禁止在定时器回调内部等待
+   *       仅由其他定时器回调释放的信号量，否则 `Refresh()` 无法推进，调用将一直等到
+   *       `timeout` 到期。
+   *       On the `none` bare-metal target, all timer callbacks run sequentially inside
+   *       one cooperative `Timer::Refresh()` loop (guarded against reentry in
+   *       `RefreshTimerInIdle()`); waiting inside a timer callback on a `Semaphore`
+   *       posted only by another timer callback cannot advance `Refresh()` and will
+   *       wait until `timeout` expires.
+   *
    * @details
    * 该方法以 acquire 语义遍历 `head_` 至 `tail_sentinel_`
    * 的任务链表，并检查任务是否应当运行。 若任务启用，并且 `count_` 达到
@@ -210,6 +240,16 @@ class Timer
   /**
    * @brief  在空闲时刷新定时器 / Refreshes the timer during idle time
    *
+   * @note 在 `none` 裸机平台上，所有定时器回调均在同一协作式 `Timer::Refresh()` 循环中
+   *       串行执行（`RefreshTimerInIdle()` 具有重入保护）；因此禁止在定时器回调内部等待
+   *       仅由其他定时器回调释放的信号量，否则 `Refresh()` 无法推进，调用将一直等到
+   *       `timeout` 到期。
+   *       On the `none` bare-metal target, all timer callbacks run sequentially inside
+   *       one cooperative `Timer::Refresh()` loop (guarded against reentry in
+   *       `RefreshTimerInIdle()`); waiting inside a timer callback on a `Semaphore`
+   *       posted only by another timer callback cannot advance `Refresh()` and will
+   *       wait until `timeout` expires.
+   *
    * @details
    * 在 WebAsm 平台（`system/webasm/libxr_system.cpp`）上，单次调用最多执行 `50` 次
    * 逐 tick `Timer::Refresh()`；当流逝时间超过 `50` ms 时，超出的 `elapsed - 50` ms 会
@@ -218,7 +258,8 @@ class Timer
    * 不保证保留原始相位或历史多次逾期回调，以避免挂起恢复后回调风暴；`cycle_ <= 50`
    * 的任务可在尾部 `50` tick 内按周期继续触发）；在 `none` 平台
    * （`system/none/libxr_system.cpp`）上，每次调用仅推进 `1` 个欠下的 tick
-   * 并保留其余积压由后续调用逐步追赶。
+   * 并保留其余积压由后续调用逐步追赶（内部有 `in_timer` 重入保护，定时器回调内调用
+   * `Semaphore::Wait()` 不会重入推进其他定时器回调，将会一直等到 `timeout` 到期）。
    * On WebAsm (`system/webasm/libxr_system.cpp`), each call executes up to `50`
    * trailing per-tick `Timer::Refresh()` calls; when `elapsed > 50` ms, the skipped
    * `elapsed - 50` ms is added to each enabled task's `count_` saturated at `cycle_ - 1`
@@ -227,7 +268,9 @@ class Timer
    * phase or replaying multiple missed cycles to prevent callback storms; `cycle_ <= 50`
    * tasks run during the trailing `50` ticks); on `none`
    * (`system/none/libxr_system.cpp`), each call advances `1` overdue tick and retains
-   * remaining backlog across subsequent calls.
+   * remaining backlog across subsequent calls (guarded by `in_timer` against reentry,
+   * so `Semaphore::Wait()` inside a timer callback will not reenter `Refresh()` for
+   * other timer callbacks and will wait until `timeout` expires).
    */
   static void RefreshTimerInIdle();
 

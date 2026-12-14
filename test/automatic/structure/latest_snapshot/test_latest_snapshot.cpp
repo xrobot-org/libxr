@@ -288,6 +288,56 @@ void TestConcurrentPublicationStress()
   TEST_ASSERT(last_seen.load(std::memory_order_acquire) == publication_count);
 }
 
+void TestBoundedLoadLatestUnderContinuousOverwrite()
+{
+  // 验证无新数据时 LoadLatest 直接返回 false 且保持旧值；高频持续覆盖下消费端每次
+  // LoadLatest 仍只执行一次状态交接并稳步收敛到最终值。
+  // Verify LoadLatest returns false without altering state when idle, and converges
+  // monotonically under continuous producer overwrites without unbounded retries.
+  constexpr uint32_t OVERWRITE_COUNT = 50000U;
+  LibXR::LatestSnapshot<Snapshot> snapshot(MakeSnapshot(0U));
+  Snapshot output{};
+  TEST_ASSERT(!snapshot.LoadLatest(output));
+  TEST_ASSERT(output.sequence == 0U);
+
+  std::atomic<uint32_t> start{0U};
+  std::atomic<uint32_t> done{0U};
+  std::thread producer(
+      [&]
+      {
+        TEST_ASSERT(
+            WaitUntil([&] { return start.load(std::memory_order_acquire) != 0U; }));
+        for (uint32_t seq = 1U; seq <= OVERWRITE_COUNT; ++seq)
+        {
+          snapshot.Store(MakeSnapshot(seq));
+        }
+        done.store(1U, std::memory_order_release);
+      });
+
+  start.store(1U, std::memory_order_release);
+  uint32_t last = 0U;
+  while (done.load(std::memory_order_acquire) == 0U)
+  {
+    if (snapshot.LoadLatest(output))
+    {
+      TEST_ASSERT(IsValid(output));
+      TEST_ASSERT(output.sequence >= last);
+      last = output.sequence;
+    }
+  }
+  producer.join();
+
+  if (snapshot.LoadLatest(output))
+  {
+    TEST_ASSERT(IsValid(output));
+    TEST_ASSERT(output.sequence >= last);
+    last = output.sequence;
+  }
+  TEST_ASSERT(last == OVERWRITE_COUNT);
+  TEST_ASSERT(!snapshot.LoadLatest(output));
+  TEST_ASSERT(output.sequence == OVERWRITE_COUNT);
+}
+
 }  // namespace
 
 void test_latest_snapshot()
@@ -295,4 +345,5 @@ void test_latest_snapshot()
   TestInitialAndLatestOnlySemantics();
   TestReaderSlotSurvivesTwoFurtherStores();
   TestConcurrentPublicationStress();
+  TestBoundedLoadLatestUnderContinuousOverwrite();
 }

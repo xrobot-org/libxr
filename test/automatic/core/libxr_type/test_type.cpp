@@ -29,6 +29,17 @@ static_assert(!std::is_convertible_v<std::string_view&, LibXR::RawData>);
 static_assert(std::is_constructible_v<LibXR::ConstRawData, const std::string&>);
 static_assert(std::is_constructible_v<LibXR::ConstRawData, std::string_view>);
 static_assert(std::is_constructible_v<LibXR::RawData, std::string&>);
+static_assert(std::is_constructible_v<LibXR::RawData, char*>);
+static_assert(std::is_constructible_v<LibXR::RawData, char*&>);
+static_assert(std::is_constructible_v<LibXR::RawData, char* const&>);
+static_assert(!std::is_constructible_v<LibXR::RawData, const char*>);
+static_assert(!std::is_constructible_v<LibXR::RawData, const char*&>);
+static_assert(!std::is_constructible_v<LibXR::RawData, int*&>);
+static_assert(std::is_constructible_v<LibXR::ConstRawData, char*>);
+static_assert(std::is_constructible_v<LibXR::ConstRawData, char*&>);
+static_assert(std::is_constructible_v<LibXR::ConstRawData, const char*>);
+static_assert(std::is_constructible_v<LibXR::ConstRawData, const char*&>);
+static_assert(!std::is_constructible_v<LibXR::ConstRawData, int*&>);
 
 void test_type()
 {
@@ -70,4 +81,35 @@ void test_type()
   LibXR::RawData mutable_string_view(mutable_string);
   TEST_ASSERT(mutable_string_view.addr_ == mutable_string.data());
   TEST_ASSERT(mutable_string_view.size_ == mutable_string.size());
+
+  // lvalue char* 必须按 C 字符串视图语义解析，而非退化为 &ptr / sizeof(char*)。
+  // An lvalue char* must construct a C-string view rather than &ptr / sizeof(char*).
+  char cstr_buf[] = "hello";
+  char* mutable_ptr = cstr_buf;
+  char* const const_mutable_ptr = cstr_buf;
+  char* null_char_ptr = nullptr;
+
+  LibXR::RawData ptr_view(mutable_ptr);
+  TEST_ASSERT(ptr_view.addr_ == cstr_buf);
+  TEST_ASSERT(ptr_view.size_ == 5);
+
+  LibXR::RawData const_ptr_view(const_mutable_ptr);
+  TEST_ASSERT(const_ptr_view.addr_ == cstr_buf);
+  TEST_ASSERT(const_ptr_view.size_ == 5);
+
+  LibXR::RawData null_ptr_view(null_char_ptr);
+  TEST_ASSERT(null_ptr_view.addr_ == nullptr);
+  TEST_ASSERT(null_ptr_view.size_ == 0);
+
+  LibXR::ConstRawData const_from_mut_ptr(mutable_ptr);
+  TEST_ASSERT(const_from_mut_ptr.addr_ == cstr_buf);
+  TEST_ASSERT(const_from_mut_ptr.size_ == 5);
+
+  const char* ro_ptr = "world!";
+  LibXR::ConstRawData ro_ptr_view(ro_ptr);
+  TEST_ASSERT(ro_ptr_view.addr_ == ro_ptr);
+  TEST_ASSERT(ro_ptr_view.size_ == 6);
+
+  LibXR::ConstRawData literal_view("lit");
+  TEST_ASSERT(literal_view.size_ == 3);
 }

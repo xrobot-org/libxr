@@ -53,6 +53,20 @@ constexpr void CheckTopicPayload()
  * One `Topic` represents one exact-typed message channel: it synchronously notifies
  * the attached synchronous, asynchronous, queued, or callback subscribers on each
  * publish, but does not cache the latest message itself.
+ *
+ * @note 身份契约：`Topic` 与 `Topic::Domain` 仅通过名称的 32 位 CRC32 键标识对象，不在
+ *       注册或查找表里保存原始名称字符串，也不执行字符串逐字节比对（以保持零动态
+ *       字符串开销并与 `Topic::Server` 线缆协议头键一致）。调用方须保证同一域内各
+ *       topic 名称以及全局各 domain 名称的 CRC32 互不碰撞；若不同名称发生偶然
+ *       CRC32 碰撞，系统会将其视作同一 topic/domain（类型或发布者契约不同时在所有
+ *       构建类型中触发致命错误；契约恰好一致时将共享同一实例）。
+ *       Identity contract: `Topic` and `Topic::Domain` identify names solely by their
+ *       32-bit CRC32 key without storing original name strings or performing string
+ *       comparisons at registration or lookup (keeping zero string overhead and matching
+ *       `Topic::Server` wire header keys). Callers must ensure topic names within a
+ *       domain and domain names globally have distinct CRC32 keys; an accidental CRC32
+ *       collision is treated as the same topic/domain (raising a fatal contract error
+ *       in every build type on mismatched contracts, or aliasing if contracts match).
  */
 class Topic
 {
@@ -261,7 +275,8 @@ class Topic
    public:
     /**
      * @brief 构造或复用一个 topic 域 / Construct or reuse one topic domain
-     * @param name 域名称 / Domain name
+     * @param name 域名称（按其 CRC32 键唯一标识，不存原串比对） / Domain name (identified
+     *        solely by its CRC32 key without string comparison)
      * @note 只分配不释放；支持单线程重复构造同名域、多线程并发创建互异域及并发查找，禁止
      *       多线程并发首次创建尚未注册的同名域（触发
      * `REQUIRE(false)`）。该路径无互斥量，在 ThreadX
@@ -453,7 +468,8 @@ class Topic
 
   /**
    * @brief 按名称查找一个已存在 topic / Find one existing topic by name
-   * @param name topic 名称 / Topic name
+   * @param name topic 名称（仅按其 CRC32 键匹配，假定域内无 CRC32 碰撞） / Topic name
+   *        (matched solely by its CRC32 key, assuming no CRC32 collision in the domain)
    * @param domain 可选主题域 / Optional topic domain
    * @return 找到则返回句柄，否则返回空 / Returns the handle when found, otherwise null
    */

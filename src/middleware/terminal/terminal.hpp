@@ -106,7 +106,7 @@ class Terminal
       : read_status_(ReadOperation::OperationPollingStatus::READY),
         write_status_(WriteOperation::OperationPollingStatus::READY),
         MODE(MODE),
-        write_op_(write_status_),
+        write_op_(),
         read_port_(read_port),
         write_port_(write_port),
         write_stream_(write_port_, write_op_),
@@ -120,17 +120,37 @@ class Terminal
 
     if (write_port == STDIO::write_)
     {
-      if (STDIO::write_mutex_ == nullptr)
-      {
-        STDIO::write_mutex_ = new LibXR::Mutex();
-      }
-
-      write_mutex_ = STDIO::write_mutex_;
+      write_mutex_ = STDIO::EnsureWriteMutex();
+      write_mutex_->Lock();
       STDIO::write_stream_ = &write_stream_;
+      write_mutex_->Unlock();
     }
     else
     {
       write_mutex_ = new LibXR::Mutex();
+    }
+  }
+
+  /**
+   * @brief 销毁终端并在持有写锁时解绑 `STDIO::write_stream_` / Destroy the terminal and
+   *        unbind `STDIO::write_stream_` under the write mutex when still bound
+   * @pre 销毁前须停止 `ThreadFun()` / `TaskFun()`，确保没有仍引用 `read_status_` 的在途
+   *      读请求，且没有外部并发访问本终端或与外部测试重绑 `STDIO::write_mutex_` 竞争。
+   *      Stop `ThreadFun()` / `TaskFun()` and ensure no in-flight read still references
+   *      `read_status_`, with no concurrent terminal access or unsynchronized test
+   *      rebinding of `STDIO::write_mutex_`, before destruction.
+   */
+  ~Terminal()
+  {
+    if (write_mutex_ != nullptr)
+    {
+      write_mutex_->Lock();
+      if (STDIO::write_stream_ == &write_stream_)
+      {
+        STDIO::write_stream_ = nullptr;
+        (void)write_stream_.Commit();
+      }
+      write_mutex_->Unlock();
     }
   }
 

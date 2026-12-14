@@ -1,6 +1,10 @@
 #include "stdio.hpp"
 
+#include <atomic>
+#include <cstdint>
 #include <limits>
+
+#include "thread.hpp"
 
 using namespace LibXR;
 
@@ -48,49 +52,80 @@ ErrorCode STDIO::CompiledSink::Write(std::string_view chunk)
   return ErrorCode::OK;
 }
 
-bool STDIO::BeginWriteSession()
+LibXR::Mutex* STDIO::EnsureWriteMutex()
+{
+  static_assert(alignof(decltype(write_mutex_)) >=
+                std::atomic_ref<LibXR::Mutex*>::required_alignment);
+  auto* const creating =
+      reinterpret_cast<LibXR::Mutex*>(static_cast<uintptr_t>(1));  // NOLINT
+  std::atomic_ref<LibXR::Mutex*> mutex_ref(write_mutex_);
+
+  for (;;)
+  {
+    LibXR::Mutex* mutex = mutex_ref.load(std::memory_order_acquire);
+    if (mutex != nullptr && mutex != creating)
+    {
+      return mutex;
+    }
+
+    if (mutex == nullptr)
+    {
+      LibXR::Mutex* expected = nullptr;
+      if (mutex_ref.compare_exchange_strong(expected, creating, std::memory_order_acq_rel,
+                                            std::memory_order_acquire))
+      {
+        mutex = new LibXR::Mutex();
+        mutex_ref.store(mutex, std::memory_order_release);
+        return mutex;
+      }
+    }
+
+    Thread::Yield();
+  }
+}
+
+LibXR::Mutex* STDIO::BeginWriteSession()
 {
   if (!STDIO::write_ || !STDIO::write_->Writable())
   {
-    return false;
+    return nullptr;
   }
 
-  if (!write_mutex_)
+  LibXR::Mutex* mutex = EnsureWriteMutex();
+  if (mutex->Lock() != ErrorCode::OK)
   {
-    write_mutex_ = new LibXR::Mutex();
+    return nullptr;
   }
 
-  return write_mutex_->Lock() == ErrorCode::OK;
+  return mutex;
 }
 
-int STDIO::WriteCompiledToStream(WritePort::Stream& stream, void* context,
-                                 CompiledWriteFun write_fun)
+int STDIO::WriteCompiledToStream(WritePort::Stream& stream, LibXR::Mutex& write_mutex,
+                                 void* context, CompiledWriteFun write_fun)
 {
   CompiledSink sink(stream);
   auto ec = write_fun(context, sink);
-  return FinishWriteSession(stream, sink.RetainedSize(), ec);
+  return FinishWriteSession(stream, write_mutex, sink.RetainedSize(), ec);
 }
 
-int STDIO::WriteCompiledSession(void* context, CompiledWriteFun write_fun)
+int STDIO::WriteCompiledSession(LibXR::Mutex& write_mutex, void* context,
+                                CompiledWriteFun write_fun)
 {
-  DEV_ASSERT(write_mutex_ != nullptr);
   DEV_ASSERT(write_fun != nullptr);
 
   if (write_stream_ != nullptr)
   {
-    return WriteCompiledToStream(*write_stream_, context, write_fun);
+    return WriteCompiledToStream(*write_stream_, write_mutex, context, write_fun);
   }
 
   WriteOperation op;
   WritePort::Stream stream(write_, op);
-  return WriteCompiledToStream(stream, context, write_fun);
+  return WriteCompiledToStream(stream, write_mutex, context, write_fun);
 }
 
-int STDIO::FinishWriteSession(WritePort::Stream& stream, size_t retained_size,
-                              ErrorCode format_result)
+int STDIO::FinishWriteSession(WritePort::Stream& stream, LibXR::Mutex& write_mutex,
+                              size_t retained_size, ErrorCode format_result)
 {
-  DEV_ASSERT(write_mutex_ != nullptr);
-
   // 基于 Stream 的 STDIO 现在明确采用“前缀保留”语义：格式化失败时，
   // 本会话已保留的字节仍然提交，不再尝试伪回滚。
   // Stream-backed STDIO is now explicitly prefix-preserving on formatting
@@ -98,7 +133,7 @@ int STDIO::FinishWriteSession(WritePort::Stream& stream, size_t retained_size,
   // of being pseudo-rolled-back.
   auto ec = stream.Commit();
 
-  write_mutex_->Unlock();
+  write_mutex.Unlock();
 
   if (format_result != ErrorCode::OK || ec != ErrorCode::OK ||
       retained_size > static_cast<size_t>(std::numeric_limits<int>::max()))

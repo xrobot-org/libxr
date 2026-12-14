@@ -176,6 +176,15 @@ struct BusNode : public LockFreeList::BaseNode
  *       Register at initialization; no request allocations or unregister. Each device
  *       has one slot. Distinct devices may submit concurrently. Keep the bus and its
  *       backends alive until all calls and callbacks have ended.
+ * @note 异步授锁回调（`BusDevice::Lock(cb, ...)`）和事务完成回调都在 `Bus::Service()`
+ *       的串行执行上下文中运行；回调内可提交非 `BLOCK` 操作，但绝不可对同一 `Bus` 发起
+ *       `BLOCK` 事务或 `BusDevice::Lock(timeout)`（同一上下文无法推进自身 `Service()`，
+ *       将触发自死锁或一直等到 `TIMEOUT`）。
+ *       Async lock callbacks (`BusDevice::Lock(cb, ...)`) and transfer completion
+ *       callbacks execute inside `Bus::Service()`'s serialized owner context; callbacks
+ *       may submit non-`BLOCK` operations, but must NOT issue `BLOCK` transfers or
+ *       `BusDevice::Lock(timeout)` on the same `Bus` (the active owner cannot advance
+ *       `Service()`, causing self-deadlock or waiting until `TIMEOUT`).
  */
 class Bus
 {
@@ -301,8 +310,13 @@ class BusDevice
   /**
    * @brief 通过回调进入独占范围 / Enter an exclusive scope via a callback.
    * @note 可在 ISR 提交，回调可能先于本函数返回。接纳后无超时；回调返回不解锁。
+   *       `callback` 在 `Bus::Service()` 拥有者上下文中执行，因此回调内不可对同一 `Bus`
+   *       发起 `BLOCK` 事务或 `Lock(timeout)`（否则自死锁或等到 `TIMEOUT`）。
    *       ISR submission and inline invocation are allowed. No timeout after admission;
    *       callback return does not unlock. Keep bound context alive until invocation.
+   *       `callback` runs inside `Bus::Service()`'s owner context and must NOT issue
+   *       `BLOCK` operations or `Lock(timeout)` on the same `Bus` (would self-deadlock
+   *       or wait until `TIMEOUT`).
    */
   ErrorCode Lock(Callback<BusLock&> callback, bool in_isr = false);
 

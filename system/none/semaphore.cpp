@@ -38,6 +38,21 @@ void Semaphore::Post()
   count.fetch_add(1U, std::memory_order_release);
 }
 
+/*
+ * 裸机后端说明 / Bare-metal backend note:
+ * `Wait()` 在空转期间调用 `Timer::RefreshTimerInIdle()` 推进单线程协作式定时器调度，
+ * 该调度通过重入保护确保同一时刻只在一个 `Timer::Refresh()` 循环内执行。
+ * 因此，若在某个 `Timer` 回调内部调用 `Semaphore::Wait(timeout)` 等待仅由另一个
+ * `Timer` 回调触发的 `Post()`，`Timer::Refresh()` 不会重入推进，调用将持续等到
+ * `timeout` 到期并返回 `ErrorCode::TIMEOUT`（除非中断服务程序调用
+ * `PostFromCallback()`）。
+ *
+ * `Wait()` polls `Timer::RefreshTimerInIdle()` to advance the single cooperative
+ * timer scheduler, which guards against reentering `Timer::Refresh()`.
+ * Therefore, waiting inside a `Timer` callback on a `Semaphore` that is only posted
+ * by another `Timer` callback cannot advance `Timer::Refresh()` and will wait until
+ * `timeout` expires and return `ErrorCode::TIMEOUT` (unless an ISR posts it).
+ */
 ErrorCode Semaphore::Wait(uint32_t timeout)
 {
   std::atomic_ref<uint32_t> count(semaphore_handle_);

@@ -82,12 +82,13 @@ class RawData
   /**
    * @brief 从可写对象构造视图，大小为 `sizeof(DataType)` / Construct a view from a
    *        writable object; the size is `sizeof(DataType)`
-   * @tparam DataType 对象类型，不能是 `std::string` 或 `std::string_view` / Object type;
-   *         must not be `std::string` or `std::string_view`
+   * @tparam DataType 对象类型，不能是指针、`std::string` 或 `std::string_view` / Object
+   *         type; must not be a pointer, `std::string` or `std::string_view`
    * @param data 被引用对象 / Referenced object
    */
   template <typename DataType>
     requires(!std::is_const_v<DataType> &&
+             !std::is_pointer_v<std::remove_cvref_t<DataType>> &&
              !std::is_same_v<std::remove_cvref_t<DataType>, RawData> &&
              !Detail::StdStringOrView<DataType> && !Detail::NonRawViewable<DataType>)
   RawData(DataType& data) : addr_(&data), size_(sizeof(DataType))
@@ -125,8 +126,11 @@ class RawData
    *        Constructs `RawData` from a `char *` pointer,
    *        with size set to the string length (excluding `\0`).
    *
-   * @param data C 风格字符串指针。
-   *             A C-style string pointer.
+   * @param data C 风格字符串指针；空 `char*` 构造 `{nullptr, 0}` 空视图。空视图请使用
+   *             `RawData{nullptr, 0}`，不要裸传 `nullptr`。
+   *             A C-style string pointer; a null `char*` yields `{nullptr, 0}`. Use
+   *             `RawData{nullptr, 0}` for an untyped empty view rather than bare
+   *             `nullptr`.
    */
   template <typename CharPtr>
     requires(std::is_same_v<std::remove_cvref_t<CharPtr>, char*>)
@@ -263,8 +267,12 @@ class ConstRawData
    * Constructs `ConstRawData` from a `char*` / `const char*` text pointer, with size set
    * to the string length (excluding `\0`).
    *
-   * @param data C 风格字符串指针。
-   *             A C-style string pointer.
+   * @param data C 风格字符串指针；空字符串指针构造 `{nullptr, 0}` 空视图。无类型空视图
+   *             请显式写 `ConstRawData{nullptr, 0}`（裸 `nullptr` 属于 `std::nullptr_t`
+   *             而非指针）。
+   *             A C-style string pointer; a null string pointer yields `{nullptr, 0}`.
+   *             Write `ConstRawData{nullptr, 0}` for an untyped empty view (bare
+   *             `nullptr` has type `std::nullptr_t`, not a pointer).
    */
   template <typename CharPtr>
     requires(std::is_pointer_v<std::remove_cvref_t<CharPtr>> &&

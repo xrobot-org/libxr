@@ -16,6 +16,63 @@
 #include "test.hpp"
 #include "test_assert.hpp"
 
+namespace
+{
+void TestTerminalDestructorUnbindsStdioStream()
+{
+  // Terminal 销毁时若 STDIO::write_stream_ 仍指向自身，必须清空并释放写端口，避免后续
+  // STDIO::Print 产生 UAF；若已指向外部流则不得覆盖。
+  // ~Terminal() must clear STDIO::write_stream_ and release the port when still bound
+  // to it, preventing UAF on subsequent STDIO::Print, without clobbering a rebound
+  // stream.
+  auto* old_write = LibXR::STDIO::write_;
+  auto* old_mutex = LibXR::STDIO::write_mutex_;
+  auto* old_stream = LibXR::STDIO::write_stream_;
+
+  LibXR::RamFS ramfs;
+  LibXR::Pipe input(64);
+  LibXR::Pipe output(256);
+  LibXR::Mutex mutex;
+
+  LibXR::STDIO::write_ = &output.GetWritePort();
+  LibXR::STDIO::write_mutex_ = &mutex;
+  LibXR::STDIO::write_stream_ = nullptr;
+
+  {
+    LibXR::Terminal<> scoped_terminal(ramfs, nullptr, &input.GetReadPort(),
+                                      LibXR::STDIO::write_);
+    TEST_ASSERT(LibXR::STDIO::write_stream_ == &scoped_terminal.write_stream_);
+  }
+
+  TEST_ASSERT(LibXR::STDIO::write_stream_ == nullptr);
+
+  static constexpr char EXPECTED[] = "after_dtor\n";
+  const int written = LibXR::STDIO::Print<"after_dtor\n">();
+  TEST_ASSERT(written == static_cast<int>(sizeof(EXPECTED) - 1U));
+  TEST_ASSERT(output.GetReadPort().Size() == sizeof(EXPECTED) - 1U);
+
+  char rx[sizeof(EXPECTED)]{};
+  LibXR::ReadOperation read_op;
+  TEST_ASSERT(output.GetReadPort()(LibXR::RawData{rx, sizeof(EXPECTED) - 1U}, read_op) ==
+              LibXR::ErrorCode::OK);
+  TEST_ASSERT(std::strcmp(rx, EXPECTED) == 0);
+
+  LibXR::WriteOperation external_op;
+  LibXR::WritePort::Stream external_stream(&output.GetWritePort(), external_op);
+  {
+    LibXR::Terminal<> rebound_terminal(ramfs, nullptr, &input.GetReadPort(),
+                                       LibXR::STDIO::write_);
+    LibXR::STDIO::write_stream_ = &external_stream;
+  }
+  TEST_ASSERT(LibXR::STDIO::write_stream_ == &external_stream);
+  TEST_ASSERT(external_stream.Commit() == LibXR::ErrorCode::OK);
+
+  LibXR::STDIO::write_ = old_write;
+  LibXR::STDIO::write_mutex_ = old_mutex;
+  LibXR::STDIO::write_stream_ = old_stream;
+}
+}  // namespace
+
 void test_terminal()
 {
   LibXR::RamFS ramfs;
@@ -132,4 +189,6 @@ void test_terminal()
     search += std::strlen("Command not found.");
   }
   TEST_ASSERT(command_not_found_count == 2);
+
+  TestTerminalDestructorUnbindsStdioStream();
 }
