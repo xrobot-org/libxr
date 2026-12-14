@@ -220,7 +220,8 @@ void TestFailuresBoundsAndReadOnlyTarget()
     std::array<uint8_t, kWriteSize> rbuf{};
     TEST_ASSERT(bad_flash.Read(0U, LibXR::RawData{rbuf.data(), rbuf.size()}) ==
                 LibXR::ErrorCode::FAILED);
-    TEST_ASSERT(WriteFilled(bad_flash, 0U, kWriteSize, 0x5AU) == LibXR::ErrorCode::FAILED);
+    TEST_ASSERT(WriteFilled(bad_flash, 0U, kWriteSize, 0x5AU) ==
+                LibXR::ErrorCode::FAILED);
     TEST_ASSERT(bad_flash.Erase(0U, kEraseSize) == LibXR::ErrorCode::FAILED);
   }
 

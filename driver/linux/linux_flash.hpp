@@ -36,7 +36,8 @@ namespace LibXR
  *       fail), pinning the parent-dir fd on construction. `Write()`/`Erase()` atomically
  *       replace via temp file + `fsync(fd)` + `renameat()`, preserving mode (`fchmod`)
  *       and best-effort group (`fchown`, skip if matched/`EPERM`); foreign UID/ACL/
- *       `xattr`/hard-links/old-inode leases are not preserved; parent `fsync` is best-effort.
+ *       `xattr`, hard links, and old-inode leases are not preserved; parent `fsync` is
+ *       best-effort.
  */
 template <size_t FLASH_SIZE>
 class LinuxBinaryFileFlash : public Flash
@@ -226,10 +227,11 @@ class LinuxBinaryFileFlash : public Flash
     }
 
     const size_t slash = target_path.find_last_of('/');
-    const std::string dir_path =
-        (slash == std::string::npos)
-            ? std::string(".")
-            : target_path.substr(0U, (slash == 0U) ? 1U : slash);
+    std::string dir_path = ".";
+    if (slash != std::string::npos)
+    {
+      dir_path = target_path.substr(0U, (slash == 0U) ? 1U : slash);
+    }
     const std::string base =
         (slash == std::string::npos) ? target_path : target_path.substr(slash + 1U);
     if (base.empty() || base == "." || base == "..")
@@ -374,9 +376,9 @@ class LinuxBinaryFileFlash : public Flash
       {
         continue;
       }
-      const int opened = ::openat(
-          parent_dir_fd_.fd, base_buf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-          preserve_attrs ? static_cast<mode_t>(0600) : target_mode);
+      const mode_t mode = preserve_attrs ? static_cast<mode_t>(0600) : target_mode;
+      const int opened = ::openat(parent_dir_fd_.fd, base_buf,
+                                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
       if (opened >= 0 || errno != EEXIST)
       {
         fd.Reset(opened);
@@ -392,11 +394,12 @@ class LinuxBinaryFileFlash : public Flash
     if (preserve_attrs)
     {
       struct stat tmp_st{};
-      ok = (::fstat(fd.fd, &tmp_st) == 0) &&
-           (tmp_st.st_gid == target_gid ||
-            ::fchown(fd.fd, static_cast<uid_t>(-1), target_gid) == 0 ||
-            errno == EPERM) &&
-           (::fchmod(fd.fd, target_mode) == 0);
+      const bool stat_ok = (::fstat(fd.fd, &tmp_st) == 0);
+      const bool gid_ok =
+          stat_ok &&
+          (tmp_st.st_gid == target_gid ||
+           ::fchown(fd.fd, static_cast<uid_t>(-1), target_gid) == 0 || errno == EPERM);
+      ok = gid_ok && (::fchmod(fd.fd, target_mode) == 0);
     }
 
     const size_t suffix_offset = op_offset + op_size;
