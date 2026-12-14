@@ -94,6 +94,21 @@ class STM32GPIO final : public GPIO
 
   ErrorCode DisableInterrupt();
 
+  /**
+   * @brief 配置 GPIO 工作模式与上下拉 / Configure GPIO direction and pull mode.
+   *
+   * @param config 目标 GPIO 配置 / Target GPIO configuration.
+   * @return ErrorCode 操作结果 / Operation result.
+   * @note 非中断方向走无锁寄存器快路径，同一 GPIO 端口的并发重配（及双核器件跨核共享
+   *       GPIO/EXTI 寄存器配置）须由调用方串行化；中断模式需在 STM32PrimaskGuard 内调用
+   *       HAL_GPIO_Init()，在低主频 MCU 高位引脚上可能屏蔽中断数微秒，建议在初始化或
+   *       低优先级上下文调用 / Non-interrupt directions use the lockless register fast
+   *       path, so concurrent SetConfig() calls on the same GPIO port (and cross-core
+   *       shared GPIO/EXTI setup on dual-core MCUs) must be serialized by the caller;
+   *       interrupt modes call HAL_GPIO_Init() under STM32PrimaskGuard, which may mask
+   *       IRQs for several microseconds on slower MCUs for high pin indices (call during
+   *       init or low-priority contexts).
+   */
   inline ErrorCode SetConfig(Configuration config)
   {
     const bool IS_NON_IRQ_DIRECTION =
@@ -165,14 +180,16 @@ class STM32GPIO final : public GPIO
       if (config.direction != Direction::INPUT)
       {
         const uint32_t PIN_MASK = 0x1u << PIN_POS;
+        uint32_t otyper = port_->OTYPER;
         if (config.direction == Direction::OUTPUT_OPEN_DRAIN)
         {
-          port_->OTYPER |= PIN_MASK;
+          otyper |= PIN_MASK;
         }
         else
         {
-          port_->OTYPER &= ~PIN_MASK;
+          otyper &= ~PIN_MASK;
         }
+        port_->OTYPER = otyper;
 
 #if XR_STM32_GPIO_HAS_OSPEEDR
         uint32_t ospeedr = port_->OSPEEDR;
@@ -238,7 +255,7 @@ class STM32GPIO final : public GPIO
 
     gpio_init.Speed = GPIO_SPEED_FREQ_HIGH;
 
-    HAL_GPIO_Init(port_, &gpio_init);
+    InitInterruptPin(&gpio_init);
 
     return ErrorCode::OK;
   }
@@ -270,6 +287,8 @@ class STM32GPIO final : public GPIO
 #endif
 
  private:
+  void InitInterruptPin(GPIO_InitTypeDef* gpio_init);
+
   GPIO_TypeDef* port_;
   uint16_t pin_;
   IRQn_Type irq_;

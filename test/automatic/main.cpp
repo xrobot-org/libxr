@@ -25,6 +25,7 @@ void test_assert();
 void test_bus();
 void test_linux_database_raw();
 void test_linux_database_sequential();
+void test_linux_flash();
 void test_def();
 void test_driver_async_condition();
 void test_color();
@@ -322,6 +323,7 @@ constexpr GroupedTestCase kMainTestCases[] = {
       false}},
     {"linux_host_tests",
      {"linux_database_raw", &RunVoidEntry<test_linux_database_raw>, true, false}},
+    {"linux_host_tests", {"linux_flash", &RunVoidEntry<test_linux_flash>, true, false}},
     {"system_tests", {"logger", &RunVoidEntry<test_logger>, true, false}},
     {"system_tests",
      {"linux_shm_topic", &RunVoidEntry<test_linux_shm_topic>, true, false}},
