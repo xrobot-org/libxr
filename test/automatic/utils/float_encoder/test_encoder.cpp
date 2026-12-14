@@ -208,5 +208,10 @@ void test_float_encoder()
     FloatEncoder<31> enc31(-1.0f, 1.0f);
     TEST_ASSERT(enc31.Encode(1.0f) == enc31.MaxInt());
     TEST_ASSERT(enc31.Decode(enc31.MaxInt()) == 1.0f);
+
+    FloatEncoder<31> asym_extreme(-0x1p127f, FLT_MAX);
+    const float asym_decoded = asym_extreme.Decode(asym_extreme.MaxInt() - 1U);
+    TEST_ASSERT(std::isfinite(asym_decoded));
+    TEST_ASSERT(asym_decoded >= -0x1p127f && asym_decoded <= FLT_MAX);
   }
 }

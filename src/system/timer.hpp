@@ -187,16 +187,18 @@ class Timer
    *         Refreshes the state of periodic tasks
    *
    * @pre 调用必须严格串行且不可重入（禁止在定时器回调内部递归调用 `Refresh()`；在
-   *      `none` 平台上，回调内等待仅由其他定时器回调释放的信号量也无法由
-   *      `RefreshTimerInIdle()` 重入推进，详见 `RefreshTimerInIdle()`）；
+   *      `none` 平台上，`in_timer` 重入保护仅覆盖经由 `RefreshTimerInIdle()` 触发的
+   *      回调，直接调用 `Refresh()` 时回调内也不得调用 `Semaphore::Wait()` 以免经
+   *      `RefreshTimerInIdle()` 重入，详见 `RefreshTimerInIdle()`）；
    *      在启用自动调度的多线程平台上，首次 `Add()` 启动 `libxr_timer_task` 后必须由该
    *      管理线程独占调用。
    *      Calls must be strictly serialized and non-reentrant (do not invoke `Refresh()`
-   *      recursively from timer callbacks; on `none`, waiting inside a callback for a
-   *      semaphore posted only by another timer callback will not reenter `Refresh()`,
-   * see `RefreshTimerInIdle()`); on multi-threaded platforms with active scheduling, once
-   *      the first `Add()` starts `libxr_timer_task`, `Refresh()` must only be called
-   *      exclusively by that management thread.
+   *      recursively from timer callbacks; on `none`, the `in_timer` reentry guard only
+   *      covers callbacks driven through `RefreshTimerInIdle()`, so callbacks during a
+   *      direct `Refresh()` call must not call `Semaphore::Wait()` either, see
+   *      `RefreshTimerInIdle()`); on multi-threaded platforms with active scheduling,
+   *      once the first `Add()` starts `libxr_timer_task`, `Refresh()` must only be
+   *      called exclusively by that management thread.
    *
    * @details
    * 该方法以 acquire 语义遍历 `head_` 至 `tail_sentinel_`

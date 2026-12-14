@@ -120,12 +120,10 @@ class Terminal
     if (write_port == STDIO::write_)
     {
       write_mutex_ = STDIO::EnsureWriteMutex();
-      if (write_mutex_->Lock() == ErrorCode::OK)
-      {
-        STDIO::write_stream_ = &write_stream_;
-        bound_stdio_ = true;
-        write_mutex_->Unlock();
-      }
+      REQUIRE(write_mutex_->Lock() == ErrorCode::OK);
+      STDIO::write_stream_ = &write_stream_;
+      bound_stdio_ = true;
+      write_mutex_->Unlock();
     }
     else
     {
@@ -146,16 +144,13 @@ class Terminal
   {
     if (bound_stdio_ && write_mutex_ != nullptr)
     {
-      const bool locked = (write_mutex_->Lock() == ErrorCode::OK);
+      REQUIRE(write_mutex_->Lock() == ErrorCode::OK);
       if (STDIO::write_stream_ == &write_stream_)
       {
         STDIO::write_stream_ = nullptr;
         (void)write_stream_.Commit();
       }
-      if (locked)
-      {
-        write_mutex_->Unlock();
-      }
+      write_mutex_->Unlock();
     }
   }
 

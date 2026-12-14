@@ -89,17 +89,15 @@ class FloatEncoder
     }
 
     Scalar norm = static_cast<Scalar>(encoded) / MaxInt();
-    Scalar decoded{};
     if (UseHalfScale(min_, max_))
     {
-      const Scalar step = norm * range_;
-      decoded = (min_ + step) + step;
+      const Scalar half_min = min_ * Scalar(0.5);
+      const Scalar half_max = max_ * Scalar(0.5);
+      const Scalar half_decoded =
+          std::fmin(std::fmax(half_min + norm * range_, half_min), half_max);
+      return half_decoded * Scalar(2);
     }
-    else
-    {
-      decoded = min_ + norm * range_;
-    }
-    return std::fmin(std::fmax(decoded, min_), max_);
+    return std::fmin(std::fmax(min_ + norm * range_, min_), max_);
   }
 
  private:
