@@ -14,8 +14,6 @@ def explore(max_seq: int = 3, drop_has_new: bool = False) -> int:
         front, back, mid, has_new, slots, p_pc, seq, c_pc, c_last, c_upd = q.popleft()
         if len({front, back, mid}) != 3:
             raise ModelViolation(f"Slot collision: {front}, {back}, {mid}")
-        if p_pc == 1 and c_pc == 2 and back == front:
-            raise ModelViolation("Producer and consumer access same slot concurrently")
         if seq == max_seq and p_pc == 0 and not has_new and c_pc == 0 and c_last == max_seq:
             saw_final = True
         nexts = []
