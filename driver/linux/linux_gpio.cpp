@@ -406,17 +406,24 @@ void LinuxGPIO::Write(bool value)
 ErrorCode LinuxGPIO::EnableInterrupt()
 {
   std::unique_lock<std::mutex> lock(state_mutex_);
-  if (interrupt_thread_exit_ || (EnsureConfigured() != ErrorCode::OK))
+  if (interrupt_thread_exit_)
   {
     return ErrorCode::STATE_ERR;
   }
-  if (!IsInterruptDirection(current_config_.direction))
+  if (!interrupt_dispatching_)
   {
-    return ErrorCode::ARG_ERR;
-  }
-  if (interrupt_enabled_)
-  {
-    return ErrorCode::OK;
+    if (EnsureConfigured() != ErrorCode::OK)
+    {
+      return ErrorCode::STATE_ERR;
+    }
+    if (!IsInterruptDirection(current_config_.direction))
+    {
+      return ErrorCode::ARG_ERR;
+    }
+    if (interrupt_enabled_)
+    {
+      return ErrorCode::OK;
+    }
   }
 
   ScopedInterruptPause pause(*this, lock);
@@ -455,17 +462,18 @@ ErrorCode LinuxGPIO::EnableInterrupt()
 ErrorCode LinuxGPIO::DisableInterrupt()
 {
   std::unique_lock<std::mutex> lock(state_mutex_);
-  if (interrupt_thread_exit_ || (EnsureConfigured() != ErrorCode::OK))
+  if (interrupt_thread_exit_)
   {
     return ErrorCode::STATE_ERR;
   }
-  if (!IsInterruptDirection(current_config_.direction))
-  {
-    return ErrorCode::ARG_ERR;
-  }
   if (!interrupt_enabled_ && !interrupt_dispatching_)
   {
-    return ErrorCode::OK;
+    if (EnsureConfigured() != ErrorCode::OK)
+    {
+      return ErrorCode::STATE_ERR;
+    }
+    return IsInterruptDirection(current_config_.direction) ? ErrorCode::OK
+                                                           : ErrorCode::ARG_ERR;
   }
 
   ScopedInterruptPause pause(*this, lock);
@@ -477,7 +485,7 @@ ErrorCode LinuxGPIO::DisableInterrupt()
   {
     return ErrorCode::ARG_ERR;
   }
-  if (!interrupt_enabled_ && !interrupt_dispatching_)
+  if (!interrupt_enabled_)
   {
     return ErrorCode::OK;
   }

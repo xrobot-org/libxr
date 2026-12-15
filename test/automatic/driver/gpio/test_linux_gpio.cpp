@@ -348,6 +348,7 @@ void TestDestroyWhilePollingAndCallbackDisable()
     WaitUntil([&] { return st.disable_done.load(std::memory_order_acquire) == 1U; });
     TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 2U);
     TEST_ASSERT(gpio->EnableInterrupt() == ErrorCode::OK);
+    LibXR::Thread::Sleep(10);
     gpio.reset();
   }
   TEST_ASSERT(chip.open_request_fds.load() == 0);
@@ -362,6 +363,7 @@ void RunDisableQuiescenceCase(bool self_disable_inside_callback)
   struct State
   {
     TestableLinuxGPIO* gpio = nullptr;
+    MockChip* chip = nullptr;
     bool self_disable = false;
     std::mutex m;
     std::condition_variable cv;
@@ -373,6 +375,7 @@ void RunDisableQuiescenceCase(bool self_disable_inside_callback)
   };
   static State st;
   st.gpio = &gpio;
+  st.chip = &chip;
   st.self_disable = self_disable_inside_callback;
   st.entered = false;
   st.allow_exit = false;
@@ -387,6 +390,19 @@ void RunDisableQuiescenceCase(bool self_disable_inside_callback)
         if (s->self_disable)
         {
           TEST_ASSERT(s->gpio->DisableInterrupt() == ErrorCode::OK);
+          const size_t v2_set_after_first =
+              s->chip->v2_set_config_calls.load(std::memory_order_relaxed);
+          const size_t v2_get_after_first =
+              s->chip->v2_get_line_calls.load(std::memory_order_relaxed);
+          const size_t v1_ev_after_first =
+              s->chip->v1_event_calls.load(std::memory_order_relaxed);
+          TEST_ASSERT(s->gpio->DisableInterrupt() == ErrorCode::OK);
+          TEST_ASSERT(s->chip->v2_set_config_calls.load(std::memory_order_relaxed) ==
+                      v2_set_after_first);
+          TEST_ASSERT(s->chip->v2_get_line_calls.load(std::memory_order_relaxed) ==
+                      v2_get_after_first);
+          TEST_ASSERT(s->chip->v1_event_calls.load(std::memory_order_relaxed) ==
+                      v1_ev_after_first);
         }
         {
           std::lock_guard<std::mutex> lk(s->m);
@@ -415,24 +431,28 @@ void RunDisableQuiescenceCase(bool self_disable_inside_callback)
     TEST_ASSERT(st.cv.wait_for(lk, std::chrono::seconds(2), [&] { return st.entered; }));
   }
 
+  std::atomic<uint32_t> disabler_started{0U};
   std::atomic<uint32_t> disable_done{0U};
   LibXR::Thread disabler;
   struct DisablerCtx
   {
     TestableLinuxGPIO* gpio;
     State* state;
+    std::atomic<uint32_t>* started;
     std::atomic<uint32_t>* done;
-  } dctx{&gpio, &st, &disable_done};
+  } dctx{&gpio, &st, &disabler_started, &disable_done};
   disabler.Create<DisablerCtx*>(
       &dctx,
       [](DisablerCtx* c)
       {
+        c->started->store(1U, std::memory_order_release);
         TEST_ASSERT(c->gpio->DisableInterrupt() == ErrorCode::OK);
         TEST_ASSERT(c->state->exited.load(std::memory_order_acquire) == 1U);
         c->done->store(1U, std::memory_order_release);
       },
       "gpio_dis", 16384U, LibXR::Thread::Priority::MEDIUM);
 
+  WaitUntil([&] { return disabler_started.load(std::memory_order_acquire) == 1U; });
   LibXR::Thread::Sleep(15);
   TEST_ASSERT(disable_done.load(std::memory_order_acquire) == 0U);
 

@@ -24,19 +24,23 @@ namespace LibXR
  * @note Runtime validation currently focuses on chardev v2; the v1 fallback is kept as a
  *       compatibility path.
  * @note 必须在 `EnableInterrupt()` 前通过 `RegisterCallback()` 注册回调，并在禁用期间
- *       更新回调；`DisableInterrupt()` 与 `SetConfig()` 会在返回前等待当前正在轮询或
- *       外部工作线程正在派发的旧回调彻底结束（包括回调自身已调用 `DisableInterrupt()`
- *       但尚未返回的情形；若在回调内部直接调用则不自等待），因此调用者不可在持有回调
- *       所需锁的同时调用两者。`~LinuxGPIO()` 会等待中断工作线程退出，且禁止在回调内部
- *       销毁 `LinuxGPIO` 实例。
+ *       更新回调；外部线程调用 `EnableInterrupt()`、`DisableInterrupt()` 或
+ *       `SetConfig()` 时，均会在返回或提交前等待当前轮询及任何正在派发中的外部回调
+ *       彻底结束（包括回调自身已调用 `DisableInterrupt()` 但尚未返回的情形，以及返
+ *       回非 `OK` 错误码前的等待；若在回调内部重入调用则不自等待），因此调用者不可在
+ *       持有回调所需锁的同时调用这三者；回调内自禁用后可再次调用 `EnableInterrupt()`
+ *       重新使能并刷新回调快照。`~LinuxGPIO()` 会等待中断工作线程退出，且禁止在回调
+ *       内部销毁 `LinuxGPIO` 实例。
  *       `RegisterCallback()` must be called before `EnableInterrupt()` and updated only
- *       while interrupts are disabled; both `DisableInterrupt()` and `SetConfig()` wait
- *       until any active poll or external worker-thread callback completes (even if the
- *       callback already called `DisableInterrupt()` itself before returning, unless
- *       invoked re-entrantly from inside the callback), so callers must not hold locks
- *       needed by the callback across those calls. `~LinuxGPIO()` joins the interrupt
- *       worker thread, and `~LinuxGPIO()` must not be invoked from inside the interrupt
- *       callback.
+ *       while interrupts are disabled; external calls to `EnableInterrupt()`,
+ *       `DisableInterrupt()`, and `SetConfig()` all wait for any active poll and any
+ *       in-flight worker callback to complete before committing or returning (including
+ *       when the callback already self-disabled before returning or when an error code
+ *       is returned, unless invoked re-entrantly from inside the callback), so callers
+ *       must not hold locks needed by the callback across those calls; re-enabling
+ *       after a self-disable refreshes the active callback snapshot. `~LinuxGPIO()`
+ *       joins the interrupt worker thread, and `~LinuxGPIO()` must not be invoked
+ *       from inside the interrupt callback.
  */
 class LinuxGPIO : public GPIO
 {
@@ -66,6 +70,12 @@ class LinuxGPIO : public GPIO
 
   bool Read() override;
   void Write(bool value) override;
+  /**
+   * @brief 使能中断并在外部调用时等待任何活跃轮询或派发中的回调暂停后再提交
+   *        Enable interrupts and, when called externally, wait for any active poll or
+   *        in-flight callback dispatch to pause before committing.
+   * @return 操作结果 / Operation result.
+   */
   ErrorCode EnableInterrupt() override;
 
   /**
