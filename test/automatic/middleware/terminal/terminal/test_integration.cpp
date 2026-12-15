@@ -71,6 +71,57 @@ void TestTerminalDestructorUnbindsStdioStream()
   LibXR::STDIO::write_mutex_ = old_mutex;
   LibXR::STDIO::write_stream_ = old_stream;
 }
+
+void TestTerminalDestructorResetsWriteOp()
+{
+  auto* old_write = LibXR::STDIO::write_;
+  auto* old_mutex = LibXR::STDIO::write_mutex_;
+  auto* old_stream = LibXR::STDIO::write_stream_;
+
+  LibXR::RamFS ramfs;
+  LibXR::Pipe input(64);
+  LibXR::Pipe output(256);
+  LibXR::Mutex mutex;
+  LibXR::Semaphore block_sem;
+
+  LibXR::STDIO::write_ = &output.GetWritePort();
+  LibXR::STDIO::write_mutex_ = &mutex;
+  LibXR::STDIO::write_stream_ = nullptr;
+
+  {
+    LibXR::Terminal<> bound_terminal(ramfs, nullptr, &input.GetReadPort(),
+                                     LibXR::STDIO::write_);
+    bound_terminal.write_op_ = LibXR::WriteOperation(block_sem, 10);
+    TEST_ASSERT(bound_terminal.write_op_.type ==
+                LibXR::WriteOperation::OperationType::BLOCK);
+    TEST_ASSERT(bound_terminal.write_stream_.Write(LibXR::ConstRawData{"bnd", 3U}) ==
+                LibXR::ErrorCode::OK);
+  }
+  TEST_ASSERT(LibXR::STDIO::write_stream_ == nullptr);
+  TEST_ASSERT(block_sem.Wait(0) == LibXR::ErrorCode::TIMEOUT);
+
+  LibXR::STDIO::write_ = old_write;
+  LibXR::STDIO::write_mutex_ = old_mutex;
+  LibXR::STDIO::write_stream_ = old_stream;
+
+  {
+    LibXR::Terminal<> unbound_terminal(ramfs, nullptr, &input.GetReadPort(),
+                                       &output.GetWritePort());
+    TEST_ASSERT(&output.GetWritePort() != LibXR::STDIO::write_);
+    unbound_terminal.write_op_ = LibXR::WriteOperation(block_sem, 10);
+    TEST_ASSERT(unbound_terminal.write_op_.type ==
+                LibXR::WriteOperation::OperationType::BLOCK);
+    TEST_ASSERT(unbound_terminal.write_stream_.Write(LibXR::ConstRawData{"ubd", 3U}) ==
+                LibXR::ErrorCode::OK);
+  }
+  TEST_ASSERT(block_sem.Wait(0) == LibXR::ErrorCode::TIMEOUT);
+
+  char rx[7]{};
+  LibXR::ReadOperation read_op;
+  TEST_ASSERT(output.GetReadPort()(LibXR::RawData{rx, 6U}, read_op) ==
+              LibXR::ErrorCode::OK);
+  TEST_ASSERT(std::strcmp(rx, "bndubd") == 0);
+}
 }  // namespace
 
 void test_terminal()
@@ -201,4 +252,5 @@ void test_terminal()
   }
 
   TestTerminalDestructorUnbindsStdioStream();
+  TestTerminalDestructorResetsWriteOp();
 }

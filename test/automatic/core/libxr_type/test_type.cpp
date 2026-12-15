@@ -9,6 +9,7 @@
  * std::string and std::string_view convert only explicitly.
  */
 
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -40,6 +41,10 @@ static_assert(std::is_constructible_v<LibXR::ConstRawData, char*&>);
 static_assert(std::is_constructible_v<LibXR::ConstRawData, const char*>);
 static_assert(std::is_constructible_v<LibXR::ConstRawData, const char*&>);
 static_assert(!std::is_constructible_v<LibXR::ConstRawData, int*&>);
+static_assert(!std::is_constructible_v<LibXR::RawData, std::nullptr_t>);
+static_assert(!std::is_constructible_v<LibXR::RawData, std::nullptr_t&>);
+static_assert(!std::is_constructible_v<LibXR::ConstRawData, std::nullptr_t>);
+static_assert(!std::is_constructible_v<LibXR::ConstRawData, std::nullptr_t&>);
 
 void test_type()
 {

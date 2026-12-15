@@ -145,12 +145,17 @@ class Terminal
     if (bound_stdio_ && write_mutex_ != nullptr)
     {
       REQUIRE(write_mutex_->Lock() == ErrorCode::OK);
+      write_op_ = WriteOperation();
       if (STDIO::write_stream_ == &write_stream_)
       {
         STDIO::write_stream_ = nullptr;
         (void)write_stream_.Commit();
       }
       write_mutex_->Unlock();
+    }
+    else
+    {
+      write_op_ = WriteOperation();
     }
   }
 

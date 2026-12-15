@@ -293,6 +293,8 @@ void LibXR::PlatformInit(webots::Robot* robot, uint32_t timer_pri,
     stdo_sem.Post();
   };
 
+  (void)LibXR::STDIO::EnsureWriteMutex();
+
   LibXR::STDIO::write_ = new LibXR::WritePort(32, host_stdio_queue_bytes);
 
   *LibXR::STDIO::write_ = write_fun;

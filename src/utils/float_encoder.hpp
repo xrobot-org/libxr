@@ -103,9 +103,8 @@ class FloatEncoder
  private:
   static constexpr bool UseHalfScale(Scalar min, Scalar max) noexcept
   {
-    return min < Scalar(0) && max > Scalar(0) &&
-           (max * Scalar(0.5) - min * Scalar(0.5)) >
-               (std::numeric_limits<Scalar>::max() * Scalar(0.5));
+    constexpr Scalar HALF_LIMIT = std::numeric_limits<Scalar>::max() * Scalar(0.5);
+    return min < Scalar(0) && max > Scalar(0) && (max > HALF_LIMIT || min < -HALF_LIMIT);
   }
 
   Scalar min_;    ///< 浮点区间最小值

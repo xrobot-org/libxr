@@ -214,4 +214,39 @@ void test_float_encoder()
     TEST_ASSERT(std::isfinite(asym_decoded));
     TEST_ASSERT(asym_decoded >= -0x1p127f && asym_decoded <= FLT_MAX);
   }
+
+  // 12. Half-scale boundary invariant across rounding modes & size preservation
+  {
+    static_assert(sizeof(FloatEncoder<BITS, float>) == 12U);
+    static_assert(sizeof(FloatEncoder<BITS, double>) == 24U);
+
+    auto verify_boundary_range = [](float min_val, float max_val)
+    {
+      FloatEncoder<16> enc(min_val, max_val);
+      TEST_ASSERT(enc.Encode(min_val) == 0U);
+      TEST_ASSERT(enc.Encode(max_val) == enc.MaxInt());
+      TEST_ASSERT(enc.Decode(0U) == min_val);
+      TEST_ASSERT(enc.Decode(enc.MaxInt()) == max_val);
+      const uint32_t mid = enc.Encode(0.0f);
+      TEST_ASSERT(mid <= enc.MaxInt());
+      const float decoded_mid = enc.Decode(mid);
+      TEST_ASSERT(std::isfinite(decoded_mid));
+      TEST_ASSERT(decoded_mid >= min_val && decoded_mid <= max_val);
+    };
+
+    const int prev_round = std::fegetround();
+    const int modes[] = {FE_TONEAREST, FE_TOWARDZERO, FE_DOWNWARD};
+    for (int mode : modes)
+    {
+      if (std::fesetround(mode) == 0)
+      {
+        verify_boundary_range(-0x1p103f, FLT_MAX);
+      }
+    }
+    if (std::fesetround(FE_UPWARD) == 0)
+    {
+      verify_boundary_range(-std::numeric_limits<float>::denorm_min(), FLT_MAX);
+    }
+    TEST_ASSERT(std::fesetround(prev_round) == 0);
+  }
 }

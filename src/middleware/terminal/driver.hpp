@@ -16,7 +16,21 @@ static void ThreadFun(Terminal* term)
   Semaphore read_sem, write_sem;
   ReadOperation op(read_sem);
 
+  term->write_mutex_->Lock();
   term->write_op_ = WriteOperation(write_sem, 10);
+  term->write_mutex_->Unlock();
+
+  struct WriteOpResetGuard
+  {
+    Terminal* terminal;
+    ~WriteOpResetGuard()
+    {
+      terminal->write_mutex_->Lock();
+      terminal->write_op_ = WriteOperation();
+      terminal->write_mutex_->Unlock();
+    }
+  } write_op_reset_guard{term};
+  UNUSED(write_op_reset_guard);
 
   while (true)
   {

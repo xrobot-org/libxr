@@ -89,6 +89,7 @@ class RawData
   template <typename DataType>
     requires(!std::is_const_v<DataType> &&
              !std::is_pointer_v<std::remove_cvref_t<DataType>> &&
+             !std::is_null_pointer_v<std::remove_cvref_t<DataType>> &&
              !std::is_same_v<std::remove_cvref_t<DataType>, RawData> &&
              !Detail::StdStringOrView<DataType> && !Detail::NonRawViewable<DataType>)
   RawData(DataType& data) : addr_(&data), size_(sizeof(DataType))
@@ -214,6 +215,7 @@ class ConstRawData
    */
   template <typename DataType>
     requires(!std::is_pointer_v<std::remove_cvref_t<DataType>> &&
+             !std::is_null_pointer_v<std::remove_cvref_t<DataType>> &&
              !std::is_same_v<std::remove_cvref_t<DataType>, ConstRawData> &&
              !std::is_same_v<std::remove_cvref_t<DataType>, RawData> &&
              !Detail::StdStringOrView<DataType> && !Detail::NonRawViewable<DataType>)
