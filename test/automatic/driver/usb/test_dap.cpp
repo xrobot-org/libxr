@@ -226,6 +226,10 @@ class Dap2 : public DapLinkV2Class<FakeSwd>
   bool block_service = false;
   size_t services = 0;
 
+  /// 查询阻塞等待标志是否已挂起（避免白盒测试依赖 sleep） / Query whether wait flag
+  /// is armed (avoids sleep-based timing in white-box tests)
+  bool WaitArmed() const { return IsStepWaitArmed(); }
+
  protected:
   void OnService(bool in_isr) override
   {
@@ -2329,6 +2333,829 @@ void RunDapJtagSuite(bool pad_to_64)
 void TestV1Jtag() { RunDapJtagSuite<V1Bench>(true); }
 void TestV2Jtag() { RunDapJtagSuite<V2Bench>(false); }
 
+/**
+ * @brief CommandLengthHook：单包与多包厂商命令拼装、批命令混排 0x80..0x9F、无钩子
+ *        拒绝与非法长度（0 或超界）拒绝 / CommandLengthHook: single/multi-packet
+ *        vendor framing, batch interleaving of 0x80..0x9F, rejection without hook and
+ *        rejection of invalid lengths (0 or > avail)
+ */
+void TestV2CommandLengthHook()
+{
+  struct VendorCtx
+  {
+    enum class LengthMode
+    {
+      NORMAL,
+      RETURN_ZERO,
+      RETURN_OVERFLOW,
+    };
+    LengthMode mode = LengthMode::NORMAL;
+    size_t handled = 0U;
+    std::vector<Bytes> seen_reqs;
+  };
+
+  // 厂商命令格式：[0x80|0x9F, payload_len, payload...]，总长 = 2 + payload_len
+  // Vendor command format: [0x80|0x9F, payload_len, payload...], total = 2 + payload_len
+  auto length_hook = [](void* raw, const uint8_t* req, uint16_t avail,
+                        uint16_t& len) -> bool
+  {
+    auto* ctx = static_cast<VendorCtx*>(raw);
+    if (ctx->mode == VendorCtx::LengthMode::RETURN_ZERO)
+    {
+      len = 0U;
+      return true;
+    }
+    if (ctx->mode == VendorCtx::LengthMode::RETURN_OVERFLOW)
+    {
+      len = static_cast<uint16_t>(avail + 1U);
+      return true;
+    }
+    if (avail < 2U)
+    {
+      return false;
+    }
+    if (req[0] != 0x80U && req[0] != 0x9FU)
+    {
+      return false;
+    }
+    const uint16_t total = static_cast<uint16_t>(2U + req[1]);
+    if (avail < total)
+    {
+      return false;
+    }
+    len = total;
+    return true;
+  };
+
+  auto cmd_hook = [](void* raw, const uint8_t* req, uint16_t req_len, uint8_t* resp,
+                     uint16_t resp_cap, uint16_t& out_len) -> bool
+  {
+    if (req[0] < 0x80U || req[0] > 0x9FU)
+    {
+      return false;
+    }
+    auto* ctx = static_cast<VendorCtx*>(raw);
+    ++ctx->handled;
+    ctx->seen_reqs.emplace_back(req, req + req_len);
+    if (resp_cap < 3U)
+    {
+      return false;
+    }
+    resp[0] = req[0];
+    resp[1] = 0x00U;
+    resp[2] = static_cast<uint8_t>(req_len);
+    out_len = 3U;
+    return true;
+  };
+
+  // 1. 整包（64B）和跨包（128B）厂商命令通过 CommandLengthHook 无 ZLP 直接成帧
+  // Whole-packet (64B) and multi-packet (128B) vendor commands frame via length hook
+  {
+    V2Bench b;
+    VendorCtx ctx;
+    b.dap.SetCommandHook(cmd_hook, &ctx, length_hook);
+    Enumerate(b.dev, b.hw);
+
+    // 精确 64 字节厂商命令：无需 ZLP 即完成 / Exact 64-byte vendor command needs no ZLP
+    Bytes v64(64U, 0x5AU);
+    v64[0] = 0x80U;
+    v64[1] = 62U;
+    b.Send(v64);
+    TEST_ASSERT(ctx.handled == 1U && ctx.seen_reqs[0] == v64);
+    b.DrainIn();
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 1U);
+    TEST_ASSERT(Responses(b.hw.ep1_in)[0] == (Bytes{0x80U, 0x00U, 64U}));
+
+    // 128 字节厂商命令分两个 64 字节 OUT 包发送：第一包未完成，第二包完成后立即触发
+    // 128-byte vendor command split into two 64B packets: waits on first, completes on
+    // second
+    Bytes v128(128U, 0xA5U);
+    v128[0] = 0x9FU;
+    v128[1] = 126U;
+    HostOut(b.dev, b.hw.ep2_out, Bytes(v128.begin(), v128.begin() + 64));
+    TEST_ASSERT(b.dap.Step(0) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(ctx.handled == 1U);
+    HostOut(b.dev, b.hw.ep2_out, Bytes(v128.begin() + 64, v128.end()));
+    Run(b.dap);
+    TEST_ASSERT(ctx.handled == 2U && ctx.seen_reqs[1] == v128);
+    b.DrainIn();
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 2U);
+    TEST_ASSERT(Responses(b.hw.ep1_in)[1] == (Bytes{0x9FU, 0x00U, 128U}));
+  }
+
+  // 2. DAP_ExecuteCommands / DAP_QueueCommands 混排标准命令与 0x80..0x9F 厂商命令
+  // DAP_ExecuteCommands and DAP_QueueCommands interleaving standard and vendor commands
+  {
+    V2Bench b;
+    VendorCtx ctx;
+    b.dap.SetCommandHook(cmd_hook, &ctx, length_hook);
+    Enumerate(b.dev, b.hw);
+
+    const Bytes batch_exec = {
+        EXECUTE, 4U,    INFO, PACKET_COUNT_ID, 0x80U, 2U, 0x11U, 0x22U, 0x9FU,
+        1U,      0x33U, INFO, PACKET_COUNT_ID,
+    };
+    b.Send(batch_exec);
+    b.DrainIn();
+    TEST_ASSERT(ctx.handled == 2U);
+    const Bytes expected = {
+        EXECUTE, 4U, INFO, 1U, 0x04U, 0x80U, 0x00U, 4U, 0x9FU, 0x00U, 3U, INFO, 1U, 0x04U,
+    };
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 1U &&
+                Responses(b.hw.ep1_in)[0] == expected);
+
+    // DAP_QueueCommands 同样支持厂商命令且按 ExecuteCommands 响应格式返回
+    // DAP_QueueCommands also accepts vendor commands and answers in ExecuteCommands form
+    Bytes batch_queue = batch_exec;
+    batch_queue[0] = QUEUE;
+    b.Send(batch_queue);
+    b.DrainIn();
+    TEST_ASSERT(ctx.handled == 4U);
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 2U &&
+                Responses(b.hw.ep1_in)[1] == expected);
+
+    // 恰好 64 字节的混排批次无需 ZLP 即可成帧 / Exact 64B mixed batch frames without ZLP
+    Bytes batch64 = {EXECUTE, 2U, 0x80U, 58U};
+    batch64.insert(batch64.end(), 58U, 0x77U);
+    batch64.push_back(INFO);
+    batch64.push_back(PACKET_COUNT_ID);
+    TEST_ASSERT(batch64.size() == 64U);
+    b.Send(batch64);
+    b.DrainIn();
+    TEST_ASSERT(ctx.handled == 5U);
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 3U &&
+                Responses(b.hw.ep1_in)[2] ==
+                    (Bytes{EXECUTE, 2U, 0x80U, 0x00U, 60U, INFO, 1U, 0x04U}));
+  }
+
+  // 3. 无 CommandLengthHook 时批命令含厂商命令被拒绝（返回 DAP_ERROR）
+  // Without CommandLengthHook, batches containing vendor commands are rejected
+  {
+    V2Bench b;
+    VendorCtx ctx;
+    b.dap.SetCommandHook(cmd_hook, &ctx);  // length == nullptr
+    Enumerate(b.dev, b.hw);
+
+    const Bytes batch_exec = {EXECUTE, 2U, INFO, PACKET_COUNT_ID, 0x80U, 1U, 0xAAU};
+    b.Send(batch_exec);
+    b.DrainIn();
+    TEST_ASSERT(ctx.handled == 0U);
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 1U &&
+                Responses(b.hw.ep1_in)[0] == (Bytes{EXECUTE, 0xFFU}));
+
+    Bytes batch_queue = batch_exec;
+    batch_queue[0] = QUEUE;
+    b.Send(batch_queue);
+    b.DrainIn();
+    TEST_ASSERT(ctx.handled == 0U);
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 2U &&
+                Responses(b.hw.ep1_in)[1] == (Bytes{EXECUTE, 0xFFU}));
+  }
+
+  // 4. 长度钩子返回 len == 0 或 len > avail 时均拒绝
+  // Length hook returning len == 0 or len > avail is rejected
+  {
+    V2Bench b;
+    VendorCtx ctx;
+    b.dap.SetCommandHook(cmd_hook, &ctx, length_hook);
+    Enumerate(b.dev, b.hw);
+
+    const Bytes batch = {EXECUTE, 1U, 0x80U, 1U, 0x55U};
+    uint8_t resp[64] = {};
+    uint16_t out_len = 0U;
+
+    ctx.mode = VendorCtx::LengthMode::RETURN_ZERO;
+    (void)b.dap.ExecuteExternal(batch.data(), static_cast<uint16_t>(batch.size()), resp,
+                                sizeof(resp), out_len);
+    TEST_ASSERT(out_len == 2U && resp[0] == EXECUTE && resp[1] == 0xFFU);
+    TEST_ASSERT(ctx.handled == 0U);
+
+    ctx.mode = VendorCtx::LengthMode::RETURN_OVERFLOW;
+    (void)b.dap.ExecuteExternal(batch.data(), static_cast<uint16_t>(batch.size()), resp,
+                                sizeof(resp), out_len);
+    TEST_ASSERT(out_len == 2U && resp[0] == EXECUTE && resp[1] == 0xFFU);
+    TEST_ASSERT(ctx.handled == 0U);
+  }
+}
+
+/**
+ * @brief SessionResetGate：返回 false 时 USB 绑定/解绑保留 SWD 状态与时钟、仅清
+ *        transfer_abort_ 并照常丢弃旧 epoch USB 命令；返回 true 时照常复位
+ *        SessionResetGate: false preserves SWD state/clock across USB bind/unbind while
+ *        clearing transfer_abort_ and dropping stale USB commands; true resets normally
+ */
+void TestV2SessionResetGate()
+{
+  bool allow_reset = false;
+  auto gate = [](void* raw) -> bool { return *static_cast<bool*>(raw); };
+
+  V2Bench b;
+  b.dap.SetSessionResetGate(gate, &allow_reset);
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);  // 吸收初始 bind 的 SyncSession / absorb initial bind SyncSession
+
+  // 通过 ExecuteExternal 建立 SWD 会话并设置 4 MHz 时钟
+  // Establish an SWD session at 4 MHz via ExecuteExternal
+  uint8_t resp[64] = {};
+  uint16_t out_len = 0U;
+  const uint8_t swj_clock_4m[] = {static_cast<uint8_t>(CommandId::SWJ_CLOCK), 0x00U,
+                                  0x09U, 0x3DU, 0x00U};
+  const uint8_t connect_swd[] = {CONNECT, SWD};
+  TEST_ASSERT(b.dap.ExecuteExternal(swj_clock_4m, sizeof(swj_clock_4m), resp,
+                                    sizeof(resp), out_len) == ErrorCode::OK);
+  TEST_ASSERT(out_len == 2U && resp[1] == 0x00U && b.swd.clock_hz == 4000000U);
+  TEST_ASSERT(b.dap.ExecuteExternal(connect_swd, sizeof(connect_swd), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+  TEST_ASSERT(out_len == 2U && resp[1] == SWD);
+  TEST_ASSERT(b.dap.GetState().debug_port == LibXR::USB::DapLinkV2Def::DebugPort::SWD);
+
+  const unsigned closes_before = b.swd.closes;
+
+  // 先在当前 USB 会话发一条命令但不 Step，然后解绑（同时置 transfer_abort_）
+  // Queue a USB command without stepping, then unbind (also raises transfer_abort_)
+  HostOut(b.dev, b.hw.ep2_out, {SWJ_SEQUENCE, 8U, 0xFFU});
+  SetConfiguration(b.dev, b.hw, 0U);
+  Run(b.dap);
+
+  // gate == false：旧 USB 命令被丢弃，SWD 未被 Close，端口与 4 MHz 时钟保持不变
+  // gate == false: stale USB cmd dropped, SWD not closed, port and 4 MHz clock kept
+  TEST_ASSERT(b.swd.sequences == 0U);
+  TEST_ASSERT(b.swd.closes == closes_before);
+  TEST_ASSERT(b.swd.clock_hz == 4000000U);
+  TEST_ASSERT(b.dap.GetState().debug_port == LibXR::USB::DapLinkV2Def::DebugPort::SWD);
+
+  // transfer_abort_ 已被清除：外部 TRANSFER 正常执行不被中止
+  // transfer_abort_ was cleared: external TRANSFER succeeds without abort
+  const uint8_t xfer_read[] = {
+      TRANSFER, 0U, 1U, static_cast<uint8_t>(LibXR::USB::DapLinkV2Def::DAP_TRANSFER_RNW)};
+  TEST_ASSERT(b.dap.ExecuteExternal(xfer_read, sizeof(xfer_read), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+  TEST_ASSERT(out_len == 7U && resp[0] == TRANSFER && resp[1] == 1U &&
+              resp[2] == LibXR::USB::DapLinkV2Def::DAP_TRANSFER_OK);
+
+  // 重绑且 gate 仍为 false：SWD 会话依旧保持 / Rebind with gate == false keeps session
+  SetConfiguration(b.dev, b.hw, 1U);
+  Run(b.dap);
+  TEST_ASSERT(b.swd.closes == closes_before);
+  TEST_ASSERT(b.swd.clock_hz == 4000000U);
+  TEST_ASSERT(b.dap.GetState().debug_port == LibXR::USB::DapLinkV2Def::DebugPort::SWD);
+
+  // gate 放开为 true：再次解绑后照常关闭 SWD 并恢复默认 1 MHz 与 DISABLED
+  // gate == true: next unbind closes SWD and restores 1 MHz default and DISABLED
+  allow_reset = true;
+  SetConfiguration(b.dev, b.hw, 0U);
+  Run(b.dap);
+  TEST_ASSERT(b.swd.closes == closes_before + 1U);
+  TEST_ASSERT(b.swd.clock_hz == 1000000U);
+  TEST_ASSERT(b.dap.GetState().debug_port ==
+              LibXR::USB::DapLinkV2Def::DebugPort::DISABLED);
+}
+
+/**
+ * @brief WaitForWork / WakeStep / HasPendingStepCommand：空等超时、WakeStep 不误重投、
+ *        consume_wake 消费令牌、cur_cmd_ 等响应槽期间状态与 IN 释放唤醒
+ *        WaitForWork / WakeStep / HasPendingStepCommand: idle timeout, no spurious
+ *        repost on WakeStep, consume_wake token consumption, and wake on IN slot release
+ *        while cur_cmd_ is pending
+ */
+void TestV2WaitForWorkAndWakeStep()
+{
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);  // 落实初始会话 / Apply initial session
+
+  // 1. 无工作时 WaitForWork(0) 和 WaitForWork(15) 均返回 TIMEOUT
+  // Idle WaitForWork(0) and WaitForWork(15) return TIMEOUT
+  TEST_ASSERT(!b.dap.HasPendingStepCommand());
+  TEST_ASSERT(b.dap.WaitForWork(0U) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.WaitForWork(15U) == ErrorCode::TIMEOUT);
+
+  // 2. WakeStep 不触发误 repost：无 USB 工作时唤醒后返回 TIMEOUT 且不留下多余计数
+  // WakeStep without USB work returns TIMEOUT and does not repost
+  b.dap.WakeStep(false);
+  // WaitForWork(0, false) 在无 USB 工作时不偷走 WakeStep 令牌
+  // WaitForWork(0, false) does not steal a pending WakeStep token when idle
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.WaitForWork(500U, false) == ErrorCode::TIMEOUT);
+  // 令牌已被消费且未重投：consume_wake=true 的非阻塞检查返回 TIMEOUT
+  // Token was consumed and not reposted: non-blocking consume_wake sees TIMEOUT
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  // 2b. 线程阻塞在 WaitForWork(5000, false) 时由外部 WakeStep 立即唤醒并返回 TIMEOUT
+  // Blocked WaitForWork(5000, false) wakes on external WakeStep and returns TIMEOUT
+  {
+    std::atomic<uint32_t> blocked_done{0U};
+    std::atomic<uint32_t> blocked_res{99U};
+    std::thread idle_waiter(
+        [&]
+        {
+          const ErrorCode ec = b.dap.WaitForWork(5000U, false);
+          blocked_res.store(static_cast<uint32_t>(ec), std::memory_order_release);
+          blocked_done.store(1U, std::memory_order_release);
+        });
+    TEST_ASSERT(WaitUntil([&] { return b.dap.WaitArmed(); }));
+    b.dap.WakeStep(false);
+    TEST_ASSERT(
+        WaitUntil([&] { return blocked_done.load(std::memory_order_acquire) != 0U; }));
+    idle_waiter.join();
+    TEST_ASSERT(blocked_res.load(std::memory_order_acquire) ==
+                static_cast<uint32_t>(ErrorCode::TIMEOUT));
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+  }
+
+  // 3. consume_wake=true 精确消费唤醒计数 / consume_wake=true consumes the wake token
+  b.dap.WakeStep(false);
+  TEST_ASSERT(b.dap.WaitForWork(100U, true) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  // 4. cur_cmd_ 等响应槽期间 HasPendingStepCommand()==true，IN 完成释放槽后通过
+  //    resp_slot_wait_ 唤醒 WaitForWork 并完成执行
+  // While cur_cmd_ waits for a response slot, HasPendingStepCommand() is true and IN
+  // completion wakes WaitForWork via resp_slot_wait_
+  for (int i = 0; i < 6; ++i)
+  {
+    b.Send({INFO, PACKET_COUNT_ID});
+  }
+  TEST_ASSERT(b.hw.ep1_in.inflight);
+  // 2 个 IN 槽 + 4 个暂存槽全满，再送第 7 条命令使 Step(0) 持住 cur_cmd_ 返回 TIMEOUT
+  // Both IN slots + all 4 staging slots are full; 7th command parks in cur_cmd_
+  HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+  TEST_ASSERT(b.dap.Step(0) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.HasPendingStepCommand());
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
+
+  // 另起线程阻塞在 WaitForWork(1000, false)，确认挂起等待后完成一次 IN 将其唤醒
+  // Block in WaitForWork(1000, false), confirm armed wait, then wake via InDone
+  std::atomic<uint32_t> wait_res{99U};
+  std::thread waiter(
+      [&]
+      {
+        const ErrorCode ec = b.dap.WaitForWork(1000U, false);
+        wait_res.store(static_cast<uint32_t>(ec), std::memory_order_release);
+      });
+  TEST_ASSERT(WaitUntil([&] { return b.dap.WaitArmed(); }));
+  InDone(b.dev, b.hw.ep1_in);
+  waiter.join();
+  TEST_ASSERT(wait_res.load(std::memory_order_acquire) ==
+              static_cast<uint32_t>(ErrorCode::OK));
+  // 槽已释放使 WaitForWork(0, false) 同样看到可继续推进，随后 Step(0) 完成该命令
+  // Freed slot lets WaitForWork(0, false) report OK too, then Step(0) completes it
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.Step(0) == ErrorCode::OK);
+  TEST_ASSERT(!b.dap.HasPendingStepCommand());
+
+  b.DrainIn();
+  TEST_ASSERT(Responses(b.hw.ep1_in).size() == 7U);
+}
+
+/**
+ * @brief TryTakeCommand / SubmitAsyncResponse 全边界：流水提交、旧 epoch 静默丢弃不泄
+ *        漏暂存槽与 staged_outstanding_、resp_pool_ 满返 false 后释放重试、cur_cmd_ 占
+ *        用时拒取、out_buf 为空/len>cap 释放槽并恢复 held_ OUT 包
+ *        TryTakeCommand / SubmitAsyncResponse full boundaries: pipelined submit, stale
+ *        epoch drop without leaking resp_pool_/staged_outstanding_, full-pool retry,
+ *        rejection while cur_cmd_ is held, and null/oversized release draining held OUT
+ */
+void TestV2AsyncForwardPipeline()
+{
+  // 1. 正常异步流水 + resp_pool_ 满返 false 后释放重试
+  // Normal async pipeline + full resp_pool_ returning false then succeeding after drain
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+
+    // 发送 2 条命令，异步取出并提交响应，验证主机按序收到
+    // Send 2 commands, take and submit asynchronously, verify ordered host reception
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    HostOut(b.dev, b.hw.ep2_out, {INFO, VENDOR_ID});
+
+    uint8_t buf[64] = {};
+    uint16_t len = 0U;
+    uint32_t ep1 = 0U;
+    uint32_t ep2 = 0U;
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, ep1));
+    TEST_ASSERT(len == 2U && buf[0] == INFO && buf[1] == PACKET_COUNT_ID);
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, ep2));
+    TEST_ASSERT(len == 2U && buf[0] == INFO && buf[1] == VENDOR_ID);
+    TEST_ASSERT(ep1 == ep2);
+    TEST_ASSERT(!b.dap.TryTakeCommand(buf, sizeof(buf), len, ep2));
+
+    const uint8_t r1[] = {INFO, 1U, 0x11U};
+    const uint8_t r2[] = {INFO, 2U, 0x22U, 0x33U};
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(ep1, r1, sizeof(r1)));
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(ep2, r2, sizeof(r2)));
+    // len == 0 或 resp == nullptr 安全丢弃且不占槽
+    // len == 0 or null resp is safely ignored without taking a slot
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(ep1, r1, 0U));
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(ep1, nullptr, 3U));
+
+    // 此时 2 个 IN 槽已被 r1（在途）与 r2（排队）占满，再提交 4 条填满全部暂存槽
+    // Both IN slots are occupied by r1 (in flight) and r2 (queued); next 4 fill
+    // resp_pool_
+    TEST_ASSERT(b.hw.ep1_in.inflight);
+    for (uint8_t i = 0U; i < 4U; ++i)
+    {
+      const uint8_t ri[] = {INFO, 1U, static_cast<uint8_t>(0xA0U + i)};
+      TEST_ASSERT(b.dap.SubmitAsyncResponse(ep1, ri, sizeof(ri)));
+    }
+    // resp_pool_ 已满：第 5 次提交返回 false / resp_pool_ is full: 5th submit returns
+    // false
+    const uint8_t r_extra[] = {INFO, 1U, 0xEEU};
+    TEST_ASSERT(!b.dap.SubmitAsyncResponse(ep1, r_extra, sizeof(r_extra)));
+    // InDone 之前 cmd_sem_ 无残留令牌 / No leaked cmd_sem_ tokens before InDone
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+    // 完成 1 个 IN 传输释放暂存槽并通知 cmd_sem_，随后重试提交成功
+    // Completing one IN frees a staging slot and posts cmd_sem_; retry succeeds
+    InDone(b.dev, b.hw.ep1_in);
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::OK);
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(ep1, r_extra, sizeof(r_extra)));
+
+    b.DrainIn();
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+    const auto resps = Responses(b.hw.ep1_in);
+    TEST_ASSERT(resps.size() == 7U);
+    TEST_ASSERT(resps[0] == (Bytes{INFO, 1U, 0x11U}));
+    TEST_ASSERT(resps[1] == (Bytes{INFO, 2U, 0x22U, 0x33U}));
+    TEST_ASSERT(resps[2] == (Bytes{INFO, 1U, 0xA0U}));
+    TEST_ASSERT(resps[3] == (Bytes{INFO, 1U, 0xA1U}));
+    TEST_ASSERT(resps[4] == (Bytes{INFO, 1U, 0xA2U}));
+    TEST_ASSERT(resps[5] == (Bytes{INFO, 1U, 0xA3U}));
+    TEST_ASSERT(resps[6] == (Bytes{INFO, 1U, 0xEEU}));
+  }
+
+  // 2. 旧 epoch 静默丢弃且不泄漏 resp_pool_ 与 staged_outstanding_
+  // Stale epoch is dropped silently without leaking resp_pool_ or staged_outstanding_
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    uint8_t buf[64] = {};
+    uint16_t len = 0U;
+    uint32_t old_epoch = 0U;
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, old_epoch));
+
+    // 解绑后用旧 epoch 提交：返回 true、不发响应 / Unbound submit returns true, sends
+    // nothing
+    SetConfiguration(b.dev, b.hw, 0U);
+    const uint8_t stale[] = {INFO, 1U, 0x99U};
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(old_epoch, stale, sizeof(stale)));
+    TEST_ASSERT(Responses(b.hw.ep1_in).empty());
+
+    // 重新绑定：再多次用旧 epoch 提交仍返回 true 且不占 resp_pool_/staged_outstanding_
+    // Rebind: repeated stale submits return true and leak neither resp_pool_ nor counter
+    SetConfiguration(b.dev, b.hw, 1U);
+    Run(b.dap);
+    for (int i = 0; i < 8; ++i)
+    {
+      TEST_ASSERT(b.dap.SubmitAsyncResponse(old_epoch, stale, sizeof(stale)));
+    }
+    TEST_ASSERT(!b.hw.ep1_in.inflight);
+    TEST_ASSERT(Responses(b.hw.ep1_in).empty());
+
+    // 新会话仍可完整使用 2 个 IN 槽 + 全部 4 个暂存槽，且清空后 Step 直写 IN 槽正常
+    // New session has all 2 IN + 4 staging slots intact and direct IN submit works
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    uint32_t new_epoch = 0U;
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, new_epoch));
+    TEST_ASSERT(new_epoch != old_epoch);
+    for (uint8_t i = 0U; i < 6U; ++i)
+    {
+      const uint8_t ok_resp[] = {INFO, 1U, i};
+      TEST_ASSERT(b.dap.SubmitAsyncResponse(new_epoch, ok_resp, sizeof(ok_resp)));
+    }
+    b.DrainIn();
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 6U);
+    // staged_outstanding_ 已归零：普通 Step 直接走 IN 槽（不触发额外 OnService 发送）
+    // staged_outstanding_ is 0: normal Step uses direct IN slot cleanly
+    b.Send({INFO, PACKET_COUNT_ID});
+    b.DrainIn();
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 7U);
+  }
+
+  // 3. cur_cmd_ 占用时 TryTakeCommand 拒取，不破坏待执行的 cur_cmd_
+  // While cur_cmd_ is held by Step, TryTakeCommand refuses without disturbing cur_cmd_
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    for (int i = 0; i < 6; ++i)
+    {
+      b.Send({INFO, PACKET_COUNT_ID});
+    }
+    HostOut(b.dev, b.hw.ep2_out, {INFO, VENDOR_ID});
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    TEST_ASSERT(b.dap.Step(0) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(b.dap.HasPendingStepCommand());
+
+    uint8_t buf[64] = {};
+    uint16_t len = 0U;
+    uint32_t epoch = 0U;
+    TEST_ASSERT(!b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+    TEST_ASSERT(b.dap.HasPendingStepCommand());
+
+    // 放开一个 IN 槽后 Step 完成 VENDOR_ID，随后 TryTakeCommand 可正常取到下一条命令
+    // Freeing an IN slot lets Step finish VENDOR_ID, then TryTakeCommand takes the next
+    InDone(b.dev, b.hw.ep1_in);
+    TEST_ASSERT(b.dap.Step(0) == ErrorCode::OK);
+    TEST_ASSERT(!b.dap.HasPendingStepCommand());
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+    TEST_ASSERT(len == 2U && buf[0] == INFO && buf[1] == PACKET_COUNT_ID);
+    b.DrainIn();
+  }
+
+  // 4. out_buf == nullptr 拒取不丢命令；len > cap 释放命令槽并恢复 held_ OUT 包
+  // Null out_buf refuses without dropping; len > cap releases slot and drains held OUT
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+
+    // 发 6 条命令：4 条进命令池，2 条被 held_ 留住导致 ep2_out 停止挂接收
+    // Send 6 commands: 4 fill cmd_pool_, 2 stay in held_ so ep2_out has no armed receive
+    HostOut(b.dev, b.hw.ep2_out, {SWJ_SEQUENCE, 16U, 0x11U, 0x22U});  // 4 bytes
+    for (int i = 0; i < 4; ++i)
+    {
+      HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    }
+    HostOut(b.dev, b.hw.ep2_out, {INFO, VENDOR_ID});
+    TEST_ASSERT(!b.hw.ep2_out.inflight);
+
+    uint16_t len = 0U;
+    uint32_t epoch = 0U;
+    TEST_ASSERT(!b.dap.TryTakeCommand(nullptr, 64U, len, epoch));
+    TEST_ASSERT(!b.hw.ep2_out.inflight);
+
+    // 用 cap=2 取第一条 4 字节命令：返回 false、释放槽、通过 RequestService 排空 1 个
+    // held_ Take first 4-byte command with cap=2: fails, releases slot, drains one held
+    // packet
+    uint8_t small_buf[2] = {};
+    TEST_ASSERT(!b.dap.TryTakeCommand(small_buf, sizeof(small_buf), len, epoch));
+    TEST_ASSERT(b.hw.ep2_out.inflight);
+
+    // 剩余 5 条（4 条 PACKET_COUNT + 1 条 VENDOR_ID）均可正常取出
+    // All 5 remaining commands (4 PACKET_COUNT + 1 VENDOR_ID) are taken in order
+    uint8_t buf[64] = {};
+    for (int i = 0; i < 4; ++i)
+    {
+      TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+      TEST_ASSERT(len == 2U && buf[0] == INFO && buf[1] == PACKET_COUNT_ID);
+    }
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+    TEST_ASSERT(len == 2U && buf[0] == INFO && buf[1] == VENDOR_ID);
+    TEST_ASSERT(!b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+  }
+
+  // 5. 连续 64+ 次 Step(0) 快路径与 TryTakeCommand+SubmitAsyncResponse 异步流水均不泄
+  //    漏 cmd_sem_ 令牌；cur_cmd_ 等槽恢复后亦无残留令牌
+  // 64+ fast-path Step(0) calls and 64+ TryTakeCommand+SubmitAsyncResponse calls leak
+  // zero cmd_sem_ tokens; recovering a waiting cur_cmd_ also leaves zero stale tokens
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+    for (int i = 0; i < 72; ++i)
+    {
+      HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+      TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::OK);
+      TEST_ASSERT(b.dap.Step(0) == ErrorCode::OK);
+      InDone(b.dev, b.hw.ep1_in);
+    }
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+    uint8_t buf[64] = {};
+    uint16_t len = 0U;
+    uint32_t epoch = 0U;
+    const uint8_t ok_resp[] = {INFO, 1U, 0x04U};
+    for (int i = 0; i < 72; ++i)
+    {
+      HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+      TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+      TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, ok_resp, sizeof(ok_resp)));
+      InDone(b.dev, b.hw.ep1_in);
+    }
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+    // Step(0) 遇满暂存池返 TIMEOUT -> InDone 释放 -> Step(0) 恢复完成，cmd_sem_ 归零
+    // Step(0) full-pool TIMEOUT -> InDone frees slot -> Step(0) completes with 0 tokens
+    for (int i = 0; i < 6; ++i)
+    {
+      b.Send({INFO, PACKET_COUNT_ID});
+    }
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    TEST_ASSERT(b.dap.Step(0) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(b.dap.HasPendingStepCommand());
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+    InDone(b.dev, b.hw.ep1_in);
+    TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::OK);
+    TEST_ASSERT(b.dap.Step(0) == ErrorCode::OK);
+    TEST_ASSERT(!b.dap.HasPendingStepCommand());
+    b.DrainIn();
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+  }
+
+  // 6. SubmitAsyncResponse 按有效 GetDapPacketSize() 截断响应长度（与 ExecuteCurrent
+  // 一致） SubmitAsyncResponse clips response length by GetDapPacketSize() like
+  // ExecuteCurrent
+  {
+    V2Bench b(Speed::FULL, USBSpec::USB_2_0, 512U);
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_SIZE_ID});
+    uint8_t buf[64] = {};
+    uint16_t len = 0U;
+    uint32_t epoch = 0U;
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+
+    Bytes oversized(300U, 0x5CU);
+    oversized[0] = INFO;
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, oversized.data(),
+                                          static_cast<uint16_t>(oversized.size())));
+    b.DrainIn();
+    const auto resps = Responses(b.hw.ep1_in);
+    TEST_ASSERT(resps.size() == 1U && resps[0].size() == 256U && resps[0][0] == INFO &&
+                resps[0][255] == 0x5CU);
+  }
+}
+
+/**
+ * @brief Owner 与 Step 并发交错：覆盖 fast-path Step / WaitForWork 阻塞及
+ *        TryTakeCommand / SubmitAsyncResponse 异步流水；空闲后 Step(0/10) 与
+ *        WaitForWork(0) 严格返回 TIMEOUT（无残留令牌或虚假 OK）
+ *        Owner vs Step concurrent interleaving: covers fast-path Step / WaitForWork
+ *        blocking and TryTakeCommand / SubmitAsyncResponse pipeline; once idle, Step
+ *        and WaitForWork strictly return TIMEOUT with no phantom tokens or spurious OK
+ */
+void TestV2OwnerStepInterleaving()
+{
+  // 1. 并发 Step(0) + WaitForWork(2, false) / 阻塞 Step(2) 与 Owner 无休眠交错
+  // Concurrent Step(0)+WaitForWork(2, false) and Step(2) interleaved with tight Owner
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    const std::vector<Exchange> script = Script(400U);
+    const size_t total = StreamLength(script);
+    size_t next = 0U;  // 仅 owner / Owner only
+    std::atomic<uint32_t> stop{0U};
+    std::atomic<uint32_t> spurious_ok{0U};
+
+    auto irq = [&](bool isr)
+    {
+      if (b.hw.ep1_in.inflight)
+      {
+        b.hw.ep1_in.Done(isr, b.hw.ep1_in.LastLength());
+      }
+      if (b.hw.ep2_out.inflight && next < script.size())
+      {
+        b.hw.ep2_out.HostSends(isr, script[next++].command);
+      }
+    };
+
+    std::thread step(
+        [&]
+        {
+          uint32_t iter = 0U;
+          while (stop.load(std::memory_order_acquire) == 0U)
+          {
+            if ((iter++ & 1U) == 0U)
+            {
+              if (b.dap.WaitForWork(2U, false) == ErrorCode::OK)
+              {
+                if (b.dap.Step(0U) != ErrorCode::OK)
+                {
+                  std::this_thread::yield();
+                }
+              }
+            }
+            else
+            {
+              (void)b.dap.Step(2U);
+            }
+          }
+          // 静止后再确认无虚假 OK / Once idle, verify zero spurious OK
+          if (b.dap.Step(0U) == ErrorCode::OK)
+          {
+            spurious_ok.fetch_add(1U, std::memory_order_release);
+          }
+        });
+
+    std::thread interrupt(
+        [&]
+        {
+          while (stop.load(std::memory_order_acquire) == 0U)
+          {
+            b.dev.Irq(irq);
+          }
+        });
+
+    TEST_ASSERT(
+        WaitUntil([&] { return b.hw.ep1_in.transfer_count.load() >= total; }, 120));
+    stop.store(1U, std::memory_order_release);
+    step.join();
+    interrupt.join();
+
+    CheckStream(b.hw.ep1_in.transfers, script);
+    TEST_ASSERT(spurious_ok.load(std::memory_order_acquire) == 0U);
+    TEST_ASSERT(!b.dap.HasPendingStepCommand());
+    TEST_ASSERT(b.dap.Step(0U) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(b.dap.Step(10U) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+  }
+
+  // 2. 并发 Owner 与 TryTakeCommand / SubmitAsyncResponse + WaitForWork(2, true)
+  // Concurrent Owner with TryTakeCommand / SubmitAsyncResponse + WaitForWork(2, true)
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+    const std::vector<Exchange> script = Script(300U);
+    const size_t total = StreamLength(script);
+    size_t next = 0U;  // 仅 owner / Owner only
+    std::atomic<uint32_t> stop{0U};
+
+    auto irq = [&](bool isr)
+    {
+      if (b.hw.ep1_in.inflight)
+      {
+        b.hw.ep1_in.Done(isr, b.hw.ep1_in.LastLength());
+      }
+      if (b.hw.ep2_out.inflight && next < script.size())
+      {
+        b.hw.ep2_out.HostSends(isr, script[next++].command);
+      }
+    };
+
+    std::thread forwarder(
+        [&]
+        {
+          uint8_t cmd[1024] = {};
+          uint8_t resp[1024] = {};
+          uint16_t cmd_len = 0U;
+          uint32_t cmd_epoch = 0U;
+          bool pending_resp = false;
+          uint16_t pending_len = 0U;
+          uint32_t pending_epoch = 0U;
+
+          while (stop.load(std::memory_order_acquire) == 0U)
+          {
+            if (pending_resp)
+            {
+              if (b.dap.SubmitAsyncResponse(pending_epoch, resp, pending_len))
+              {
+                pending_resp = false;
+              }
+              else
+              {
+                (void)b.dap.WaitForWork(2U, true);
+              }
+              continue;
+            }
+            if (b.dap.TryTakeCommand(cmd, sizeof(cmd), cmd_len, cmd_epoch))
+            {
+              uint16_t rlen = 0U;
+              (void)b.dap.ExecuteExternal(cmd, cmd_len, resp, sizeof(resp), rlen);
+              if (rlen > 0U && !b.dap.SubmitAsyncResponse(cmd_epoch, resp, rlen))
+              {
+                pending_resp = true;
+                pending_len = rlen;
+                pending_epoch = cmd_epoch;
+              }
+              continue;
+            }
+            (void)b.dap.WaitForWork(2U, true);
+          }
+        });
+
+    std::thread interrupt(
+        [&]
+        {
+          while (stop.load(std::memory_order_acquire) == 0U)
+          {
+            b.dev.Irq(irq);
+          }
+        });
+
+    TEST_ASSERT(
+        WaitUntil([&] { return b.hw.ep1_in.transfer_count.load() >= total; }, 120));
+    stop.store(1U, std::memory_order_release);
+    forwarder.join();
+    interrupt.join();
+
+    CheckStream(b.hw.ep1_in.transfers, script);
+    TEST_ASSERT(b.dap.Step(0U) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(b.dap.Step(10U) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+  }
+}
+
 }  // namespace
 
 void test_usb_dap()
@@ -2349,4 +3176,9 @@ void test_usb_dap()
   TestV2SlotCounts();
   TestV1Jtag();
   TestV2Jtag();
+  TestV2CommandLengthHook();
+  TestV2SessionResetGate();
+  TestV2WaitForWorkAndWakeStep();
+  TestV2AsyncForwardPipeline();
+  TestV2OwnerStepInterleaving();
 }

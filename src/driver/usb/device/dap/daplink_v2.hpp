@@ -171,12 +171,68 @@ class DapLinkV2Class : public DeviceClass
   using CommandHookFun = bool (*)(void* ctx, const uint8_t* req, uint16_t req_len,
                                   uint8_t* resp, uint16_t resp_cap, uint16_t& out_len);
 
-  /// 注册命令钩子，ctx 原样传回；启动前 / Register the command hook, ctx passed
-  /// through; before start
-  void SetCommandHook(CommandHookFun hook, void* ctx = nullptr)
+  /**
+   * @brief 厂商命令长度钩子 / Vendor command length hook
+   *
+   * req 指向一条厂商命令（0x80..0x9F），avail 是从它开始已有的字节数；能确定这条命令的
+   * 完整长度时写入 len 并返回 true。只做解析，不阻塞：它也在 USB owner 上下文（可能是中
+   * 断）里判断收包是否完整时调用。
+   * req points at one vendor command (0x80..0x9F) and avail is the number of bytes
+   * present from there; when the whole length of that command is known, write it to len
+   * and return true. Parsing only, never blocking: it is also called in the USB owner
+   * context (possibly an interrupt) to decide whether a received command is complete.
+   */
+  using CommandLengthHookFun = bool (*)(void* ctx, const uint8_t* req, uint16_t avail,
+                                        uint16_t& len);
+
+  /**
+   * @brief 注册命令钩子，ctx 原样传回；启动前 / Register the command hook, ctx passed
+   *        through; before start
+   *
+   * 给出 length 时，DAP_ExecuteCommands / DAP_QueueCommands 里也可以包含厂商命令
+   * （0x80..0x9F），并在整包接收拼装阶段按长度判断完整性。不给 length 时，含厂商命令的
+   * 批次回 DAP_ERROR。
+   * With length, DAP_ExecuteCommands / DAP_QueueCommands may also contain vendor
+   * commands (0x80..0x9F) and whole-packet receive framing can determine their length.
+   * Without length a batch containing a vendor command answers DAP_ERROR.
+   *
+   * @param hook   命令处理钩子 / Command handler hook
+   * @param ctx    钩子上下文，原样传回 / Hook context passed through
+   * @param length 可选的厂商命令长度钩子 / Optional vendor command length hook
+   */
+  void SetCommandHook(CommandHookFun hook, void* ctx = nullptr,
+                      CommandLengthHookFun length = nullptr)
   {
     command_hook_ = hook;
     command_hook_ctx_ = ctx;
+    command_length_hook_ = length;
+  }
+
+  /// 会话复位闸门：返回 false 时，USB 绑定/解绑不复位 SWD 与 DAP 状态 / Session reset
+  /// gate: when it returns false, a USB bind/unbind does not reset the SWD and DAP state
+  using SessionResetGateFun = bool (*)(void* ctx);
+
+  /**
+   * @brief 注册会话复位闸门，ctx 原样传回；启动前 / Register the session reset gate, ctx
+   *        passed through; before start
+   *
+   * 探针被 USB 以外的传输（ExecuteExternal）占用时，USB 绑定或解绑默认会关闭 SWD 并复位
+   * DAP 状态。闸门在 Step 线程复位之前调用；返回 false 时只记下新的 epoch 并清掉解绑置位
+   * 的 transfer_abort_，SWD 与 DAP 状态保持不变。绑定变化前收到的 USB 命令仍按旧 epoch
+   * 丢弃。
+   * When a transport other than USB (ExecuteExternal) owns the probe, a USB bind/unbind
+   * would otherwise close SWD and reset the DAP state. The gate is called in the Step
+   * thread before the reset; when it returns false, only the new epoch is recorded and
+   * transfer_abort_ is cleared, keeping SWD and DAP state intact. USB commands received
+   * before the binding change are still dropped as stale.
+   *
+   * @param gate 会话复位闸门回调 / Session reset gate callback
+   * @param ctx  回调上下文 / Callback context
+   */
+  void SetSessionResetGate(SessionResetGateFun gate, void* ctx = nullptr)
+  {
+    session_reset_gate_ = gate;
+    session_reset_gate_ctx_ = ctx;
   }
 
   /**
@@ -223,22 +279,73 @@ class DapLinkV2Class : public DeviceClass
    */
   ErrorCode Step(uint32_t timeout_ms = UINT32_MAX)
   {
+    const uint32_t start_ms =
+        (timeout_ms != 0u && timeout_ms != UINT32_MAX)
+            ? static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds())
+            : 0u;
     if (cur_cmd_ == SLOT_NONE)
     {
       size_t slot = SLOT_NONE;
-      if (cmd_pool_.Take(slot) != ErrorCode::OK)
+      while (true)
       {
-        if (cmd_sem_.Wait(timeout_ms) != ErrorCode::OK)
+        if (cmd_pool_.Take(slot) == ErrorCode::OK)
+        {
+          cmd_queued_.fetch_sub(1u, std::memory_order_acq_rel);
+          break;
+        }
+        const uint32_t cur_epoch = epoch_.load(std::memory_order_acquire);
+        if (cur_epoch != session_epoch_)
+        {
+          SyncSession(cur_epoch);
+          return ErrorCode::OK;
+        }
+        if (timeout_ms == 0u ||
+            wake_pending_.exchange(0u, std::memory_order_acq_rel) != 0u)
         {
           return ErrorCode::TIMEOUT;
         }
-        if (cmd_pool_.Take(slot) != ErrorCode::OK)
+        const uint32_t rem = RemainingTimeoutMs(start_ms, timeout_ms);
+        if (rem == 0u)
         {
-          // 被绑定/解绑叫醒，没有命令：把会话的开始/结束落实到 SWD。
-          // Woken by a bind/unbind with no command: apply the session start/end to SWD.
-          SyncSession(epoch_.load(std::memory_order_acquire));
+          return ErrorCode::TIMEOUT;
+        }
+        step_wait_.store(1u, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (cmd_pool_.Take(slot) == ErrorCode::OK)
+        {
+          DisarmWait();
+          cmd_queued_.fetch_sub(1u, std::memory_order_acq_rel);
+          break;
+        }
+        const uint32_t recheck_epoch = epoch_.load(std::memory_order_acquire);
+        if (recheck_epoch != session_epoch_)
+        {
+          DisarmWait();
+          SyncSession(recheck_epoch);
           return ErrorCode::OK;
         }
+        if (wake_pending_.exchange(0u, std::memory_order_acq_rel) != 0u)
+        {
+          DisarmWait();
+          return ErrorCode::TIMEOUT;
+        }
+        if (cmd_sem_.Wait(rem) != ErrorCode::OK)
+        {
+          DisarmWait();
+          if (cmd_pool_.Take(slot) == ErrorCode::OK)
+          {
+            cmd_queued_.fetch_sub(1u, std::memory_order_acq_rel);
+            break;
+          }
+          const uint32_t late_epoch = epoch_.load(std::memory_order_acquire);
+          if (late_epoch != session_epoch_)
+          {
+            SyncSession(late_epoch);
+            return ErrorCode::OK;
+          }
+          return ErrorCode::TIMEOUT;
+        }
+        DisarmWait();
       }
       cur_cmd_ = slot;
       cur_epoch_ = cmd_pool_.At(slot).epoch;
@@ -257,25 +364,395 @@ class DapLinkV2Class : public DeviceClass
     {
       TakeInSlot();
     }
+    if (cur_resp_ != SLOT_NONE || cur_in_.Valid())
+    {
+      resp_slot_wait_.store(0u, std::memory_order_release);
+    }
     while (cur_resp_ == SLOT_NONE && !cur_in_.Valid())
     {
       if (resp_pool_.Acquire(cur_resp_) == ErrorCode::OK)
       {
+        resp_slot_wait_.store(0u, std::memory_order_release);
         break;
       }
       cur_resp_ = SLOT_NONE;
-      if (slot_sem_.Wait(timeout_ms) != ErrorCode::OK)
-      {
-        return ErrorCode::TIMEOUT;
-      }
       if (!StepStillBound())
       {
         AbandonCurrent();
+        SyncSession(epoch_.load(std::memory_order_acquire));
         return ErrorCode::OK;
       }
+      resp_slot_wait_.store(1u, std::memory_order_release);
+      if (timeout_ms == 0u)
+      {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (resp_pool_.Acquire(cur_resp_) == ErrorCode::OK)
+        {
+          resp_slot_wait_.store(0u, std::memory_order_release);
+          break;
+        }
+        cur_resp_ = SLOT_NONE;
+        if (!StepStillBound())
+        {
+          AbandonCurrent();
+          SyncSession(epoch_.load(std::memory_order_acquire));
+          return ErrorCode::OK;
+        }
+        return ErrorCode::TIMEOUT;
+      }
+      const uint32_t rem = RemainingTimeoutMs(start_ms, timeout_ms);
+      if (rem == 0u)
+      {
+        return ErrorCode::TIMEOUT;
+      }
+      step_wait_.store(1u, std::memory_order_release);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (resp_pool_.Acquire(cur_resp_) == ErrorCode::OK)
+      {
+        DisarmWait();
+        resp_slot_wait_.store(0u, std::memory_order_release);
+        break;
+      }
+      cur_resp_ = SLOT_NONE;
+      if (!StepStillBound())
+      {
+        DisarmWait();
+        AbandonCurrent();
+        SyncSession(epoch_.load(std::memory_order_acquire));
+        return ErrorCode::OK;
+      }
+      if (wake_pending_.exchange(0u, std::memory_order_acq_rel) != 0u)
+      {
+        DisarmWait();
+        return ErrorCode::TIMEOUT;
+      }
+      if (cmd_sem_.Wait(rem) != ErrorCode::OK)
+      {
+        DisarmWait();
+        if (resp_pool_.Acquire(cur_resp_) == ErrorCode::OK)
+        {
+          resp_slot_wait_.store(0u, std::memory_order_release);
+          break;
+        }
+        cur_resp_ = SLOT_NONE;
+        if (!StepStillBound())
+        {
+          AbandonCurrent();
+          SyncSession(epoch_.load(std::memory_order_acquire));
+          return ErrorCode::OK;
+        }
+        return ErrorCode::TIMEOUT;
+      }
+      DisarmWait();
     }
     ExecuteCurrent();
     return ErrorCode::OK;
+  }
+
+  /**
+   * @brief 查询是否仍有 Step() 未处理完的当前 USB 命令（例如在等响应槽） /
+   *        Return whether Step() still holds an unfinished current USB command (for
+   *        example while waiting for a response slot)
+   */
+  bool HasPendingStepCommand() const { return cur_cmd_ != SLOT_NONE; }
+
+  /**
+   * @brief 等到下一次 Step(0) 有事可做，不执行；有 USB 工作时归还信号量计数 / Wait
+   *        until the next Step(0) has work to do without executing; restores the wake
+   *        token when USB work is pending
+   *
+   * 仅由调用 Step() 的线程调用，且不能与 Step() 并发。consume_wake 为 true 时直接等在
+   * cmd_sem_ 上并消耗唤醒计数（供 USB 步进被门控、命令由其他路径消费时使用）。否则：
+   * - 若持有未完成命令（cur_cmd_ != SLOT_NONE），在响应位置就绪或会话已结束时立返 OK，
+   *   否则等待 cmd_sem_（收到释放或解绑唤醒后归还计数并返 OK）；
+   * - 若无持有命令，有排队命令或待落实会话变更时立返 OK；timeout_ms == 0 时立返
+   *   TIMEOUT（不消耗 WakeStep 令牌）；阻塞被叫醒后仅当确实存在 USB 工作时归还计数并返
+   *   OK，纯外部 WakeStep 唤醒返 TIMEOUT 且不重投，避免空转。
+   * Call only from the Step thread, never concurrently with Step(). When consume_wake is
+   * true, wait directly on cmd_sem_ and consume the wake count (for gated USB stepping
+   * when another path consumes commands). Otherwise:
+   * - With a held command (cur_cmd_ != SLOT_NONE), return OK immediately when a response
+   *   slot is ready or the session ended; else wait on cmd_sem_ and repost on wake.
+   * - With no held command, return OK immediately when commands are queued or an epoch
+   *   change is pending; return TIMEOUT immediately when timeout_ms == 0 without
+   * consuming a WakeStep token; after waking, repost and return OK only when USB work is
+   * present, otherwise return TIMEOUT so a pure external WakeStep does not spin.
+   *
+   * @param timeout_ms   最长等待时间（毫秒）；0 为不等待 / Longest wait (ms); 0 polls
+   * @param consume_wake 是否直接消耗唤醒计数 / Whether to consume the wake token directly
+   * @return OK 有 USB 工作（或 consume_wake 收到唤醒）；TIMEOUT 超时或无 USB 工作 /
+   *         OK on USB work (or a wake when consume_wake is true); TIMEOUT otherwise
+   */
+  ErrorCode WaitForWork(uint32_t timeout_ms, bool consume_wake = false)
+  {
+    const uint32_t start_ms =
+        (timeout_ms != 0u && timeout_ms != UINT32_MAX)
+            ? static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds())
+            : 0u;
+    auto has_held_ready = [this]() -> bool
+    {
+      return cur_resp_ != SLOT_NONE || cur_in_.Valid() || !StepStillBound() ||
+             resp_slot_wait_.load(std::memory_order_acquire) == 0u;
+    };
+    auto has_queue_or_epoch = [this]() -> bool
+    {
+      return cmd_queued_.load(std::memory_order_acquire) != 0u ||
+             epoch_.load(std::memory_order_acquire) != session_epoch_;
+    };
+    auto has_async_resp_wake = [this]() -> bool
+    {
+      return async_resp_waiting_ != 0u &&
+             resp_seq_.load(std::memory_order_acquire) != async_resp_seq_;
+    };
+
+    if (consume_wake)
+    {
+      while (true)
+      {
+        if (wake_pending_.exchange(0u, std::memory_order_acq_rel) != 0u ||
+            has_queue_or_epoch() || (cur_cmd_ != SLOT_NONE && has_held_ready()))
+        {
+          return ErrorCode::OK;
+        }
+        if (has_async_resp_wake())
+        {
+          async_resp_waiting_ = 0u;
+          return ErrorCode::OK;
+        }
+        if (timeout_ms == 0u)
+        {
+          return ErrorCode::TIMEOUT;
+        }
+        const uint32_t rem = RemainingTimeoutMs(start_ms, timeout_ms);
+        if (rem == 0u)
+        {
+          return ErrorCode::TIMEOUT;
+        }
+        step_wait_.store(1u, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (wake_pending_.exchange(0u, std::memory_order_acq_rel) != 0u ||
+            has_queue_or_epoch() || (cur_cmd_ != SLOT_NONE && has_held_ready()))
+        {
+          DisarmWait();
+          return ErrorCode::OK;
+        }
+        if (has_async_resp_wake())
+        {
+          DisarmWait();
+          async_resp_waiting_ = 0u;
+          return ErrorCode::OK;
+        }
+        if (cmd_sem_.Wait(rem) != ErrorCode::OK)
+        {
+          DisarmWait();
+          if (wake_pending_.exchange(0u, std::memory_order_acq_rel) != 0u ||
+              has_queue_or_epoch() || (cur_cmd_ != SLOT_NONE && has_held_ready()))
+          {
+            return ErrorCode::OK;
+          }
+          if (has_async_resp_wake())
+          {
+            async_resp_waiting_ = 0u;
+            return ErrorCode::OK;
+          }
+          return ErrorCode::TIMEOUT;
+        }
+        DisarmWait();
+      }
+    }
+
+    while (true)
+    {
+      if (cur_cmd_ != SLOT_NONE)
+      {
+        if (has_held_ready())
+        {
+          return ErrorCode::OK;
+        }
+      }
+      else if (has_queue_or_epoch())
+      {
+        return ErrorCode::OK;
+      }
+      if (timeout_ms == 0u)
+      {
+        return ErrorCode::TIMEOUT;
+      }
+      if (wake_pending_.exchange(0u, std::memory_order_acq_rel) != 0u)
+      {
+        return ErrorCode::TIMEOUT;
+      }
+      const uint32_t rem = RemainingTimeoutMs(start_ms, timeout_ms);
+      if (rem == 0u)
+      {
+        return ErrorCode::TIMEOUT;
+      }
+      step_wait_.store(1u, std::memory_order_release);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (cur_cmd_ != SLOT_NONE ? has_held_ready() : has_queue_or_epoch())
+      {
+        DisarmWait();
+        return ErrorCode::OK;
+      }
+      if (wake_pending_.exchange(0u, std::memory_order_acq_rel) != 0u)
+      {
+        DisarmWait();
+        return ErrorCode::TIMEOUT;
+      }
+      if (cmd_sem_.Wait(rem) != ErrorCode::OK)
+      {
+        DisarmWait();
+        if (cur_cmd_ != SLOT_NONE ? has_held_ready() : has_queue_or_epoch())
+        {
+          return ErrorCode::OK;
+        }
+        (void)wake_pending_.exchange(0u, std::memory_order_acq_rel);
+        return ErrorCode::TIMEOUT;
+      }
+      DisarmWait();
+    }
+  }
+
+  /**
+   * @brief 从任何线程或中断叫醒等在 WaitForWork / Step 里的线程 / Wake the thread
+   *        waiting in WaitForWork / Step from any thread or an interrupt
+   *
+   * 让执行 Step 的线程也能及时处理 USB 之外的工作（别的传输、定时器等）。若唤醒时没有
+   * USB 工作，WaitForWork(timeout, false) 会消费本次唤醒并返回 TIMEOUT，不会重投空转。
+   * Lets the Step thread handle work outside USB (other transports, timers, etc.). When
+   * no USB work is pending, WaitForWork(timeout, false) consumes the wake and returns
+   * TIMEOUT without reposting.
+   *
+   * @param in_isr 是否在中断上下文调用 / Whether called from an interrupt context
+   */
+  void WakeStep(bool in_isr = false)
+  {
+    wake_pending_.store(1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    NotifyWaiter(in_isr);
+  }
+
+  /**
+   * @brief 非阻塞取走一条排队的 USB DAP 命令，供异步转发链路使用 / Non-blocking take of
+   *        one queued USB DAP command for asynchronous forwarders
+   *
+   * 仅由 Step 线程调用。若 Step 仍持有未完成命令（cur_cmd_ != SLOT_NONE）或缓冲指针为空
+   * 则返回 false；取到已过期会话或长度非法/超容量的命令时会释放命令槽并触发类服务恢复
+   * 被留住的 OUT 包，然后返回 false。
+   * Call from the Step thread only. Returns false when Step still holds an unfinished
+   * command (cur_cmd_ != SLOT_NONE) or out_buf is null. A command from an ended session
+   * or with invalid/oversized length releases its slot, requests class service to drain
+   * held OUT packets, and returns false.
+   *
+   * @param out_buf   输出缓冲 / Output buffer
+   * @param cap       输出缓冲容量（字节） / Output buffer capacity (bytes)
+   * @param out_len   输出命令长度（字节） / Output command length (bytes)
+   * @param out_epoch 输出命令所属会话 epoch / Output command session epoch
+   * @return true 成功取走一条有效命令 / true if a valid command was taken
+   */
+  bool TryTakeCommand(uint8_t* out_buf, uint16_t cap, uint16_t& out_len,
+                      uint32_t& out_epoch)
+  {
+    out_len = 0u;
+    if (cur_cmd_ != SLOT_NONE || out_buf == nullptr)
+    {
+      return false;
+    }
+    size_t slot = SLOT_NONE;
+    if (cmd_pool_.Take(slot) != ErrorCode::OK)
+    {
+      return false;
+    }
+    cmd_queued_.fetch_sub(1u, std::memory_order_acq_rel);
+    const CommandSlot& command = cmd_pool_.At(slot);
+    const uint32_t cmd_epoch = command.epoch;
+    const uint16_t len = command.len;
+    if (!IsInited() || cmd_epoch != epoch_.load(std::memory_order_acquire))
+    {
+      cmd_pool_.Release(slot);
+      SyncSession(epoch_.load(std::memory_order_acquire));
+      RequestService(false);
+      return false;
+    }
+    SyncSession(cmd_epoch);
+    if (len == 0u || len > cap)
+    {
+      cmd_pool_.Release(slot);
+      RequestService(false);
+      return false;
+    }
+    Memory::FastCopy(out_buf, command.data, len);
+    out_len = len;
+    out_epoch = cmd_epoch;
+    cmd_pool_.Release(slot);
+    RequestService(false);
+    return true;
+  }
+
+  /**
+   * @brief 异步提交一条 USB DAP 响应（必须按原命令顺序在 Step 线程调用） /
+   *        Asynchronously submit one USB DAP response in command order from the Step
+   *        thread
+   *
+   * 若会话已解绑或 cmd_epoch 已过期，静默丢弃并返回 true（不泄漏暂存槽与计数）；若暂存
+   * 池已满则返回 false，调用方应等 SendStagedResponses 释放槽并唤醒 cmd_sem_ 后重试。
+   * If unbound or cmd_epoch is stale, drops silently and returns true without leaking a
+   * staging slot or staged_outstanding_; returns false when the staging pool is full so
+   * the caller can retry after SendStagedResponses frees a slot and posts cmd_sem_.
+   *
+   * @param cmd_epoch 原命令对应的会话 epoch / Session epoch of the original command
+   * @param resp      响应数据指针 / Response payload pointer
+   * @param len       响应长度（字节）；为 0 或 resp 为空时不发响应并返回 true /
+   *                  Response length (bytes); 0 or null resp drops and returns true
+   * @return true 已提交或已安全丢弃；false 暂存池满需稍后重试 /
+   *         true if submitted or safely dropped; false if the staging pool is full
+   */
+  bool SubmitAsyncResponse(uint32_t cmd_epoch, const uint8_t* resp, uint16_t len)
+  {
+    if (!IsInited() || cmd_epoch != epoch_.load(std::memory_order_acquire))
+    {
+      resp_slot_wait_.store(0u, std::memory_order_release);
+      async_resp_waiting_ = 0u;
+      return true;
+    }
+    if (len == 0u || resp == nullptr)
+    {
+      RequestService(false);
+      return true;
+    }
+    size_t rslot = SLOT_NONE;
+    if (resp_pool_.Acquire(rslot) != ErrorCode::OK)
+    {
+      resp_slot_wait_.store(1u, std::memory_order_release);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      const uint32_t seq = resp_seq_.load(std::memory_order_acquire);
+      if (resp_pool_.Acquire(rslot) != ErrorCode::OK)
+      {
+        async_resp_seq_ = seq;
+        async_resp_waiting_ = 1u;
+        return false;
+      }
+      resp_slot_wait_.store(0u, std::memory_order_release);
+    }
+    else if (resp_slot_wait_.load(std::memory_order_relaxed) != 0u)
+    {
+      resp_slot_wait_.store(0u, std::memory_order_release);
+    }
+    async_resp_waiting_ = 0u;
+    if (!IsInited() || cmd_epoch != epoch_.load(std::memory_order_acquire))
+    {
+      resp_pool_.Release(rslot);
+      return true;
+    }
+    const uint16_t copy_len = ClipResponseLength(len, RESP_SLOT_SIZE);
+    ResponseSlot& dst = resp_pool_.At(rslot);
+    Memory::FastCopy(dst.payload, resp, copy_len);
+    dst.len = copy_len;
+    dst.epoch = cmd_epoch;
+    staged_outstanding_.fetch_add(1u, std::memory_order_acq_rel);
+    resp_pool_.Publish(rslot);
+    RequestService(false);
+    return true;
   }
 
  protected:
@@ -366,6 +843,8 @@ class DapLinkV2Class : public DeviceClass
     data_in_->SetOnComplete(data_in_cb_);
     ResetChannels();
     in_ep_ref_.store(data_in_, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    NotifyWaiter(in_isr);
     TopUpReceives(in_isr);
     return ErrorCode::OK;
   }
@@ -389,8 +868,8 @@ class DapLinkV2Class : public DeviceClass
     in_ep_ref_.store(nullptr, std::memory_order_release);
     transfer_abort_.store(1U, std::memory_order_release);
     ResetChannels();
-    cmd_sem_.PostFromCallback(in_isr);
-    slot_sem_.PostFromCallback(in_isr);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    NotifyWaiter(in_isr);
     UnbindEndpoint(pool, data_in_, in_isr);
     UnbindEndpoint(pool, data_out_, in_isr);
   }
@@ -422,6 +901,16 @@ class DapLinkV2Class : public DeviceClass
     TopUpReceives(in_isr);
   }
   /// @}
+
+  /**
+   * @brief 查询 Step / WaitForWork 是否已挂好等待唤醒标志（供白盒测试同步） /
+   *        Return whether Step / WaitForWork has armed its wake-wait flag (for
+   *        deterministic white-box tests)
+   */
+  bool IsStepWaitArmed() const
+  {
+    return step_wait_.load(std::memory_order_acquire) != 0u;
+  }
 
  private:
   /// 将枚举或整数转为 uint8_t / Cast an enum or integer to uint8_t
@@ -576,7 +1065,12 @@ class DapLinkV2Class : public DeviceClass
                                  std::memory_order_acquire))
       {
       }
-      slot_sem_.PostFromCallback(in_isr);
+      resp_seq_.fetch_add(1u, std::memory_order_release);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (resp_slot_wait_.exchange(0u, std::memory_order_acq_rel) != 0u)
+      {
+        NotifyWaiter(in_isr);
+      }
     }
   }
 
@@ -672,6 +1166,7 @@ class DapLinkV2Class : public DeviceClass
     size_t slot = SLOT_NONE;
     while (cmd_pool_.Take(slot) == ErrorCode::OK)
     {
+      cmd_queued_.fetch_sub(1u, std::memory_order_acq_rel);
       cmd_pool_.Release(slot);
     }
     while (resp_pool_.Take(slot) == ErrorCode::OK)
@@ -683,6 +1178,7 @@ class DapLinkV2Class : public DeviceClass
     {
       staged_outstanding_.fetch_sub(drained, std::memory_order_acq_rel);
     }
+    resp_slot_wait_.store(0u, std::memory_order_release);
   }
 
   /// 字节流状态归零，放掉正在拼装的命令槽 / Reset the byte-stream state, give back the
@@ -822,8 +1318,10 @@ class DapLinkV2Class : public DeviceClass
     {
       command.len = rx_off_;
       command.epoch = epoch_.load(std::memory_order_relaxed);
+      cmd_queued_.fetch_add(1u, std::memory_order_release);
       cmd_pool_.Publish(rx_slot_);
-      cmd_sem_.PostFromCallback(in_isr);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      NotifyWaiter(in_isr);
     }
     rx_slot_ = SLOT_NONE;
     pad_base_ = padded_candidate ? rx_off_ : 0u;
@@ -954,6 +1452,16 @@ class DapLinkV2Class : public DeviceClass
       return;
     }
     session_epoch_ = epoch;
+    async_resp_waiting_ = 0u;
+
+    if (session_reset_gate_ != nullptr && !session_reset_gate_(session_reset_gate_ctx_))
+    {
+      // 别的传输占着探针：不碰 SWD 与 DAP 状态，只清掉解绑发出的中止。
+      // Another transport owns the probe: leave SWD and the DAP state alone, only clear
+      // the abort the unbind raised.
+      transfer_abort_.store(0U, std::memory_order_release);
+      return;
+    }
 
     swd_.Close();
     if constexpr (JTAG_ENABLED)
@@ -990,6 +1498,7 @@ class DapLinkV2Class : public DeviceClass
   /// slot and the response buffer it holds, without publishing
   void AbandonCurrent()
   {
+    resp_slot_wait_.store(0u, std::memory_order_release);
     if (cur_in_.Valid())
     {
       (void)cur_in_ep_->ReleaseSlot(cur_in_);
@@ -1241,10 +1750,27 @@ class DapLinkV2Class : public DeviceClass
       // 拒绝队列流中嵌套的 queue/execute / Reject nested queue/execute in queued stream.
       case ToU8(LibXR::USB::DapLinkV2Def::CommandId::QUEUE_COMMANDS):
       case ToU8(LibXR::USB::DapLinkV2Def::CommandId::EXECUTE_COMMANDS):
-      default:
         return false;
+      default:
+        if (!IsVendorCommand(CMD) || command_length_hook_ == nullptr)
+        {
+          return false;
+        }
+        {
+          uint16_t len = 0u;
+          if (!command_length_hook_(command_hook_ctx_, req, avail, len) || len == 0u ||
+              len > avail)
+          {
+            return false;
+          }
+          cmd_len = len;
+          return true;
+        }
     }
   }
+
+  /// 厂商命令 ID 范围（0x80..0x9F） / Vendor command ID range (0x80..0x9F)
+  static constexpr bool IsVendorCommand(uint8_t id) { return id >= 0x80u && id <= 0x9Fu; }
 
   /**
    * @brief 依次执行请求里的 count 条命令，响应拼成 [0x7F, count, 各条响应...]
@@ -1361,9 +1887,14 @@ class DapLinkV2Class : public DeviceClass
     UNKNOWN,    ///< 无法由内容确定长度 / Length cannot be derived from the content
   };
 
-  /// 已识别的、可由内容确定长度的命令 / Commands whose length follows from the content
-  static bool IsScannableCommand(uint8_t id)
+  /// 已识别的、可由内容确定长度的命令（厂商命令需注册长度钩子） / Commands whose length
+  /// follows from the content (vendor commands need a length hook)
+  bool IsScannableCommand(uint8_t id) const
   {
+    if (IsVendorCommand(id))
+    {
+      return command_length_hook_ != nullptr;
+    }
     switch (id)
     {
       case ToU8(LibXR::USB::DapLinkV2Def::CommandId::INFO):
@@ -4520,7 +5051,12 @@ class DapLinkV2Class : public DeviceClass
   /// @{
   LibXR::Debug::Jtag* jtag_ = nullptr;     ///< JTAG 链路 / JTAG link
   CommandHookFun command_hook_ = nullptr;  ///< 命令钩子 / Command hook
-  void* command_hook_ctx_ = nullptr;       ///< 钩子上下文 / Hook context
+  CommandLengthHookFun command_length_hook_ =
+      nullptr;                        ///< 厂商命令长度钩子 / Vendor length hook
+  void* command_hook_ctx_ = nullptr;  ///< 钩子上下文 / Hook context
+  SessionResetGateFun session_reset_gate_ =
+      nullptr;                              ///< 会话复位闸门 / Session reset gate
+  void* session_reset_gate_ctx_ = nullptr;  ///< 闸门上下文 / Gate context
   /// DAP_Info 字符串 / DAP_Info strings
   InfoStrings info_{"XRobot", "DAPLinkV2", "00000001", "2.0.0", "XRUSB",
                     "XRDAP",  "XRobot",    "DAP_DEMO", "0.1.0"};
@@ -4543,12 +5079,72 @@ class DapLinkV2Class : public DeviceClass
    *        subtracts; Step submits directly only at zero
    */
   std::atomic<uint32_t> staged_outstanding_{0u};
-  /// 每发布一条命令、每次绑定解绑发一次；Step 等它 / Posted per published command and
-  /// per bind or unbind; Step waits on it
+  /**
+   * @brief 已发布的待取命令数；owner 发布前加、Step/TryTakeCommand/ResetChannels 取出后减
+   *        / Published queued command count; owner adds before Publish,
+   *        Step/TryTakeCommand/ResetChannels subtract after Take
+   */
+  std::atomic<uint32_t> cmd_queued_{0u};
+  /**
+   * @brief 在 step_wait_ 从 1 清零时唤醒等在 cmd_sem_ 上的 Step 线程 / Wake the Step
+   *        thread waiting on cmd_sem_ when step_wait_ transitions from 1 to 0
+   */
+  void NotifyWaiter(bool in_isr)
+  {
+    if (step_wait_.exchange(0u, std::memory_order_acq_rel) != 0u)
+    {
+      cmd_sem_.PostFromCallback(in_isr);
+    }
+  }
+
+  /// 解除等待标记并尽量回收竞争落地的信号量计数 / Disarm wait flag and drain an
+  /// already-posted semaphore count if a notifier raced ahead
+  void DisarmWait()
+  {
+    if (step_wait_.exchange(0u, std::memory_order_acq_rel) == 0u)
+    {
+      (void)cmd_sem_.Wait(0U);
+    }
+  }
+
+  /// 计算循环等待的剩余毫秒数；0 或 UINT32_MAX 原样语义返回 / Remaining wait budget in
+  /// milliseconds; preserves UINT32_MAX and saturates elapsed >= timeout_ms to 0
+  static uint32_t RemainingTimeoutMs(uint32_t start_ms, uint32_t timeout_ms)
+  {
+    if (timeout_ms == 0u || timeout_ms == UINT32_MAX)
+    {
+      return timeout_ms;
+    }
+    const uint32_t elapsed =
+        static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds()) - start_ms;
+    return (elapsed >= timeout_ms) ? 0u : (timeout_ms - elapsed);
+  }
+
+  /**
+   * @brief Step / SubmitAsyncResponse 正在等待暂存槽时置 1，SendStagedResponses 仅在其为
+   *        1 时清零并经 NotifyWaiter 唤醒 / Set to 1 while Step or SubmitAsyncResponse
+   *        waits for a staging slot; cleared by SendStagedResponses before NotifyWaiter
+   */
+  std::atomic<uint32_t> resp_slot_wait_{0u};
+  /**
+   * @brief SubmitAsyncResponse 阻塞后每当 SendStagedResponses 放出暂存槽即加一 /
+   *        Incremented whenever SendStagedResponses frees a staging slot
+   */
+  std::atomic<uint32_t> resp_seq_{0u};
+  /**
+   * @brief Step / WaitForWork 即将或正在阻塞等待 cmd_sem_ 时置 1，唤醒路径按 Dekker
+   *        语义清零并 Post / Set to 1 before blocking on cmd_sem_; waiters clear via
+   *        NotifyWaiter
+   */
+  std::atomic<uint32_t> step_wait_{0u};
+  /**
+   * @brief 外部 WakeStep 置 1，WaitForWork / Step 消费时清零 / Set to 1 by external
+   *        WakeStep and cleared when consumed by WaitForWork / Step
+   */
+  std::atomic<uint32_t> wake_pending_{0u};
+  /// 仅由 step_wait_ 1->0 转换按需投递，供 Step / WaitForWork 睡眠唤醒 /
+  /// Coalesced sleep-wake semaphore posted only on 1->0 transitions of step_wait_
   LibXR::Semaphore cmd_sem_{0};
-  /// 每放出一个暂存槽、每次解绑发一次；Step 等暂存槽时等它 / Posted per freed staging
-  /// slot and per unbind; Step waits on it for a staging slot
-  LibXR::Semaphore slot_sem_{0};
   /// 会话号：绑定和解绑时 owner 加一，Step 读 / Session number: the owner adds one at
   /// bind and unbind, Step reads it
   std::atomic<uint32_t> epoch_{0u};
@@ -4596,6 +5192,9 @@ class DapLinkV2Class : public DeviceClass
   Endpoint* cur_in_ep_ = nullptr;  ///< cur_in_ 所属端点 / Endpoint of cur_in_
   uint32_t cur_epoch_ = 0u;        ///< 持有命令的 epoch / Epoch of the command held
   uint32_t session_epoch_ = 0u;    ///< 已落实的 epoch / Epoch applied to the session
+  uint32_t async_resp_waiting_ =
+      0u;                         ///< SubmitAsyncResponse 等暂存槽中 / Waiting staging
+  uint32_t async_resp_seq_ = 0u;  ///< SubmitAsyncResponse 观测的 resp_seq_ / Seen seq
   LibXR::Debug::JtagProtocol::ChainConfig jtag_chain_{};  ///< JTAG 链 / JTAG chain
   uint8_t jtag_ir_len_[JTAG_MAX_DEVICES] = {};  ///< JTAG IR 长度 / JTAG IR lengths
   /// SWJ 引脚电平的影子 / Shadow of the SWJ pin levels
