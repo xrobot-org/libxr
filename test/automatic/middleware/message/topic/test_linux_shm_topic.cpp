@@ -1002,7 +1002,11 @@ void RunInvalidConfigAndForkAttachScenario()
         _exit(93);
       }
       const uint8_t ready = 1U;
-      (void)write(ready_pipe[1], &ready, sizeof(ready));
+      if (write(ready_pipe[1], &ready, sizeof(ready)) !=
+          static_cast<ssize_t>(sizeof(ready)))
+      {
+        _exit(93);
+      }
       close(ready_pipe[1]);
 
       SharedData rx;

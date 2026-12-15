@@ -37,17 +37,22 @@ namespace Detail
 {
 inline std::atomic<uint64_t> g_linux_shm_fork_epoch{1ULL};
 
-inline void RegisterLinuxShmForkEpochHook()
+inline bool RegisterLinuxShmForkEpochHook()
 {
   static std::once_flag once;
-  std::call_once(
-      once,
-      []()
-      {
-        (void)pthread_atfork(
-            nullptr, nullptr,
-            []() { g_linux_shm_fork_epoch.fetch_add(1ULL, std::memory_order_relaxed); });
-      });
+  static bool hook_registered = false;
+  std::call_once(once,
+                 []()
+                 {
+                   hook_registered =
+                       (pthread_atfork(nullptr, nullptr,
+                                       []()
+                                       {
+                                         g_linux_shm_fork_epoch.fetch_add(
+                                             1ULL, std::memory_order_relaxed);
+                                       }) == 0);
+                 });
+  return hook_registered;
 }
 
 inline uint64_t CurrentLinuxShmForkEpoch()
@@ -664,6 +669,11 @@ class LinuxSharedTopic : public Topic
         return ErrorCode::STATE_ERR;
       }
 
+      if (!Detail::RegisterLinuxShmForkEpochHook())
+      {
+        return ErrorCode::INIT_ERR;
+      }
+
       ProcessIdentity self_identity = {};
       if (!ResolveCurrentProcessIdentity(topic.self_identity_, self_identity))
       {
@@ -717,7 +727,6 @@ class LinuxSharedTopic : public Topic
             }
           }
 
-          Detail::RegisterLinuxShmForkEpochHook();
           std::shared_ptr<BorrowGroup> borrow_group = std::make_shared<BorrowGroup>();
           borrow_group->subscriber_index = i;
           borrow_group->subscriber_gen = next_gen;
@@ -2234,6 +2243,10 @@ class LinuxSharedTopic : public Topic
 
   ErrorCode InitializeLayout(uint32_t detached_cap, size_t bytes)
   {
+    if (!Detail::RegisterLinuxShmForkEpochHook())
+    {
+      return ErrorCode::INIT_ERR;
+    }
     if (ftruncate(fd_, static_cast<off_t>(bytes)) != 0)
     {
       return ErrorCode::INIT_ERR;
@@ -2260,7 +2273,6 @@ class LinuxSharedTopic : public Topic
     state->queue_capacity = config_.queue_num;
     state->detached_capacity = detached_cap;
     state->held_word_count = ComputeHeldWordCount(state->slot_count);
-    Detail::RegisterLinuxShmForkEpochHook();
     state->publisher_fork_epoch = CurrentForkEpoch();
 
     uint8_t* base = static_cast<uint8_t*>(raw_map);
@@ -2480,8 +2492,6 @@ class LinuxSharedTopic : public Topic
       state->queue_capacity = header->queue_capacity;
       state->detached_capacity = header->detached_capacity;
       state->held_word_count = ComputeHeldWordCount(state->slot_count);
-      Detail::RegisterLinuxShmForkEpochHook();
-      state->publisher_fork_epoch = CurrentForkEpoch();
       SetupMappingPointers(*state, base);
 
       if (!HeaderMatchesIdentity(state->header, state->topic_name_ptr, map_bytes))
