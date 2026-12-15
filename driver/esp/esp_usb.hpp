@@ -14,8 +14,9 @@
 #include "usb/core/usb_service.hpp"
 #include "usb/device/dev_core.hpp"
 
-#if (SOC_USB_OTG_SUPPORTED && defined(CONFIG_IDF_TARGET_ESP32S3) && \
-     CONFIG_IDF_TARGET_ESP32S3) ||                                  \
+#if (SOC_USB_OTG_SUPPORTED &&                                                \
+     ((defined(CONFIG_IDF_TARGET_ESP32S2) && CONFIG_IDF_TARGET_ESP32S2) ||   \
+      (defined(CONFIG_IDF_TARGET_ESP32S3) && CONFIG_IDF_TARGET_ESP32S3))) || \
     defined(__DOXYGEN__)
 
 namespace LibXR
@@ -25,16 +26,16 @@ class ESP32USBEndpoint;
 
 /**
  * @class ESP32USBController
- * @brief ESP32-S3 USB OTG（DWC2，全速，内部 DMA）控制器：寄存器、FIFO 和全部端点 /
- *        ESP32-S3 USB OTG (DWC2, full speed, internal DMA) controller: registers,
+ * @brief ESP32-S2/S3 USB OTG（DWC2，全速，内部 DMA）控制器：寄存器、FIFO 和全部端点 /
+ *        ESP32-S2/S3 USB OTG (DWC2, full speed, internal DMA) controller: registers,
  *        FIFOs and every endpoint
  *
  * 设备核心在构造时就要用到 EP0，所以端点必须在它之前建好；本类作为设备的第一个基类，
- * 负责建端点、清理 ROM 的 USB 栈、打开内部 PHY、复位 core 和划分 FIFO。构造后总线保持
+ * 负责建端点、打开内部 PHY、清理 ROM 的 USB 栈、复位 core 和划分 FIFO。构造后总线保持
  * 断开，中断线保持关闭，直到 Start。
  * The device core needs EP0 at construction, so the endpoints are built before it; this
- * class, the device's first base, builds the endpoints, tears down the ROM USB stack,
- * opens the internal PHY, resets the core and lays out the FIFOs. After construction
+ * class, the device's first base, builds the endpoints, opens the internal PHY, tears
+ * down the ROM USB stack, resets the core and lays out the FIFOs. After construction
  * the bus stays detached and the interrupt line off until Start.
  *
  * @note FIFO 划分在构造时固定：EP0 的 TX FIFO 16 字，每个 IN 端点按 EPConfig 的
@@ -217,7 +218,7 @@ class ESP32USBController : public USB::EndpointPool
 
 /**
  * @class ESP32USBDevice
- * @brief ESP32-S3 USB 设备 / ESP32-S3 USB device
+ * @brief ESP32-S2/S3 USB 设备 / ESP32-S2/S3 USB device
  *
  * 实现设备服务的三个入口：ServiceHardware、MaskInterrupt、UnmaskInterrupt。没有
  * PendInterrupt：USB 中断源是电平触发，软件不能挂起它，所以线程就地成为 owner，可在
@@ -411,7 +412,7 @@ class ESP32USBDevice : public ESP32USBController,
 
 /**
  * @class ESP32USBEndpoint
- * @brief ESP32-S3 USB 端点，内部 DMA，停止不等总线 / ESP32-S3 USB endpoint with
+ * @brief ESP32-S2/S3 USB 端点，内部 DMA，停止不等总线 / ESP32-S2/S3 USB endpoint with
  *        internal DMA and a stop that never waits for the bus
  *
  * core 直接读写槽（EP0 OUT 例外，收进控制器的 EP0 缓冲再拷进槽）。停止按 RM0468
