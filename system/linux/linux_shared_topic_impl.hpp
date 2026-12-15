@@ -4,7 +4,6 @@
 
 #include <fcntl.h>
 #include <linux/futex.h>
-#include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -15,7 +14,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -139,19 +137,19 @@ class LinuxSharedTopic : public Topic
   struct MappingState;
   struct BorrowGroup;
 
-  struct BorrowEntry
+  struct BorrowSlot
   {
-    std::shared_ptr<BorrowGroup> group;
-    uint32_t slot_index = UINT32_MAX;
     uint32_t detached_index = UINT32_MAX;
     uint32_t detached_gen = 0;
+    uint32_t active_pos = UINT32_MAX;
   };
 
   struct BorrowGroup
   {
     std::mutex mutex;
     uint32_t subscriber_index = UINT32_MAX;
-    std::vector<BorrowEntry*> active_entries;
+    std::vector<BorrowSlot> slots;
+    std::vector<uint32_t> active_slots;
   };
 
  public:
@@ -398,15 +396,16 @@ class LinuxSharedTopic : public Topic
             topic_->TryPopDescriptor(subscriber_index_, desc, has_deadline, deadline_ms);
         if (pop_ans == ErrorCode::OK)
         {
-          auto entry = std::make_shared<BorrowEntry>();
-          entry->group = borrow_group_;
-          entry->slot_index = desc.slot_index;
           {
             std::lock_guard<std::mutex> lock(borrow_group_->mutex);
-            borrow_group_->active_entries.push_back(entry.get());
+            BorrowSlot& bslot = borrow_group_->slots[desc.slot_index];
+            bslot.detached_index = INVALID_INDEX;
+            bslot.detached_gen = 0U;
+            bslot.active_pos = static_cast<uint32_t>(borrow_group_->active_slots.size());
+            borrow_group_->active_slots.push_back(desc.slot_index);
           }
           data.mapping_ = topic_->mapping_;
-          data.borrow_entry_ = std::move(entry);
+          data.borrow_group_ = borrow_group_;
           data.slot_index_ = desc.slot_index;
           data.sequence_ = desc.sequence;
           data.state_ = SharedDataState::SUBSCRIBER;
@@ -581,8 +580,9 @@ class LinuxSharedTopic : public Topic
             mapping->ClearSubscriberSlotBit(subscriber_index_, current_slot_index_);
           }
 
-          if (mapping->TransferBorrowGroupToDetached(borrow_group_,
-                                                     topic_->self_identity_))
+          ProcessIdentity self_identity = {};
+          (void)ResolveCurrentProcessIdentity(topic_->self_identity_, self_identity);
+          if (mapping->TransferBorrowGroupToDetached(borrow_group_, self_identity))
           {
             control.mode.store(
                 static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
@@ -616,7 +616,8 @@ class LinuxSharedTopic : public Topic
         return ErrorCode::STATE_ERR;
       }
 
-      if (topic.self_identity_.starttime == 0)
+      ProcessIdentity self_identity = {};
+      if (!ResolveCurrentProcessIdentity(topic.self_identity_, self_identity))
       {
         return ErrorCode::STATE_ERR;
       }
@@ -635,7 +636,7 @@ class LinuxSharedTopic : public Topic
 
           const uint32_t next_gen = NextGeneration(SubGenOf(expected));
           const uint64_t attaching =
-              PackLifecycle(SUB_ATTACHING, false, next_gen, 0U, topic.self_identity_.pid);
+              PackLifecycle(SUB_ATTACHING, false, next_gen, 0U, self_identity.pid);
           if (!control.lifecycle.compare_exchange_strong(expected, attaching,
                                                          std::memory_order_acq_rel,
                                                          std::memory_order_relaxed))
@@ -643,7 +644,7 @@ class LinuxSharedTopic : public Topic
             continue;
           }
 
-          control.owner_starttime.store(topic.self_identity_.starttime,
+          control.owner_starttime.store(self_identity.starttime,
                                         std::memory_order_release);
           control.queue_head.store(0, std::memory_order_release);
           control.queue_tail.store(0, std::memory_order_release);
@@ -660,19 +661,34 @@ class LinuxSharedTopic : public Topic
               control.mode.store(
                   static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
                   std::memory_order_release);
-              control.lifecycle.store(PackLifecycle(SUB_FREE, false, next_gen, 0U, 0U),
-                                      std::memory_order_release);
+              uint64_t expected_attaching = attaching;
+              (void)control.lifecycle.compare_exchange_strong(
+                  expected_attaching, PackLifecycle(SUB_FREE, false, next_gen, 0U, 0U),
+                  std::memory_order_acq_rel, std::memory_order_relaxed);
               return join_ans;
             }
           }
 
-          borrow_group_ = std::make_shared<BorrowGroup>();
-          borrow_group_->subscriber_index = i;
+          std::shared_ptr<BorrowGroup> borrow_group = std::make_shared<BorrowGroup>();
+          borrow_group->subscriber_index = i;
+          borrow_group->slots.resize(mapping->slot_count);
+          borrow_group->active_slots.reserve(mapping->slot_count);
 
-          control.lifecycle.store(
-              PackLifecycle(SUB_ACTIVE, true, next_gen, 0U, topic.self_identity_.pid),
-              std::memory_order_release);
+          uint64_t expected_attaching = attaching;
+          const uint64_t active_val =
+              PackLifecycle(SUB_ACTIVE, true, next_gen, 0U, self_identity.pid);
+          if (!control.lifecycle.compare_exchange_strong(expected_attaching, active_val,
+                                                         std::memory_order_acq_rel,
+                                                         std::memory_order_relaxed))
+          {
+            if (mode == LinuxSharedSubscriberMode::BALANCE_RR)
+            {
+              topic.UnregisterBalancedSubscriber(i);
+            }
+            continue;
+          }
 
+          borrow_group_ = std::move(borrow_group);
           topic_ = &topic;
           subscriber_index_ = i;
           return ErrorCode::OK;
@@ -742,7 +758,7 @@ class LinuxSharedTopic : public Topic
       Reset();
 
       mapping_ = std::move(other.mapping_);
-      borrow_entry_ = std::move(other.borrow_entry_);
+      borrow_group_ = std::move(other.borrow_group_);
       slot_index_ = other.slot_index_;
       sequence_ = other.sequence_;
       state_ = other.state_;
@@ -838,13 +854,13 @@ class LinuxSharedTopic : public Topic
         mapping_->slots[slot_index_].owner_state.store(SLOT_FREE,
                                                        std::memory_order_release);
       }
-      else if (state_ == SharedDataState::SUBSCRIBER && borrow_entry_ != nullptr)
+      else if (state_ == SharedDataState::SUBSCRIBER && borrow_group_ != nullptr)
       {
-        mapping_->ReleaseBorrowEntry(*borrow_entry_);
+        mapping_->ReleaseBorrowSlot(*borrow_group_, slot_index_);
       }
 
       mapping_.reset();
-      borrow_entry_.reset();
+      borrow_group_.reset();
       slot_index_ = INVALID_INDEX;
       sequence_ = 0;
       state_ = SharedDataState::EMPTY;
@@ -855,7 +871,7 @@ class LinuxSharedTopic : public Topic
     friend class Subscriber;
 
     std::shared_ptr<MappingState> mapping_;
-    std::shared_ptr<BorrowEntry> borrow_entry_;
+    std::shared_ptr<BorrowGroup> borrow_group_;
     uint32_t slot_index_ = INVALID_INDEX;
     uint64_t sequence_ = 0;
     SharedDataState state_ = SharedDataState::EMPTY;
@@ -1243,6 +1259,7 @@ class LinuxSharedTopic : public Topic
     std::atomic<uint64_t> publisher_starttime;
     std::atomic<uint64_t> next_sequence;
     std::atomic<uint64_t> publish_failures;
+    std::atomic<uint32_t> active_detached_count;
   };
 
   struct alignas(LibXR::CONCURRENCY_ALIGNMENT) SlotControl
@@ -1476,6 +1493,11 @@ class LinuxSharedTopic : public Topic
 
     void ReclaimDeadDetachedBorrows() const
     {
+      if (header->active_detached_count.load(std::memory_order_acquire) == 0U)
+      {
+        return;
+      }
+
       for (uint32_t d = 0; d < detached_capacity; ++d)
       {
         uint64_t claim = detached_borrows[d].claim.load(std::memory_order_acquire);
@@ -1511,15 +1533,18 @@ class LinuxSharedTopic : public Topic
 
         const uint64_t freed =
             PackDetached(DETACHED_FREE, false, NextDetachedGeneration(gen), 0U);
-        (void)detached_borrows[d].claim.compare_exchange_strong(
-            claim, freed, std::memory_order_acq_rel, std::memory_order_relaxed);
+        if (detached_borrows[d].claim.compare_exchange_strong(
+                claim, freed, std::memory_order_acq_rel, std::memory_order_relaxed))
+        {
+          header->active_detached_count.fetch_sub(1U, std::memory_order_acq_rel);
+        }
       }
     }
 
     bool TryClaimDetachedBorrow(uint32_t slot_index, const ProcessIdentity& self_identity,
                                 uint32_t& out_index, uint32_t& out_gen) const
     {
-      const uint64_t deadline_ms = NowMonotonicMs() + INIT_WAIT_TIMEOUT_MS;
+      const uint64_t deadline_ms = NowWallMonotonicMs() + INIT_WAIT_TIMEOUT_MS;
       while (true)
       {
         for (uint32_t d = 0; d < detached_capacity; ++d)
@@ -1530,6 +1555,7 @@ class LinuxSharedTopic : public Topic
             continue;
           }
 
+          header->active_detached_count.fetch_add(1U, std::memory_order_acq_rel);
           const uint32_t next_gen = NextDetachedGeneration(DetachedGenOf(expected));
           const uint64_t claiming =
               PackDetached(DETACHED_CLAIMING, false, next_gen, self_identity.pid);
@@ -1537,6 +1563,7 @@ class LinuxSharedTopic : public Topic
                   expected, claiming, std::memory_order_acq_rel,
                   std::memory_order_relaxed))
           {
+            header->active_detached_count.fetch_sub(1U, std::memory_order_acq_rel);
             continue;
           }
 
@@ -1559,7 +1586,7 @@ class LinuxSharedTopic : public Topic
         }
 
         ReclaimDeadDetachedBorrows();
-        if (NowMonotonicMs() >= deadline_ms)
+        if (NowWallMonotonicMs() >= deadline_ms)
         {
           return false;
         }
@@ -1578,60 +1605,75 @@ class LinuxSharedTopic : public Topic
       }
 
       std::lock_guard<std::mutex> lock(group->mutex);
-      std::vector<BorrowEntry*> remaining;
-      for (BorrowEntry* entry : group->active_entries)
+      size_t write_pos = 0U;
+      for (size_t i = 0; i < group->active_slots.size(); ++i)
       {
+        const uint32_t slot_idx = group->active_slots[i];
+        BorrowSlot& bslot = group->slots[slot_idx];
         uint32_t detached_idx = INVALID_INDEX;
         uint32_t detached_gen = 0U;
-        if (TryClaimDetachedBorrow(entry->slot_index, self_identity, detached_idx,
-                                   detached_gen))
+        if (TryClaimDetachedBorrow(slot_idx, self_identity, detached_idx, detached_gen))
         {
-          entry->detached_index = detached_idx;
-          entry->detached_gen = detached_gen;
-          ClearSubscriberSlotBit(group->subscriber_index, entry->slot_index);
+          bslot.detached_index = detached_idx;
+          bslot.detached_gen = detached_gen;
+          bslot.active_pos = INVALID_INDEX;
+          ClearSubscriberSlotBit(group->subscriber_index, slot_idx);
         }
         else
         {
-          remaining.push_back(entry);
+          bslot.active_pos = static_cast<uint32_t>(write_pos);
+          group->active_slots[write_pos++] = slot_idx;
         }
       }
-      group->active_entries.swap(remaining);
-      return group->active_entries.empty();
+      group->active_slots.resize(write_pos);
+      return group->active_slots.empty();
     }
 
-    void ReleaseBorrowEntry(BorrowEntry& entry)
+    void ReleaseBorrowSlot(BorrowGroup& group, uint32_t slot_index) const
     {
-      if (entry.group == nullptr)
+      if (slot_index >= slot_count)
       {
         return;
       }
 
-      std::lock_guard<std::mutex> lock(entry.group->mutex);
-      if (entry.detached_index == INVALID_INDEX)
+      uint32_t detached_idx = INVALID_INDEX;
+      uint32_t detached_gen = 0U;
       {
-        auto& active = entry.group->active_entries;
-        for (size_t idx = 0; idx < active.size(); ++idx)
+        std::lock_guard<std::mutex> lock(group.mutex);
+        BorrowSlot& bslot = group.slots[slot_index];
+        if (bslot.detached_index == INVALID_INDEX)
         {
-          if (active[idx] == &entry)
+          if (bslot.active_pos != INVALID_INDEX &&
+              bslot.active_pos < group.active_slots.size() &&
+              group.active_slots[bslot.active_pos] == slot_index)
           {
-            active[idx] = active.back();
-            active.pop_back();
-            break;
+            const uint32_t remove_pos = bslot.active_pos;
+            const uint32_t back_slot = group.active_slots.back();
+            group.active_slots[remove_pos] = back_slot;
+            group.slots[back_slot].active_pos = remove_pos;
+            group.active_slots.pop_back();
+            bslot.active_pos = INVALID_INDEX;
           }
+          ClearSubscriberSlotBit(group.subscriber_index, slot_index);
+          return;
         }
-        ClearSubscriberSlotBit(entry.group->subscriber_index, entry.slot_index);
-        return;
+
+        detached_idx = bslot.detached_index;
+        detached_gen = bslot.detached_gen;
+        bslot.detached_index = INVALID_INDEX;
+        bslot.detached_gen = 0U;
       }
 
-      DetachedBorrow& borrow = detached_borrows[entry.detached_index];
+      DetachedBorrow& borrow = detached_borrows[detached_idx];
       uint64_t expected = borrow.claim.load(std::memory_order_acquire);
       while (DetachedStateOf(expected) == DETACHED_ACTIVE &&
-             DetachedGenOf(expected) == entry.detached_gen)
+             DetachedGenOf(expected) == detached_gen)
       {
-        const uint64_t freed = PackDetached(DETACHED_FREE, false, entry.detached_gen, 0U);
+        const uint64_t freed = PackDetached(DETACHED_FREE, false, detached_gen, 0U);
         if (borrow.claim.compare_exchange_strong(
                 expected, freed, std::memory_order_acq_rel, std::memory_order_acquire))
         {
+          header->active_detached_count.fetch_sub(1U, std::memory_order_acq_rel);
           break;
         }
       }
@@ -1711,6 +1753,30 @@ class LinuxSharedTopic : public Topic
   }
 
   static uint64_t NowMonotonicMs() { return MonotonicTime::NowMilliseconds(); }
+
+  static uint64_t NowWallMonotonicMs()
+  {
+    struct timespec ts = {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    {
+      return 0ULL;
+    }
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
+           static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+  }
+
+  static bool ResolveCurrentProcessIdentity(const ProcessIdentity& cached,
+                                            ProcessIdentity& out)
+  {
+    const uint32_t cur_pid = static_cast<uint32_t>(getpid());
+    if (cached.pid == cur_pid && cached.starttime != 0ULL)
+    {
+      out = cached;
+      return true;
+    }
+    return ReadProcessIdentity(cur_pid, out) == ProcessLiveness::ALIVE &&
+           out.starttime != 0ULL;
+  }
 
   static MicrosecondTimestamp NowMessageTimestamp() { return Topic::NowTimestamp(); }
 
@@ -2045,7 +2111,7 @@ class LinuxSharedTopic : public Topic
       {
         continue;
       }
-      if (errno != EWOULDBLOCK || NowMonotonicMs() >= deadline_ms)
+      if (errno != EWOULDBLOCK || NowWallMonotonicMs() >= deadline_ms)
       {
         return false;
       }
@@ -2056,8 +2122,11 @@ class LinuxSharedTopic : public Topic
     return true;
   }
 
-  ErrorCode InitializeLayout()
+  ErrorCode ValidatePublisherConfig(uint32_t& detached_cap, size_t& required_bytes) const
   {
+    detached_cap = 0U;
+    required_bytes = 0U;
+
     if (topic_name_.size() >
         static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 1U))
     {
@@ -2071,9 +2140,9 @@ class LinuxSharedTopic : public Topic
     {
       return ErrorCode::ARG_ERR;
     }
-    const uint32_t detached_cap = static_cast<uint32_t>(detached_cap_sz);
+    detached_cap = static_cast<uint32_t>(detached_cap_sz);
 
-    size_t bytes = 0;
+    size_t bytes = 0U;
     if (!CheckedComputeSharedBytes(config_.slot_num, config_.subscriber_num,
                                    config_.queue_num, detached_cap,
                                    static_cast<uint32_t>(topic_name_.size()), bytes) ||
@@ -2082,6 +2151,12 @@ class LinuxSharedTopic : public Topic
       return ErrorCode::ARG_ERR;
     }
 
+    required_bytes = bytes;
+    return ErrorCode::OK;
+  }
+
+  ErrorCode InitializeLayout(uint32_t detached_cap, size_t bytes)
+  {
     if (ftruncate(fd_, static_cast<off_t>(bytes)) != 0)
     {
       return ErrorCode::INIT_ERR;
@@ -2131,6 +2206,7 @@ class LinuxSharedTopic : public Topic
 
     state->header->next_sequence.store(0, std::memory_order_release);
     state->header->publish_failures.store(0, std::memory_order_release);
+    state->header->active_detached_count.store(0, std::memory_order_release);
 
     for (uint32_t i = 0; i < state->slot_count; ++i)
     {
@@ -2184,115 +2260,157 @@ class LinuxSharedTopic : public Topic
 
   ErrorCode AttachLayout()
   {
-    const uint64_t deadline_ms = NowMonotonicMs() + INIT_WAIT_TIMEOUT_MS;
+    const uint64_t deadline_ms = NowWallMonotonicMs() + INIT_WAIT_TIMEOUT_MS;
+    uint32_t reopen_count = 0U;
 
-    struct stat st = GetStat(fd_);
-    while (st.st_size < static_cast<off_t>(sizeof(SharedHeader)))
+    auto try_reopen_fresh_fd = [&](ErrorCode& out_err) -> bool
     {
-      if (!VerifyFdMatchesShmName(fd_))
+      if (NowWallMonotonicMs() >= deadline_ms)
       {
-        const int fresh_fd = shm_open(shm_name_.c_str(), O_RDWR, 0600);
-        if (fresh_fd < 0)
-        {
-          return (errno == ENOENT) ? ErrorCode::NOT_FOUND : ErrorCode::INIT_ERR;
-        }
-        close(fd_);
-        fd_ = fresh_fd;
+        out_err = ErrorCode::NOT_FOUND;
+        return false;
       }
-      if (NowMonotonicMs() >= deadline_ms)
+      const int fresh_fd = shm_open(shm_name_.c_str(), O_RDWR, 0600);
+      if (fresh_fd < 0)
       {
-        return ErrorCode::NOT_FOUND;
+        out_err = (errno == ENOENT) ? ErrorCode::NOT_FOUND : ErrorCode::INIT_ERR;
+        return false;
       }
+      close(fd_);
+      fd_ = fresh_fd;
+      if (++reopen_count > 1U)
       {
         MonotonicTime::BlockingWaitGuard wait_guard;
         (void)wait_guard;
         usleep(INIT_POLL_US);
       }
-      st = GetStat(fd_);
-    }
-
-    const size_t map_bytes = static_cast<size_t>(st.st_size);
-    void* raw_map = mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
-    if (raw_map == MAP_FAILED)
-    {
-      return ErrorCode::INIT_ERR;
-    }
-
-    std::shared_ptr<MappingState> state = std::make_shared<MappingState>();
-    state->mapping = raw_map;
-    state->mapping_size = map_bytes;
-
-    uint8_t* base = static_cast<uint8_t*>(raw_map);
-    SharedHeader* header = reinterpret_cast<SharedHeader*>(base);
+      return true;
+    };
 
     while (true)
     {
-      const uint32_t init_state = header->init_state.load(std::memory_order_acquire);
-      if (init_state == INIT_READY)
+      struct stat st = GetStat(fd_);
+      while (st.st_size < static_cast<off_t>(sizeof(SharedHeader)))
       {
-        break;
-      }
-      if (init_state == INIT_CREATING)
-      {
-        const ProcessIdentity pub_id = {
-            header->publisher_pid.load(std::memory_order_acquire),
-            header->publisher_starttime.load(std::memory_order_acquire),
-        };
-        if (pub_id.pid != 0U && pub_id.starttime != 0U &&
-            ProbeProcessLiveness(pub_id) == ProcessLiveness::DEAD)
+        if (!VerifyFdMatchesShmName(fd_))
         {
-          return ErrorCode::INIT_ERR;
+          ErrorCode reopen_err = ErrorCode::NOT_FOUND;
+          if (!try_reopen_fresh_fd(reopen_err))
+          {
+            return reopen_err;
+          }
+          st = GetStat(fd_);
+          continue;
+        }
+        if (NowWallMonotonicMs() >= deadline_ms)
+        {
+          return ErrorCode::NOT_FOUND;
+        }
+        {
+          MonotonicTime::BlockingWaitGuard wait_guard;
+          (void)wait_guard;
+          usleep(INIT_POLL_US);
+        }
+        st = GetStat(fd_);
+      }
+
+      const size_t map_bytes = static_cast<size_t>(st.st_size);
+      void* raw_map =
+          mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+      if (raw_map == MAP_FAILED)
+      {
+        return ErrorCode::INIT_ERR;
+      }
+
+      std::shared_ptr<MappingState> state = std::make_shared<MappingState>();
+      state->mapping = raw_map;
+      state->mapping_size = map_bytes;
+
+      uint8_t* base = static_cast<uint8_t*>(raw_map);
+      SharedHeader* header = reinterpret_cast<SharedHeader*>(base);
+
+      bool need_reopen = false;
+      while (true)
+      {
+        const uint32_t init_state = header->init_state.load(std::memory_order_acquire);
+        if (init_state == INIT_READY)
+        {
+          break;
+        }
+        if (init_state == INIT_CREATING)
+        {
+          const ProcessIdentity pub_id = {
+              header->publisher_pid.load(std::memory_order_acquire),
+              header->publisher_starttime.load(std::memory_order_acquire),
+          };
+          if (pub_id.pid != 0U && pub_id.starttime != 0U &&
+              ProbeProcessLiveness(pub_id) == ProcessLiveness::DEAD)
+          {
+            if (!VerifyFdMatchesShmName(fd_))
+            {
+              need_reopen = true;
+              break;
+            }
+            return ErrorCode::INIT_ERR;
+          }
+        }
+        if (!VerifyFdMatchesShmName(fd_))
+        {
+          need_reopen = true;
+          break;
+        }
+        if (NowWallMonotonicMs() >= deadline_ms)
+        {
+          return ErrorCode::TIMEOUT;
+        }
+        {
+          MonotonicTime::BlockingWaitGuard wait_guard;
+          (void)wait_guard;
+          usleep(INIT_POLL_US);
         }
       }
-      if (!VerifyFdMatchesShmName(fd_))
+
+      if (need_reopen || !VerifyFdMatchesShmName(fd_))
       {
-        return ErrorCode::NOT_FOUND;
+        state.reset();
+        ErrorCode reopen_err = ErrorCode::NOT_FOUND;
+        if (!try_reopen_fresh_fd(reopen_err))
+        {
+          return reopen_err;
+        }
+        continue;
       }
-      if (NowMonotonicMs() >= deadline_ms)
+
+      if (header->magic != MAGIC || header->version != VERSION ||
+          header->data_size != sizeof(TopicData))
       {
-        return ErrorCode::TIMEOUT;
+        return ErrorCode::CHECK_ERR;
       }
+
+      size_t required_bytes = 0;
+      if (!CheckedComputeSharedBytes(header->slot_count, header->subscriber_capacity,
+                                     header->queue_capacity, header->detached_capacity,
+                                     header->topic_name_len, required_bytes) ||
+          required_bytes > map_bytes)
       {
-        MonotonicTime::BlockingWaitGuard wait_guard;
-        (void)wait_guard;
-        usleep(INIT_POLL_US);
+        return ErrorCode::CHECK_ERR;
       }
+
+      state->slot_count = header->slot_count;
+      state->subscriber_capacity = header->subscriber_capacity;
+      state->queue_capacity = header->queue_capacity;
+      state->detached_capacity = header->detached_capacity;
+      state->held_word_count = ComputeHeldWordCount(state->slot_count);
+      SetupMappingPointers(*state, base);
+
+      if (!HeaderMatchesIdentity(state->header, state->topic_name_ptr, map_bytes))
+      {
+        return ErrorCode::CHECK_ERR;
+      }
+
+      mapping_ = std::move(state);
+      return ErrorCode::OK;
     }
-
-    if (!VerifyFdMatchesShmName(fd_))
-    {
-      return ErrorCode::NOT_FOUND;
-    }
-
-    if (header->magic != MAGIC || header->version != VERSION ||
-        header->data_size != sizeof(TopicData))
-    {
-      return ErrorCode::CHECK_ERR;
-    }
-
-    size_t required_bytes = 0;
-    if (!CheckedComputeSharedBytes(header->slot_count, header->subscriber_capacity,
-                                   header->queue_capacity, header->detached_capacity,
-                                   header->topic_name_len, required_bytes) ||
-        required_bytes > map_bytes)
-    {
-      return ErrorCode::CHECK_ERR;
-    }
-
-    state->slot_count = header->slot_count;
-    state->subscriber_capacity = header->subscriber_capacity;
-    state->queue_capacity = header->queue_capacity;
-    state->detached_capacity = header->detached_capacity;
-    state->held_word_count = ComputeHeldWordCount(state->slot_count);
-    SetupMappingPointers(*state, base);
-
-    if (!HeaderMatchesIdentity(state->header, state->topic_name_ptr, map_bytes))
-    {
-      return ErrorCode::CHECK_ERR;
-    }
-
-    mapping_ = std::move(state);
-    return ErrorCode::OK;
   }
 
   bool TryReclaimAndCreateLocked(bool& created_new_fd, uint64_t deadline_ms)
@@ -2320,7 +2438,7 @@ class LinuxSharedTopic : public Topic
         close(stale_fd);
         return true;
       }
-      if (NowMonotonicMs() >= deadline_ms)
+      if (NowWallMonotonicMs() >= deadline_ms)
       {
         close(stale_fd);
         return false;
@@ -2420,13 +2538,22 @@ class LinuxSharedTopic : public Topic
 
     if (publisher_)
     {
+      uint32_t detached_cap = 0U;
+      size_t required_bytes = 0U;
+      const ErrorCode cfg_err = ValidatePublisherConfig(detached_cap, required_bytes);
+      if (cfg_err != ErrorCode::OK)
+      {
+        open_status_ = cfg_err;
+        return;
+      }
+
       if (self_identity_.starttime == 0U)
       {
         open_status_ = ErrorCode::INIT_ERR;
         return;
       }
 
-      const uint64_t deadline_ms = NowMonotonicMs() + INIT_WAIT_TIMEOUT_MS;
+      const uint64_t deadline_ms = NowWallMonotonicMs() + INIT_WAIT_TIMEOUT_MS;
       for (int attempt = 0; attempt < 8; ++attempt)
       {
         fd_ = shm_open(shm_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
@@ -2456,7 +2583,7 @@ class LinuxSharedTopic : public Topic
           }
           if (!created_new_fd)
           {
-            if (NowMonotonicMs() >= deadline_ms)
+            if (NowWallMonotonicMs() >= deadline_ms)
             {
               open_status_ = ErrorCode::BUSY;
               return;
@@ -2473,7 +2600,11 @@ class LinuxSharedTopic : public Topic
           continue;
         }
 
-        open_status_ = InitializeLayout();
+        open_status_ = InitializeLayout(detached_cap, required_bytes);
+        if (open_status_ != ErrorCode::OK && VerifyFdMatchesShmName(fd_))
+        {
+          (void)shm_unlink(shm_name_.c_str());
+        }
         (void)UnlockFd(fd_);
         break;
       }
@@ -2589,8 +2720,9 @@ class LinuxSharedTopic : public Topic
     return ProbeProcessLiveness({pid, starttime});
   }
 
-  bool SelectBalancedSubscriber(uint32_t& subscriber_index)
+  bool SelectBalancedSubscriber(uint32_t& subscriber_index, bool& saw_live_member)
   {
+    saw_live_member = false;
     const uint64_t base = rr_cursor_++;
     for (uint32_t offset = 0; offset < mapping_->subscriber_capacity; ++offset)
     {
@@ -2624,6 +2756,7 @@ class LinuxSharedTopic : public Topic
 
       if (!QueueHasSpace(member_index))
       {
+        saw_live_member = true;
         UnpinSubscriber(member_index);
         continue;
       }
@@ -2637,6 +2770,7 @@ class LinuxSharedTopic : public Topic
   bool ReclaimSubscriber(uint32_t subscriber_index, uint64_t expected_lifecycle)
   {
     SubscriberControl& control = mapping_->subscribers[subscriber_index];
+    const uint32_t reclaimer_pid = static_cast<uint32_t>(getpid());
     const uint32_t expected_gen = SubGenOf(expected_lifecycle);
     const uint64_t expected_base =
         expected_lifecycle & ~(SUB_INFLIGHT_MASK << SUB_INFLIGHT_SHIFT);
@@ -2658,7 +2792,7 @@ class LinuxSharedTopic : public Topic
 
       reclaimed_gen = NextGeneration(expected_gen);
       const uint64_t next =
-          PackLifecycle(SUB_RECLAIMING, false, reclaimed_gen, 0U, self_identity_.pid);
+          PackLifecycle(SUB_RECLAIMING, false, reclaimed_gen, 0U, reclaimer_pid);
       if (control.lifecycle.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
                                                   std::memory_order_acquire))
       {
@@ -2675,7 +2809,7 @@ class LinuxSharedTopic : public Topic
     control.mode.store(static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
                        std::memory_order_release);
     uint64_t expected_reclaiming =
-        PackLifecycle(SUB_RECLAIMING, false, reclaimed_gen, 0U, self_identity_.pid);
+        PackLifecycle(SUB_RECLAIMING, false, reclaimed_gen, 0U, reclaimer_pid);
     (void)control.lifecycle.compare_exchange_strong(
         expected_reclaiming, PackLifecycle(SUB_FREE, false, reclaimed_gen, 0U, 0U),
         std::memory_order_acq_rel, std::memory_order_relaxed);
@@ -2929,19 +3063,22 @@ class LinuxSharedTopic : public Topic
       }
     }
 
-    for (uint32_t d = 0; d < mapping_->detached_capacity; ++d)
+    if (mapping_->header->active_detached_count.load(std::memory_order_acquire) != 0U)
     {
-      const uint32_t state = DetachedStateOf(
-          mapping_->detached_borrows[d].claim.load(std::memory_order_acquire));
-      if (state != DETACHED_ACTIVE)
+      for (uint32_t d = 0; d < mapping_->detached_capacity; ++d)
       {
-        continue;
-      }
-      const uint32_t borrowed_slot =
-          mapping_->detached_borrows[d].slot_index.load(std::memory_order_acquire);
-      if (borrowed_slot < mapping_->slot_count)
-      {
-        occupied_words_[borrowed_slot >> 6U] |= (1ULL << (borrowed_slot & 63U));
+        const uint32_t state = DetachedStateOf(
+            mapping_->detached_borrows[d].claim.load(std::memory_order_acquire));
+        if (state != DETACHED_ACTIVE)
+        {
+          continue;
+        }
+        const uint32_t borrowed_slot =
+            mapping_->detached_borrows[d].slot_index.load(std::memory_order_acquire);
+        if (borrowed_slot < mapping_->slot_count)
+        {
+          occupied_words_[borrowed_slot >> 6U] |= (1ULL << (borrowed_slot & 63U));
+        }
       }
     }
 
@@ -3050,15 +3187,27 @@ class LinuxSharedTopic : public Topic
     if (has_balanced_subscriber)
     {
       uint32_t balanced_target = INVALID_INDEX;
-      if (!SelectBalancedSubscriber(balanced_target))
+      bool saw_live_member = false;
+      if (!SelectBalancedSubscriber(balanced_target, saw_live_member))
       {
-        ScavengeDeadSubscribers();
-        if (!SelectBalancedSubscriber(balanced_target))
+        if (saw_live_member)
         {
-          return fail_full();
+          ScavengeDeadSubscribers();
+          if (!SelectBalancedSubscriber(balanced_target, saw_live_member) &&
+              saw_live_member)
+          {
+            return fail_full();
+          }
+        }
+        if (balanced_target == INVALID_INDEX)
+        {
+          has_balanced_subscriber = false;
         }
       }
-      publish_targets_[target_count++] = balanced_target;
+      if (has_balanced_subscriber)
+      {
+        publish_targets_[target_count++] = balanced_target;
+      }
     }
 
     if (target_count == 0U)
