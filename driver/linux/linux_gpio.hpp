@@ -10,6 +10,8 @@
 #include "gpio.hpp"
 #include "thread.hpp"
 
+struct pollfd;
+
 namespace LibXR
 {
 
@@ -24,23 +26,23 @@ namespace LibXR
  * @note Runtime validation currently focuses on chardev v2; the v1 fallback is kept as a
  *       compatibility path.
  * @note 必须在 `EnableInterrupt()` 前通过 `RegisterCallback()` 注册回调，并在禁用期间
- *       更新回调；外部线程调用 `EnableInterrupt()`、`DisableInterrupt()` 或
- *       `SetConfig()` 时，均会在返回或提交前等待当前轮询及任何正在派发中的外部回调
- *       彻底结束（包括回调自身已调用 `DisableInterrupt()` 但尚未返回的情形，以及返
- *       回非 `OK` 错误码前的等待；若在回调内部重入调用则不自等待），因此调用者不可在
- *       持有回调所需锁的同时调用这三者；回调内自禁用后可再次调用 `EnableInterrupt()`
- *       重新使能并刷新回调快照。`~LinuxGPIO()` 会等待中断工作线程退出，且禁止在回调
- *       内部销毁 `LinuxGPIO` 实例。
+ *       更新回调；外部线程调用 `SetConfig()`，或在需要变更中断使能状态、存在在途回调
+ *       时调用 `EnableInterrupt()` / `DisableInterrupt()`，均会在提交或返回前等待当前
+ *       轮询与在途外部回调结束（若状态已符合目标且无在途回调，后两者直接返回；在回调
+ *       内部重入调用则不自等待），因此调用者不可在持有回调所需锁的同时调用这三者；回
+ *       调内自禁用后可再次调用 `EnableInterrupt()` 重新使能并刷新回调快照。
+ *       `~LinuxGPIO()` 会等待中断工作线程退出，且禁止在回调内部销毁 `LinuxGPIO` 实例。
  *       `RegisterCallback()` must be called before `EnableInterrupt()` and updated only
- *       while interrupts are disabled; external calls to `EnableInterrupt()`,
- *       `DisableInterrupt()`, and `SetConfig()` all wait for any active poll and any
- *       in-flight worker callback to complete before committing or returning (including
- *       when the callback already self-disabled before returning or when an error code
- *       is returned, unless invoked re-entrantly from inside the callback), so callers
- *       must not hold locks needed by the callback across those calls; re-enabling
- *       after a self-disable refreshes the active callback snapshot. `~LinuxGPIO()`
- *       joins the interrupt worker thread, and `~LinuxGPIO()` must not be invoked
- *       from inside the interrupt callback.
+ *       while interrupts are disabled; `SetConfig()`, as well as external
+ *       `EnableInterrupt()` and `DisableInterrupt()` calls that either change the enabled
+ *       state or observe an in-flight callback dispatch, wait for active polling and any
+ *       in-flight external callback to pause/finish before committing or returning
+ *       (fast-path no-ops with no in-flight dispatch return immediately, and re-entrant
+ *       calls from inside the callback never wait on themselves), so callers must not
+ *       hold locks needed by the callback across those calls; re-enabling after a
+ *       self-disable refreshes the active callback snapshot. `~LinuxGPIO()` joins the
+ *       interrupt worker thread, and `~LinuxGPIO()` must not be invoked from inside the
+ *       interrupt callback.
  */
 class LinuxGPIO : public GPIO
 {
@@ -71,17 +73,18 @@ class LinuxGPIO : public GPIO
   bool Read() override;
   void Write(bool value) override;
   /**
-   * @brief 使能中断并在外部调用时等待任何活跃轮询或派发中的回调暂停后再提交
-   *        Enable interrupts and, when called externally, wait for any active poll or
-   *        in-flight callback dispatch to pause before committing.
+   * @brief
+   * 使能中断；当需从未使能切为使能或存在外部在途回调时，等待轮询与在途回调暂停后再提交
+   *        Enable interrupts; waits for active polling or an external in-flight callback
+   *        to pause before committing when transitioning state or while dispatching.
    * @return 操作结果 / Operation result.
    */
   ErrorCode EnableInterrupt() override;
 
   /**
-   * @brief 禁用中断并在外部调用时等待任何仍在派发中的回调返回
-   *        Disable interrupts and, when called externally, wait for any in-flight
-   *        callback dispatch to finish before returning.
+   * @brief 禁用中断；当需从使能切为禁用或存在外部在途回调时，等待在途回调返回
+   *        Disable interrupts; waits for any active poll or external in-flight callback
+   *        dispatch to finish when transitioning state or while dispatching.
    * @return 操作结果 / Operation result.
    */
   ErrorCode DisableInterrupt() override;
@@ -106,8 +109,21 @@ class LinuxGPIO : public GPIO
     int (*ioctl_fn)(void* ctx, int fd, unsigned long req,
                     void* arg);          ///< ioctl 调用 / ioctl call.
     int (*close_fn)(void* ctx, int fd);  ///< 关闭设备 / Close fd.
-    void* ctx = nullptr;                 ///< 上下文指针 / Opaque context.
+    int (*poll_fn)(void* ctx, struct pollfd* fds, size_t nfds,
+                   int timeout_ms);  ///< 轮询等待 / Poll fds.
+    void* ctx = nullptr;             ///< 上下文指针 / Opaque context.
   };
+
+  /**
+   * @brief 查询是否存在等待暂停中断线程的外部调用 / Query whether an external caller
+   *        is currently waiting inside `ScopedInterruptPause`.
+   * @return true 表示已有调用者在等待暂停；false 表示无。
+   */
+  bool HasPendingInterruptPause()
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return interrupt_pause_requests_ > 0U;
+  }
 
   /**
    * @brief 使用自定义 `IoOps` 构造 `LinuxGPIO` / Construct `LinuxGPIO` with custom
@@ -128,6 +144,13 @@ class LinuxGPIO : public GPIO
     UNKNOWN = 0,
     V2 = 1,
     V1 = 2,
+  };
+
+  enum class PollReadableResult : int8_t
+  {
+    ERROR = -1,
+    DATA = 1,
+    WAKE = 2,
   };
 
   struct ScopedInterruptPause
@@ -175,6 +198,7 @@ class LinuxGPIO : public GPIO
   ErrorCode OpenRequestV1(Configuration config);
   ErrorCode ReconfigureRequestV1(Configuration config);
   ErrorCode PumpEventQueue(int fd, AbiVersion abi_version, size_t& event_count) const;
+  PollReadableResult PollReadable(int fd, int wake_fd) const;
   ErrorCode ReadEventsV2(int fd, size_t& event_count) const;
   ErrorCode ReadEventsV1(int fd, size_t& event_count) const;
   void StartInterruptThread();

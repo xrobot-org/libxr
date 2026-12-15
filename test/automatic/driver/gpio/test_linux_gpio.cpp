@@ -6,6 +6,7 @@
 
 #include <fcntl.h>
 #include <linux/gpio.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <array>
@@ -64,6 +65,7 @@ struct MockChip
   std::atomic<size_t> v2_get_line_calls{0U};
   std::atomic<size_t> v2_set_config_calls{0U};
   std::atomic<size_t> v1_event_calls{0U};
+  std::atomic<size_t> poll_calls{0U};
 
   std::mutex mutex;
   int active_chip_fd = -1;
@@ -164,6 +166,12 @@ struct MockChip
       }
     }
     return ::close(fd);
+  }
+
+  int Poll(struct pollfd* fds, size_t nfds, int timeout_ms)
+  {
+    poll_calls.fetch_add(1U, std::memory_order_release);
+    return ::poll(fds, static_cast<nfds_t>(nfds), timeout_ms);
   }
 
   int Ioctl(int, unsigned long req, void* arg)
@@ -276,10 +284,14 @@ class TestableLinuxGPIO : public LinuxGPIO
                 [](void* ctx, int fd, unsigned long r, void* a)
                 { return static_cast<MockChip*>(ctx)->Ioctl(fd, r, a); },
                 [](void* ctx, int fd) { return static_cast<MockChip*>(ctx)->Close(fd); },
+                [](void* ctx, struct pollfd* fds, size_t nfds, int timeout_ms)
+                { return static_cast<MockChip*>(ctx)->Poll(fds, nfds, timeout_ms); },
                 &chip,
             })
   {
   }
+
+  using LinuxGPIO::HasPendingInterruptPause;
 };
 
 void TestUnavailableChipLifecycle(const char* chip_path, ErrorCode expected_cfg_err)
@@ -347,8 +359,10 @@ void TestDestroyWhilePollingAndCallbackDisable()
     chip.PushEvents(1U, GPIOEVENT_EVENT_RISING_EDGE);
     WaitUntil([&] { return st.disable_done.load(std::memory_order_acquire) == 1U; });
     TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 2U);
+    const size_t polls_before = chip.poll_calls.load(std::memory_order_acquire);
     TEST_ASSERT(gpio->EnableInterrupt() == ErrorCode::OK);
-    LibXR::Thread::Sleep(10);
+    WaitUntil([&]
+              { return chip.poll_calls.load(std::memory_order_acquire) > polls_before; });
     gpio.reset();
   }
   TEST_ASSERT(chip.open_request_fds.load() == 0);
@@ -431,29 +445,25 @@ void RunDisableQuiescenceCase(bool self_disable_inside_callback)
     TEST_ASSERT(st.cv.wait_for(lk, std::chrono::seconds(2), [&] { return st.entered; }));
   }
 
-  std::atomic<uint32_t> disabler_started{0U};
   std::atomic<uint32_t> disable_done{0U};
   LibXR::Thread disabler;
   struct DisablerCtx
   {
     TestableLinuxGPIO* gpio;
     State* state;
-    std::atomic<uint32_t>* started;
     std::atomic<uint32_t>* done;
-  } dctx{&gpio, &st, &disabler_started, &disable_done};
+  } dctx{&gpio, &st, &disable_done};
   disabler.Create<DisablerCtx*>(
       &dctx,
       [](DisablerCtx* c)
       {
-        c->started->store(1U, std::memory_order_release);
         TEST_ASSERT(c->gpio->DisableInterrupt() == ErrorCode::OK);
         TEST_ASSERT(c->state->exited.load(std::memory_order_acquire) == 1U);
         c->done->store(1U, std::memory_order_release);
       },
       "gpio_dis", 16384U, LibXR::Thread::Priority::MEDIUM);
 
-  WaitUntil([&] { return disabler_started.load(std::memory_order_acquire) == 1U; });
-  LibXR::Thread::Sleep(15);
+  WaitUntil([&] { return gpio.HasPendingInterruptPause(); });
   TEST_ASSERT(disable_done.load(std::memory_order_acquire) == 0U);
 
   {

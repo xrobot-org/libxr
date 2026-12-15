@@ -47,6 +47,11 @@ int PosixIoctl(void*, int fd, unsigned long req, void* arg)
 
 int PosixClose(void*, int fd) { return ::close(fd); }
 
+int PosixPoll(void*, struct pollfd* fds, size_t nfds, int timeout_ms)
+{
+  return ::poll(fds, static_cast<nfds_t>(nfds), timeout_ms);
+}
+
 LibXR::GPIO::Configuration ResolveRequestConfig(LibXR::GPIO::Configuration desired,
                                                 bool interrupt_enabled)
 {
@@ -195,55 +200,6 @@ void DrainInterruptWakeFd(int fd)
   }
 }
 
-enum class PollReadableResult : int8_t
-{
-  ERROR = -1,
-  DATA = 1,
-  WAKE = 2,
-};
-
-PollReadableResult PollReadable(int fd, int wake_fd)
-{
-  std::array<pollfd, 2> poll_fds = {};
-  poll_fds[0].fd = fd;
-  poll_fds[0].events = POLLIN;
-  poll_fds[1].fd = wake_fd;
-  poll_fds[1].events = POLLIN;
-
-  while (true)
-  {
-    const int ret = poll(poll_fds.data(), poll_fds.size(), -1);
-    if ((ret < 0) && (errno == EINTR))
-    {
-      continue;
-    }
-    if (ret < 0)
-    {
-      return PollReadableResult::ERROR;
-    }
-
-    if ((poll_fds[1].revents & POLLIN) != 0)
-    {
-      DrainInterruptWakeFd(wake_fd);
-      return PollReadableResult::WAKE;
-    }
-
-    if ((poll_fds[0].revents & (POLLNVAL | POLLERR | POLLHUP)) != 0)
-    {
-      errno = EBADF;
-      return PollReadableResult::ERROR;
-    }
-
-    if ((poll_fds[0].revents & POLLIN) != 0)
-    {
-      return PollReadableResult::DATA;
-    }
-
-    errno = EIO;
-    return PollReadableResult::ERROR;
-  }
-}
-
 bool IsKnownGPIOEvent(uint32_t event_id)
 {
 #if XR_LINUX_GPIO_HAS_V2
@@ -268,7 +224,8 @@ namespace LibXR
 
 const LinuxGPIO::IoOps& LinuxGPIO::DefaultIoOps()
 {
-  static constexpr IoOps POSIX_OPS = {&PosixOpen, &PosixIoctl, &PosixClose, nullptr};
+  static constexpr IoOps POSIX_OPS = {&PosixOpen, &PosixIoctl, &PosixClose, &PosixPoll,
+                                      nullptr};
   return POSIX_OPS;
 }
 
@@ -915,6 +872,48 @@ ErrorCode LinuxGPIO::ReconfigureRequestV1(Configuration config)
 #else
   return ReopenRequest(config);
 #endif
+}
+
+LinuxGPIO::PollReadableResult LinuxGPIO::PollReadable(int fd, int wake_fd) const
+{
+  std::array<pollfd, 2> poll_fds = {};
+  poll_fds[0].fd = fd;
+  poll_fds[0].events = POLLIN;
+  poll_fds[1].fd = wake_fd;
+  poll_fds[1].events = POLLIN;
+
+  while (true)
+  {
+    const int ret = ops_.poll_fn(ops_.ctx, poll_fds.data(), poll_fds.size(), -1);
+    if ((ret < 0) && (errno == EINTR))
+    {
+      continue;
+    }
+    if (ret < 0)
+    {
+      return PollReadableResult::ERROR;
+    }
+
+    if ((poll_fds[1].revents & POLLIN) != 0)
+    {
+      DrainInterruptWakeFd(wake_fd);
+      return PollReadableResult::WAKE;
+    }
+
+    if ((poll_fds[0].revents & (POLLNVAL | POLLERR | POLLHUP)) != 0)
+    {
+      errno = EBADF;
+      return PollReadableResult::ERROR;
+    }
+
+    if ((poll_fds[0].revents & POLLIN) != 0)
+    {
+      return PollReadableResult::DATA;
+    }
+
+    errno = EIO;
+    return PollReadableResult::ERROR;
+  }
 }
 
 ErrorCode LinuxGPIO::PumpEventQueue(int fd, AbiVersion abi_version,
