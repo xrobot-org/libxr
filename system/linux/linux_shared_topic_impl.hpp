@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <pthread.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -32,6 +33,29 @@
 
 namespace LibXR
 {
+namespace Detail
+{
+inline std::atomic<uint64_t> g_linux_shm_fork_epoch{1ULL};
+
+inline void RegisterLinuxShmForkEpochHook()
+{
+  static std::once_flag once;
+  std::call_once(
+      once,
+      []()
+      {
+        (void)pthread_atfork(
+            nullptr, nullptr,
+            []() { g_linux_shm_fork_epoch.fetch_add(1ULL, std::memory_order_relaxed); });
+      });
+}
+
+inline uint64_t CurrentLinuxShmForkEpoch()
+{
+  return g_linux_shm_fork_epoch.load(std::memory_order_relaxed);
+}
+}  // namespace Detail
+
 /**
  * @enum LinuxSharedSubscriberMode
  * @brief 订阅者接收模式 / Receive mode of a Linux shared subscriber.
@@ -134,6 +158,12 @@ class LinuxSharedTopic : public Topic
     UNKNOWN = 2,
   };
 
+  struct ProcessIdentity
+  {
+    uint32_t pid = 0;
+    uint64_t starttime = 0;
+  };
+
   struct MappingState;
   struct BorrowGroup;
 
@@ -148,6 +178,9 @@ class LinuxSharedTopic : public Topic
   {
     std::mutex mutex;
     uint32_t subscriber_index = UINT32_MAX;
+    uint32_t subscriber_gen = 0;
+    uint64_t owner_fork_epoch = 0;
+    ProcessIdentity owner_identity = {};
     std::vector<BorrowSlot> slots;
     std::vector<uint32_t> active_slots;
   };
@@ -301,7 +334,11 @@ class LinuxSharedTopic : public Topic
      * @return true 订阅者有效 / Subscriber is valid.
      * @return false 订阅者无效 / Subscriber is invalid.
      */
-    bool Valid() const { return topic_ != nullptr && subscriber_index_ != INVALID_INDEX; }
+    bool Valid() const
+    {
+      return topic_ != nullptr && subscriber_index_ != INVALID_INDEX &&
+             OwnedByCurrentProcess();
+    }
 
     /**
      * @brief 等待一条消息，并把当前订阅者切到该 payload。
@@ -528,70 +565,76 @@ class LinuxSharedTopic : public Topic
      */
     void Reset()
     {
-      if (!Valid())
+      if (topic_ == nullptr || subscriber_index_ == INVALID_INDEX)
       {
         return;
       }
 
-      std::shared_ptr<MappingState> mapping = topic_->mapping_;
-      if (mapping != nullptr)
+      if (OwnedByCurrentProcess() &&
+          borrow_group_->owner_identity.pid == static_cast<uint32_t>(getpid()))
       {
-        SubscriberControl& control = mapping->subscribers[subscriber_index_];
-        uint64_t cur = control.lifecycle.load(std::memory_order_acquire);
-        bool entered_detaching = false;
-        while (SubStateOf(cur) == SUB_ACTIVE)
+        std::shared_ptr<MappingState> mapping = topic_->mapping_;
+        if (mapping != nullptr)
         {
-          const uint64_t next = PackLifecycle(SUB_DETACHING, true, SubGenOf(cur),
-                                              SubInflightOf(cur), SubPidOf(cur));
-          if (control.lifecycle.compare_exchange_weak(
-                  cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+          SubscriberControl& control = mapping->subscribers[subscriber_index_];
+          uint64_t cur = control.lifecycle.load(std::memory_order_acquire);
+          bool entered_detaching = false;
+          while (SubStateOf(cur) == SUB_ACTIVE &&
+                 SubGenOf(cur) == borrow_group_->subscriber_gen &&
+                 SubPidOf(cur) == borrow_group_->owner_identity.pid)
           {
-            entered_detaching = true;
-            break;
-          }
-        }
-
-        if (entered_detaching)
-        {
-          while (SubInflightOf(control.lifecycle.load(std::memory_order_acquire)) != 0U)
-          {
-            if (mapping->PublisherDead())
+            const uint64_t next = PackLifecycle(SUB_DETACHING, true, SubGenOf(cur),
+                                                SubInflightOf(cur), SubPidOf(cur));
+            if (control.lifecycle.compare_exchange_weak(
+                    cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
             {
+              entered_detaching = true;
               break;
             }
-            MonotonicTime::BlockingWaitGuard wait_guard;
-            (void)wait_guard;
-            usleep(10);
           }
 
-          topic_->UnregisterBalancedSubscriber(subscriber_index_);
-
-          Descriptor desc = {};
-          while (topic_->TryPopDescriptor(subscriber_index_, desc, false, 0ULL) ==
-                 ErrorCode::OK)
+          if (entered_detaching)
           {
-            mapping->ClearSubscriberSlotBit(subscriber_index_, desc.slot_index);
-          }
-          control.queue_head.store(0, std::memory_order_release);
-          control.queue_tail.store(0, std::memory_order_release);
+            while (SubInflightOf(control.lifecycle.load(std::memory_order_acquire)) != 0U)
+            {
+              if (mapping->PublisherDead())
+              {
+                break;
+              }
+              MonotonicTime::BlockingWaitGuard wait_guard;
+              (void)wait_guard;
+              usleep(10);
+            }
 
-          if (current_slot_index_ != INVALID_INDEX)
-          {
-            mapping->ClearSubscriberSlotBit(subscriber_index_, current_slot_index_);
-          }
+            topic_->UnregisterBalancedSubscriber(subscriber_index_);
 
-          ProcessIdentity self_identity = {};
-          (void)ResolveCurrentProcessIdentity(topic_->self_identity_, self_identity);
-          if (mapping->TransferBorrowGroupToDetached(borrow_group_, self_identity))
-          {
-            control.mode.store(
-                static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
-                std::memory_order_release);
-            uint64_t expected_detaching =
-                PackLifecycle(SUB_DETACHING, true, SubGenOf(cur), 0U, SubPidOf(cur));
-            (void)control.lifecycle.compare_exchange_strong(
-                expected_detaching, PackLifecycle(SUB_FREE, false, SubGenOf(cur), 0U, 0U),
-                std::memory_order_acq_rel, std::memory_order_relaxed);
+            Descriptor desc = {};
+            while (topic_->TryPopDescriptor(subscriber_index_, desc, false, 0ULL) ==
+                   ErrorCode::OK)
+            {
+              mapping->ClearSubscriberSlotBit(subscriber_index_, desc.slot_index);
+            }
+            control.queue_head.store(0, std::memory_order_release);
+            control.queue_tail.store(0, std::memory_order_release);
+
+            if (current_slot_index_ != INVALID_INDEX)
+            {
+              mapping->ClearSubscriberSlotBit(subscriber_index_, current_slot_index_);
+            }
+
+            if (mapping->TransferBorrowGroupToDetached(borrow_group_,
+                                                       borrow_group_->owner_identity))
+            {
+              control.mode.store(
+                  static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
+                  std::memory_order_release);
+              uint64_t expected_detaching =
+                  PackLifecycle(SUB_DETACHING, true, SubGenOf(cur), 0U, SubPidOf(cur));
+              (void)control.lifecycle.compare_exchange_strong(
+                  expected_detaching,
+                  PackLifecycle(SUB_FREE, false, SubGenOf(cur), 0U, 0U),
+                  std::memory_order_acq_rel, std::memory_order_relaxed);
+            }
           }
         }
       }
@@ -607,6 +650,11 @@ class LinuxSharedTopic : public Topic
     }
 
    private:
+    bool OwnedByCurrentProcess() const
+    {
+      return borrow_group_ != nullptr &&
+             borrow_group_->owner_fork_epoch == CurrentForkEpoch();
+    }
     ErrorCode Attach(LinuxSharedTopic& topic, LinuxSharedSubscriberMode mode)
     {
       Reset();
@@ -669,8 +717,12 @@ class LinuxSharedTopic : public Topic
             }
           }
 
+          Detail::RegisterLinuxShmForkEpochHook();
           std::shared_ptr<BorrowGroup> borrow_group = std::make_shared<BorrowGroup>();
           borrow_group->subscriber_index = i;
+          borrow_group->subscriber_gen = next_gen;
+          borrow_group->owner_fork_epoch = CurrentForkEpoch();
+          borrow_group->owner_identity = self_identity;
           borrow_group->slots.resize(mapping->slot_count);
           borrow_group->active_slots.reserve(mapping->slot_count);
 
@@ -772,7 +824,11 @@ class LinuxSharedTopic : public Topic
     /**
      * @brief 检查句柄是否有效 / Checks whether the handle is valid.
      */
-    bool Valid() const { return mapping_ != nullptr && slot_index_ != INVALID_INDEX; }
+    bool Valid() const
+    {
+      return mapping_ != nullptr && slot_index_ != INVALID_INDEX &&
+             OwnedByCurrentProcess();
+    }
 
     /**
      * @brief 检查句柄是否为空 / Checks whether the handle is empty.
@@ -844,19 +900,28 @@ class LinuxSharedTopic : public Topic
      */
     void Reset()
     {
-      if (!Valid())
+      if (mapping_ == nullptr && borrow_group_ == nullptr &&
+          slot_index_ == INVALID_INDEX && state_ == SharedDataState::EMPTY)
       {
         return;
       }
 
-      if (state_ == SharedDataState::PUBLISHER)
+      if (mapping_ != nullptr && slot_index_ != INVALID_INDEX && OwnedByCurrentProcess())
       {
-        mapping_->slots[slot_index_].owner_state.store(SLOT_FREE,
-                                                       std::memory_order_release);
-      }
-      else if (state_ == SharedDataState::SUBSCRIBER && borrow_group_ != nullptr)
-      {
-        mapping_->ReleaseBorrowSlot(*borrow_group_, slot_index_);
+        if (state_ == SharedDataState::PUBLISHER)
+        {
+          if (mapping_->header != nullptr &&
+              mapping_->header->publisher_pid.load(std::memory_order_acquire) ==
+                  static_cast<uint32_t>(getpid()))
+          {
+            mapping_->slots[slot_index_].owner_state.store(SLOT_FREE,
+                                                           std::memory_order_release);
+          }
+        }
+        else if (state_ == SharedDataState::SUBSCRIBER && borrow_group_ != nullptr)
+        {
+          mapping_->ReleaseBorrowSlot(*borrow_group_, slot_index_);
+        }
       }
 
       mapping_.reset();
@@ -867,6 +932,21 @@ class LinuxSharedTopic : public Topic
     }
 
    private:
+    bool OwnedByCurrentProcess() const
+    {
+      if (state_ == SharedDataState::SUBSCRIBER)
+      {
+        return borrow_group_ != nullptr &&
+               borrow_group_->owner_fork_epoch == CurrentForkEpoch();
+      }
+      if (state_ == SharedDataState::PUBLISHER)
+      {
+        return mapping_ != nullptr &&
+               mapping_->publisher_fork_epoch == CurrentForkEpoch();
+      }
+      return false;
+    }
+
     friend class LinuxSharedTopic<TopicData>;
     friend class Subscriber;
 
@@ -1295,12 +1375,6 @@ class LinuxSharedTopic : public Topic
     uint32_t reserved = 0;
   };
 
-  struct ProcessIdentity
-  {
-    uint32_t pid = 0;
-    uint64_t starttime = 0;
-  };
-
   static constexpr uint64_t MAGIC = 0x4c58524950435348ULL;
   static constexpr uint32_t VERSION = 4;
   static constexpr uint32_t INVALID_INDEX = UINT32_MAX;
@@ -1430,6 +1504,7 @@ class LinuxSharedTopic : public Topic
     uint32_t queue_capacity = 0;
     uint32_t detached_capacity = 0;
     uint32_t held_word_count = 0;
+    uint64_t publisher_fork_epoch = 0;
 
     ~MappingState()
     {
@@ -1753,6 +1828,8 @@ class LinuxSharedTopic : public Topic
   }
 
   static uint64_t NowMonotonicMs() { return MonotonicTime::NowMilliseconds(); }
+
+  static uint64_t CurrentForkEpoch() { return Detail::CurrentLinuxShmForkEpoch(); }
 
   static uint64_t NowWallMonotonicMs()
   {
@@ -2183,6 +2260,8 @@ class LinuxSharedTopic : public Topic
     state->queue_capacity = config_.queue_num;
     state->detached_capacity = detached_cap;
     state->held_word_count = ComputeHeldWordCount(state->slot_count);
+    Detail::RegisterLinuxShmForkEpochHook();
+    state->publisher_fork_epoch = CurrentForkEpoch();
 
     uint8_t* base = static_cast<uint8_t*>(raw_map);
     state->header = reinterpret_cast<SharedHeader*>(base);
@@ -2401,6 +2480,8 @@ class LinuxSharedTopic : public Topic
       state->queue_capacity = header->queue_capacity;
       state->detached_capacity = header->detached_capacity;
       state->held_word_count = ComputeHeldWordCount(state->slot_count);
+      Detail::RegisterLinuxShmForkEpochHook();
+      state->publisher_fork_epoch = CurrentForkEpoch();
       SetupMappingPointers(*state, base);
 
       if (!HeaderMatchesIdentity(state->header, state->topic_name_ptr, map_bytes))
@@ -2653,7 +2734,8 @@ class LinuxSharedTopic : public Topic
         mapping_->header->publisher_pid.load(std::memory_order_acquire),
         mapping_->header->publisher_starttime.load(std::memory_order_acquire),
     };
-    return owner.pid == self_identity_.pid && owner.starttime == self_identity_.starttime;
+    return mapping_->publisher_fork_epoch == CurrentForkEpoch() &&
+           owner.pid == self_identity_.pid && owner.starttime == self_identity_.starttime;
   }
 
   ErrorCode RegisterBalancedSubscriber(uint32_t subscriber_index)

@@ -1031,6 +1031,124 @@ void RunInvalidConfigAndForkAttachScenario()
   UNUSED(SharedTopic::Remove(bad_topic));
 }
 
+void RunForkInheritedCleanupIsolationScenario()
+{
+  char topic_name[96] = {};
+  MakeTopicName(topic_name, sizeof(topic_name), "linux_shm_fork_iso");
+  UNUSED(SharedTopic::Remove(topic_name));
+
+  {
+    LibXR::LinuxSharedTopicConfig config;
+    config.slot_num = 4;
+    config.subscriber_num = 2;
+    config.queue_num = 4;
+
+    SharedTopic publisher(topic_name, config);
+    TEST_ASSERT(publisher.Valid());
+
+    SharedSubscriber sub(topic_name, LibXR::LinuxSharedSubscriberMode::BROADCAST_FULL);
+    TEST_ASSERT(sub.Valid());
+
+    IPCFrame f1 = {};
+    IPCFrame f2 = {};
+    IPCFrame f3 = {};
+    FillFrame(f1, 3001U);
+    FillFrame(f2, 3002U);
+    FillFrame(f3, 3003U);
+    TEST_ASSERT(publisher.Publish(f1) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(publisher.Publish(f2) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(publisher.Publish(f3) == LibXR::ErrorCode::OK);
+
+    SharedData held_data;
+    TEST_ASSERT(sub.Wait(held_data, SHORT_WAIT_MS) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(held_data.Valid());
+    TEST_ASSERT(sub.Wait(SHORT_WAIT_MS) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(sub.GetPendingNum() == 1U);
+
+    SharedData pub_draft;
+    TEST_ASSERT(publisher.CreateData(pub_draft) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(pub_draft.Valid());
+
+    pid_t child = fork();
+    TEST_ASSERT(child >= 0);
+    if (child == 0)
+    {
+      if (sub.Valid() || held_data.Valid() || pub_draft.Valid())
+      {
+        _exit(95);
+      }
+      if (sub.Wait(0U) != LibXR::ErrorCode::STATE_ERR)
+      {
+        _exit(96);
+      }
+      held_data.Reset();
+      sub.Reset();
+      pub_draft.Reset();
+      _exit(0);
+    }
+
+    ExpectChildExit(child, 0);
+    TEST_ASSERT(sub.Valid());
+    TEST_ASSERT(publisher.GetSubscriberNum() == 1U);
+    TEST_ASSERT(held_data.Valid());
+    AssertFrame(*held_data.GetData(), 3001U);
+    AssertFrame(*sub.GetData(), 3002U);
+    TEST_ASSERT(sub.GetPendingNum() == 1U);
+    TEST_ASSERT(pub_draft.Valid());
+
+    SharedData probe;
+    TEST_ASSERT(publisher.CreateData(probe) == LibXR::ErrorCode::FULL);
+
+    pub_draft.Reset();
+    held_data.Reset();
+    TEST_ASSERT(sub.Wait(SHORT_WAIT_MS) == LibXR::ErrorCode::OK);
+    AssertFrame(*sub.GetData(), 3003U);
+    sub.Release();
+    sub.Reset();
+    VerifyAllSlotsReclaimable(publisher, config.slot_num);
+
+    SharedSubscriber sub2(topic_name, LibXR::LinuxSharedSubscriberMode::BROADCAST_FULL);
+    TEST_ASSERT(sub2.Valid());
+    IPCFrame f4 = {};
+    FillFrame(f4, 3004U);
+    TEST_ASSERT(publisher.Publish(f4) == LibXR::ErrorCode::OK);
+
+    SharedData detached_data;
+    TEST_ASSERT(sub2.Wait(detached_data, SHORT_WAIT_MS) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(detached_data.Valid());
+    sub2.Reset();
+
+    pid_t det_child = fork();
+    TEST_ASSERT(det_child >= 0);
+    if (det_child == 0)
+    {
+      if (detached_data.Valid())
+      {
+        _exit(97);
+      }
+      detached_data.Reset();
+      _exit(0);
+    }
+
+    ExpectChildExit(det_child, 0);
+    TEST_ASSERT(detached_data.Valid());
+    AssertFrame(*detached_data.GetData(), 3004U);
+
+    std::vector<SharedData> held(config.slot_num - 1U);
+    for (uint32_t k = 0; k < config.slot_num - 1U; ++k)
+    {
+      TEST_ASSERT(publisher.CreateData(held[k]) == LibXR::ErrorCode::OK);
+    }
+    TEST_ASSERT(publisher.CreateData(probe) == LibXR::ErrorCode::FULL);
+
+    held.clear();
+    detached_data.Reset();
+    VerifyAllSlotsReclaimable(publisher, config.slot_num);
+  }
+
+  UNUSED(SharedTopic::Remove(topic_name));
+}
+
 }  // namespace
 }  // namespace LinuxShmTopicTest
 
@@ -1051,4 +1169,5 @@ void test_linux_shm_topic()
   LinuxShmTopicTest::RunMultiReclaimerContentionScenario();
   LinuxShmTopicTest::RunSoleBalancedExitMixedModeScenario();
   LinuxShmTopicTest::RunInvalidConfigAndForkAttachScenario();
+  LinuxShmTopicTest::RunForkInheritedCleanupIsolationScenario();
 }
