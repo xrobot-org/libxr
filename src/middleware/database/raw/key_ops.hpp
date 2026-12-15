@@ -209,8 +209,6 @@ size_t GetLastKey(BlockType block)
  */
 bool KeyDataCompare(size_t offset, const void* data, size_t size)
 {
-  KeyInfo key;
-  ReadFlashOrExit(offset, key);
   size_t key_data_offset = GetKeyData(offset);
   uint8_t data_buffer = 0;
   for (size_t i = 0; i < size; i++)
@@ -373,9 +371,12 @@ ErrorCode AddKey(const char* name, const void* data, size_t size)
 }
 
 /**
- * @brief 按名称更新一个键，并在需要时触发回收
- *        Update one key by name and recycle storage when needed.
- * @param name 键名 / Key name.
+ * @brief 按偏移更新一个键，并在需要时触发回收
+ *        Update one key at a known offset and recycle storage when needed.
+ * @param key_offset 已有键头在主块中的偏移 / Existing key-header offset in the main
+ * block.
+ * @param name 键名（仅在需要回收后重定位键时使用） / Key name (used only to relocate
+ *        after recycle).
  * @param data 新数据地址 / Address of the new payload.
  * @param size 新数据字节数 / Payload size in bytes.
  * @param recycle 是否允许本次调用触发回收

@@ -24,35 +24,65 @@ namespace LibXR
  * @note Runtime validation currently focuses on chardev v2; the v1 fallback is kept as a
  *       compatibility path.
  * @note 必须在 `EnableInterrupt()` 前通过 `RegisterCallback()` 注册回调，并在禁用期间
- *       更新回调；`DisableInterrupt()` 会在返回前等待外部线程正在派发的旧回调完成（若在
- *       回调内部调用自身则不等待），`~LinuxGPIO()` 会等待中断工作线程退出，且禁止在回调
- *       内部销毁 `LinuxGPIO` 实例。
+ *       更新回调；`DisableInterrupt()` 与 `SetConfig()` 会在返回前等待当前正在轮询或
+ *       外部工作线程正在派发的旧回调彻底结束（包括回调自身已调用 `DisableInterrupt()`
+ *       但尚未返回的情形；若在回调内部直接调用则不自等待），因此调用者不可在持有回调
+ *       所需锁的同时调用两者。`~LinuxGPIO()` 会等待中断工作线程退出，且禁止在回调内部
+ *       销毁 `LinuxGPIO` 实例。
  *       `RegisterCallback()` must be called before `EnableInterrupt()` and updated only
- *       while interrupts are disabled; `DisableInterrupt()` waits for any in-flight
- *       callback on the worker thread before returning (unless called from inside the
- *       callback itself), `~LinuxGPIO()` joins the interrupt worker thread, and
- *       `~LinuxGPIO()` must not be invoked from inside the interrupt callback.
+ *       while interrupts are disabled; both `DisableInterrupt()` and `SetConfig()` wait
+ *       until any active poll or external worker-thread callback completes (even if the
+ *       callback already called `DisableInterrupt()` itself before returning, unless
+ *       invoked re-entrantly from inside the callback), so callers must not hold locks
+ *       needed by the callback across those calls. `~LinuxGPIO()` joins the interrupt
+ *       worker thread, and `~LinuxGPIO()` must not be invoked from inside the interrupt
+ *       callback.
  */
 class LinuxGPIO : public GPIO
 {
  public:
   /**
-   * @brief 构造 LinuxGPIO 对象并打开指定 GPIO line / Construct LinuxGPIO and open the
-   *        specified GPIO line.
+   * @brief 构造 `LinuxGPIO` 对象、打开 GPIO chip 设备并探测 chardev ABI（具体 line 在
+   *        后续 `SetConfig()` 时申请）
+   *        Construct `LinuxGPIO`, open the GPIO chip device, and probe chardev ABI
+   *        (the line handle/event is requested on subsequent `SetConfig()`).
    * @param chip_path GPIO 芯片设备路径（如 `/dev/gpiochip0`） / GPIO chip device path
    *        (e.g., `/dev/gpiochip0`).
    * @param line_offset 目标 GPIO line 编号 / Target GPIO line offset.
    */
   LinuxGPIO(const std::string& chip_path, unsigned int line_offset);
+
+  /**
+   * @brief 析构函数，唤醒并等待中断工作线程退出后再关闭相关描述符
+   *        Destructor that wakes and joins the interrupt worker thread before closing
+   *        file descriptors.
+   */
   ~LinuxGPIO() override;
 
+  /// 禁止拷贝构造 / Copy construction disabled.
   LinuxGPIO(const LinuxGPIO&) = delete;
+  /// 禁止拷贝赋值 / Copy assignment disabled.
   LinuxGPIO& operator=(const LinuxGPIO&) = delete;
 
   bool Read() override;
   void Write(bool value) override;
   ErrorCode EnableInterrupt() override;
+
+  /**
+   * @brief 禁用中断并在外部调用时等待任何仍在派发中的回调返回
+   *        Disable interrupts and, when called externally, wait for any in-flight
+   *        callback dispatch to finish before returning.
+   * @return 操作结果 / Operation result.
+   */
   ErrorCode DisableInterrupt() override;
+
+  /**
+   * @brief 配置 GPIO 方向与上下拉；若有活跃轮询或外部在途回调，会先等待其暂停后再提交
+   *        Configure GPIO direction and pull; waits for active polling or external
+   *        in-flight callback dispatch to pause before applying the configuration.
+   * @param config 目标配置 / Target configuration.
+   * @return 操作结果 / Operation result.
+   */
   ErrorCode SetConfig(Configuration config) override;
 
  protected:
@@ -74,8 +104,8 @@ class LinuxGPIO : public GPIO
    *        `IoOps`.
    * @param chip_path GPIO 芯片设备路径 / GPIO chip device path.
    * @param line_offset 目标 GPIO line 编号 / Target GPIO line offset.
-   * @param ops 设备操作表（生命周期须覆盖本实例） / Operations table (must outlive
-   *        this instance).
+   * @param ops 设备操作表（按值保存，其中的 `ops.ctx` 须在对象生命周期内保持有效） /
+   *        Operations table (copied by value; `ops.ctx` must outlive this instance).
    */
   LinuxGPIO(const std::string& chip_path, unsigned int line_offset, const IoOps& ops);
 

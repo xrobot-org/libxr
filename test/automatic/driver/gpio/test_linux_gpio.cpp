@@ -8,6 +8,7 @@
 #include <linux/gpio.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -20,6 +21,14 @@
 #include "linux_gpio.hpp"
 #include "test_assert.hpp"
 #include "thread.hpp"
+
+#if !defined(XR_LINUX_GPIO_DISABLE_V2) && defined(GPIO_V2_GET_LINEINFO_IOCTL) && \
+    defined(GPIO_V2_GET_LINE_IOCTL) && defined(GPIO_V2_LINE_SET_CONFIG_IOCTL) && \
+    defined(GPIO_V2_LINE_GET_VALUES_IOCTL) && defined(GPIO_V2_LINE_SET_VALUES_IOCTL)
+#define XR_TEST_GPIO_HAS_V2 1
+#else
+#define XR_TEST_GPIO_HAS_V2 0
+#endif
 
 namespace
 {
@@ -47,7 +56,8 @@ struct MockChip
   bool fail_set_config = false;
   bool line_value = false;
   uint64_t last_v2_flags = 0U;
-  uint32_t last_v1_flags = 0U;
+  uint32_t last_v1_handle_flags = 0U;
+  uint32_t last_v1_event_flags = 0U;
   std::atomic<int> open_chip_fds{0};
   std::atomic<int> open_request_fds{0};
   std::atomic<size_t> v2_lineinfo_probes{0U};
@@ -75,30 +85,35 @@ struct MockChip
     request_write_fds.clear();
   }
 
-  void PushEventV2(uint32_t event_id)
+  void PushEvents(size_t count, uint32_t event_id)
   {
-    gpio_v2_line_event ev = {};
-    ev.id = event_id;
-    PushRaw(&ev, sizeof(ev));
-  }
-
-  void PushEventV1(uint32_t event_id)
-  {
-    gpioevent_data ev = {};
-    ev.id = event_id;
-    PushRaw(&ev, sizeof(ev));
-  }
-
-  void PushRaw(const void* data, size_t len)
-  {
-    int write_fd = -1;
+    TEST_ASSERT(count > 0U && count <= 4U);
+#if XR_TEST_GPIO_HAS_V2
+    if (!force_v1)
     {
-      std::lock_guard<std::mutex> lock(mutex);
-      auto it = request_write_fds.find(active_request_read_fd);
-      TEST_ASSERT(it != request_write_fds.end());
-      write_fd = it->second;
+      std::array<gpio_v2_line_event, 4> events{};
+      for (size_t i = 0U; i < count; ++i)
+      {
+        events[i].id = event_id;
+      }
+      PushRawLocked(events.data(), count * sizeof(gpio_v2_line_event));
+      return;
     }
-    const ssize_t rc = ::write(write_fd, data, len);
+#endif
+    std::array<gpioevent_data, 4> events{};
+    for (size_t i = 0U; i < count; ++i)
+    {
+      events[i].id = event_id;
+    }
+    PushRawLocked(events.data(), count * sizeof(gpioevent_data));
+  }
+
+  void PushRawLocked(const void* data, size_t len)
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = request_write_fds.find(active_request_read_fd);
+    TEST_ASSERT(it != request_write_fds.end());
+    const ssize_t rc = ::write(it->second, data, len);
     TEST_ASSERT(rc == static_cast<ssize_t>(len));
   }
 
@@ -159,7 +174,7 @@ struct MockChip
       info->lines = 4U;
       return 0;
     }
-#if defined(GPIO_V2_GET_LINEINFO_IOCTL)
+#if XR_TEST_GPIO_HAS_V2
     if (req == GPIO_V2_GET_LINEINFO_IOCTL)
     {
       v2_lineinfo_probes.fetch_add(1U, std::memory_order_relaxed);
@@ -212,14 +227,15 @@ struct MockChip
     {
       v1_event_calls.fetch_add(1U, std::memory_order_relaxed);
       auto* ev = static_cast<gpioevent_request*>(arg);
-      last_v1_flags = ev->handleflags;
+      last_v1_handle_flags = ev->handleflags;
+      last_v1_event_flags = ev->eventflags;
       ev->fd = CreateRequestPipe();
       return 0;
     }
     if (req == GPIO_GET_LINEHANDLE_IOCTL)
     {
       auto* h = static_cast<gpiohandle_request*>(arg);
-      last_v1_flags = h->flags;
+      last_v1_handle_flags = h->flags;
       h->fd = CreateRequestPipe();
       return 0;
     }
@@ -227,7 +243,7 @@ struct MockChip
     if (req == GPIOHANDLE_SET_CONFIG_IOCTL)
     {
       auto* cfg = static_cast<gpiohandle_config*>(arg);
-      last_v1_flags = cfg->flags;
+      last_v1_handle_flags = cfg->flags;
       return 0;
     }
 #endif
@@ -291,15 +307,18 @@ void TestDestroyWhilePollingAndCallbackDisable()
     {
       TestableLinuxGPIO* gpio = nullptr;
       std::atomic<size_t> calls{0U};
+      std::atomic<uint32_t> disable_done{0U};
     };
     static State st;
     st.gpio = gpio.get();
     st.calls.store(0U);
+    st.disable_done.store(0U);
     static auto cb = GPIO::Callback::Create(
         [](bool, State* s)
         {
           s->calls.fetch_add(1U, std::memory_order_relaxed);
           TEST_ASSERT(s->gpio->DisableInterrupt() == ErrorCode::OK);
+          s->disable_done.store(1U, std::memory_order_release);
         },
         &st);
     gpio->RegisterCallback(cb);
@@ -312,45 +331,52 @@ void TestDestroyWhilePollingAndCallbackDisable()
                 ErrorCode::OK);
     TEST_ASSERT(gpio->EnableInterrupt() == ErrorCode::OK);
 
-    // 注入 3 个连续事件；回调 #1 内部禁用中断后，其余 2 个旧事件必须被丢弃且无死锁。
-    // Push 3 events; callback #1 disables interrupts re-entrantly without deadlock and
-    // discards the remaining 2 stale events.
-    chip.PushEventV2(GPIOEVENT_EVENT_RISING_EDGE);
-    chip.PushEventV2(GPIOEVENT_EVENT_RISING_EDGE);
-    chip.PushEventV2(GPIOEVENT_EVENT_RISING_EDGE);
-    WaitUntil([&] { return st.calls.load(std::memory_order_acquire) == 1U; });
-    LibXR::Thread::Sleep(10);
-    TEST_ASSERT(st.calls.load() == 1U);
+    // 单次原子写入 3 个连续事件；首次回调内禁用中断后，其余 2 个旧事件被丢弃且无死锁。
+    // Atomically queue 3 events; the first callback disables interrupts re-entrantly
+    // without deadlock and discards the remaining 2 stale events.
+    chip.PushEvents(3U, GPIOEVENT_EVENT_RISING_EDGE);
+    WaitUntil([&] { return st.disable_done.load(std::memory_order_acquire) == 1U; });
+    TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 1U);
 
-    // 重新使能进入阻塞 poll() 后直接析构，验证正常唤醒 Join 并释放所有 fd。
-    // Re-enable into blocking poll() and destroy immediately; must wake, join, and close.
+    // 重新使能并在新事件就绪后再禁用，确认上一批次未残留触发第 2 次；随后在 poll() 阻塞中
+    // 直接析构，验证唤醒 Join 并归零所有 fd。
+    // Re-enable, deliver one fresh event to confirm no stale carryover, then destroy
+    // while blocked in poll() to verify clean wakeup, join, and fd cleanup.
+    st.disable_done.store(0U, std::memory_order_release);
     TEST_ASSERT(gpio->EnableInterrupt() == ErrorCode::OK);
-    LibXR::Thread::Sleep(10);
+    chip.PushEvents(1U, GPIOEVENT_EVENT_RISING_EDGE);
+    WaitUntil([&] { return st.disable_done.load(std::memory_order_acquire) == 1U; });
+    TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 2U);
+    TEST_ASSERT(gpio->EnableInterrupt() == ErrorCode::OK);
     gpio.reset();
   }
   TEST_ASSERT(chip.open_request_fds.load() == 0);
   TEST_ASSERT(chip.open_chip_fds.load() == 0);
 }
 
-void TestDisableQuiescenceAndCallbackSwap()
+void RunDisableQuiescenceCase(bool self_disable_inside_callback)
 {
   MockChip chip;
   TestableLinuxGPIO gpio(chip);
 
   struct State
   {
+    TestableLinuxGPIO* gpio = nullptr;
+    bool self_disable = false;
     std::mutex m;
     std::condition_variable cv;
     bool entered = false;
     bool allow_exit = false;
-    bool exited = false;
+    std::atomic<uint32_t> exited{0U};
     std::atomic<size_t> a_calls{0U};
     std::atomic<size_t> b_calls{0U};
   };
   static State st;
+  st.gpio = &gpio;
+  st.self_disable = self_disable_inside_callback;
   st.entered = false;
   st.allow_exit = false;
-  st.exited = false;
+  st.exited.store(0U);
   st.a_calls.store(0U);
   st.b_calls.store(0U);
 
@@ -358,14 +384,21 @@ void TestDisableQuiescenceAndCallbackSwap()
       [](bool, State* s)
       {
         s->a_calls.fetch_add(1U, std::memory_order_relaxed);
+        if (s->self_disable)
+        {
+          TEST_ASSERT(s->gpio->DisableInterrupt() == ErrorCode::OK);
+        }
         {
           std::lock_guard<std::mutex> lk(s->m);
           s->entered = true;
         }
         s->cv.notify_all();
-        std::unique_lock<std::mutex> lk(s->m);
-        s->cv.wait(lk, [s] { return s->allow_exit; });
-        s->exited = true;
+        {
+          std::unique_lock<std::mutex> lk(s->m);
+          TEST_ASSERT(
+              s->cv.wait_for(lk, std::chrono::seconds(2), [s] { return s->allow_exit; }));
+        }
+        s->exited.store(1U, std::memory_order_release);
       },
       &st);
   static auto cb_b = GPIO::Callback::Create(
@@ -376,30 +409,32 @@ void TestDisableQuiescenceAndCallbackSwap()
               ErrorCode::OK);
   TEST_ASSERT(gpio.EnableInterrupt() == ErrorCode::OK);
 
-  chip.PushEventV2(GPIOEVENT_EVENT_RISING_EDGE);
+  chip.PushEvents(1U, GPIOEVENT_EVENT_RISING_EDGE);
   {
     std::unique_lock<std::mutex> lk(st.m);
-    st.cv.wait(lk, [&] { return st.entered; });
+    TEST_ASSERT(st.cv.wait_for(lk, std::chrono::seconds(2), [&] { return st.entered; }));
   }
 
-  std::atomic<bool> disable_done{false};
+  std::atomic<uint32_t> disable_done{0U};
   LibXR::Thread disabler;
   struct DisablerCtx
   {
     TestableLinuxGPIO* gpio;
-    std::atomic<bool>* done;
-  } dctx{&gpio, &disable_done};
+    State* state;
+    std::atomic<uint32_t>* done;
+  } dctx{&gpio, &st, &disable_done};
   disabler.Create<DisablerCtx*>(
       &dctx,
       [](DisablerCtx* c)
       {
         TEST_ASSERT(c->gpio->DisableInterrupt() == ErrorCode::OK);
-        c->done->store(true, std::memory_order_release);
+        TEST_ASSERT(c->state->exited.load(std::memory_order_acquire) == 1U);
+        c->done->store(1U, std::memory_order_release);
       },
       "gpio_dis", 16384U, LibXR::Thread::Priority::MEDIUM);
 
   LibXR::Thread::Sleep(15);
-  TEST_ASSERT(!disable_done.load(std::memory_order_acquire));
+  TEST_ASSERT(disable_done.load(std::memory_order_acquire) == 0U);
 
   {
     std::lock_guard<std::mutex> lk(st.m);
@@ -407,22 +442,18 @@ void TestDisableQuiescenceAndCallbackSwap()
   }
   st.cv.notify_all();
   TEST_ASSERT(disabler.Join() == ErrorCode::OK);
-  TEST_ASSERT(disable_done.load(std::memory_order_acquire));
-  {
-    std::lock_guard<std::mutex> lk(st.m);
-    TEST_ASSERT(st.exited);
-  }
+  TEST_ASSERT(disable_done.load(std::memory_order_acquire) == 1U);
 
   TEST_ASSERT(gpio.RegisterCallback(cb_b) == ErrorCode::OK);
   TEST_ASSERT(gpio.EnableInterrupt() == ErrorCode::OK);
-  chip.PushEventV2(GPIOEVENT_EVENT_RISING_EDGE);
+  chip.PushEvents(1U, GPIOEVENT_EVENT_RISING_EDGE);
   WaitUntil([&] { return st.b_calls.load(std::memory_order_acquire) == 1U; });
   TEST_ASSERT(st.a_calls.load() == 1U);
 }
 
 void TestReconfigIsolatesStaleEventsAndRecoversErrors()
 {
-#if defined(GPIO_V2_GET_LINEINFO_IOCTL)
+#if XR_TEST_GPIO_HAS_V2
   MockChip chip;
   TestableLinuxGPIO gpio(chip);
   TEST_ASSERT(chip.v2_lineinfo_probes.load() == 1U);
@@ -432,11 +463,13 @@ void TestReconfigIsolatesStaleEventsAndRecoversErrors()
     TestableLinuxGPIO* gpio = nullptr;
     MockChip* chip = nullptr;
     std::atomic<size_t> calls{0U};
+    std::atomic<uint32_t> reconfig_done{0U};
   };
   static State st;
   st.gpio = &gpio;
   st.chip = &chip;
   st.calls.store(0U);
+  st.reconfig_done.store(0U);
 
   static auto cb = GPIO::Callback::Create(
       [](bool, State* s)
@@ -448,9 +481,10 @@ void TestReconfigIsolatesStaleEventsAndRecoversErrors()
           // v2 必须重新申请 request fd 以隔离旧队列，绝不能沿用旧 fd 误派发第 2 次。
           // Queue a stale event in the old request fd before switching edge direction;
           // v2 must reopen the request fd so the stale event is never dispatched.
-          s->chip->PushEventV2(GPIOEVENT_EVENT_RISING_EDGE);
+          s->chip->PushEvents(1U, GPIO_V2_LINE_EVENT_RISING_EDGE);
           TEST_ASSERT(s->gpio->SetConfig({GPIO::Direction::FALL_INTERRUPT,
                                           GPIO::Pull::NONE}) == ErrorCode::OK);
+          s->reconfig_done.store(1U, std::memory_order_release);
         }
       },
       &st);
@@ -460,6 +494,8 @@ void TestReconfigIsolatesStaleEventsAndRecoversErrors()
               ErrorCode::OK);
   TEST_ASSERT(gpio.EnableInterrupt() == ErrorCode::OK);
   TEST_ASSERT(chip.v2_get_line_calls.load() == 2U);
+  TEST_ASSERT((chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) != 0U);
+  TEST_ASSERT((chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) == 0U);
 
   // 1. 拉高/下拉同边沿重配置失败：原中断仍保持使能且可继续工作。
   // 1. Failed in-place set-config preserves active interrupt state.
@@ -470,17 +506,19 @@ void TestReconfigIsolatesStaleEventsAndRecoversErrors()
   TEST_ASSERT(gpio.SetConfig({GPIO::Direction::RISING_INTERRUPT, GPIO::Pull::UP}) ==
               ErrorCode::OK);
   TEST_ASSERT(chip.v2_set_config_calls.load() == 2U);
+  TEST_ASSERT((chip.last_v2_flags & GPIO_V2_LINE_FLAG_BIAS_PULL_UP) != 0U);
 
   // 2. 触发事件并切换边沿方向，验证旧队列残留事件被隔离，新 fd 上的事件正常到达。
   // 2. Trigger edge-direction switch and verify stale queued event is dropped.
-  chip.PushEventV2(GPIOEVENT_EVENT_RISING_EDGE);
-  WaitUntil([&] { return st.calls.load(std::memory_order_acquire) == 1U; });
-  LibXR::Thread::Sleep(15);
-  TEST_ASSERT(st.calls.load() == 1U);
+  chip.PushEvents(1U, GPIO_V2_LINE_EVENT_RISING_EDGE);
+  WaitUntil([&] { return st.reconfig_done.load(std::memory_order_acquire) == 1U; });
   TEST_ASSERT(chip.v2_get_line_calls.load() == 3U);
+  TEST_ASSERT((chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) != 0U);
+  TEST_ASSERT((chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) == 0U);
 
-  chip.PushEventV2(GPIOEVENT_EVENT_FALLING_EDGE);
+  chip.PushEvents(1U, GPIO_V2_LINE_EVENT_FALLING_EDGE);
   WaitUntil([&] { return st.calls.load(std::memory_order_acquire) == 2U; });
+  TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 2U);
 
   // 3. Reopen 失败后 request fd 归零无泄漏，随后重试可恢复。
   // 3. Failed reopen leaves zero leaked request fds and later SetConfig recovers.
@@ -510,6 +548,7 @@ void TestV1FallbackLifecycle()
 
   TEST_ASSERT(gpio.SetConfig({GPIO::Direction::OUTPUT_PUSH_PULL, GPIO::Pull::NONE}) ==
               ErrorCode::OK);
+  TEST_ASSERT((chip.last_v1_handle_flags & GPIOHANDLE_REQUEST_OUTPUT) != 0U);
   gpio.Write(true);
   TEST_ASSERT(gpio.Read());
 
@@ -517,8 +556,9 @@ void TestV1FallbackLifecycle()
                               GPIO::Pull::NONE}) == ErrorCode::OK);
   TEST_ASSERT(gpio.EnableInterrupt() == ErrorCode::OK);
   TEST_ASSERT(chip.v1_event_calls.load() == 1U);
+  TEST_ASSERT(chip.last_v1_event_flags == GPIOEVENT_REQUEST_BOTH_EDGES);
 
-  chip.PushEventV1(GPIOEVENT_EVENT_FALLING_EDGE);
+  chip.PushEvents(1U, GPIOEVENT_EVENT_FALLING_EDGE);
   WaitUntil([&] { return calls.load(std::memory_order_acquire) == 1U; });
   TEST_ASSERT(gpio.DisableInterrupt() == ErrorCode::OK);
 }
@@ -530,7 +570,8 @@ void test_linux_gpio()
   TestUnavailableChipLifecycle("/dev/nonexistent_libxr_gpiochip", ErrorCode::INIT_ERR);
   TestUnavailableChipLifecycle("/dev/null", ErrorCode::FAILED);
   TestDestroyWhilePollingAndCallbackDisable();
-  TestDisableQuiescenceAndCallbackSwap();
+  RunDisableQuiescenceCase(false);
+  RunDisableQuiescenceCase(true);
   TestReconfigIsolatesStaleEventsAndRecoversErrors();
   TestV1FallbackLifecycle();
 }

@@ -92,14 +92,12 @@ void DatabaseRawSequential::Init()
   flash_data_->key = {0, 0, 0};
   buffer_[max_buffer_size_ - 1] = CHECKSUM_BYTE;
 
-  if (!IsBlockInited(BlockType::BACKUP) || IsBlockError(BlockType::BACKUP) ||
-      !IsBlockLayoutValid(BlockType::BACKUP))
+  if (!IsBlockValid(BlockType::BACKUP))
   {
     InitBlock(BlockType::BACKUP);
   }
 
-  if (!IsBlockInited(BlockType::MAIN) || IsBlockError(BlockType::MAIN) ||
-      !IsBlockLayoutValid(BlockType::MAIN))
+  if (!IsBlockValid(BlockType::MAIN))
   {
     if (IsBlockEmpty(BlockType::BACKUP))
     {
@@ -183,24 +181,6 @@ void DatabaseRawSequential::InitBlock(BlockType block)
 }
 
 /**
- * @brief 判断块是否已初始化 / Check if block is initialized.
- * @param block 需要检查的块 / Block to check.
- * @return 如果已初始化返回 true，否则返回 false / Returns true if initialized, false
- * otherwise.
- */
-bool DatabaseRawSequential::IsBlockInited(BlockType block)
-{
-  size_t offset = 0;
-  if (block == BlockType::BACKUP)
-  {
-    offset = block_size_;
-  }
-  FlashInfo flash_data_;
-  ReadFlashOrExit(offset, flash_data_);
-  return flash_data_.header == FLASH_HEADER;
-}
-
-/**
  * @brief 判断块是否为空 / Check if block is empty.
  * @param block 需要检查的块 / Block to check.
  * @return 如果为空返回 true，否则返回 false / Returns true if empty, false otherwise.
@@ -217,24 +197,7 @@ bool DatabaseRawSequential::IsBlockEmpty(BlockType block)
   return flash_data_.key.GetNameLength() == 0;
 }
 
-/**
- * @brief 判断块是否损坏 / Check if block has an error.
- * @param block 需要检查的块 / Block to check.
- * @return 如果损坏返回 true，否则返回 false / Returns true if corrupted, false otherwise.
- */
-bool DatabaseRawSequential::IsBlockError(BlockType block)
-{
-  size_t offset = 0;
-  if (block == BlockType::BACKUP)
-  {
-    offset = block_size_;
-  }
-  uint8_t checksum_byte = 0;
-  ReadFlashOrExit(offset + max_buffer_size_ / sizeof(CHECKSUM_BYTE) - 1, checksum_byte);
-  return checksum_byte != CHECKSUM_BYTE;
-}
-
-bool DatabaseRawSequential::IsBlockLayoutValid(BlockType block)
+bool DatabaseRawSequential::IsBlockValid(BlockType block)
 {
   const size_t base = (block == BlockType::BACKUP) ? block_size_ : 0U;
   FlashInfo flash_data;
@@ -243,19 +206,26 @@ bool DatabaseRawSequential::IsBlockLayoutValid(BlockType block)
   {
     return false;
   }
-  if (flash_data.key.GetNameLength() == 0U)
+
+  uint8_t checksum_byte = 0U;
+  ReadFlashOrExit(base + max_buffer_size_ - 1U, checksum_byte);
+  if (checksum_byte != CHECKSUM_BYTE)
   {
-    return (flash_data.key.GetDataSize() == 0U) && !flash_data.key.GetNextKeyExist();
+    return false;
+  }
+
+  KeyInfo key = flash_data.key;
+  if (key.GetNameLength() == 0U)
+  {
+    return (key.GetDataSize() == 0U) && !key.GetNextKeyExist();
   }
 
   size_t offset = LibXR::OffsetOf(&FlashInfo::key);
   while (true)
   {
-    KeyInfo key;
-    ReadFlashOrExit(base + offset, key);
     const size_t name_len = key.GetNameLength();
     const size_t data_size = key.GetDataSize();
-    if (name_len == 0U || name_len > MAX_KEY_NAME_LENGTH + 1U)
+    if (name_len == 0U)
     {
       return false;
     }
@@ -281,6 +251,7 @@ bool DatabaseRawSequential::IsBlockLayoutValid(BlockType block)
       return false;
     }
     offset = next_offset;
+    ReadFlashOrExit(base + offset, key);
   }
 }
 

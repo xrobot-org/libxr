@@ -463,7 +463,7 @@ ErrorCode LinuxGPIO::DisableInterrupt()
   {
     return ErrorCode::ARG_ERR;
   }
-  if (!interrupt_enabled_)
+  if (!interrupt_enabled_ && !interrupt_dispatching_)
   {
     return ErrorCode::OK;
   }
@@ -477,7 +477,7 @@ ErrorCode LinuxGPIO::DisableInterrupt()
   {
     return ErrorCode::ARG_ERR;
   }
-  if (!interrupt_enabled_)
+  if (!interrupt_enabled_ && !interrupt_dispatching_)
   {
     return ErrorCode::OK;
   }
@@ -658,7 +658,6 @@ void LinuxGPIO::CloseRequestLocked()
   }
 
   interrupt_enabled_ = false;
-  ++event_generation_;
 }
 
 ErrorCode LinuxGPIO::InitInterruptWakePipe()

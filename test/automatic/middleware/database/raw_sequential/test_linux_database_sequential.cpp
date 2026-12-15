@@ -321,25 +321,24 @@ void TestDatabaseSequentialOversizedBufferRequires()
       area_.fill(0xFFU);
     }
 
-    ErrorCode Read(size_t offset, RawData data) override
+    ErrorCode Read(size_t, RawData) override
     {
-      ++io_ops;
-      return Flash::Read(offset, data);
+      _exit(2);
+      return ErrorCode::FAILED;
     }
 
     ErrorCode Erase(size_t, size_t) override
     {
-      ++io_ops;
-      return ErrorCode::OK;
+      _exit(2);
+      return ErrorCode::FAILED;
     }
 
     ErrorCode Write(size_t, ConstRawData) override
     {
-      ++io_ops;
-      return ErrorCode::OK;
+      _exit(2);
+      return ErrorCode::FAILED;
     }
 
-    size_t io_ops = 0U;
     std::array<uint8_t, 3U * 512U> area_{};
   };
 
@@ -350,7 +349,6 @@ void TestDatabaseSequentialOversizedBufferRequires()
                     {
                       CountingFlash flash;
                       DatabaseRawSequential db(flash, buffer_size);
-                      TEST_ASSERT(flash.io_ops == 0U);
                       UNUSED(db);
                     });
   };

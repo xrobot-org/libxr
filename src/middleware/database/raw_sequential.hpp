@@ -46,13 +46,15 @@ class DatabaseRawSequential : public Database
    * @note `max_buffer_size` 须大于 `sizeof(FlashInfo)`，不超过单个分区块大小
    *       `(block_num / 2) * flash.MinEraseSize()`（其中 `block_num = flash.Size() /
    *       flash.MinEraseSize() >= 2`），且满足底层 Flash 的写入对齐与长度要求（例如按
-   *       `flash.MinWriteSize()` 对齐）；重开已有镜像时不能缩小到容纳不下既有键。
+   *       `flash.MinWriteSize()` 对齐）；重开已有镜像时须使用与创建时相同的
+   *       `max_buffer_size`，否则因尾标记或跨度不兼容可能导致镜像校验失败并重新初始化。
    *       `max_buffer_size` must exceed `sizeof(FlashInfo)`, not exceed one partition
    *       block size `(block_num / 2) * flash.MinEraseSize()` (where
    *       `block_num = flash.Size() / flash.MinEraseSize() >= 2`), and satisfy the
    *       underlying Flash write alignment/granularity requirements (e.g., multiple of
-   *       `flash.MinWriteSize()` when required); reopening an existing image must keep
-   *       `max_buffer_size` large enough for existing records.
+   *       `flash.MinWriteSize()` when required); reopening an existing image must use
+   *       the same `max_buffer_size` as when created, otherwise incompatible trailing
+   *       markers or record spans may fail validation and re-initialize the database.
    */
   explicit DatabaseRawSequential(Flash& flash, size_t max_buffer_size = 256);
 
@@ -233,10 +235,8 @@ class DatabaseRawSequential : public Database
   void ReadFlashOrExit(size_t offset, RawData data);
   void WriteFlashOrExit(size_t offset, ConstRawData data);
   void EraseFlashOrExit(size_t offset, size_t size);
-  bool IsBlockInited(BlockType block);
   bool IsBlockEmpty(BlockType block);
-  bool IsBlockError(BlockType block);
-  bool IsBlockLayoutValid(BlockType block);
+  bool IsBlockValid(BlockType block);
   bool HasLastKey(size_t offset);
   size_t GetKeySize(size_t offset);
   size_t GetNextKey(size_t offset);

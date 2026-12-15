@@ -85,7 +85,7 @@ class DatabaseRaw : public Database
    * @brief 当前主块和备份块各自占用的物理块大小 / Physical block size occupied by each of
    *        the main and backup blocks
    */
-  uint32_t block_size_;
+  size_t block_size_;
 
   /**
    * @brief 复用的最小写入单元临时缓冲区 / Reused scratch buffer sized to one minimum
