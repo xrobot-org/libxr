@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Bounded state-space verifier (with 5 single-defect negative controls) for the three
+"""Bounded state-space verifier (with 4 single-defect negative controls) for the two
 cross-context protocols in LinuxSharedTopic:
 1. SubscriberControl::lifecycle 5-state machine + inflight pin + generation CAS
+   + deferred SUB_DETACHING -> SUB_FREE release when SharedData handles are borrowed
 2. HEAD_CLAIMED_BIT producer DropDescriptor vs consumer TryPopDescriptor ring
-3. SubMaskWords -> DetachedBorrow + active_detached_count two-phase handoff
 """
 
 from collections import deque
@@ -19,6 +19,7 @@ class LifecycleState(NamedTuple):
     owner_gen: int = 0
     owner_id: int = 0
     inflight: int = 0
+    borrowed: int = 0
     att_pc: str = "IDLE"
     att_gen: int = 0
     att_id: int = 0
@@ -31,6 +32,7 @@ class LifecycleState(NamedTuple):
 def explore_lifecycle(
     omit_inflight_wait: bool = False,
     unconditional_attach_store: bool = False,
+    free_while_borrowed: bool = False,
 ) -> int:
     start = LifecycleState()
     visited: Set[LifecycleState] = {start}
@@ -43,6 +45,8 @@ def explore_lifecycle(
             raise ModelViolation("Reclaimer clearing slot concurrently with pinned publisher")
         if st.att_pc == "STALE_OVERWRITE":
             raise ModelViolation("Stale attacher overwrote newer owner ACTIVE slot")
+        if st.borrowed == 1 and st.sub_state == "FREE" and not st.att_dead:
+            raise ModelViolation("Subscriber slot freed while live SharedData still borrowed")
 
     while q:
         st = q.popleft()
@@ -79,6 +83,8 @@ def explore_lifecycle(
                 and st.owner_id == st.att_id
                 and st.owner_gen == st.att_gen
             ):
+                if st.borrowed == 0:
+                    nexts.append(st._replace(borrowed=1))
                 nexts.append(st._replace(sub_state="DETACHING", att_pc="WAIT_INFLIGHT"))
         elif st.att_pc == "WAIT_INFLIGHT":
             if omit_inflight_wait or st.inflight == 0:
@@ -86,7 +92,22 @@ def explore_lifecycle(
         elif st.att_pc == "CLEARING_MASK":
             if st.pub_pc == "USING" and st.owner_id == st.att_id:
                 raise ModelViolation("Detacher cleared subscriber state while inflight > 0")
-            nexts.append(st._replace(sub_state="FREE", owner_id=0, att_pc="DONE_RESET"))
+            if free_while_borrowed or st.borrowed == 0:
+                nexts.append(st._replace(sub_state="FREE", owner_id=0, att_pc="DONE_RESET"))
+            else:
+                nexts.append(st._replace(att_pc="DETACHED_HOLD"))
+
+        if st.borrowed == 1 and not st.att_dead:
+            if st.att_pc == "DETACHED_HOLD" and st.sub_state == "DETACHING":
+                ng = (st.owner_gen % 3) + 1
+                nexts.append(st._replace(
+                    borrowed=0, sub_state="FREE", owner_gen=ng, owner_id=0, att_pc="DONE_RESET",
+                ))
+            elif st.att_pc != "DETACHED_HOLD":
+                nexts.append(st._replace(borrowed=0))
+
+        if st.att_pc in ("DONE_ACTIVE", "DETACHED_HOLD") and not st.att_dead:
+            nexts.append(st._replace(att_dead=True))
 
         if st.pub_pc == "IDLE" and st.sub_state == "ACTIVE":
             nexts.append(st._replace(inflight=st.inflight + 1, pub_pc="USING"))
@@ -99,7 +120,7 @@ def explore_lifecycle(
                 rec_pc="CLEARING", rec_snap_gen=(st.owner_gen % 3) + 1,
             ))
         elif st.rec_pc == "CLEARING":
-            nexts.append(st._replace(sub_state="FREE", owner_id=0, rec_pc="DONE"))
+            nexts.append(st._replace(sub_state="FREE", owner_id=0, borrowed=0, rec_pc="DONE"))
         elif st.rec_pc == "DONE" and st.sub_state == "FREE":
             ng = (st.owner_gen % 3) + 1
             nexts.append(st._replace(sub_state="ACTIVE", owner_gen=ng, owner_id=2, rec_pc="CLAIMED_BY_NEW"))
@@ -182,95 +203,6 @@ def explore_head_claim_ring(omit_head_claim_bit: bool = False) -> int:
     return len(visited)
 
 
-class BorrowState(NamedTuple):
-    mask_bit: int = 1
-    handle_alive: bool = True
-    owner_dead: bool = False
-    detach_pc: str = "IDLE"
-    active_detached_count: int = 0
-    det_state: str = "FREE"
-    slot_owner: str = "SUBSCRIBER"
-    acq_pc: str = "IDLE"
-    acq_saw_mask: int = 0
-    acq_saw_count: int = 0
-
-
-def explore_detached_borrow(
-    clear_mask_before_detached_active: bool = False,
-    increment_count_after_detached_active: bool = False,
-) -> int:
-    start = BorrowState()
-    visited: Set[BorrowState] = {start}
-    q = deque([start])
-
-    while q:
-        st = q.popleft()
-        if st.active_detached_count < 0:
-            raise ModelViolation("active_detached_count underflowed")
-        if st.slot_owner == "PUBLISHER" and st.handle_alive and not st.owner_dead:
-            raise ModelViolation("Publisher acquired slot while live SharedData still holds it")
-
-        nexts = []
-        if st.detach_pc == "IDLE" and st.handle_alive and st.det_state == "FREE":
-            if increment_count_after_detached_active:
-                nexts.append(st._replace(detach_pc="CLAIMING", det_state="CLAIMING"))
-            else:
-                nexts.append(st._replace(
-                    detach_pc="CLAIMING", active_detached_count=st.active_detached_count + 1,
-                    det_state="CLAIMING",
-                ))
-        elif st.detach_pc == "CLAIMING":
-            if clear_mask_before_detached_active:
-                nexts.append(st._replace(detach_pc="SET_ACTIVE_BAD", mask_bit=0))
-            else:
-                nexts.append(st._replace(detach_pc="ACTIVE_READY", det_state="ACTIVE"))
-        elif st.detach_pc == "SET_ACTIVE_BAD":
-            nexts.append(st._replace(detach_pc="DONE", det_state="ACTIVE"))
-        elif st.detach_pc == "ACTIVE_READY":
-            if increment_count_after_detached_active:
-                nexts.append(st._replace(detach_pc="INC_AFTER", mask_bit=0))
-            else:
-                nexts.append(st._replace(detach_pc="DONE", mask_bit=0))
-        elif st.detach_pc == "INC_AFTER":
-            nexts.append(st._replace(detach_pc="DONE", active_detached_count=st.active_detached_count + 1))
-
-        if st.handle_alive and not st.owner_dead:
-            if st.det_state == "ACTIVE" and st.detach_pc in ("DONE", "INC_AFTER", "ACTIVE_READY"):
-                if st.active_detached_count > 0:
-                    nexts.append(st._replace(
-                        handle_alive=False, det_state="FREE",
-                        active_detached_count=st.active_detached_count - 1,
-                    ))
-            elif st.detach_pc == "IDLE":
-                nexts.append(st._replace(handle_alive=False, mask_bit=0))
-
-        if not st.owner_dead and st.handle_alive:
-            nexts.append(st._replace(owner_dead=True))
-        if st.owner_dead and st.det_state in ("CLAIMING", "ACTIVE") and st.active_detached_count > 0:
-            nexts.append(st._replace(
-                det_state="FREE", active_detached_count=st.active_detached_count - 1, mask_bit=0,
-            ))
-        if st.owner_dead and st.det_state == "FREE" and st.mask_bit == 1:
-            nexts.append(st._replace(mask_bit=0))
-
-        if st.acq_pc == "IDLE" and st.slot_owner == "SUBSCRIBER":
-            nexts.append(st._replace(acq_pc="READ_COUNT", acq_saw_mask=st.mask_bit))
-        elif st.acq_pc == "READ_COUNT":
-            nexts.append(st._replace(acq_pc="SCAN_DETACHED", acq_saw_count=st.active_detached_count))
-        elif st.acq_pc == "SCAN_DETACHED":
-            det_busy = (st.acq_saw_count != 0) and (st.det_state == "ACTIVE")
-            if st.acq_saw_mask == 0 and not det_busy:
-                nexts.append(st._replace(acq_pc="DONE", slot_owner="PUBLISHER"))
-            else:
-                nexts.append(st._replace(acq_pc="IDLE"))
-
-        for nxt in nexts:
-            if nxt not in visited:
-                visited.add(nxt)
-                q.append(nxt)
-    return len(visited)
-
-
 def expect_violation(fn, **kwargs) -> None:
     try:
         fn(**kwargs)
@@ -283,17 +215,14 @@ def main() -> None:
     s1 = explore_lifecycle()
     expect_violation(explore_lifecycle, omit_inflight_wait=True)
     expect_violation(explore_lifecycle, unconditional_attach_store=True)
+    expect_violation(explore_lifecycle, free_while_borrowed=True)
 
     s2 = explore_head_claim_ring()
     expect_violation(explore_head_claim_ring, omit_head_claim_bit=True)
 
-    s3 = explore_detached_borrow()
-    expect_violation(explore_detached_borrow, clear_mask_before_detached_active=True)
-    expect_violation(explore_detached_borrow, increment_count_after_detached_active=True)
-
     print(
-        f"linux_shm_topic_model OK: lifecycle={s1} states, ring={s2} states, "
-        f"detached_borrow={s3} states; 5/5 negative controls caught"
+        f"linux_shm_topic_model OK: lifecycle={s1} states, ring={s2} states; "
+        f"4/4 negative controls caught"
     )
 
 

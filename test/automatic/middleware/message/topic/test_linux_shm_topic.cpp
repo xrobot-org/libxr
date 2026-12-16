@@ -60,6 +60,64 @@ void VerifyAllSlotsReclaimable(SharedTopic& publisher, uint32_t slot_num)
   TEST_ASSERT(publisher.CreateData(extra) == LibXR::ErrorCode::FULL);
 }
 
+struct PipeSignal
+{
+  int fds[2] = {-1, -1};
+
+  void Init() { TEST_ASSERT(pipe(fds) == 0); }
+
+  void CloseRead()
+  {
+    if (fds[0] >= 0)
+    {
+      close(fds[0]);
+      fds[0] = -1;
+    }
+  }
+
+  void CloseWrite()
+  {
+    if (fds[1] >= 0)
+    {
+      close(fds[1]);
+      fds[1] = -1;
+    }
+  }
+
+  bool Send(uint8_t value = 1U) const
+  {
+    return write(fds[1], &value, sizeof(value)) == static_cast<ssize_t>(sizeof(value));
+  }
+
+  bool Wait(uint8_t* out = nullptr) const
+  {
+    uint8_t byte = 0U;
+    if (read(fds[0], &byte, sizeof(byte)) != static_cast<ssize_t>(sizeof(byte)))
+    {
+      return false;
+    }
+    if (out != nullptr)
+    {
+      *out = byte;
+    }
+    return true;
+  }
+
+  void WaitEof() const
+  {
+    uint8_t byte = 0U;
+    while (read(fds[0], &byte, sizeof(byte)) > 0)
+    {
+    }
+  }
+
+  ~PipeSignal()
+  {
+    CloseRead();
+    CloseWrite();
+  }
+};
+
 void RunQueueNumTwoWraparoundStressScenario()
 {
   char topic_name[96] = {};
@@ -221,8 +279,8 @@ void RunSharedDataOutlivesNameSubscriberScenario()
     VerifyAllSlotsReclaimable(publisher, config.slot_num);
   }
 
-  // 3. Detached table must hold all slot_num * subscriber_num simultaneous borrows
-  // without blocking (e.g. slot_num=17, subscriber_num=1).
+  // 3. Name-opened subscriber borrowing all slot_num handles keeps its slot reserved
+  // in SUB_DETACHING (excluded from active delivery) until all SharedData reset.
   UNUSED(SharedTopic::Remove(topic_name));
   MakeTopicName(topic_name, sizeof(topic_name), "linux_shm_detached_17");
   UNUSED(SharedTopic::Remove(topic_name));
@@ -230,25 +288,39 @@ void RunSharedDataOutlivesNameSubscriberScenario()
     LibXR::LinuxSharedTopicConfig config;
     config.slot_num = 17;
     config.subscriber_num = 1;
-    config.queue_num = 2;
+    config.queue_num = config.slot_num + 1U;
 
     SharedTopic publisher(topic_name, config);
     TEST_ASSERT(publisher.Valid());
 
     std::vector<SharedData> detached_handles(config.slot_num);
-    for (uint32_t i = 0; i < config.slot_num; ++i)
     {
       SharedSubscriber sub(topic_name);
       TEST_ASSERT(sub.Valid());
-      IPCFrame frame = {};
-      FillFrame(frame, 710U + i);
-      TEST_ASSERT(publisher.Publish(frame) == LibXR::ErrorCode::OK);
-      TEST_ASSERT(sub.Wait(detached_handles[i], SHORT_WAIT_MS) == LibXR::ErrorCode::OK);
+      for (uint32_t i = 0; i < config.slot_num; ++i)
+      {
+        IPCFrame frame = {};
+        FillFrame(frame, 710U + i);
+        TEST_ASSERT(publisher.Publish(frame) == LibXR::ErrorCode::OK);
+        TEST_ASSERT(sub.Wait(detached_handles[i], SHORT_WAIT_MS) == LibXR::ErrorCode::OK);
+      }
     }
+
+    TEST_ASSERT(publisher.GetSubscriberNum() == 0U);
+    AssertFrame(*detached_handles[0].GetData(), 710U);
+    AssertFrame(*detached_handles[config.slot_num - 1U].GetData(),
+                710U + config.slot_num - 1U);
+
+    SharedSubscriber blocked_sub(topic_name);
+    TEST_ASSERT(!blocked_sub.Valid());
 
     SharedData full_probe;
     TEST_ASSERT(publisher.CreateData(full_probe) == LibXR::ErrorCode::FULL);
     detached_handles.clear();
+
+    SharedSubscriber recovered_sub(topic_name);
+    TEST_ASSERT(recovered_sub.Valid());
+    recovered_sub.Reset();
     VerifyAllSlotsReclaimable(publisher, config.slot_num);
   }
 
@@ -265,20 +337,19 @@ void RunSharedDataOutlivesNameSubscriberScenario()
     SharedTopic publisher(topic_name, config);
     TEST_ASSERT(publisher.Valid());
 
-    int ready_pipe[2] = {-1, -1};
-    int go_pipe[2] = {-1, -1};
-    TEST_ASSERT(pipe(ready_pipe) == 0);
-    TEST_ASSERT(pipe(go_pipe) == 0);
+    PipeSignal ready_pipe;
+    PipeSignal go_pipe;
+    ready_pipe.Init();
+    go_pipe.Init();
 
     pid_t child = fork();
     TEST_ASSERT(child >= 0);
 
     if (child == 0)
     {
-      close(ready_pipe[0]);
-      close(go_pipe[1]);
+      ready_pipe.CloseRead();
+      go_pipe.CloseWrite();
 
-      uint8_t ready = 1;
       SharedData detached_hold;
       {
         SharedSubscriber subscriber(topic_name);
@@ -286,8 +357,7 @@ void RunSharedDataOutlivesNameSubscriberScenario()
         {
           _exit(51);
         }
-        if (write(ready_pipe[1], &ready, sizeof(ready)) !=
-            static_cast<ssize_t>(sizeof(ready)))
+        if (!ready_pipe.Send(1U))
         {
           _exit(52);
         }
@@ -296,32 +366,26 @@ void RunSharedDataOutlivesNameSubscriberScenario()
           _exit(53);
         }
       }
-      uint8_t go = 0;
-      if (read(go_pipe[0], &go, sizeof(go)) != static_cast<ssize_t>(sizeof(go)))
+      if (!go_pipe.Wait())
       {
         _exit(54);
       }
       _exit(0);
     }
 
-    close(ready_pipe[1]);
-    close(go_pipe[0]);
+    ready_pipe.CloseWrite();
+    go_pipe.CloseRead();
 
-    uint8_t ready = 0;
-    TEST_ASSERT(read(ready_pipe[0], &ready, sizeof(ready)) ==
-                static_cast<ssize_t>(sizeof(ready)));
+    TEST_ASSERT(ready_pipe.Wait());
 
     IPCFrame frame = {};
     FillFrame(frame, 750);
     TEST_ASSERT(publisher.Publish(frame) == LibXR::ErrorCode::OK);
 
-    uint8_t go = 1;
-    TEST_ASSERT(write(go_pipe[1], &go, sizeof(go)) == static_cast<ssize_t>(sizeof(go)));
+    TEST_ASSERT(go_pipe.Send(1U));
     ExpectChildExit(child);
 
     VerifyAllSlotsReclaimable(publisher, config.slot_num);
-    close(ready_pipe[0]);
-    close(go_pipe[1]);
   }
 
   UNUSED(SharedTopic::Remove(topic_name));
@@ -345,18 +409,18 @@ void RunMultiWaitDeadSubscriberReclaimScenario()
       SharedTopic publisher(topic_name, config);
       TEST_ASSERT(publisher.Valid());
 
-      int ack_pipe[2] = {-1, -1};
-      int cmd_pipe[2] = {-1, -1};
-      TEST_ASSERT(pipe(ack_pipe) == 0);
-      TEST_ASSERT(pipe(cmd_pipe) == 0);
+      PipeSignal ack_pipe;
+      PipeSignal cmd_pipe;
+      ack_pipe.Init();
+      cmd_pipe.Init();
 
       pid_t child = fork();
       TEST_ASSERT(child >= 0);
 
       if (child == 0)
       {
-        close(ack_pipe[0]);
-        close(cmd_pipe[1]);
+        ack_pipe.CloseRead();
+        cmd_pipe.CloseWrite();
 
         SharedSubscriber subscriber(topic_name);
         if (!subscriber.Valid())
@@ -383,22 +447,20 @@ void RunMultiWaitDeadSubscriberReclaimScenario()
           }
         }
 
-        uint8_t ack = 1;
-        if (write(ack_pipe[1], &ack, sizeof(ack)) != static_cast<ssize_t>(sizeof(ack)))
+        if (!ack_pipe.Send(1U))
         {
           _exit(63);
         }
 
-        uint8_t cmd = 0;
-        if (read(cmd_pipe[0], &cmd, sizeof(cmd)) != static_cast<ssize_t>(sizeof(cmd)))
+        if (!cmd_pipe.Wait())
         {
           _exit(64);
         }
         _exit(0);
       }
 
-      close(ack_pipe[1]);
-      close(cmd_pipe[0]);
+      ack_pipe.CloseWrite();
+      cmd_pipe.CloseRead();
       WaitForSubscriberNum(publisher, 1);
 
       IPCFrame frame = {};
@@ -408,9 +470,7 @@ void RunMultiWaitDeadSubscriberReclaimScenario()
         TEST_ASSERT(publisher.Publish(frame) == LibXR::ErrorCode::OK);
       }
 
-      uint8_t ack = 0;
-      TEST_ASSERT(read(ack_pipe[0], &ack, sizeof(ack)) ==
-                  static_cast<ssize_t>(sizeof(ack)));
+      TEST_ASSERT(ack_pipe.Wait());
 
       if (use_sigkill)
       {
@@ -421,9 +481,7 @@ void RunMultiWaitDeadSubscriberReclaimScenario()
       }
       else
       {
-        uint8_t cmd = 1;
-        TEST_ASSERT(write(cmd_pipe[1], &cmd, sizeof(cmd)) ==
-                    static_cast<ssize_t>(sizeof(cmd)));
+        TEST_ASSERT(cmd_pipe.Send(1U));
         ExpectChildExit(child);
       }
 
@@ -434,9 +492,6 @@ void RunMultiWaitDeadSubscriberReclaimScenario()
 
       VerifyAllSlotsReclaimable(publisher, slot_num);
       TEST_ASSERT(publisher.GetSubscriberNum() == 0);
-
-      close(ack_pipe[0]);
-      close(cmd_pipe[1]);
     }
 
     UNUSED(SharedTopic::Remove(topic_name));
@@ -521,12 +576,12 @@ void RunConcurrentCreatorConvergenceAndStaleInitScenario()
     config.subscriber_num = 2;
     config.queue_num = 4;
 
-    int start_pipe[2] = {-1, -1};
-    int exit_pipe[2] = {-1, -1};
-    int done_pipe[2] = {-1, -1};
-    TEST_ASSERT(pipe(start_pipe) == 0);
-    TEST_ASSERT(pipe(exit_pipe) == 0);
-    TEST_ASSERT(pipe(done_pipe) == 0);
+    PipeSignal start_pipe;
+    PipeSignal exit_pipe;
+    PipeSignal done_pipe;
+    start_pipe.Init();
+    exit_pipe.Init();
+    done_pipe.Init();
 
     auto spawn_creator = [&]() -> pid_t
     {
@@ -534,14 +589,11 @@ void RunConcurrentCreatorConvergenceAndStaleInitScenario()
       TEST_ASSERT(pid >= 0);
       if (pid == 0)
       {
-        close(start_pipe[1]);
-        close(exit_pipe[1]);
-        close(done_pipe[0]);
+        start_pipe.CloseWrite();
+        exit_pipe.CloseWrite();
+        done_pipe.CloseRead();
 
-        uint8_t byte = 0;
-        while (read(start_pipe[0], &byte, sizeof(byte)) > 0)
-        {
-        }
+        start_pipe.WaitEof();
 
         SharedTopic pub(topic_name, config);
         uint8_t status = pub.Valid() ? 1U : 2U;
@@ -549,15 +601,12 @@ void RunConcurrentCreatorConvergenceAndStaleInitScenario()
         {
           status = 3U;
         }
-        if (write(done_pipe[1], &status, sizeof(status)) !=
-            static_cast<ssize_t>(sizeof(status)))
+        if (!done_pipe.Send(status))
         {
           _exit(72);
         }
 
-        while (read(exit_pipe[0], &byte, sizeof(byte)) > 0)
-        {
-        }
+        exit_pipe.WaitEof();
         _exit(0);
       }
       return pid;
@@ -565,21 +614,21 @@ void RunConcurrentCreatorConvergenceAndStaleInitScenario()
 
     pid_t p0 = spawn_creator();
     pid_t p1 = spawn_creator();
-    close(start_pipe[0]);
-    close(exit_pipe[0]);
-    close(done_pipe[1]);
+    start_pipe.CloseRead();
+    exit_pipe.CloseRead();
+    done_pipe.CloseWrite();
 
     // Broadcast start to both children via EOF on start_pipe.
-    close(start_pipe[1]);
+    start_pipe.CloseWrite();
 
     uint8_t s0 = 0;
     uint8_t s1 = 0;
-    TEST_ASSERT(read(done_pipe[0], &s0, sizeof(s0)) == static_cast<ssize_t>(sizeof(s0)));
-    TEST_ASSERT(read(done_pipe[0], &s1, sizeof(s1)) == static_cast<ssize_t>(sizeof(s1)));
+    TEST_ASSERT(done_pipe.Wait(&s0));
+    TEST_ASSERT(done_pipe.Wait(&s1));
     TEST_ASSERT((s0 == 1U && s1 == 2U) || (s0 == 2U && s1 == 1U));
 
-    close(exit_pipe[1]);
-    close(done_pipe[0]);
+    exit_pipe.CloseWrite();
+    done_pipe.CloseRead();
     ExpectChildExit(p0, 0);
     ExpectChildExit(p1, 0);
   }
@@ -709,15 +758,15 @@ void RunPthreadExitLeaderLiveWorkerScenario()
     SharedTopic publisher(topic_name, config);
     TEST_ASSERT(publisher.Valid());
 
-    int ack_pipe[2] = {-1, -1};
-    TEST_ASSERT(pipe(ack_pipe) == 0);
+    PipeSignal ack_pipe;
+    ack_pipe.Init();
 
     pid_t child = fork();
     TEST_ASSERT(child >= 0);
 
     if (child == 0)
     {
-      close(ack_pipe[0]);
+      ack_pipe.CloseRead();
 
       struct WorkerCtx
       {
@@ -725,7 +774,8 @@ void RunPthreadExitLeaderLiveWorkerScenario()
         SharedData held;
         int ack_fd = -1;
       };
-      auto* ctx = new WorkerCtx{SharedSubscriber(topic_name), SharedData(), ack_pipe[1]};
+      auto* ctx =
+          new WorkerCtx{SharedSubscriber(topic_name), SharedData(), ack_pipe.fds[1]};
       if (!ctx->sub.Valid() ||
           ctx->sub.Wait(ctx->held, LONG_WAIT_MS) != LibXR::ErrorCode::OK)
       {
@@ -755,16 +805,14 @@ void RunPthreadExitLeaderLiveWorkerScenario()
       pthread_exit(nullptr);
     }
 
-    close(ack_pipe[1]);
+    ack_pipe.CloseWrite();
     WaitForSubscriberNum(publisher, 1);
 
     IPCFrame frame = {};
     FillFrame(frame, 950);
     TEST_ASSERT(publisher.Publish(frame) == LibXR::ErrorCode::OK);
 
-    uint8_t ack = 0;
-    TEST_ASSERT(read(ack_pipe[0], &ack, sizeof(ack)) ==
-                static_cast<ssize_t>(sizeof(ack)));
+    TEST_ASSERT(ack_pipe.Wait());
     // Give leader time to enter 'Z' while worker thread stays alive.
     usleep(40000);
 
@@ -773,7 +821,6 @@ void RunPthreadExitLeaderLiveWorkerScenario()
 
     ExpectChildExit(child, 0);
     VerifyAllSlotsReclaimable(publisher, config.slot_num);
-    close(ack_pipe[0]);
   }
 
   UNUSED(SharedTopic::Remove(topic_name));
@@ -989,25 +1036,23 @@ void RunInvalidConfigAndForkAttachScenario()
     SharedTopic attach_handle(bad_topic);
     TEST_ASSERT(attach_handle.Valid());
 
-    int ready_pipe[2] = {-1, -1};
-    TEST_ASSERT(pipe(ready_pipe) == 0);
+    PipeSignal ready_pipe;
+    ready_pipe.Init();
     pid_t child = fork();
     TEST_ASSERT(child >= 0);
     if (child == 0)
     {
-      close(ready_pipe[0]);
+      ready_pipe.CloseRead();
       SharedSubscriber child_sub(attach_handle);
       if (!child_sub.Valid())
       {
         _exit(93);
       }
-      const uint8_t ready = 1U;
-      if (write(ready_pipe[1], &ready, sizeof(ready)) !=
-          static_cast<ssize_t>(sizeof(ready)))
+      if (!ready_pipe.Send(1U))
       {
         _exit(93);
       }
-      close(ready_pipe[1]);
+      ready_pipe.CloseWrite();
 
       SharedData rx;
       if (child_sub.Wait(rx, LONG_WAIT_MS) != LibXR::ErrorCode::OK || !rx.Valid() ||
@@ -1019,11 +1064,9 @@ void RunInvalidConfigAndForkAttachScenario()
       _exit(0);
     }
 
-    close(ready_pipe[1]);
-    uint8_t ready = 0U;
-    TEST_ASSERT(read(ready_pipe[0], &ready, sizeof(ready)) ==
-                static_cast<ssize_t>(sizeof(ready)));
-    close(ready_pipe[0]);
+    ready_pipe.CloseWrite();
+    TEST_ASSERT(ready_pipe.Wait());
+    ready_pipe.CloseRead();
 
     IPCFrame tx = {};
     FillFrame(tx, 2026U);
