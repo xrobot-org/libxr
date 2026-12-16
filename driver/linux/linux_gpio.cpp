@@ -434,29 +434,35 @@ ErrorCode LinuxGPIO::DisableInterrupt()
   }
 
   ScopedInterruptPause pause(*this, lock);
-  if (interrupt_thread_exit_ || (EnsureConfigured() != ErrorCode::OK))
+  if (interrupt_thread_exit_)
   {
     return ErrorCode::STATE_ERR;
+  }
+  if (!interrupt_enabled_)
+  {
+    if (EnsureConfigured() != ErrorCode::OK)
+    {
+      return ErrorCode::STATE_ERR;
+    }
+    return IsInterruptDirection(current_config_.direction) ? ErrorCode::OK
+                                                           : ErrorCode::ARG_ERR;
   }
   if (!IsInterruptDirection(current_config_.direction))
   {
     return ErrorCode::ARG_ERR;
   }
-  if (!interrupt_enabled_)
+  if (request_fd_ < 0)
   {
+    interrupt_enabled_ = false;
+    ++event_generation_;
     return ErrorCode::OK;
   }
 
   const Configuration inactive_config = ResolveRequestConfig(current_config_, false);
   const ErrorCode ec = ApplyRequestConfig(inactive_config);
-  if (ec != ErrorCode::OK)
-  {
-    return ec;
-  }
-
   interrupt_enabled_ = false;
   ++event_generation_;
-  return ErrorCode::OK;
+  return ec;
 }
 
 ErrorCode LinuxGPIO::SetConfig(Configuration config)

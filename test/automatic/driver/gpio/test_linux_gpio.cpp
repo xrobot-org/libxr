@@ -569,8 +569,51 @@ void TestReconfigIsolatesStaleEventsAndRecoversErrors()
   WaitUntil([&] { return st.calls.load(std::memory_order_acquire) == 3U; });
   TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 3U);
 
-  // 4. 切换回 INPUT 时 Reopen 失败后 request fd 归零无泄漏，随后重试可恢复。
-  // 4. Failed reopen back to INPUT leaves zero leaked request fds and later SetConfig
+  // 4a. DisableInterrupt() 在重开失败时仍须清零逻辑使能态，防止后续 SetConfig
+  // 意外恢复中断。
+  // 4a. Failed reopen inside DisableInterrupt() still clears logical IRQ enable state.
+  chip.fail_get_line = true;
+  TEST_ASSERT(gpio.DisableInterrupt() == ErrorCode::FAILED);
+  TEST_ASSERT(chip.open_request_fds.load() == 0);
+  chip.fail_get_line = false;
+  TEST_ASSERT(gpio.SetConfig({GPIO::Direction::RISING_INTERRUPT, GPIO::Pull::NONE}) ==
+              ErrorCode::OK);
+  TEST_ASSERT(chip.open_request_fds.load() == 1);
+  TEST_ASSERT((chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) == 0U);
+  TEST_ASSERT(gpio.EnableInterrupt() == ErrorCode::OK);
+  TEST_ASSERT((chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) != 0U);
+  chip.PushEvents(1U, GPIO_V2_LINE_EVENT_RISING_EDGE);
+  WaitUntil([&] { return st.calls.load(std::memory_order_acquire) == 4U; });
+  TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 4U);
+
+  // 4b. SetConfig 切中断重开失败留下 fd == -1 后，DisableInterrupt()
+  // 须可清除使能并允许换绑回调。
+  // 4b. After failed interrupt SetConfig (fd == -1), DisableInterrupt() clears enable so
+  //     RegisterCallback() + EnableInterrupt() activates the new callback.
+  chip.fail_get_line = true;
+  TEST_ASSERT(gpio.SetConfig({GPIO::Direction::FALL_INTERRUPT, GPIO::Pull::NONE}) ==
+              ErrorCode::FAILED);
+  TEST_ASSERT(chip.open_request_fds.load() == 0);
+  TEST_ASSERT(gpio.DisableInterrupt() == ErrorCode::OK);
+  static std::atomic<size_t> cb2_calls{0U};
+  cb2_calls.store(0U);
+  static auto cb2 = GPIO::Callback::Create(
+      [](bool, std::atomic<size_t>* c) { c->fetch_add(1U, std::memory_order_release); },
+      &cb2_calls);
+  gpio.RegisterCallback(cb2);
+  chip.fail_get_line = false;
+  TEST_ASSERT(gpio.SetConfig({GPIO::Direction::FALL_INTERRUPT, GPIO::Pull::NONE}) ==
+              ErrorCode::OK);
+  TEST_ASSERT((chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) == 0U);
+  TEST_ASSERT(gpio.EnableInterrupt() == ErrorCode::OK);
+  TEST_ASSERT((chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) != 0U);
+  chip.PushEvents(1U, GPIO_V2_LINE_EVENT_FALLING_EDGE);
+  WaitUntil([&] { return cb2_calls.load(std::memory_order_acquire) == 1U; });
+  TEST_ASSERT(cb2_calls.load(std::memory_order_acquire) == 1U);
+  TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 4U);
+
+  // 5. 切换回 INPUT 时 Reopen 失败后 request fd 归零无泄漏，随后重试可恢复。
+  // 5. Failed reopen back to INPUT leaves zero leaked request fds and later SetConfig
   // recovers.
   chip.fail_get_line = true;
   TEST_ASSERT(gpio.SetConfig({GPIO::Direction::INPUT, GPIO::Pull::NONE}) ==

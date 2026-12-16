@@ -98,10 +98,12 @@ class DatabaseRawSequential : public Database
    * @param key 需要获取的键 / Key to retrieve.
    * @return 找到且记录大小与键一致时返回 `ErrorCode::OK`；键不存在或键名超过
    *         `MAX_KEY_NAME_LENGTH` 返回 `ErrorCode::NOT_FOUND`；记录大小与键不一致返回
-   *         `ErrorCode::FAILED`；键名为空指针返回 `ErrorCode::ARG_ERR`。
+   *         `ErrorCode::FAILED`；键名为空指针或正长度配合空数据指针返回
+   *         `ErrorCode::ARG_ERR`（`{nullptr, 0}` 合法）。
    *         Returns `ErrorCode::OK` if found with a matching size, `ErrorCode::NOT_FOUND`
    *         if absent or name exceeds `MAX_KEY_NAME_LENGTH`, `ErrorCode::FAILED` if the
-   *         stored size differs, and `ErrorCode::ARG_ERR` if `key.name_` is null.
+   *         stored size differs, and `ErrorCode::ARG_ERR` if `key.name_` is null or
+   *         `key.raw_data_.size_ > 0` with null `addr_` (`{nullptr, 0}` is valid).
    * @note 对空指针键名返回 `ErrorCode::ARG_ERR` 时，`Database::Key` 构造函数不会调用
    *       `Add()`，而是直接使用默认值。
    *       When `Get()` returns `ErrorCode::ARG_ERR` for a null key name, `Database::Key`
@@ -114,11 +116,13 @@ class DatabaseRawSequential : public Database
    *        Set the key's value in the database.
    * @param key 目标键 / Target key.
    * @param data 需要存储的新值 / New value to store.
-   * @return 成功返回 `ErrorCode::OK`；键名为空指针、长度超限或数据尺寸超限返回
-   *         `ErrorCode::ARG_ERR`；键不存在或尺寸不匹配返回 `ErrorCode::FAILED`。
-   *         Returns `ErrorCode::OK` on success, `ErrorCode::ARG_ERR` if `key.name_` is
-   *         null or exceeds `MAX_KEY_NAME_LENGTH` or `data.size_` exceeds format limits,
-   *         and `ErrorCode::FAILED` if missing or size mismatches.
+   * @return 成功返回 `ErrorCode::OK`；键名为空指针、长度超限、数据尺寸超限或正长度配合
+   *         空数据指针返回 `ErrorCode::ARG_ERR`（`{nullptr, 0}`
+   * 合法）；键不存在或尺寸不匹配 返回 `ErrorCode::FAILED`。 Returns `ErrorCode::OK` on
+   * success, `ErrorCode::ARG_ERR` if `key.name_` is null or exceeds
+   * `MAX_KEY_NAME_LENGTH`, `data.size_` exceeds format limits, or `data.size_ > 0` with
+   * null `data.addr_` (`{nullptr, 0}` is valid), and `ErrorCode::FAILED` if missing or
+   * size mismatches.
    */
   ErrorCode Set(KeyBase& key, RawData data) override
   {
@@ -129,13 +133,13 @@ class DatabaseRawSequential : public Database
    * @brief 添加新键到数据库
    *        Add a new key to the database.
    * @param key 需要添加的键 / Key to add.
-   * @return 成功返回 `ErrorCode::OK`；键名为空指针、长度超限或数据尺寸超限返回
-   *         `ErrorCode::ARG_ERR`；缓冲区空间不足返回 `ErrorCode::FULL`；同名已存在且
-   *         尺寸不同返回 `ErrorCode::FAILED`。
-   *         Returns `ErrorCode::OK` on success, `ErrorCode::ARG_ERR` if `key.name_` is
-   *         null or exceeds `MAX_KEY_NAME_LENGTH` or payload exceeds format limits,
-   *         `ErrorCode::FULL` if the buffer is full, and `ErrorCode::FAILED` if an
-   *         existing key has a different size.
+   * @return 成功返回 `ErrorCode::OK`；键名为空指针、长度超限、数据尺寸超限或正长度配合
+   *         空数据指针返回 `ErrorCode::ARG_ERR`（`{nullptr, 0}`
+   * 合法）；缓冲区空间不足返回 `ErrorCode::FULL`；同名已存在且尺寸不同返回
+   * `ErrorCode::FAILED`。 Returns `ErrorCode::OK` on success, `ErrorCode::ARG_ERR` if
+   * `key.name_` is null or exceeds `MAX_KEY_NAME_LENGTH`, payload exceeds format limits,
+   * or `size > 0` with null `addr_` (`{nullptr, 0}` is valid), `ErrorCode::FULL` if the
+   * buffer is full, and `ErrorCode::FAILED` if an existing key has a different size.
    */
   ErrorCode Add(KeyBase& key) override
   {
