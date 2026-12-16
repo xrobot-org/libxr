@@ -284,8 +284,9 @@ CH32SPI::CH32SPI(ch32_spi_id_t id, RawData dma_rx, RawData dma_tx, GPIO_TypeDef*
   }
   else
   {
-    SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE | SPI_I2S_IT_RXNE | SPI_I2S_IT_ERR,
-                     DISABLE);
+    SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, DISABLE);
+    SPI_I2S_ITConfig(instance_, SPI_I2S_IT_RXNE, DISABLE);
+    SPI_I2S_ITConfig(instance_, SPI_I2S_IT_ERR, DISABLE);
     const IRQn_Type SPI_IRQ = CH32_SPI_IRQ_MAP[id];
     if (irq_priority.has_value())
     {
@@ -562,7 +563,8 @@ void CH32SPI::StartItDuplex(uint8_t* rx, uint32_t rx_len, const uint8_t* tx,
   it_rx_idx_ = 0U;
   it_tx_idx_ = 0U;
   it_total_ = total;
-  SPI_I2S_ITConfig(instance_, SPI_I2S_IT_RXNE | SPI_I2S_IT_ERR, ENABLE);
+  SPI_I2S_ITConfig(instance_, SPI_I2S_IT_RXNE, ENABLE);
+  SPI_I2S_ITConfig(instance_, SPI_I2S_IT_ERR, ENABLE);
   if (mode_ == SPI_Mode_Master)
   {
     if ((instance_->STATR & SPI_I2S_FLAG_TXE) != 0U)
@@ -641,8 +643,9 @@ void CH32SPI::SpiIRQHandler()
     bool active = false;
     {
       Ch32SpiIrqGuard guard;
-      SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE | SPI_I2S_IT_RXNE | SPI_I2S_IT_ERR,
-                       DISABLE);
+      SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, DISABLE);
+      SPI_I2S_ITConfig(instance_, SPI_I2S_IT_RXNE, DISABLE);
+      SPI_I2S_ITConfig(instance_, SPI_I2S_IT_ERR, DISABLE);
       if (result != ErrorCode::OK)
       {
         if ((instance_->STATR & SPI_I2S_FLAG_RXNE) != 0U)
@@ -702,8 +705,9 @@ void CH32SPI::SpiIRQHandler()
 
   if (!busy_ || it_total_ == 0U)
   {
-    SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE | SPI_I2S_IT_RXNE | SPI_I2S_IT_ERR,
-                     DISABLE);
+    SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, DISABLE);
+    SPI_I2S_ITConfig(instance_, SPI_I2S_IT_RXNE, DISABLE);
+    SPI_I2S_ITConfig(instance_, SPI_I2S_IT_ERR, DISABLE);
     return;
   }
 
@@ -827,6 +831,8 @@ uint32_t CH32SPI::GetMaxBusSpeed() const
   }
   return 0u;
 }
+
+SPI::Prescaler CH32SPI::GetMinPrescaler() const { return SPI::Prescaler::DIV_2; }
 
 // 可用的最大分频枚举值。
 // Maximum available prescaler enumeration.

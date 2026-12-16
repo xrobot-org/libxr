@@ -119,6 +119,10 @@ MSPM0PWM::MSPM0PWM(MSPM0PWM::Resources res)
 
 ErrorCode MSPM0PWM::SetDutyCycle(float value)
 {
+  if (!(value == value))
+  {
+    return ErrorCode::ARG_ERR;
+  }
   if (value < 0.0f)
   {
     value = 0.0f;
@@ -135,11 +139,11 @@ ErrorCode MSPM0PWM::SetDutyCycle(float value)
   switch (count_mode)
   {
     case DL_TIMER_COUNT_MODE_DOWN:
+    case DL_TIMER_COUNT_MODE_UP_DOWN:
       compare_value = static_cast<uint32_t>(static_cast<float>(period) * (1.0f - value));
       break;
 
     case DL_TIMER_COUNT_MODE_UP:
-    case DL_TIMER_COUNT_MODE_UP_DOWN:
       compare_value = static_cast<uint32_t>(static_cast<float>(period) * value);
       break;
 
@@ -200,7 +204,10 @@ ErrorCode MSPM0PWM::SetConfig(Configuration config)
     return ErrorCode::ARG_ERR;
   }
 
-  const uint32_t TOTAL_CYCLES_NEEDED = SOURCE_CLOCK / config.frequency;
+  const DL_TIMER_COUNT_MODE count_mode = DL_Timer_getCounterMode(timer_);
+  const uint32_t mode_mul = (count_mode == DL_TIMER_COUNT_MODE_UP_DOWN) ? 2U : 1U;
+  const uint64_t denom = static_cast<uint64_t>(config.frequency) * mode_mul;
+  const uint32_t TOTAL_CYCLES_NEEDED = static_cast<uint32_t>(SOURCE_CLOCK / denom);
   uint32_t min_total_prescale = (TOTAL_CYCLES_NEEDED + MAX_TIMER_LOAD) >> 16;
   if (min_total_prescale == 0)
   {
@@ -223,12 +230,23 @@ ErrorCode MSPM0PWM::SetConfig(Configuration config)
     best_prescaler = 1;
   }
 
-  uint32_t best_load = (SOURCE_CLOCK / (best_div * best_prescaler * config.frequency));
-  if (best_load == 0)
+  uint32_t best_load = static_cast<uint32_t>(
+      SOURCE_CLOCK / (static_cast<uint64_t>(best_div) * best_prescaler * denom));
+  if (count_mode == DL_TIMER_COUNT_MODE_UP_DOWN)
   {
-    return ErrorCode::NOT_SUPPORT;  // Frequency too high to represent
+    if (best_load == 0 || best_load > MAX_TIMER_LOAD)
+    {
+      return ErrorCode::NOT_SUPPORT;
+    }
   }
-  best_load -= 1;
+  else
+  {
+    if (best_load == 0)
+    {
+      return ErrorCode::NOT_SUPPORT;  // Frequency too high to represent
+    }
+    best_load -= 1;
+  }
 
   DL_Timer_ClockConfig clock_config;
   DL_Timer_getClockConfig(timer_, &clock_config);

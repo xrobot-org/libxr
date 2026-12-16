@@ -1,6 +1,8 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-type-cstyle-cast,performance-no-int-to-ptr)
 #include "ch32_flash.hpp"
 
+#include "ch32_interrupt_guard.h"
+
 using namespace LibXR;
 
 // WCH GCC15 对当前已验证可用的 CH32V2/V3 自擦写路径代码形状很敏感。
@@ -154,9 +156,9 @@ class FlashAccessSession
    */
   FlashAccessSession()
   {
+    irq_state_ = libxr_ch32_interrupt_save_and_disable();
     flash_exit_enhanced_read_if_enabled();
     flash_set_access_clock_half_sysclk();
-    __disable_irq();
     hpre_ = RCC->CFGR0 & RCC_HPRE;
     if (SystemCoreClock > 120000000U)
     {
@@ -174,8 +176,8 @@ class FlashAccessSession
   {
     flash_fast_lock();
     RCC->CFGR0 = (RCC->CFGR0 & ~RCC_HPRE) | hpre_;
-    __enable_irq();
     flash_set_access_clock_sysclk();
+    libxr_ch32_interrupt_restore(irq_state_);
   }
 
   /** @brief 禁用拷贝构造 / Copy construction is disabled. */
@@ -184,7 +186,8 @@ class FlashAccessSession
   FlashAccessSession& operator=(const FlashAccessSession&) = delete;
 
  private:
-  uint32_t hpre_;  ///< 进入时的 AHB 分频 / AHB prescaler on entry
+  uint32_t hpre_;       ///< 进入时的 AHB 分频 / AHB prescaler on entry
+  uint32_t irq_state_;  ///< 进入前的中断使能状态 / Saved IRQ mask on entry
 };
 
 inline void CH32Flash::ClearFlashFlagsOnce() { flash_clear_flags_once(); }

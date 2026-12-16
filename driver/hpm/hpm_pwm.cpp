@@ -41,6 +41,10 @@ ErrorCode HPMPWM::SetDutyCycle(float value)
     return ErrorCode::INIT_ERR;
   }
 
+  if (!(value == value))
+  {
+    return ErrorCode::ARG_ERR;
+  }
   if (value < 0.0f)
   {
     value = 0.0f;
@@ -57,18 +61,38 @@ ErrorCode HPMPWM::SetDutyCycle(float value)
     return ErrorCode::FAILED;
   }
 #elif LIBXR_HPM_GPTMR_PWM_FALLBACK
-  // GPTMR 比较值不允许落在 0 或 reload，避免输出退化成常高/常低。
-  // Keep compare away from 0/reload to avoid constant-high/constant-low output.
-  uint32_t cmp = static_cast<uint32_t>(static_cast<float>(reload_) * value);
-  if (cmp == 0u)
+  const bool active_high = (polarity_ == Polarity::ACTIVE_HIGH);
+  const uint32_t cmp = static_cast<uint32_t>(static_cast<float>(reload_) * value);
+  const bool force_inactive = (value <= 0.0f) || (cmp == 0u);
+  const bool force_active = !force_inactive && ((value >= 1.0f) || (cmp >= reload_));
+
+  if (force_inactive || force_active)
   {
-    cmp = 1u;
+    const bool init_high = force_active ? active_high : !active_high;
+    if (init_high)
+    {
+      gptmr_->CHANNEL[pwm_index_].CR |= GPTMR_CHANNEL_CR_CMPINIT_MASK;
+    }
+    else
+    {
+      gptmr_->CHANNEL[pwm_index_].CR &= ~GPTMR_CHANNEL_CR_CMPINIT_MASK;
+    }
+    // Setting CMP past reload disables comparator toggles so CR.CMPINIT holds steady
+    // 0%/100%.
+    gptmr_update_cmp(gptmr_, pwm_index_, cmp_index_, 0xFFFFFFFFu);
   }
-  else if (cmp >= reload_)
+  else
   {
-    cmp = reload_ - 1u;
+    if (active_high)
+    {
+      gptmr_->CHANNEL[pwm_index_].CR |= GPTMR_CHANNEL_CR_CMPINIT_MASK;
+    }
+    else
+    {
+      gptmr_->CHANNEL[pwm_index_].CR &= ~GPTMR_CHANNEL_CR_CMPINIT_MASK;
+    }
+    gptmr_update_cmp(gptmr_, pwm_index_, cmp_index_, cmp);
   }
-  gptmr_update_cmp(gptmr_, pwm_index_, cmp_index_, cmp);
 #else
   (void)value;
   return ErrorCode::NOT_SUPPORT;
@@ -144,10 +168,10 @@ ErrorCode HPMPWM::SetConfig(Configuration config)
   gptmr_channel_config_t cfg;
   gptmr_channel_get_default_config(gptmr_, &cfg);
   cfg.mode = gptmr_work_mode_no_capture;
-  cfg.cmp_initial_polarity_high = (polarity_ == Polarity::ACTIVE_HIGH);
+  cfg.cmp_initial_polarity_high = (polarity_ != Polarity::ACTIVE_HIGH);
   cfg.enable_cmp_output = true;
   cfg.reload = reload_;
-  cfg.cmp[cmp_index_] = reload_ / 2u;
+  cfg.cmp[cmp_index_] = 0xFFFFFFFFu;
   cfg.cmp[reload_cmp_index] = reload_;
 
   if (gptmr_channel_config(gptmr_, pwm_index_, &cfg, false) != status_success)
@@ -184,8 +208,16 @@ ErrorCode HPMPWM::Enable()
 ErrorCode HPMPWM::Disable()
 {
 #if LIBXR_HPM_PWM_SUPPORTED
+  if (!configured_ || pwm_ == nullptr)
+  {
+    return ErrorCode::INIT_ERR;
+  }
   pwm_stop_counter(pwm_);
 #elif LIBXR_HPM_GPTMR_PWM_FALLBACK
+  if (!configured_ || gptmr_ == nullptr)
+  {
+    return ErrorCode::INIT_ERR;
+  }
   gptmr_stop_counter(gptmr_, pwm_index_);
 #else
   return ErrorCode::NOT_SUPPORT;

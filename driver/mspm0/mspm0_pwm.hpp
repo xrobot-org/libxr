@@ -46,13 +46,13 @@ class MSPM0PWM : public PWM
    */
   static uint32_t SourceClockFromSysCfg(GPTIMER_Regs* timer, uint32_t timer_clock_hz);
 
-  ErrorCode SetDutyCycle(float value);
+  ErrorCode SetDutyCycle(float value) override;
 
-  ErrorCode SetConfig(Configuration config);
+  ErrorCode SetConfig(Configuration config) override;
 
-  ErrorCode Enable();
+  ErrorCode Enable() override;
 
-  ErrorCode Disable();
+  ErrorCode Disable() override;
 
  private:
   GPTIMER_Regs* timer_;
