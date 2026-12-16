@@ -54,15 +54,15 @@ void LineFeed()
 {
   if (MODE == Mode::CRLF)
   {
-    write_stream_ << ConstRawData("\r\n");
+    WriteOutput("\r\n");
   }
   else if (MODE == Mode::LF)
   {
-    write_stream_ << ConstRawData('\n');
+    WriteOutput('\n');
   }
   else if (MODE == Mode::CR)
   {
-    write_stream_ << ConstRawData('\r');
+    WriteOutput('\r');
   }
 }
 
@@ -77,8 +77,10 @@ void LineFeed()
 void UpdateDisplayPosition()
 {
   const size_t cursor = static_cast<size_t>(static_cast<int>(input_len_) + offset_);
-  write_stream_ << ConstRawData(KEY_SAVE) << ConstRawData(CLEAR_BEHIND)
-                << ConstRawData(&input_line_[cursor], -offset_) << ConstRawData(KEY_LOAD);
+  WriteOutput(KEY_SAVE);
+  WriteOutput(CLEAR_BEHIND);
+  WriteOutput(ConstRawData(&input_line_[cursor], -offset_));
+  WriteOutput(KEY_LOAD);
 }
 
 /**
@@ -143,7 +145,7 @@ void DisplayChar(char data)
     else
     {
       const size_t pos = static_cast<size_t>(static_cast<int>(input_len_) - 1 + offset_);
-      write_stream_ << ConstRawData(input_line_[pos]);
+      WriteOutput(input_line_[pos]);
     }
     if (offset_ != 0)
     {
@@ -201,7 +203,7 @@ void DeleteChar()
     }
     else
     {
-      write_stream_ << ConstRawData(DELETE_CHAR);
+      WriteOutput(DELETE_CHAR);
     }
 
     if (offset_ != 0)
@@ -217,17 +219,18 @@ void DeleteChar()
  */
 void ShowHeader()
 {
-  write_stream_ << ConstRawData(ramfs_.root_.GetName(), strlen(ramfs_.root_.GetName()));
+  WriteOutput(ConstRawData(ramfs_.root_.GetName(), strlen(ramfs_.root_.GetName())));
   if (current_dir_ == &ramfs_.root_)
   {
-    write_stream_ << ConstRawData(":/");
+    WriteOutput(":/");
   }
   else
   {
-    write_stream_ << ConstRawData(":") << ConstRawData(current_dir_->GetName());
+    WriteOutput(":");
+    WriteOutput(current_dir_->GetName());
   }
 
-  write_stream_ << ConstRawData("$ ");
+  WriteOutput("$ ");
 }
 
 /**
@@ -249,9 +252,9 @@ void ShowTruncatedLineNotice()
     value /= 10;
   } while (value != 0);
 
-  write_stream_ << ConstRawData("Line truncated to ")
-                << ConstRawData(&digits[pos], sizeof(digits) - pos)
-                << ConstRawData(" characters (MAX_LINE_SIZE).");
+  WriteOutput("Line truncated to ");
+  WriteOutput(ConstRawData(&digits[pos], sizeof(digits) - pos));
+  WriteOutput(" characters (MAX_LINE_SIZE).");
   LineFeed();
 }
 
@@ -259,13 +262,13 @@ void ShowTruncatedLineNotice()
  * @brief  清除当前行
  *         Clears the current line
  */
-void ClearLine() { write_stream_ << ConstRawData(CLEAR_LINE); }
+void ClearLine() { WriteOutput(CLEAR_LINE); }
 
 /**
  * @brief  清除整个终端屏幕
  *         Clears the entire terminal screen
  */
-void Clear() { write_stream_ << ConstRawData(CLEAR_ALL); }
+void Clear() { WriteOutput(CLEAR_ALL); }
 
 /**
  * @brief  显示历史记录中的输入行，更新终端显示
@@ -283,11 +286,11 @@ void ShowHistory()
   if (history_index_ >= 0)
   {
     const auto& line = HistoryFromNewest(history_index_);
-    write_stream_ << ConstRawData(line.data(), HistoryLineSize(line));
+    WriteOutput(ConstRawData(line.data(), HistoryLineSize(line)));
   }
   else
   {
-    write_stream_ << ConstRawData(input_line_.data(), input_len_);
+    WriteOutput(ConstRawData(input_line_.data(), input_len_));
   }
 }
 
