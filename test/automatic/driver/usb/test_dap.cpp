@@ -2985,6 +2985,123 @@ void TestV2AsyncForwardPipeline()
 }
 
 /**
+ * @brief 异步响应等暂存槽背压期间（async_resp_waiting_ != 0）即使命令队列非空也不空转
+ *        Backpressure regression (Greptile Issue 1): while SubmitAsyncResponse waits on
+ *        full staging slots, queued OUT commands must not cause WaitForWork(consume_wake)
+ *        to return OK immediately and busy-spin
+ */
+void TestV2AsyncRespBackpressureNoSpin()
+{
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);
+
+  // 发 3 条命令先填满 2 个 IN 槽 + 1 个暂存槽（并再放 1 条待取命令在 cmd_pool_ 里）
+  // Queue 4 commands; take 2 to occupy IN, submit 4 more staged responses to fill pool,
+  // and keep the 3rd/4th commands queued inside cmd_pool_ (cmd_queued_ != 0)
+  for (int i = 0; i < 4; ++i)
+  {
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+  }
+  uint8_t cmd_buf[64] = {};
+  uint16_t cmd_len = 0U;
+  uint32_t epoch = 0U;
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  // 此刻仍有 2 条命令留在 cmd_pool_ (cmd_queued_ == 2) / 2 commands remain queued
+  for (uint8_t i = 0U; i < 6U; ++i)
+  {
+    const uint8_t ok_resp[] = {INFO, 1U, i};
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, ok_resp, sizeof(ok_resp)));
+  }
+
+  // 再提交第 7 条触发暂存池满（async_resp_waiting_ = 1）
+  // 7th submit hits full staging pool and arms async_resp_waiting_ = 1
+  const uint8_t blocked_resp[] = {INFO, 1U, 0xEEU};
+  TEST_ASSERT(!b.dap.SubmitAsyncResponse(epoch, blocked_resp, sizeof(blocked_resp)));
+
+  // 虽然 cmd_queued_ != 0，非阻塞 WaitForWork(0, true) 必须返回 TIMEOUT（不得空转）
+  // Even though cmd_queued_ != 0, WaitForWork(0, true) must return TIMEOUT (no spin)
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  // 阻塞调用 WaitForWork(1000, true) 必须真正挂起 WaitArmed()，直到 InDone 释放暂存槽
+  // Blocking WaitForWork(1000, true) must arm sleep until InDone frees a staging slot
+  std::atomic<uint32_t> wait_res{99U};
+  std::thread waiter(
+      [&]
+      {
+        const ErrorCode ec = b.dap.WaitForWork(1000U, true);
+        wait_res.store(static_cast<uint32_t>(ec), std::memory_order_release);
+      });
+  TEST_ASSERT(WaitUntil([&] { return b.dap.WaitArmed(); }));
+  InDone(b.dev, b.hw.ep1_in);
+  waiter.join();
+  TEST_ASSERT(wait_res.load(std::memory_order_acquire) ==
+              static_cast<uint32_t>(ErrorCode::OK));
+
+  // 重试提交成功后 async_resp_waiting_ 清零，其余待取命令立即可被 WaitForWork 感知
+  // Retry submit clears async_resp_waiting_, so remaining queued commands become visible
+  TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, blocked_resp, sizeof(blocked_resp)));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  b.DrainIn();
+  TEST_ASSERT(Responses(b.hw.ep1_in).size() == 7U);
+}
+
+template <typename WorkerFn>
+void RunConcurrentInterleaving(size_t count, WorkerFn&& make_worker,
+                               bool run_initial_sync = false)
+{
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  if (run_initial_sync)
+  {
+    Run(b.dap);
+  }
+  const std::vector<Exchange> script = Script(count);
+  const size_t total = StreamLength(script);
+  size_t next = 0U;  // 仅 owner / Owner only
+  std::atomic<uint32_t> stop{0U};
+
+  auto irq = [&](bool isr)
+  {
+    if (b.hw.ep1_in.inflight)
+    {
+      b.hw.ep1_in.Done(isr, b.hw.ep1_in.LastLength());
+    }
+    if (b.hw.ep2_out.inflight && next < script.size())
+    {
+      b.hw.ep2_out.HostSends(isr, script[next++].command);
+    }
+  };
+
+  std::thread worker = make_worker(b, stop);
+  std::thread interrupt(
+      [&]
+      {
+        while (stop.load(std::memory_order_acquire) == 0U)
+        {
+          b.dev.Irq(irq);
+        }
+      });
+
+  TEST_ASSERT(WaitUntil([&] { return b.hw.ep1_in.transfer_count.load() >= total; }, 120));
+  stop.store(1U, std::memory_order_release);
+  worker.join();
+  interrupt.join();
+
+  CheckStream(b.hw.ep1_in.transfers, script);
+  TEST_ASSERT(!b.dap.HasPendingStepCommand());
+  TEST_ASSERT(b.dap.Step(0U) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.Step(10U) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+}
+
+/**
  * @brief Owner 与 Step 并发交错：覆盖 fast-path Step / WaitForWork 阻塞及
  *        TryTakeCommand / SubmitAsyncResponse 异步流水；空闲后 Step(0/10) 与
  *        WaitForWork(0) 严格返回 TIMEOUT（无残留令牌或虚假 OK）
@@ -2996,164 +3113,87 @@ void TestV2OwnerStepInterleaving()
 {
   // 1. 并发 Step(0) + WaitForWork(2, false) / 阻塞 Step(2) 与 Owner 无休眠交错
   // Concurrent Step(0)+WaitForWork(2, false) and Step(2) interleaved with tight Owner
-  {
-    V2Bench b;
-    Enumerate(b.dev, b.hw);
-    const std::vector<Exchange> script = Script(400U);
-    const size_t total = StreamLength(script);
-    size_t next = 0U;  // 仅 owner / Owner only
-    std::atomic<uint32_t> stop{0U};
-    std::atomic<uint32_t> spurious_ok{0U};
-
-    auto irq = [&](bool isr)
-    {
-      if (b.hw.ep1_in.inflight)
+  std::atomic<uint32_t> spurious_ok{0U};
+  RunConcurrentInterleaving(
+      400U,
+      [&](V2Bench& b, std::atomic<uint32_t>& stop)
       {
-        b.hw.ep1_in.Done(isr, b.hw.ep1_in.LastLength());
-      }
-      if (b.hw.ep2_out.inflight && next < script.size())
-      {
-        b.hw.ep2_out.HostSends(isr, script[next++].command);
-      }
-    };
-
-    std::thread step(
-        [&]
-        {
-          uint32_t iter = 0U;
-          while (stop.load(std::memory_order_acquire) == 0U)
-          {
-            if ((iter++ & 1U) == 0U)
+        return std::thread(
+            [&]
             {
-              if (b.dap.WaitForWork(2U, false) == ErrorCode::OK)
+              uint32_t iter = 0U;
+              while (stop.load(std::memory_order_acquire) == 0U)
               {
-                if (b.dap.Step(0U) != ErrorCode::OK)
+                if ((iter++ & 1U) == 0U)
                 {
-                  std::this_thread::yield();
+                  if (b.dap.WaitForWork(2U, false) == ErrorCode::OK &&
+                      b.dap.Step(0U) != ErrorCode::OK)
+                  {
+                    std::this_thread::yield();
+                  }
+                }
+                else
+                {
+                  (void)b.dap.Step(2U);
                 }
               }
-            }
-            else
-            {
-              (void)b.dap.Step(2U);
-            }
-          }
-          // 静止后再确认无虚假 OK / Once idle, verify zero spurious OK
-          if (b.dap.Step(0U) == ErrorCode::OK)
-          {
-            spurious_ok.fetch_add(1U, std::memory_order_release);
-          }
-        });
-
-    std::thread interrupt(
-        [&]
-        {
-          while (stop.load(std::memory_order_acquire) == 0U)
-          {
-            b.dev.Irq(irq);
-          }
-        });
-
-    TEST_ASSERT(
-        WaitUntil([&] { return b.hw.ep1_in.transfer_count.load() >= total; }, 120));
-    stop.store(1U, std::memory_order_release);
-    step.join();
-    interrupt.join();
-
-    CheckStream(b.hw.ep1_in.transfers, script);
-    TEST_ASSERT(spurious_ok.load(std::memory_order_acquire) == 0U);
-    TEST_ASSERT(!b.dap.HasPendingStepCommand());
-    TEST_ASSERT(b.dap.Step(0U) == ErrorCode::TIMEOUT);
-    TEST_ASSERT(b.dap.Step(10U) == ErrorCode::TIMEOUT);
-    TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
-    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
-  }
+              if (b.dap.Step(0U) == ErrorCode::OK)
+              {
+                spurious_ok.fetch_add(1U, std::memory_order_release);
+              }
+            });
+      },
+      false);
+  TEST_ASSERT(spurious_ok.load(std::memory_order_acquire) == 0U);
 
   // 2. 并发 Owner 与 TryTakeCommand / SubmitAsyncResponse + WaitForWork(2, true)
   // Concurrent Owner with TryTakeCommand / SubmitAsyncResponse + WaitForWork(2, true)
-  {
-    V2Bench b;
-    Enumerate(b.dev, b.hw);
-    Run(b.dap);
-    const std::vector<Exchange> script = Script(300U);
-    const size_t total = StreamLength(script);
-    size_t next = 0U;  // 仅 owner / Owner only
-    std::atomic<uint32_t> stop{0U};
-
-    auto irq = [&](bool isr)
-    {
-      if (b.hw.ep1_in.inflight)
+  RunConcurrentInterleaving(
+      300U,
+      [](V2Bench& b, std::atomic<uint32_t>& stop)
       {
-        b.hw.ep1_in.Done(isr, b.hw.ep1_in.LastLength());
-      }
-      if (b.hw.ep2_out.inflight && next < script.size())
-      {
-        b.hw.ep2_out.HostSends(isr, script[next++].command);
-      }
-    };
-
-    std::thread forwarder(
-        [&]
-        {
-          uint8_t cmd[1024] = {};
-          uint8_t resp[1024] = {};
-          uint16_t cmd_len = 0U;
-          uint32_t cmd_epoch = 0U;
-          bool pending_resp = false;
-          uint16_t pending_len = 0U;
-          uint32_t pending_epoch = 0U;
-
-          while (stop.load(std::memory_order_acquire) == 0U)
-          {
-            if (pending_resp)
+        return std::thread(
+            [&]
             {
-              if (b.dap.SubmitAsyncResponse(pending_epoch, resp, pending_len))
+              uint8_t cmd[1024] = {};
+              uint8_t resp[1024] = {};
+              uint16_t cmd_len = 0U;
+              uint32_t cmd_epoch = 0U;
+              bool pending_resp = false;
+              uint16_t pending_len = 0U;
+              uint32_t pending_epoch = 0U;
+
+              while (stop.load(std::memory_order_acquire) == 0U)
               {
-                pending_resp = false;
-              }
-              else
-              {
+                if (pending_resp)
+                {
+                  if (b.dap.SubmitAsyncResponse(pending_epoch, resp, pending_len))
+                  {
+                    pending_resp = false;
+                  }
+                  else
+                  {
+                    (void)b.dap.WaitForWork(2U, true);
+                  }
+                  continue;
+                }
+                if (b.dap.TryTakeCommand(cmd, sizeof(cmd), cmd_len, cmd_epoch))
+                {
+                  uint16_t rlen = 0U;
+                  (void)b.dap.ExecuteExternal(cmd, cmd_len, resp, sizeof(resp), rlen);
+                  if (rlen > 0U && !b.dap.SubmitAsyncResponse(cmd_epoch, resp, rlen))
+                  {
+                    pending_resp = true;
+                    pending_len = rlen;
+                    pending_epoch = cmd_epoch;
+                  }
+                  continue;
+                }
                 (void)b.dap.WaitForWork(2U, true);
               }
-              continue;
-            }
-            if (b.dap.TryTakeCommand(cmd, sizeof(cmd), cmd_len, cmd_epoch))
-            {
-              uint16_t rlen = 0U;
-              (void)b.dap.ExecuteExternal(cmd, cmd_len, resp, sizeof(resp), rlen);
-              if (rlen > 0U && !b.dap.SubmitAsyncResponse(cmd_epoch, resp, rlen))
-              {
-                pending_resp = true;
-                pending_len = rlen;
-                pending_epoch = cmd_epoch;
-              }
-              continue;
-            }
-            (void)b.dap.WaitForWork(2U, true);
-          }
-        });
-
-    std::thread interrupt(
-        [&]
-        {
-          while (stop.load(std::memory_order_acquire) == 0U)
-          {
-            b.dev.Irq(irq);
-          }
-        });
-
-    TEST_ASSERT(
-        WaitUntil([&] { return b.hw.ep1_in.transfer_count.load() >= total; }, 120));
-    stop.store(1U, std::memory_order_release);
-    forwarder.join();
-    interrupt.join();
-
-    CheckStream(b.hw.ep1_in.transfers, script);
-    TEST_ASSERT(b.dap.Step(0U) == ErrorCode::TIMEOUT);
-    TEST_ASSERT(b.dap.Step(10U) == ErrorCode::TIMEOUT);
-    TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
-    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
-  }
+            });
+      },
+      true);
 }
 
 }  // namespace
@@ -3180,5 +3220,6 @@ void test_usb_dap()
   TestV2SessionResetGate();
   TestV2WaitForWorkAndWakeStep();
   TestV2AsyncForwardPipeline();
+  TestV2AsyncRespBackpressureNoSpin();
   TestV2OwnerStepInterleaving();
 }

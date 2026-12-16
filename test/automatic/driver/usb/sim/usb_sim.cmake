@@ -36,3 +36,12 @@ usb_sim_program(test_dap_replay "${DAP_SIM_DIR}/test_dap_replay.cpp")
 target_compile_definitions(test_dap_replay PRIVATE DAP_REPLAY_DIR="${DAP_SIM_DIR}/replay")
 add_test(NAME dap_replay COMMAND test_dap_replay)
 set_tests_properties(dap_replay PROPERTIES TIMEOUT 120)
+
+find_program(DAP_WAKE_PYTHON3_EXECUTABLE python3)
+if(DAP_WAKE_PYTHON3_EXECUTABLE)
+  add_test(
+    NAME dap_wake_model
+    COMMAND ${DAP_WAKE_PYTHON3_EXECUTABLE} "${USB_SIM_DIR}/../check_dap_wake_model.py"
+  )
+  set_tests_properties(dap_wake_model PROPERTIES TIMEOUT 30)
+endif()
