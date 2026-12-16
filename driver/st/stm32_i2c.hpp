@@ -11,6 +11,7 @@
 #undef I2C
 #endif
 
+#include "driver_async_condition.hpp"
 #include "i2c.hpp"
 #include "libxr_assert.hpp"
 
@@ -57,8 +58,16 @@ class STM32I2C : public I2C
   /**
    * @brief 构造 I2C 对象 / Construct I2C object
    * @param hi2c HAL I2C 句柄 / HAL I2C handle
-   * @param buff 内部暂存缓冲区（用于 DMA 与两段写拼包）/ Internal staging buffer
-   *             (used for DMA and concatenated two-part writes)
+   * @param buff 内部暂存缓冲区（用于 DMA 与两段写拼包；带 D-Cache 且启用 DMA 时须按缓存行
+   *             地址与长度对齐） / Internal staging buffer (used for DMA and two-part
+   * writes; cache-line aligned address and size multiple on D-Cache MCUs with DMA)
+   * @note 构造前需启用对应 I2C 事件/全局 NVIC 中断（以及所配置 DMA 通道/流中断）、
+   *       注册 `DriverAsyncCondition` 节拍源，并链接 `driver/st` 的
+   *       `HAL_I2C_EV/ER_IRQHandler` `--wrap` 选项。
+   *       Requires the I2C event/combined NVIC IRQ enabled (plus any configured DMA
+   *       stream/channel IRQ so `HAL_DMA_Abort_IT` completes asynchronously), a
+   *       registered `DriverAsyncCondition` tick source, and `driver/st` linker wraps
+   *       on `HAL_I2C_EV/ER_IRQHandler`.
    */
   STM32I2C(I2C_HandleTypeDef* hi2c, RawData buff);
 
@@ -193,8 +202,37 @@ class STM32I2C : public I2C
    */
   void HandleMasterTxComplete();
 
+  /**
+   * @brief 转发并仲裁包装后的 HAL I2C EV/ER 中断 / Dispatch wrapped HAL I2C EV/ER IRQ
+   *        and arbitrate software timeout retirement.
+   * @param hi2c HAL I2C 句柄 / HAL I2C handle.
+   * @param real_handler 真实 ST HAL 中断入口 / Real HAL IRQ handler pointer.
+   */
+  static void DispatchWrappedIrq(I2C_HandleTypeDef* hi2c,
+                                 void (*real_handler)(I2C_HandleTypeDef*));
+
   static STM32I2C* map[STM32_I2C_NUMBER];  ///< 按实例 ID 索引的驱动映射表 / Driver map
                                            ///< indexed by I2C ID. NOLINT
+
+ private:
+  static bool OnTimeoutCheck(void* arg);
+  static void OnTimeoutDone(void* arg, ErrorCode ec);
+
+  uint32_t PrepareTransfer(size_t wire_bytes, SeqPhase phase, uint16_t seq_addr,
+                           bool dma_read, RawData read_buff, Callback callback);
+  ErrorCode CompleteTransferStart(uint32_t gen, HAL_StatusTypeDef status, bool in_isr);
+  void HandleWrappedIrq(I2C_HandleTypeDef* hi2c,
+                        void (*real_handler)(I2C_HandleTypeDef*));
+
+  DriverAsyncCondition watchdog_;
+  IRQn_Type ev_irqn_ = NonMaskableInt_IRQn;
+  uint32_t clock_speed_hz_ = 100000U;
+  uint32_t gen_counter_ = 0U;
+  uint32_t active_gen_ = 0U;
+  uint32_t watchdog_armed_gen_ = 0U;
+  uint32_t watchdog_timeout_gen_ = 0U;
+  uint32_t watchdog_budget_ms_ = 20U;
+  uint8_t irq_nesting_ = 0U;
 };
 }  // namespace LibXR
 

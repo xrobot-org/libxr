@@ -151,6 +151,12 @@ class SPI : public Bus
   virtual uint32_t GetMaxBusSpeed() const = 0;
 
   /**
+   * @brief 获取 SPI 设备的最小分频系数 / Gets the minimum prescaler of the SPI device.
+   * @return SPI 设备的最小分频系数 / The minimum prescaler of the SPI device.
+   */
+  virtual Prescaler GetMinPrescaler() const { return Prescaler::DIV_1; }
+
+  /**
    * @brief 获取 SPI 设备的最大分频系数 / Gets the maximum prescaler of the SPI device.
    * @return SPI 设备的最大分频系数 / The maximum prescaler of the SPI device.
    */
@@ -198,9 +204,13 @@ class SPI : public Bus
       target_max_bus_speed = t;
     }
 
+    const Prescaler P_FASTEST = GetMinPrescaler();
+    const uint8_t MIN_IDX = static_cast<uint8_t>(P_FASTEST);
     const uint8_t MAX_IDX = static_cast<uint8_t>(GetMaxPrescaler());
 
+    ASSERT(MIN_IDX != static_cast<uint8_t>(Prescaler::UNKNOWN));
     ASSERT(MAX_IDX != static_cast<uint8_t>(Prescaler::UNKNOWN));
+    ASSERT(MIN_IDX <= MAX_IDX);
 
     auto fits = [&](Prescaler p) -> bool
     {
@@ -223,7 +233,7 @@ class SPI : public Bus
 
     if (increase)
     {
-      for (uint8_t i = 0; i <= MAX_IDX; ++i)
+      for (uint8_t i = MIN_IDX; i <= MAX_IDX; ++i)
       {
         Prescaler p = static_cast<Prescaler>(i);
         if (fits(p))
@@ -234,7 +244,7 @@ class SPI : public Bus
     }
     else
     {
-      for (int i = static_cast<int>(MAX_IDX); i >= 0; --i)
+      for (int i = static_cast<int>(MAX_IDX); i >= static_cast<int>(MIN_IDX); --i)
       {
         Prescaler p = static_cast<Prescaler>(i);
         if (fits(p))
@@ -244,13 +254,13 @@ class SPI : public Bus
       }
     }
 
-    const uint32_t F_FASTEST = SRC / PrescalerToDiv(Prescaler::DIV_1);
+    const uint32_t F_FASTEST = SRC / PrescalerToDiv(P_FASTEST);
     const Prescaler P_SLOWEST = static_cast<Prescaler>(MAX_IDX);
     const uint32_t F_SLOWEST = SRC / PrescalerToDiv(P_SLOWEST);
 
     if (target_min_bus_speed && F_FASTEST < target_min_bus_speed)
     {
-      return Prescaler::DIV_1;
+      return P_FASTEST;
     }
     if (target_max_bus_speed && F_SLOWEST > target_max_bus_speed)
     {
@@ -259,7 +269,7 @@ class SPI : public Bus
 
     if (increase)
     {
-      for (uint8_t i = 0; i <= MAX_IDX; ++i)
+      for (uint8_t i = MIN_IDX; i <= MAX_IDX; ++i)
       {
         Prescaler p = static_cast<Prescaler>(i);
         const uint32_t F = SRC / PrescalerToDiv(p);
@@ -272,7 +282,7 @@ class SPI : public Bus
     }
     else
     {
-      for (int i = static_cast<int>(MAX_IDX); i >= 0; --i)
+      for (int i = static_cast<int>(MAX_IDX); i >= static_cast<int>(MIN_IDX); --i)
       {
         Prescaler p = static_cast<Prescaler>(i);
         const uint32_t F = SRC / PrescalerToDiv(p);
@@ -281,7 +291,7 @@ class SPI : public Bus
           return p;
         }
       }
-      return Prescaler::DIV_1;
+      return P_FASTEST;
     }
   }
 
