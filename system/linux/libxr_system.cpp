@@ -172,6 +172,8 @@ void LibXR::PlatformInit(uint32_t timer_pri, uint32_t timer_stack_depth)
     stdo_sem.Post();
   };
 
+  (void)LibXR::STDIO::EnsureWriteMutex();
+
   LibXR::STDIO::write_ = new LibXR::WritePort(32, host_stdio_queue_bytes);
 
   *LibXR::STDIO::write_ = write_fun;

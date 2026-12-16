@@ -288,6 +288,51 @@ void test_rw_write_port_block_detached_retirement_race()
 
   JoinThreadIfNeeded(consumer);
 }
+void test_rw_write_port_inline_callback_reconfigures_op_to_block()
+{
+  // 内联完成回调把 op 原地改写为 BLOCK 时，已完成的写调用不得转入阻塞等待。
+  // Reconfiguring op to BLOCK inside an inline completion callback must not make the
+  // already-completed write block.
+  using namespace LibXR;
+
+  WritePort w(2, 16);
+  w = [](WritePort& port, bool in_isr)
+  {
+    auto queue = port.GetWriteQueue(in_isr);
+    if (!queue.Empty())
+    {
+      uint8_t sink[16];
+      TEST_ASSERT(queue.AvailableSize() <= sizeof(sink));
+      queue.PopAll(sink);
+    }
+  };
+
+  struct RearmContext
+  {
+    WriteOperation* op;
+    Semaphore* block_sem;
+    uint32_t calls = 0U;
+  };
+
+  Semaphore block_sem;
+  WriteOperation op;
+  RearmContext ctx{&op, &block_sem};
+  auto cb = WriteOperation::Callback::Create(
+      [](bool, RearmContext* c, ErrorCode ec)
+      {
+        TEST_ASSERT(ec == ErrorCode::OK);
+        c->calls++;
+        *c->op = WriteOperation(*c->block_sem, ASYNC_TIMEOUT_MS);
+      },
+      &ctx);
+  op = WriteOperation(cb);
+
+  static const uint8_t TX[] = {0xAA, 0xBB, 0xCC};
+  TEST_ASSERT(w(ConstRawData{TX, sizeof(TX)}, op) == ErrorCode::OK);
+  TEST_ASSERT(ctx.calls == 1U);
+  TEST_ASSERT(block_sem.Value() == 0U);
+  TEST_ASSERT(w.Size() == 0U);
+}
 }  // namespace
 
 void test_write_port()
@@ -331,4 +376,5 @@ void test_write_port()
   test_rw_write_port_block_pending_result_propagates();
   test_rw_write_port_block_reused_waiter_discards_stale_signal();
   test_rw_write_port_block_detached_retirement_race();
+  test_rw_write_port_inline_callback_reconfigures_op_to_block();
 }

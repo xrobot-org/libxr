@@ -6,6 +6,8 @@
  * Check quantization error, endpoints, clamping, zero, one-bit encoding and infinities.
  */
 
+#include <cmath>
+
 #include "float_encoder.hpp"
 #include "libxr_def.hpp"
 #include "test.hpp"
@@ -146,5 +148,32 @@ void test_float_encoder()
     // Behavior of NaN is undefined; main goal is to ensure no crash
 
     UNUSED(decoded_nan && decoded_inf && decoded_ninf);
+  }
+
+  // 9. Asymmetric finite range where max - min rounds up in binary32
+  {
+    FloatEncoder<BITS> asymmetric(-16777216.0f, 3.0f);
+    const float decoded_max = asymmetric.Decode(asymmetric.MaxInt());
+    TEST_ASSERT(decoded_max == 3.0f);
+    const float decoded_near_max = asymmetric.Decode(asymmetric.MaxInt() - 1U);
+    TEST_ASSERT(decoded_near_max >= -16777216.0f && decoded_near_max <= 3.0f);
+  }
+
+  // 10. Bits >= 25 with float & sizeof preservation: rounding MaxInt() must never exceed
+  // MaxInt()
+  {
+    static_assert(sizeof(FloatEncoder<BITS, float>) == 12U);
+    static_assert(sizeof(FloatEncoder<BITS, double>) == 24U);
+
+    FloatEncoder<25> enc25(0.0f, 1.0f);
+    TEST_ASSERT(enc25.Encode(0.0f) == 0U);
+    TEST_ASSERT(enc25.Encode(1.0f) == 33554431U);
+    TEST_ASSERT(enc25.Encode(INFINITY) == 33554431U);
+    TEST_ASSERT(enc25.Encode(0.5f) <= 33554431U);
+    TEST_ASSERT(enc25.Decode(33554431U) == 1.0f);
+
+    FloatEncoder<31> enc31(-1.0f, 1.0f);
+    TEST_ASSERT(enc31.Encode(1.0f) == enc31.MaxInt());
+    TEST_ASSERT(enc31.Decode(enc31.MaxInt()) == 1.0f);
   }
 }

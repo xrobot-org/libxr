@@ -476,6 +476,14 @@ add_test(
 )
 set_tests_properties(shared_resource_model PROPERTIES TIMEOUT 30)
 
+add_test(
+  NAME latest_snapshot_model
+  COMMAND
+    "${XR_TEST_PYTHON3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/structure/latest_snapshot/check_latest_snapshot_model.py"
+)
+set_tests_properties(latest_snapshot_model PROPERTIES TIMEOUT 30)
+
 add_test(NAME bus_model
          COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"
                  "${CMAKE_CURRENT_SOURCE_DIR}/driver/bus/check_bus_model.py"
@@ -488,10 +496,9 @@ add_test(NAME i2c_watchdog_model
 )
 set_tests_properties(i2c_watchdog_model PROPERTIES TIMEOUT 30)
 
-add_test(
-  NAME webots_barrier_model
-  COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"
-          "${CMAKE_CURRENT_SOURCE_DIR}/system/webots/check_webots_barrier_model.py"
+add_test(NAME webots_barrier_model
+         COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/system/webots/check_webots_barrier_model.py"
 )
 set_tests_properties(webots_barrier_model PROPERTIES TIMEOUT 30)
 

@@ -34,6 +34,8 @@ class FloatEncoder
    *
    * @param min 最小浮点值 / Minimum float value.
    * @param max 最大浮点值 / Maximum float value.
+   * @pre `min` 与 `max` 均为有限值、满足 `min < max` 且 `max - min` 为有限值 /
+   *      `min`, `max`, and `max - min` must be finite with `min < max`.
    */
   FloatEncoder(Scalar min, Scalar max) : min_(min), max_(max), range_(max - min) {}
 
@@ -42,13 +44,16 @@ class FloatEncoder
    *        Encodes a float to unsigned integer in range [0, 2^Bits - 1].
    *
    * @param value 输入的浮点数值 / Input float value.
-   * @return 对应的整数编码值 / Encoded unsigned integer.
+   * @return 对应的整数编码值，保证不超过 `MaxInt()` / Encoded unsigned integer,
+   *         guaranteed not to exceed `MaxInt()`.
    */
   uint32_t Encode(Scalar value) const
   {
     Scalar clamped = std::fmin(std::fmax(value, min_), max_);
     Scalar norm = (clamped - min_) / range_;
-    return static_cast<uint32_t>(std::round(norm * MaxInt()));
+
+    const uint32_t encoded = static_cast<uint32_t>(std::round(norm * MaxInt()));
+    return (encoded > MaxInt()) ? MaxInt() : encoded;
   }
 
   /**
@@ -56,12 +61,22 @@ class FloatEncoder
    *        Decodes an unsigned integer to float.
    *
    * @param encoded 编码后的整数 / Encoded unsigned integer.
-   * @return 对应的浮点数值 / Decoded float value.
+   * @return 对应的浮点数值，保证落在 `[min, max]` 内 / Decoded float value, clamped
+   *         to `[min, max]`.
    */
   Scalar Decode(uint32_t encoded) const
   {
+    if (encoded == 0U)
+    {
+      return min_;
+    }
+    if (encoded >= MaxInt())
+    {
+      return max_;
+    }
+
     Scalar norm = static_cast<Scalar>(encoded) / MaxInt();
-    return min_ + norm * range_;
+    return std::fmin(std::fmax(min_ + norm * range_, min_), max_);
   }
 
  private:

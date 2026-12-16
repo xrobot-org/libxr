@@ -13,10 +13,8 @@
  */
 static void ThreadFun(Terminal* term)
 {
-  Semaphore read_sem, write_sem;
+  Semaphore read_sem;
   ReadOperation op(read_sem);
-
-  term->write_op_ = WriteOperation(write_sem, 10);
 
   while (true)
   {

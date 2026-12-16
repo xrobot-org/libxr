@@ -79,13 +79,12 @@ class Timer
    * @details
    * 该方法创建一个新的周期性任务，任务将在 `cycle` 毫秒的周期内运行。
    * 若 `cycle` 小于等于 0，则会触发 `ASSERT` 断言。
-   * 在 WebAsm 等需经由 `RefreshTimerInIdle()` 驱动的平台上，追赶与积压处理语义见
-   * `RefreshTimerInIdle()` 说明。
+   * 在 WebAsm 与 `none` 平台上，追赶与重入限制见 `RefreshTimerInIdle()` 说明。
    *
    * This method creates a new periodic task that runs in a cycle of `cycle` milliseconds.
    * If `cycle` is less than or equal to 0, it triggers an `ASSERT` assertion. On targets
-   * driven via `RefreshTimerInIdle()` (such as WebAsm and `none`), idle catch-up
-   * behavior follows `RefreshTimerInIdle()`.
+   * driven via `RefreshTimerInIdle()` (such as WebAsm and `none`), idle catch-up and
+   * reentry behavior follows `RefreshTimerInIdle()`.
    */
   template <typename ArgType>
   [[nodiscard]] static TimerHandle CreateTask(void (*fun)(ArgType), ArgType arg,
@@ -187,13 +186,19 @@ class Timer
    * @brief  刷新定时任务状态
    *         Refreshes the state of periodic tasks
    *
-   * @pre 调用必须严格串行且不可重入（禁止在定时器回调内部递归调用 `Refresh()`）；
+   * @pre 调用必须严格串行且不可重入（禁止在定时器回调内部递归调用 `Refresh()`；在
+   *      `none` 平台上，`in_timer` 重入保护仅覆盖经由 `RefreshTimerInIdle()` 触发的
+   *      回调，直接调用 `Refresh()` 时回调内也不得调用 `Semaphore::Wait()` 以免经
+   *      `RefreshTimerInIdle()` 重入，详见 `RefreshTimerInIdle()`）；
    *      在启用自动调度的多线程平台上，首次 `Add()` 启动 `libxr_timer_task` 后必须由该
    *      管理线程独占调用。
    *      Calls must be strictly serialized and non-reentrant (do not invoke `Refresh()`
-   *      recursively from timer callbacks); on multi-threaded platforms with active
-   *      scheduling, once the first `Add()` starts `libxr_timer_task`, `Refresh()` must
-   *      only be called exclusively by that management thread.
+   *      recursively from timer callbacks; on `none`, the `in_timer` reentry guard only
+   *      covers callbacks driven through `RefreshTimerInIdle()`, so callbacks during a
+   *      direct `Refresh()` call must not call `Semaphore::Wait()` either, see
+   *      `RefreshTimerInIdle()`); on multi-threaded platforms with active scheduling,
+   *      once the first `Add()` starts `libxr_timer_task`, `Refresh()` must only be
+   *      called exclusively by that management thread.
    *
    * @details
    * 该方法以 acquire 语义遍历 `head_` 至 `tail_sentinel_`
@@ -218,7 +223,11 @@ class Timer
    * 不保证保留原始相位或历史多次逾期回调，以避免挂起恢复后回调风暴；`cycle_ <= 50`
    * 的任务可在尾部 `50` tick 内按周期继续触发）；在 `none` 平台
    * （`system/none/libxr_system.cpp`）上，每次调用仅推进 `1` 个欠下的 tick
-   * 并保留其余积压由后续调用逐步追赶。
+   * 并保留其余积压由后续调用逐步追赶。该后端在 `RefreshTimerInIdle()` 入口处设有
+   * `in_timer` 重入保护，所有定时器回调都在同一协作式 `Timer::Refresh()` 循环内顺序
+   * 执行；若在回调内调用 `Semaphore::Wait()` 且信号量当前计数为零、也无 ISR 释放它，
+   * 其他定时器回调不会重入推进，等待将持续到 `timeout` 到期（若已有计数或由 ISR
+   * 释放仍可提前返回）。
    * On WebAsm (`system/webasm/libxr_system.cpp`), each call executes up to `50`
    * trailing per-tick `Timer::Refresh()` calls; when `elapsed > 50` ms, the skipped
    * `elapsed - 50` ms is added to each enabled task's `count_` saturated at `cycle_ - 1`
@@ -227,7 +236,12 @@ class Timer
    * phase or replaying multiple missed cycles to prevent callback storms; `cycle_ <= 50`
    * tasks run during the trailing `50` ticks); on `none`
    * (`system/none/libxr_system.cpp`), each call advances `1` overdue tick and retains
-   * remaining backlog across subsequent calls.
+   * remaining backlog across subsequent calls. `RefreshTimerInIdle()` guards its entry
+   * against reentry via `in_timer` so timer callbacks run sequentially in one cooperative
+   * `Timer::Refresh()` loop; calling `Semaphore::Wait()` inside a timer callback when
+   * the semaphore has zero count and no ISR posts it will not advance other timer
+   * callbacks and will wait until `timeout` expires (existing count or ISR posts can
+   * still satisfy it earlier).
    */
   static void RefreshTimerInIdle();
 

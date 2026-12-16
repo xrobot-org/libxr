@@ -8,11 +8,15 @@
  */
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "libxr.hpp"
 #include "test.hpp"
@@ -306,6 +310,139 @@ void TestStdioTruncation()
   }
 }
 
+void TestStdioConcurrentLazyMutexInit()
+{
+  // 多个线程在 write_mutex_ 为空时并发首次初始化或打印，必须共用同一把延迟创建的
+  // 互斥锁并完整写出全部消息，不发生重复分配或数据损坏。
+  // Concurrent first EnsureWriteMutex() / STDIO::Print calls with null write_mutex_ must
+  // publish one shared mutex across all threads and write every message intact.
+  constexpr uint32_t THREADS = 4U;
+  constexpr uint32_t ROUNDS = 8U;
+
+  auto* old_write = LibXR::STDIO::write_;
+  auto* old_mutex = LibXR::STDIO::write_mutex_;
+  auto* old_stream = LibXR::STDIO::write_stream_;
+
+  for (uint32_t round = 0; round < ROUNDS; ++round)
+  {
+    LibXR::STDIO::write_mutex_ = nullptr;
+    std::atomic<uint32_t> ready{0U};
+    std::atomic<uint32_t> start{0U};
+    std::array<LibXR::Mutex*, THREADS> seen{};
+    std::vector<std::thread> workers;
+    workers.reserve(THREADS);
+
+    for (uint32_t i = 0; i < THREADS; ++i)
+    {
+      workers.emplace_back(
+          [i, &ready, &start, &seen]()
+          {
+            ready.fetch_add(1U, std::memory_order_release);
+            while (start.load(std::memory_order_acquire) == 0U)
+            {
+              std::this_thread::yield();
+            }
+            seen[i] = LibXR::STDIO::EnsureWriteMutex();
+          });
+    }
+
+    while (ready.load(std::memory_order_acquire) != THREADS)
+    {
+      std::this_thread::yield();
+    }
+    start.store(1U, std::memory_order_release);
+    for (auto& w : workers)
+    {
+      w.join();
+    }
+
+    LibXR::Mutex* published = LibXR::STDIO::write_mutex_;
+    if (published == nullptr)
+    {
+      Fail("concurrent EnsureWriteMutex left write_mutex_ null");
+    }
+    for (uint32_t i = 0; i < THREADS; ++i)
+    {
+      if (seen[i] != published)
+      {
+        Fail("concurrent EnsureWriteMutex returned distinct mutex instances");
+      }
+    }
+    delete published;
+    LibXR::STDIO::write_mutex_ = nullptr;
+  }
+
+  LibXR::Pipe pipe(256);
+  LibXR::STDIO::write_ = &pipe.GetWritePort();
+  LibXR::STDIO::write_mutex_ = nullptr;
+  LibXR::STDIO::write_stream_ = nullptr;
+
+  std::atomic<uint32_t> ready{0U};
+  std::atomic<uint32_t> start{0U};
+  std::vector<std::thread> workers;
+  workers.reserve(THREADS);
+
+  for (uint32_t i = 0; i < THREADS; ++i)
+  {
+    workers.emplace_back(
+        [i, &ready, &start]()
+        {
+          ready.fetch_add(1U, std::memory_order_release);
+          while (start.load(std::memory_order_acquire) == 0U)
+          {
+            std::this_thread::yield();
+          }
+          if (LibXR::STDIO::Print<"m{}\n">(i) != 3)
+          {
+            Fail("concurrent lazy-mutex stdio print returned wrong length");
+          }
+        });
+  }
+
+  while (ready.load(std::memory_order_acquire) != THREADS)
+  {
+    std::this_thread::yield();
+  }
+  start.store(1U, std::memory_order_release);
+  for (auto& w : workers)
+  {
+    w.join();
+  }
+
+  auto* created_mutex = LibXR::STDIO::write_mutex_;
+  if (created_mutex == nullptr)
+  {
+    Fail("concurrent lazy-mutex stdio print did not initialize write_mutex_");
+  }
+
+  const size_t rx_size = pipe.GetReadPort().Size();
+  if (rx_size != THREADS * 3U)
+  {
+    Fail("concurrent lazy-mutex stdio print byte count mismatch");
+  }
+
+  std::string rx(rx_size, '\0');
+  LibXR::ReadOperation read_op;
+  if (pipe.GetReadPort()(LibXR::RawData{rx.data(), rx.size()}, read_op) !=
+      LibXR::ErrorCode::OK)
+  {
+    Fail("concurrent lazy-mutex stdio print read failed");
+  }
+
+  for (uint32_t i = 0; i < THREADS; ++i)
+  {
+    if (rx.find("m" + std::to_string(i) + "\n") == std::string::npos)
+    {
+      Fail("concurrent lazy-mutex stdio print missing message");
+    }
+  }
+
+  LibXR::STDIO::write_ = old_write;
+  LibXR::STDIO::write_mutex_ = old_mutex;
+  LibXR::STDIO::write_stream_ = old_stream;
+  delete created_mutex;
+}
+
 }  // namespace LibXRLinuxStdioPrintTest
 
 void test_linux_stdio_print()
@@ -314,4 +451,5 @@ void test_linux_stdio_print()
   // Check normal write paths first, then truncation return values and retained payload.
   LibXRLinuxStdioPrintTest::TestStdioPrintWrappers();
   LibXRLinuxStdioPrintTest::TestStdioTruncation();
+  LibXRLinuxStdioPrintTest::TestStdioConcurrentLazyMutexInit();
 }

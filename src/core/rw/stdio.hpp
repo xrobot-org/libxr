@@ -30,6 +30,21 @@ class STDIO
       nullptr;  ///< 可选的外部托管写流 / Optional externally owned write stream.
                 // NOLINTEND
 
+  /**
+   * @brief 获取或并发安全地懒初始化全局 `write_mutex_` / Get or thread-safely
+   * lazy-initialize the global `write_mutex_`
+   * @return 已就绪的全局写互斥锁指针 / Ready global write mutex pointer
+   * @note 若首次调用时 `write_mutex_` 为空，仅允许一个调用方分配全局互斥锁并发布给其余
+   *       调用方（绝不销毁已分配互斥锁，兼容 FreeRTOS `heap_1`）。不得与外部测试代码
+   *       对 `STDIO::write_mutex_` 的非同步重绑并发执行。
+   *       When `write_mutex_` is initially null, exactly one caller allocates and
+   *       publishes the mutex while concurrent callers sleep briefly until published
+   *       (never deletes an allocated mutex, preserving FreeRTOS `heap_1`
+   *       compatibility). Must not race with unsynchronized test-harness rebinding of
+   *       `STDIO::write_mutex_`.
+   */
+  [[nodiscard]] static LibXR::Mutex* EnsureWriteMutex();
+
  private:
   // brace 与 printf 两个前端共用的编译格式桥接层。
   // Compiled-format bridge shared by the brace and printf frontends.
@@ -121,13 +136,15 @@ class STDIO
    * This helper centralizes: constructing CompiledSink, invoking the frontend bridge,
    * then finalizing through FinishWriteSession().
    * @param stream 本次会话绑定的写入流 / Write stream bound to the current session
+   * @param write_mutex 本次会话持有的写互斥锁 / Write mutex held by the current session
    * @param context 前端桥接函数对应的类型擦除上下文 / Type-erased context consumed by the
    * frontend bridge
    * @param write_fun 前端桥接写入函数 / Frontend bridge write function
    * @return 当前 STDIO 会话最终提交的字节数；失败返回 `-1` / Byte count finally committed
    * by the current STDIO session; returns `-1` on failure
    */
-  [[nodiscard]] static int WriteCompiledToStream(WritePort::Stream& stream, void* context,
+  [[nodiscard]] static int WriteCompiledToStream(WritePort::Stream& stream,
+                                                 LibXR::Mutex& write_mutex, void* context,
                                                  CompiledWriteFun write_fun);
 
   /**
@@ -138,13 +155,14 @@ class STDIO
    * WritePort::Stream 供本次会话使用。
    * Reuses the externally bound write_stream_ when available; otherwise creates one
    * temporary WritePort::Stream for the current session.
+   * @param write_mutex 本次会话持有的写互斥锁 / Write mutex held by the current session
    * @param context 前端桥接函数对应的类型擦除上下文 / Type-erased context consumed by the
    * frontend bridge
    * @param write_fun 前端桥接写入函数 / Frontend bridge write function
    * @return 当前 STDIO 会话最终提交的字节数；失败返回 `-1` / Byte count finally committed
    * by the current STDIO session; returns `-1` on failure
    */
-  [[nodiscard]] static int WriteCompiledSession(void* context,
+  [[nodiscard]] static int WriteCompiledSession(LibXR::Mutex& write_mutex, void* context,
                                                 CompiledWriteFun write_fun);
 
   /**
@@ -163,12 +181,13 @@ class STDIO
   template <typename Call>
   [[nodiscard]] static int RunCompiledSession(Call& call)
   {
-    if (!BeginWriteSession())
+    LibXR::Mutex* write_mutex = BeginWriteSession();
+    if (write_mutex == nullptr)
     {
       return -1;
     }
 
-    return WriteCompiledSession(&call, &Call::Write);
+    return WriteCompiledSession(*write_mutex, &call, &Call::Write);
   }
 
   /**
@@ -192,15 +211,16 @@ class STDIO
 
   /**
    * @brief 获取一个共享的 STDIO 写入会话 / Acquire one shared STDIO write session
-   * @return 成功获取共享写会话返回 `true`，否则返回 `false` / Returns `true` on success,
-   * otherwise `false`
+   * @return 成功获取时返回已加锁的写互斥锁指针，否则返回 `nullptr` / Returns the locked
+   *         write mutex pointer on success, otherwise `nullptr`
    */
-  [[nodiscard]] static bool BeginWriteSession();
+  [[nodiscard]] static LibXR::Mutex* BeginWriteSession();
 
   /**
    * @brief 提交当前编译格式会话的写入流并释放共享会话 / Commit the current
    * compiled-format session stream and release the shared session
    * @param stream 当前会话使用的写入流 / Write stream used by the current session
+   * @param write_mutex 本次会话持有的写互斥锁 / Write mutex held by the current session
    * @param retained_size 当前会话真正保留下来的字节数 / Byte count actually retained by
    * the current session
    * @param format_result 本次格式化写出阶段的状态 / Status returned by the formatting
@@ -209,6 +229,7 @@ class STDIO
    * by the current STDIO session; returns `-1` on failure
    */
   [[nodiscard]] static int FinishWriteSession(WritePort::Stream& stream,
+                                              LibXR::Mutex& write_mutex,
                                               size_t retained_size,
                                               ErrorCode format_result);
 

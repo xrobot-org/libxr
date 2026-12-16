@@ -104,8 +104,10 @@ class DriverAsyncCondition
    *       - FreeRTOS（STM32、CH32、HPM）：system/freertos 链接时包装 xTaskIncrementTick，
    *         包装调用 __real_xTaskIncrementTick() 后调用 OnTick(portTICK_PERIOD_MS)，
    *         原样返回前者的结果（它请求上下文切换）。
-   *       - ESP-IDF：system/freertos 在 ESP_PLATFORM 下改用
-   *         esp_register_freertos_tick_hook_for_cpu(..., 0)，不包装。
+   *       - ESP-IDF：需配置 `CONFIG_FREERTOS_HZ == 1000`；`system/freertos` 在
+   *         `ESP_PLATFORM` 下于 `PlatformInit()` 调用 `driver/esp/esp_tick.cpp` 注册
+   *         CPU 0 的 `esp_register_freertos_tick_hook_for_cpu(..., 0)`（不做链接包装），
+   *         并在闪存 cache 关闭期间跳过节拍（只会使等待略微变长）。
    *       - ThreadX：system/threadx 包装 _tx_timer_interrupt。
    *       - 裸机 STM32（system/none）：driver/st 包装 HAL_IncTick。
    *       - 裸机 CH32、HPM：板级工程每毫秒调用一次 OnTick()，并在此前调用一次
@@ -117,23 +119,28 @@ class DriverAsyncCondition
    *         time; the wrapper calls __real_xTaskIncrementTick(), then
    *         OnTick(portTICK_PERIOD_MS), and returns the former's result unchanged (it
    *         requests the context switch).
-   *       - ESP-IDF: under ESP_PLATFORM system/freertos uses
-   *         esp_register_freertos_tick_hook_for_cpu(..., 0) instead; no wrap.
+   *       - ESP-IDF: requires `CONFIG_FREERTOS_HZ == 1000`; under `ESP_PLATFORM`,
+   *         `PlatformInit()` calls `driver/esp/esp_tick.cpp` to attach CPU 0 via
+   *         `esp_register_freertos_tick_hook_for_cpu(..., 0)` (no link wrap) and skips
+   *         ticks while flash cache is disabled (only making waits slightly longer).
    *       - ThreadX: system/threadx wraps _tx_timer_interrupt.
    *       - Bare-metal STM32 (system/none): driver/st wraps HAL_IncTick.
    *       - Bare-metal CH32 and HPM: the board project calls OnTick() every
    *         millisecond and calls RegisterTickSource() once before.
    *       - Linux and host tests: no tick; tests call it themselves.
-   * @note 后果：节拍不是 1 kHz 时 elapsed_ms 是节拍周期，等待按整节拍计，只会变长，不会
-   *       变短（例如 100 Hz 时 5 ms 的断开实际 10~20 ms）。节拍周期须是整毫秒
-   *       （configTICK_RATE_HZ 整除 1000 且不大于 1000，静态断言）。tickless idle
-   *       跳过的节拍不经 OnTick，等待推迟到下一次唤醒。
-   *       Consequences: at a tick rate other than 1 kHz, elapsed_ms is the tick period
-   *       and waits count whole ticks, so they get longer, never shorter (at 100 Hz a
-   *       5 ms detach lasts 10 to 20 ms). The tick period must be whole milliseconds
-   *       (configTICK_RATE_HZ divides 1000 and is at most 1000, a static assertion).
-   *       Ticks that tickless idle skips do not pass OnTick; a wait then ends at the
-   *       next wake-up.
+   * @note `system/freertos` 强制要求 `configTICK_RATE_HZ == 1000`（`portTICK_PERIOD_MS ==
+   * 1`， 见 `system/freertos/libxr_system.cpp` 静态断言）。通用节拍层仍支持整毫秒周期
+   *       （`configTICK_RATE_HZ` 整除 1000 且不大于 1000）：节拍不是 1 kHz 时
+   * `elapsed_ms` 为节拍周期，等待按整节拍计，只会变长，不会变短（例如 100 Hz 时 5 ms
+   * 实际为 10~20 ms）。tickless idle 跳过的节拍不经 OnTick，唤醒后仅继续按实际传入的
+   * `elapsed_ms` 推进，不会补回跳过期间的时间。
+   *       `system/freertos` enforces `configTICK_RATE_HZ == 1000` (`portTICK_PERIOD_MS ==
+   * 1`, static_assert in `system/freertos/libxr_system.cpp`). The generic tick layer
+   *       supports whole-millisecond periods (`configTICK_RATE_HZ` divides 1000 and is at
+   *       most 1000): at rates below 1 kHz `elapsed_ms` is the tick period and waits
+   * count whole ticks (longer, never shorter; e.g. 10 to 20 ms for 5 ms at 100 Hz). Ticks
+   * skipped by tickless idle do not pass OnTick; after wake-up, waits resume advancing
+   * only by subsequent `elapsed_ms` deliveries without compensating skipped time.
    */
   static void OnTick(uint32_t elapsed_ms = 1);
 

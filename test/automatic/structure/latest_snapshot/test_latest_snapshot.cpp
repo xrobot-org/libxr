@@ -286,6 +286,11 @@ void TestConcurrentPublicationStress()
 
   TEST_ASSERT(failures.load(std::memory_order_acquire) == 0U);
   TEST_ASSERT(last_seen.load(std::memory_order_acquire) == publication_count);
+
+  Snapshot final_output{};
+  TEST_ASSERT(!snapshot.LoadLatest(final_output));
+  TEST_ASSERT(IsValid(final_output));
+  TEST_ASSERT(final_output.sequence == publication_count);
 }
 
 }  // namespace

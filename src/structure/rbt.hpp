@@ -137,11 +137,24 @@ class RBTree
 
   /**
    * @brief 搜索红黑树中的节点 / Search for a node in the Red-Black Tree.
-   * @tparam Data 存储的数据类型 / Type of data stored in the node.
-   * @tparam LimitMode 结构大小检查模式 / Size limit check mode.
+   * @tparam Data 目标载荷类型，必须与命中节点实际插入时的 `Node<Data>` 动态类型一致 /
+   *         Target payload type; must match the actual `Node<Data>` dynamic type
+   *         inserted for the matched node.
+   * @tparam LimitMode 尺寸检查模式（仅在启用 `LIBXR_DEBUG_BUILD` 时通过 `ASSERT` 检查
+   *         `node->size` 与 `sizeof(Data)` 的关系：`MORE` 要求 `node->size >=
+   * sizeof(Data)`， `EQUAL` 要求相等，`LESS` 要求 `node->size <= sizeof(Data)`，`NONE`
+   * 跳过检查； 未启用 `LIBXR_DEBUG_BUILD` 时不执行运行时类型或尺寸校验） / Size check
+   * mode (checked via `ASSERT` only when `LIBXR_DEBUG_BUILD` is enabled: `MORE` checks
+   * `node->size >= sizeof(Data)`, `EQUAL` checks equality, `LESS` checks
+   * `node->size <= sizeof(Data)`, `NONE` skips; without `LIBXR_DEBUG_BUILD`, no runtime
+   * type or size check runs).
    * @param key 要搜索的键 / Key to search for.
    * @return 指向找到的节点的指针，如果未找到返回 `nullptr`
    *         Pointer to the found node, or `nullptr` if not found.
+   * @note 返回指针通过 `static_cast<Node<Data>*>` 向下转型，无 RTTI；传入不匹配的
+   *       `Data` 类型属于未定义行为。
+   *       Downcasts via `static_cast<Node<Data>*>` without RTTI; passing a mismatched
+   *       `Data` type is undefined behavior.
    */
   template <typename Data, SizeLimitMode LimitMode = SizeLimitMode::MORE>
   Node<Data>* Search(const Key& key)

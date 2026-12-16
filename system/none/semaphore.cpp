@@ -38,6 +38,11 @@ void Semaphore::Post()
   count.fetch_add(1U, std::memory_order_release);
 }
 
+// `RefreshTimerInIdle()` 禁止重入：零计数且无 ISR 释放时，回调内等待其他定时器回调会
+// 等到 timeout；详见 `Timer::RefreshTimerInIdle()`。
+// `RefreshTimerInIdle()` blocks reentry: with zero count and no ISR post, waiting inside
+// a timer callback for another timer callback runs until timeout; see
+// `Timer::RefreshTimerInIdle()`.
 ErrorCode Semaphore::Wait(uint32_t timeout)
 {
   std::atomic_ref<uint32_t> count(semaphore_handle_);

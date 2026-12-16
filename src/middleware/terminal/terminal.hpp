@@ -98,18 +98,22 @@ class Terminal
    * @param read_port 读端口，默认标准输入 / Read port; defaults to standard input.
    * @param write_port 写端口，默认标准输出 / Write port; defaults to standard output.
    * @param MODE 换行模式，默认 CRLF / Line ending mode; defaults to CRLF.
+   * @pre 绑定 `STDIO::write_` 时若在任务上下文中将通过 `write_mutex_` 同步发布；在
+   *      调度启动前（如 ThreadX
+   * `tx_application_define()`）不可阻塞加锁时则回退为无锁绑定。 When binding
+   * `STDIO::write_`, publication synchronizes under `write_mutex_` in thread/task context
+   * and falls back without blocking during pre-scheduler initialization (e.g., ThreadX
+   * `tx_application_define()`).
    * @note 构造时分配存储 / Allocates storage during construction.
    */
   Terminal(LibXR::RamFS& ramfs, RamFS::Dir* current_dir = nullptr,
            ReadPort* read_port = STDIO::read_, WritePort* write_port = STDIO::write_,
            Mode MODE = Mode::CRLF)
       : read_status_(ReadOperation::OperationPollingStatus::READY),
-        write_status_(WriteOperation::OperationPollingStatus::READY),
         MODE(MODE),
-        write_op_(write_status_),
         read_port_(read_port),
         write_port_(write_port),
-        write_stream_(write_port_, write_op_),
+        write_stream_(write_port_, WriteOperation()),
         ramfs_(ramfs),
         current_dir_(current_dir ? current_dir : &ramfs_.root_)
   {
@@ -120,13 +124,14 @@ class Terminal
 
     if (write_port == STDIO::write_)
     {
-      if (STDIO::write_mutex_ == nullptr)
-      {
-        STDIO::write_mutex_ = new LibXR::Mutex();
-      }
-
-      write_mutex_ = STDIO::write_mutex_;
+      write_mutex_ = STDIO::EnsureWriteMutex();
+      const bool locked = (write_mutex_->Lock() == ErrorCode::OK);
       STDIO::write_stream_ = &write_stream_;
+      bound_stdio_ = true;
+      if (locked)
+      {
+        write_mutex_->Unlock();
+      }
     }
     else
     {
@@ -134,13 +139,36 @@ class Terminal
     }
   }
 
+  /**
+   * @brief 销毁终端并在持有写锁时解绑 `STDIO::write_stream_` / Destroy the terminal and
+   *        unbind `STDIO::write_stream_` under the write mutex when still bound
+   * @pre 销毁前须停止 `ThreadFun()` / `TaskFun()`，确保没有仍引用 `read_status_` 的在途
+   *      读请求，且没有外部并发访问本终端或与外部测试重绑 `STDIO::write_mutex_` 竞争。
+   *      Stop `ThreadFun()` / `TaskFun()` and ensure no in-flight read still references
+   *      `read_status_`, with no concurrent terminal access or unsynchronized test
+   *      rebinding of `STDIO::write_mutex_`, before destruction.
+   */
+  ~Terminal()
+  {
+    if (bound_stdio_ && write_mutex_ != nullptr)
+    {
+      const bool locked = (write_mutex_->Lock() == ErrorCode::OK);
+      if (STDIO::write_stream_ == &write_stream_)
+      {
+        STDIO::write_stream_ = nullptr;
+        (void)write_stream_.Commit();
+      }
+      if (locked)
+      {
+        write_mutex_->Unlock();
+      }
+    }
+  }
+
   /// 读完成方发布、轮询入口读取的状态 / Read completion status used by the polling entry.
   std::atomic<ReadOperation::OperationPollingStatus> read_status_;
-  /// 写完成方发布的轮询状态 / Polling status published by write completion.
-  std::atomic<WriteOperation::OperationPollingStatus> write_status_;
 
   const Mode MODE;                  ///< 终端换行模式 / Terminal line feed mode
-  WriteOperation write_op_;         ///< 终端写操作 / Terminal write operation
   ReadPort* read_port_;             ///< 读取端口 / Read port
   WritePort* write_port_;           ///< 写入端口 / Write port
   WritePort::Stream write_stream_;  ///< 写入流 / Write stream
@@ -169,6 +197,8 @@ class Terminal
   char linefeed_char_ = '\0';   ///< 上一个换行字符 / Previous line feed character
   bool line_truncated_ =
       false;  ///< 当前输入行丢弃过超长字符 / Characters beyond MAX_LINE_SIZE were dropped
+  bool bound_stdio_ = false;  ///< 构造时是否绑定了全局 STDIO 写流 / Bound global STDIO
+                              ///< write stream at init
 
   /**
    * @brief 行编辑、显示与历史记录实现 / Line editing, display, and command history.
