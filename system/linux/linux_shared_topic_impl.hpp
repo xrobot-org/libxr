@@ -2882,8 +2882,6 @@ class LinuxSharedTopic : public Topic
     SubscriberControl& control = mapping_->subscribers[subscriber_index];
     const uint32_t reclaimer_pid = static_cast<uint32_t>(getpid());
     const uint32_t expected_gen = SubGenOf(expected_lifecycle);
-    const uint64_t expected_base =
-        expected_lifecycle & ~(SUB_INFLIGHT_MASK << SUB_INFLIGHT_SHIFT);
     uint64_t cur = control.lifecycle.load(std::memory_order_acquire);
     uint32_t reclaimed_gen = expected_gen;
 
