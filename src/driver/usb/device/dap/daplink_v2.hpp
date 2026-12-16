@@ -408,6 +408,7 @@ class DapLinkV2Class : public DeviceClass
     }
     if (len == 0u || resp == nullptr)
     {
+      async_resp_waiting_ = false;
       RequestService(false);
       return true;
     }

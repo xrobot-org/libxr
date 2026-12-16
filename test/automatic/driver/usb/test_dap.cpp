@@ -3055,6 +3055,22 @@ void TestV2AsyncRespBackpressureNoSpin()
 
   b.DrainIn();
   TEST_ASSERT(Responses(b.hw.ep1_in).size() == 7U);
+
+  // 背压触发后若重试提交为空响应，也必须清零 async_resp_waiting_
+  // Clearing backpressure via an empty/null retry must restore queued command visibility
+  for (uint8_t i = 0U; i < 6U; ++i)
+  {
+    const uint8_t ok_resp[] = {INFO, 1U, static_cast<uint8_t>(0xB0U + i)};
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, ok_resp, sizeof(ok_resp)));
+  }
+  HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+  TEST_ASSERT(!b.dap.SubmitAsyncResponse(epoch, blocked_resp, sizeof(blocked_resp)));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, nullptr, 0U));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  b.DrainIn();
+  TEST_ASSERT(Responses(b.hw.ep1_in).size() == 13U);
 }
 
 template <typename WorkerFn>
