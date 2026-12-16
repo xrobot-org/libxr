@@ -234,7 +234,12 @@ bool KeyNameCompare(size_t offset, const char* name)
 {
   KeyInfo key;
   ReadFlashOrExit(offset, key);
-  for (size_t i = 0; i < key.GetNameLength(); i++)
+  const size_t expected_len = std::strlen(name) + 1U;
+  if (key.GetNameLength() != expected_len)
+  {
+    return true;
+  }
+  for (size_t i = 0; i < expected_len; i++)
   {
     uint8_t data_buffer = 0;
     ReadFlashOrExit(offset + AlignSize(sizeof(KeyInfo)) + i, data_buffer);

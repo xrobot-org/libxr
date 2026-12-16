@@ -350,10 +350,11 @@ void TestDestroyWhilePollingAndCallbackDisable()
     WaitUntil([&] { return st.disable_done.load(std::memory_order_acquire) == 1U; });
     TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 1U);
 
-    // 重新使能并在新事件就绪后再禁用，确认上一批次未残留触发第 2 次；随后在 poll() 阻塞中
-    // 直接析构，验证唤醒 Join 并归零所有 fd。
+    // 重新使能并在新事件就绪后再禁用，确认上一批次未残留触发第 2 次；随后在工作线程进入
+    // 轮询路径后直接析构，验证唤醒 Join 并归零所有 fd。
     // Re-enable, deliver one fresh event to confirm no stale carryover, then destroy
-    // while blocked in poll() to verify clean wakeup, join, and fd cleanup.
+    // after the worker enters the poll path to verify clean wakeup, join, and fd
+    // cleanup.
     st.disable_done.store(0U, std::memory_order_release);
     TEST_ASSERT(gpio->EnableInterrupt() == ErrorCode::OK);
     chip.PushEvents(1U, GPIOEVENT_EVENT_RISING_EDGE);
