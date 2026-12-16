@@ -384,18 +384,21 @@ def explore_dekker_wakeup(
 
 
 # ============================================================================
-# Model 2: Async Forwarder Backpressure + NotifyRespSlotFreed
+# Model 2: Async Forwarder Backpressure + NotifyRespSlotFreed + Double-Poll
 # ============================================================================
 def explore_async_backpressure(
     bad_spin_on_cmd: bool = False,
     bad_no_seq_recheck: bool = False,
+    bad_clear_waiting_on_wait: bool = False,
 ) -> int:
     # State tuple:
-    # (resp_free, cmd_queued, resp_slot_wait, resp_seq, async_waiting, async_seq,
-    #  step_wait, sem, epoch_changed, isr_pc, fwd_pc, wait_spins)
-    start = (0, 1, 0, 0, 0, 0, 0, 0, 0, "FULL", "TRY_SUBMIT", 0)
-    visited: Set[Tuple] = {start}
-    q = deque([start])
+    # (resp_free, cmd_queued, resp_seq, async_waiting, async_seq, step_wait, sem,
+    #  epoch_changed, seq_visible, isr_pc, fwd_pc, wait_spins)
+    starts = [
+        (0, 1, 0, 0, 0, 0, 0, ec, True, "FULL", "TRY_SUBMIT", 0) for ec in (0, 1)
+    ]
+    visited: Set[Tuple] = set(starts)
+    q = deque(starts)
 
     def push(nxt: Tuple) -> None:
         if nxt not in visited:
@@ -407,25 +410,28 @@ def explore_async_backpressure(
         (
             resp_free,
             cmd_queued,
-            resp_slot_wait,
             resp_seq,
             async_waiting,
             async_seq,
             step_wait,
             sem,
             epoch_changed,
+            seq_vis,
             isr_pc,
             fwd_pc,
             wait_spins,
         ) = st
 
-        # Busy-spin invariant (Greptile Issue 1):
-        # Under full staging pool (resp_free==0) and unchanged epoch, Wait(consume_wake=True)
-        # must NEVER return READY_OK more than 0 times without a staging slot release!
+        # Busy-spin invariant:
+        # 1) Under full pool (resp_free==0) and unchanged epoch, Wait(consume_wake=True)
+        #    must NEVER spin on queued commands.
+        # 2) Even after one Wait(0, true) observes a slot-free wake and advances
+        #    async_seq, an immediate 2nd Wait(0, true) before retrying SubmitAsyncResponse
+        #    must STILL return TIMEOUT / block rather than clearing async_waiting_!
         if wait_spins > 0:
             raise InvariantViolation(
-                f"[async] busy-spin detected in Wait(consume_wake=True) while "
-                f"resp_free={resp_free}, cmd_queued={cmd_queued}"
+                f"[async] busy-spin / spurious ready in Wait(consume_wake=True): "
+                f"fwd_pc={fwd_pc}, resp_free={resp_free}, cmd_queued={cmd_queued}"
             )
 
         # Lost wakeup invariant:
@@ -438,44 +444,58 @@ def explore_async_backpressure(
             and sem == 0
         ):
             raise InvariantViolation(
-                f"[async] lost-wakeup deadlock in SubmitAsyncResponse/WaitForWork: "
-                f"resp_seq={resp_seq}, async_seq={async_seq}"
+                f"[async] lost-wakeup deadlock: resp_seq={resp_seq}, async_seq={async_seq}"
             )
 
-        # ISR: SendStagedResponses frees one staging slot & calls NotifyRespSlotFreed()
+        # ISR: SendStagedResponses releases slot -> NotifyRespSlotFreed():
+        #   resp_seq_++ (release) -> seq_cst fence -> Notify(in_isr)
         if isr_pc == "FULL":
-            # Free slot + resp_seq++ (atomic sequence before fence)
             push(
                 (
                     1,
                     cmd_queued,
-                    resp_slot_wait,
                     resp_seq + 1,
                     async_waiting,
                     async_seq,
                     step_wait,
                     sem,
                     epoch_changed,
-                    "FENCED_FREE",
+                    False,
+                    "ISR_FENCE",
                     fwd_pc,
                     wait_spins,
                 )
             )
-        elif isr_pc == "FENCED_FREE":
-            # NotifyRespSlotFreed(): if resp_slot_wait.exchange(0): Notify()
-            if resp_slot_wait:
-                new_sem = sem + (1 if step_wait else 0)
+        elif isr_pc == "ISR_FENCE":
+            push(
+                (
+                    resp_free,
+                    cmd_queued,
+                    resp_seq,
+                    async_waiting,
+                    async_seq,
+                    step_wait,
+                    sem,
+                    epoch_changed,
+                    True,
+                    "ISR_NOTIFY",
+                    fwd_pc,
+                    wait_spins,
+                )
+            )
+        elif isr_pc == "ISR_NOTIFY":
+            if step_wait:
                 push(
                     (
                         resp_free,
                         cmd_queued,
-                        0,
                         resp_seq,
                         async_waiting,
                         async_seq,
-                        0 if step_wait else step_wait,
-                        new_sem,
+                        0,
+                        sem + 1,
                         epoch_changed,
+                        True,
                         "ISR_DONE",
                         fwd_pc,
                         wait_spins,
@@ -486,51 +506,54 @@ def explore_async_backpressure(
                     (
                         resp_free,
                         cmd_queued,
-                        0,
                         resp_seq,
                         async_waiting,
                         async_seq,
                         step_wait,
                         sem,
                         epoch_changed,
+                        True,
                         "ISR_DONE",
                         fwd_pc,
                         wait_spins,
                     )
                 )
 
-        # Forwarder (Step thread): SubmitAsyncResponse -> Wait(consume_wake=True) loop
+        # Forwarder (Step thread):
+        # SubmitAsyncResponse -> (pre_seq = ReadRespSeq() -> fence -> Acquire) ->
+        # Wait(consume_wake=True) -> immediate 2nd Wait(0, true) BEFORE retry!
         if fwd_pc == "TRY_SUBMIT":
             if resp_free > 0:
                 push(
                     (
                         0,
                         cmd_queued,
-                        0,
                         resp_seq,
                         0,
                         async_seq,
                         step_wait,
                         sem,
                         epoch_changed,
+                        seq_vis,
                         isr_pc,
                         "SUBMITTED",
                         wait_spins,
                     )
                 )
             else:
-                # ArmRespSlotWaitAndReadSeq()
+                # Failed 1st Acquire: ReadRespSeq() + seq_cst fence
+                seen_seq = resp_seq if seq_vis else 0
                 push(
                     (
                         resp_free,
                         cmd_queued,
-                        1,
                         resp_seq,
                         async_waiting,
-                        resp_seq,
+                        seen_seq,
                         step_wait,
                         sem,
                         epoch_changed,
+                        True,
                         isr_pc,
                         "RECHECK_ACQ",
                         wait_spins,
@@ -542,161 +565,150 @@ def explore_async_backpressure(
                     (
                         0,
                         cmd_queued,
-                        0,
                         resp_seq,
                         0,
                         async_seq,
                         step_wait,
                         sem,
                         epoch_changed,
+                        seq_vis,
                         isr_pc,
                         "SUBMITTED",
                         wait_spins,
                     )
                 )
             else:
-                # ArmAsyncRespWait(seq) -> Wait(consume_wake=True)
+                # Store async_resp_waiting_ = true -> enter WaitForWork
                 push(
                     (
                         resp_free,
                         cmd_queued,
-                        resp_slot_wait,
                         resp_seq,
                         1,
                         async_seq,
                         step_wait,
                         sem,
                         epoch_changed,
+                        seq_vis,
                         isr_pc,
                         "WAIT_CHECK1",
                         wait_spins,
                     )
                 )
-        elif fwd_pc == "WAIT_CHECK1":
-            seq_changed = (resp_seq != async_seq) and (not bad_no_seq_recheck)
+        elif fwd_pc in ("WAIT_CHECK1", "WAIT_CHECK2", "POLL2"):
+            cur_seq = resp_seq if (seq_vis or fwd_pc != "WAIT_CHECK1") else async_seq
+            seq_changed = (cur_seq != async_seq) and (not bad_no_seq_recheck)
             if bad_spin_on_cmd and cmd_queued != 0:
-                # Defective check returns READY_OK despite async_waiting == 1 and resp_free == 0
                 spin_inc = 1 if (resp_free == 0 and not epoch_changed) else 0
+                new_sem = sem
+                if fwd_pc == "WAIT_CHECK2" and step_wait == 0 and sem > 0:
+                    new_sem -= 1
                 push(
                     (
                         resp_free,
                         cmd_queued,
-                        resp_slot_wait,
                         resp_seq,
                         async_waiting,
                         async_seq,
-                        step_wait,
-                        sem,
+                        0,
+                        new_sem,
                         epoch_changed,
+                        seq_vis,
                         isr_pc,
                         "TRY_SUBMIT",
                         wait_spins + spin_inc,
                     )
                 )
             elif async_waiting != 0 and (epoch_changed or seq_changed):
+                new_sem = sem
+                if fwd_pc == "WAIT_CHECK2" and step_wait == 0 and sem > 0:
+                    new_sem -= 1
+                next_waiting = 0 if bad_clear_waiting_on_wait else 1
+                next_pc = "DONE_WAKE" if fwd_pc == "POLL2" else "POLL2"
+                extra_spin = 1 if (fwd_pc == "POLL2" and not epoch_changed) else 0
                 push(
                     (
                         resp_free,
                         cmd_queued,
-                        resp_slot_wait,
                         resp_seq,
+                        next_waiting,
+                        cur_seq,
                         0,
-                        async_seq,
-                        step_wait,
-                        sem,
+                        new_sem,
                         epoch_changed,
+                        seq_vis,
                         isr_pc,
-                        "TRY_SUBMIT",
-                        wait_spins,
+                        next_pc,
+                        wait_spins + extra_spin,
                     )
                 )
             elif async_waiting == 0 and (cmd_queued != 0 or epoch_changed):
+                spin_inc = 1 if (fwd_pc == "POLL2" and not epoch_changed and cmd_queued != 0) else 0
                 push(
                     (
                         resp_free,
                         cmd_queued,
-                        resp_slot_wait,
                         resp_seq,
-                        0,
+                        async_waiting,
                         async_seq,
                         step_wait,
                         sem,
                         epoch_changed,
+                        seq_vis,
                         isr_pc,
-                        "TRY_SUBMIT",
-                        wait_spins,
+                        "DONE_WAKE" if fwd_pc == "POLL2" else "TRY_SUBMIT",
+                        wait_spins + spin_inc,
                     )
                 )
-            else:
+            elif fwd_pc == "WAIT_CHECK1":
                 push(
                     (
                         resp_free,
                         cmd_queued,
-                        resp_slot_wait,
                         resp_seq,
                         async_waiting,
                         async_seq,
                         1,
                         sem,
                         epoch_changed,
+                        True,
                         isr_pc,
                         "WAIT_CHECK2",
                         wait_spins,
                     )
                 )
-        elif fwd_pc == "WAIT_CHECK2":
-            seq_changed = (resp_seq != async_seq) and (not bad_no_seq_recheck)
-            if bad_spin_on_cmd and cmd_queued != 0:
-                spin_inc = 1 if (resp_free == 0 and not epoch_changed) else 0
-                new_sem = sem - (1 if (step_wait == 0 and sem > 0) else 0)
+            elif fwd_pc == "WAIT_CHECK2":
                 push(
                     (
                         resp_free,
                         cmd_queued,
-                        resp_slot_wait,
-                        resp_seq,
-                        async_waiting,
-                        async_seq,
-                        0,
-                        new_sem,
-                        epoch_changed,
-                        isr_pc,
-                        "TRY_SUBMIT",
-                        wait_spins + spin_inc,
-                    )
-                )
-            elif async_waiting != 0 and (epoch_changed or seq_changed):
-                new_sem = sem - (1 if (step_wait == 0 and sem > 0) else 0)
-                push(
-                    (
-                        resp_free,
-                        cmd_queued,
-                        resp_slot_wait,
-                        resp_seq,
-                        0,
-                        async_seq,
-                        0,
-                        new_sem,
-                        epoch_changed,
-                        isr_pc,
-                        "TRY_SUBMIT",
-                        wait_spins,
-                    )
-                )
-            else:
-                push(
-                    (
-                        resp_free,
-                        cmd_queued,
-                        resp_slot_wait,
                         resp_seq,
                         async_waiting,
                         async_seq,
                         step_wait,
                         sem,
                         epoch_changed,
+                        True,
                         isr_pc,
                         "WAIT_SEM",
+                        wait_spins,
+                    )
+                )
+            else:
+                # POLL2 timed out cleanly as expected before SubmitAsyncResponse retry!
+                push(
+                    (
+                        resp_free,
+                        cmd_queued,
+                        resp_seq,
+                        async_waiting,
+                        async_seq,
+                        step_wait,
+                        sem,
+                        epoch_changed,
+                        seq_vis,
+                        isr_pc,
+                        "TRY_SUBMIT",
                         wait_spins,
                     )
                 )
@@ -709,16 +721,353 @@ def explore_async_backpressure(
                     (
                         resp_free,
                         cmd_queued,
-                        resp_slot_wait,
                         resp_seq,
                         async_waiting,
                         async_seq,
                         0,
                         new_sem,
                         epoch_changed,
+                        True,
                         isr_pc,
                         "WAIT_CHECK1",
                         wait_spins,
+                    )
+                )
+
+    return len(visited)
+
+
+# ============================================================================
+# Model 3: Phase 2 PollAcquireRespSlot vs Owner ResetChannels & Unbind
+# ============================================================================
+def explore_step_phase2_unbind(
+    bad_skip_post_acq_epoch_check: bool = False,
+    bad_no_resp_seq_recheck: bool = False,
+) -> int:
+    # State tuple:
+    # (epoch, cur_epoch, resp_free, resp_seq, step_resp_seq, step_wait, sem,
+    #  owner_pc, isr_pc, step_pc, executed_stale)
+    start = (1, 1, 0, 0, 0, 0, 0, "OWN_IDLE", "ISR_FULL", "POLL_CHECK", False)
+    visited: Set[Tuple] = {start}
+    q = deque([start])
+
+    def push(nxt: Tuple) -> None:
+        if nxt not in visited:
+            visited.add(nxt)
+            q.append(nxt)
+
+    while q:
+        st = q.popleft()
+        (
+            epoch,
+            cur_epoch,
+            resp_free,
+            resp_seq,
+            step_resp_seq,
+            step_wait,
+            sem,
+            owner_pc,
+            isr_pc,
+            step_pc,
+            executed_stale,
+        ) = st
+
+        if executed_stale:
+            raise InvariantViolation(
+                "[phase2] executed stale command after ResetChannels/Unbind!"
+            )
+
+        if (
+            owner_pc == "OWN_DONE"
+            and isr_pc in ("ISR_FULL", "ISR_DONE")
+            and step_pc == "WAIT_SEM"
+            and sem == 0
+        ):
+            raise InvariantViolation(
+                f"[phase2] lost-wakeup deadlock in PollAcquireRespSlot: "
+                f"epoch={epoch}, cur_epoch={cur_epoch}, resp_free={resp_free}"
+            )
+
+        # Owner thread: Bind/Unbind -> ResetChannels() -> epoch++ -> drain -> fence -> Notify()
+        if owner_pc == "OWN_IDLE":
+            push(
+                (
+                    epoch + 1,
+                    cur_epoch,
+                    resp_free,
+                    resp_seq,
+                    step_resp_seq,
+                    step_wait,
+                    sem,
+                    "OWN_DRAIN",
+                    isr_pc,
+                    step_pc,
+                    executed_stale,
+                )
+            )
+        elif owner_pc == "OWN_DRAIN":
+            push(
+                (
+                    epoch,
+                    cur_epoch,
+                    1,
+                    resp_seq,
+                    step_resp_seq,
+                    step_wait,
+                    sem,
+                    "OWN_NOTIFY",
+                    isr_pc,
+                    step_pc,
+                    executed_stale,
+                )
+            )
+        elif owner_pc == "OWN_NOTIFY":
+            if step_wait:
+                push(
+                    (
+                        epoch,
+                        cur_epoch,
+                        resp_free,
+                        resp_seq,
+                        step_resp_seq,
+                        0,
+                        sem + 1,
+                        "OWN_DONE",
+                        isr_pc,
+                        step_pc,
+                        executed_stale,
+                    )
+                )
+            else:
+                push(
+                    (
+                        epoch,
+                        cur_epoch,
+                        resp_free,
+                        resp_seq,
+                        step_resp_seq,
+                        step_wait,
+                        sem,
+                        "OWN_DONE",
+                        isr_pc,
+                        step_pc,
+                        executed_stale,
+                    )
+                )
+
+        # Concurrent USB IN ISR (only while owner hasn't torn down channels yet)
+        if isr_pc == "ISR_FULL" and owner_pc in ("OWN_IDLE", "OWN_DRAIN"):
+            push(
+                (
+                    epoch,
+                    cur_epoch,
+                    1,
+                    resp_seq + 1,
+                    step_resp_seq,
+                    step_wait,
+                    sem,
+                    owner_pc,
+                    "ISR_NOTIFY",
+                    step_pc,
+                    executed_stale,
+                )
+            )
+        elif isr_pc == "ISR_NOTIFY":
+            if step_wait:
+                push(
+                    (
+                        epoch,
+                        cur_epoch,
+                        resp_free,
+                        resp_seq,
+                        step_resp_seq,
+                        0,
+                        sem + 1,
+                        owner_pc,
+                        "ISR_DONE",
+                        step_pc,
+                        executed_stale,
+                    )
+                )
+            else:
+                push(
+                    (
+                        epoch,
+                        cur_epoch,
+                        resp_free,
+                        resp_seq,
+                        step_resp_seq,
+                        step_wait,
+                        sem,
+                        owner_pc,
+                        "ISR_DONE",
+                        step_pc,
+                        executed_stale,
+                    )
+                )
+
+        # Step thread Phase 2: PollAcquireRespSlot inside WaitUntil
+        if step_pc in ("POLL_CHECK", "POLL_CHECK2"):
+            if cur_epoch != epoch:
+                # !StepStillBound() -> AbandonCurrent() + SyncSession -> ABANDONED
+                new_sem = sem
+                if step_pc == "POLL_CHECK2" and step_wait == 0 and sem > 0:
+                    new_sem -= 1
+                push(
+                    (
+                        epoch,
+                        cur_epoch,
+                        resp_free,
+                        resp_seq,
+                        step_resp_seq,
+                        0,
+                        new_sem,
+                        owner_pc,
+                        isr_pc,
+                        "STEP_ABANDONED",
+                        executed_stale,
+                    )
+                )
+            else:
+                # Snapshot resp_seq -> fence -> Try Acquire
+                seq_snap = resp_seq
+                push(
+                    (
+                        epoch,
+                        cur_epoch,
+                        resp_free,
+                        resp_seq,
+                        seq_snap,
+                        step_wait,
+                        sem,
+                        owner_pc,
+                        isr_pc,
+                        "ACQ_TRY1" if step_pc == "POLL_CHECK" else "ACQ_TRY2",
+                        executed_stale,
+                    )
+                )
+        elif step_pc in ("ACQ_TRY1", "ACQ_TRY2"):
+            is_second = step_pc == "ACQ_TRY2"
+            if resp_free > 0:
+                if not bad_skip_post_acq_epoch_check and cur_epoch != epoch:
+                    new_sem = sem - (1 if (is_second and step_wait == 0 and sem > 0) else 0)
+                    push(
+                        (
+                            epoch,
+                            cur_epoch,
+                            resp_free,
+                            resp_seq,
+                            step_resp_seq,
+                            0,
+                            new_sem,
+                            owner_pc,
+                            isr_pc,
+                            "STEP_ABANDONED",
+                            executed_stale,
+                        )
+                    )
+                else:
+                    # Step() also checks !StepStillBound() before ExecuteCurrent unless buggy
+                    stale_exec = cur_epoch != epoch
+                    push(
+                        (
+                            epoch,
+                            cur_epoch,
+                            0,
+                            resp_seq,
+                            step_resp_seq,
+                            step_wait,
+                            sem,
+                            owner_pc,
+                            isr_pc,
+                            "STEP_EXECUTE",
+                            stale_exec,
+                        )
+                    )
+            elif cur_epoch != epoch:
+                new_sem = sem - (1 if (is_second and step_wait == 0 and sem > 0) else 0)
+                push(
+                    (
+                        epoch,
+                        cur_epoch,
+                        resp_free,
+                        resp_seq,
+                        step_resp_seq,
+                        0,
+                        new_sem,
+                        owner_pc,
+                        isr_pc,
+                        "STEP_ABANDONED",
+                        executed_stale,
+                    )
+                )
+            elif (not bad_no_resp_seq_recheck) and (resp_seq != step_resp_seq):
+                push(
+                    (
+                        epoch,
+                        cur_epoch,
+                        resp_free,
+                        resp_seq,
+                        step_resp_seq,
+                        step_wait,
+                        sem,
+                        owner_pc,
+                        isr_pc,
+                        "POLL_CHECK2" if is_second else "POLL_CHECK",
+                        executed_stale,
+                    )
+                )
+            elif not is_second:
+                # Arm step_wait_ = 1 + seq_cst -> POLL_CHECK2
+                push(
+                    (
+                        epoch,
+                        cur_epoch,
+                        resp_free,
+                        resp_seq,
+                        step_resp_seq,
+                        1,
+                        sem,
+                        owner_pc,
+                        isr_pc,
+                        "POLL_CHECK2",
+                        executed_stale,
+                    )
+                )
+            else:
+                push(
+                    (
+                        epoch,
+                        cur_epoch,
+                        resp_free,
+                        resp_seq,
+                        step_resp_seq,
+                        step_wait,
+                        sem,
+                        owner_pc,
+                        isr_pc,
+                        "WAIT_SEM",
+                        executed_stale,
+                    )
+                )
+        elif step_pc == "WAIT_SEM":
+            if sem > 0:
+                new_sem = sem - 1
+                if step_wait == 0 and new_sem > 0:
+                    new_sem -= 1
+                push(
+                    (
+                        epoch,
+                        cur_epoch,
+                        resp_free,
+                        resp_seq,
+                        step_resp_seq,
+                        0,
+                        new_sem,
+                        owner_pc,
+                        isr_pc,
+                        "POLL_CHECK",
+                        executed_stale,
                     )
                 )
 
@@ -741,6 +1090,8 @@ def main() -> int:
     print(f"PASS dekker_wakeup(consume_wake=True): {s2} reachable states")
     s3 = explore_async_backpressure()
     print(f"PASS async_backpressure: {s3} reachable states")
+    s4 = explore_step_phase2_unbind()
+    print(f"PASS step_phase2_unbind: {s4} reachable states")
 
     expect_counterexample(
         "neg_missing_seq_cst_fence",
@@ -758,7 +1109,15 @@ def main() -> int:
         "neg_omit_resp_seq_recheck",
         lambda: explore_async_backpressure(bad_no_seq_recheck=True),
     )
-    print("ALL dap_wake_model CHECKS PASSED (3 models, 4 negative controls)")
+    expect_counterexample(
+        "neg_clear_async_waiting_on_double_poll",
+        lambda: explore_async_backpressure(bad_clear_waiting_on_wait=True),
+    )
+    expect_counterexample(
+        "neg_skip_post_acq_epoch_check",
+        lambda: explore_step_phase2_unbind(bad_skip_post_acq_epoch_check=True),
+    )
+    print("ALL dap_wake_model CHECKS PASSED (4 models, 6 negative controls)")
     return 0
 
 

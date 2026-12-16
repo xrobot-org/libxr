@@ -10,8 +10,8 @@
 namespace LibXR::USB::Detail
 {
 
-/// DAP_Info 返回的字符串；空指针项返回空字符串 / Strings returned by DAP_Info; a null
-/// entry yields an empty string
+/// @brief DAP_Info 返回的字符串表；空指针项返回空字符串 / Strings returned by DAP_Info;
+///        a null entry yields an empty string
 struct DapLinkV2InfoStrings
 {
   const char* vendor = nullptr;          ///< 厂商字符串 / Vendor string
@@ -25,35 +25,44 @@ struct DapLinkV2InfoStrings
   const char* product_fw_ver = nullptr;  ///< 产品固件版本 / Product FW version
 };
 
+/// @brief 外部命令拦截钩子函数类型 / Custom command handler hook callback signature
 using DapCommandHookFun = bool (*)(void* ctx, const uint8_t* req, uint16_t req_len,
                                    uint8_t* resp, uint16_t resp_cap, uint16_t& out_len);
+/// @brief 厂商命令长度解析钩子函数类型 / Vendor command length parser hook signature
 using DapCommandLengthHookFun = bool (*)(void* ctx, const uint8_t* req, uint16_t avail,
                                          uint16_t& len);
+/// @brief USB 会话复位闸门回调类型 / USB session reset gate callback signature
 using DapSessionResetGateFun = bool (*)(void* ctx);
 
 static constexpr uint8_t DAP_OK_STATUS = 0x00u;     ///< DAP_OK
 static constexpr uint8_t DAP_ERROR_STATUS = 0xFFu;  ///< DAP_ERROR
 
+/// @brief 将强类型 DAP 枚举转换为字节值 / Convert typed DAP enum to underlying uint8_t
 template <typename E>
 constexpr uint8_t DapToU8(E e)
 {
   return static_cast<uint8_t>(e);
 }
 
+/// @brief 判断命令号是否属于厂商自定义区间 / Return whether id falls in vendor range
+///        [0x80, 0x9F]
 constexpr bool IsVendorDapCommand(uint8_t id) { return id >= 0x80u && id <= 0x9Fu; }
 
+/// @brief 小端序读取 16 位无符号整数 / Read little-endian uint16_t
 inline uint16_t LoadU16Le(const uint8_t* p)
 {
   return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
                                static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8u));
 }
 
+/// @brief 小端序写入 16 位无符号整数 / Write little-endian uint16_t
 inline void StoreU16Le(uint8_t* p, uint16_t v)
 {
   p[0] = static_cast<uint8_t>(v & 0xFFu);
   p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
 }
 
+/// @brief 小端序读取 32 位无符号整数 / Read little-endian uint32_t
 inline uint32_t LoadU32Le(const uint8_t* p)
 {
   return static_cast<uint32_t>(
@@ -61,6 +70,7 @@ inline uint32_t LoadU32Le(const uint8_t* p)
       (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u));
 }
 
+/// @brief 小端序写入 32 位无符号整数 / Write little-endian uint32_t
 inline void StoreU32Le(uint8_t* p, uint32_t v)
 {
   p[0] = static_cast<uint8_t>(v & 0xFFu);
@@ -69,6 +79,7 @@ inline void StoreU32Le(uint8_t* p, uint32_t v)
   p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
 }
 
+/// @brief 构造单字节未知命令（0xFF）响应 / Build single-byte unknown command response
 inline ErrorCode BuildUnknownCmdResponse(uint8_t* resp, uint16_t cap, uint16_t& out_len)
 {
   if (!resp || cap < 1u)
@@ -81,12 +92,14 @@ inline ErrorCode BuildUnknownCmdResponse(uint8_t* resp, uint16_t cap, uint16_t& 
   return ErrorCode::OK;
 }
 
+/// @brief 构造不支持命令响应（与未知命令同为 0xFF）/ Build unsupported command response
 inline ErrorCode BuildNotSupportResponse(uint8_t* resp, uint16_t resp_cap,
                                          uint16_t& out_len)
 {
   return BuildUnknownCmdResponse(resp, resp_cap, out_len);
 }
 
+/// @brief 构造两字节 [命令号, 状态码] 标准响应 / Build two-byte [cmd, status] response
 inline ErrorCode BuildCmdStatusResponse(uint8_t cmd, uint8_t status, uint8_t* resp,
                                         uint16_t cap, uint16_t& out_len)
 {
@@ -101,11 +114,23 @@ inline ErrorCode BuildCmdStatusResponse(uint8_t cmd, uint8_t status, uint8_t* re
   return ErrorCode::OK;
 }
 
+/// @brief 命令长度预扫描结果 / Command boundary scan result
 enum class DapCommandScan : uint8_t
 {
   COMPLETE,   ///< 长度已知且已收齐 / Length known and fully received
   NEED_MORE,  ///< 命令已识别但还没收齐 / Recognised but not fully received
   UNKNOWN,    ///< 无法由内容确定长度 / Length cannot be derived from the content
+};
+
+/// @brief SWJ 引脚电平影子与可选 nRESET 句柄 / SWJ pin shadow state and optional
+///        nRESET handle
+struct DapSwjPinState
+{
+  LibXR::GPIO* nreset_gpio = nullptr;  ///< 可选 nRESET 引脚 / Optional nRESET GPIO
+  /// @brief SWJ 影子寄存器 / SWJ pin shadow bits
+  uint8_t shadow = static_cast<uint8_t>(DapLinkV2Def::DAP_SWJ_SWDIO_TMS |
+                                        DapLinkV2Def::DAP_SWJ_NRESET);
+  bool last_nreset_high = true;  ///< 最近一次 nRESET 目标电平 / Last driven nRESET level
 };
 
 /**
@@ -164,24 +189,21 @@ class DapLinkV2Framing
                                       const uint8_t* req, uint16_t req_len, uint8_t* resp,
                                       uint16_t resp_cap, uint16_t& out_len);
   /// @brief 重置 SWJ 引脚影子与 nRESET 电平状态 / Reset SWJ pin shadow and nRESET state
-  static void ResetSwjShadow(uint8_t& swj_shadow, bool& last_nreset_level_high);
+  static void ResetSwjShadow(DapSwjPinState& pins);
   /// @brief 执行 SWJ_Sequence 后更新 SWJ 引脚影子 / Update SWJ pin shadow after
   ///        SWJ_Sequence
-  static void UpdateSwjShadowAfterSeq(uint8_t& swj_shadow, uint32_t bit_count,
+  static void UpdateSwjShadowAfterSeq(DapSwjPinState& pins, uint32_t bit_count,
                                       const uint8_t* data);
   /// @brief 驱动可选 nRESET GPIO 并同步影子 / Drive optional nRESET GPIO and update
   ///        shadow
-  static void DriveReset(LibXR::GPIO* nreset_gpio, uint8_t& swj_shadow,
-                         bool& last_nreset_level_high, bool release);
+  static void DriveReset(DapSwjPinState& pins, bool release);
   /// @brief 读取当前 SWJ 引脚状态（含 nRESET 影子）/ Read current SWJ pin state
-  static uint8_t ReadSwjPins(LibXR::GPIO* nreset_gpio, uint8_t swj_shadow);
+  static uint8_t ReadSwjPins(const DapSwjPinState& pins);
   /// @brief 处理 DAP_ResetTarget 请求 / Handle DAP_ResetTarget command
-  static ErrorCode HandleResetTarget(LibXR::GPIO* nreset_gpio, uint8_t& swj_shadow,
-                                     bool& last_nreset_level_high, uint8_t* resp,
+  static ErrorCode HandleResetTarget(DapSwjPinState& pins, uint8_t* resp,
                                      uint16_t resp_cap, uint16_t& out_len);
   /// @brief 处理 DAP_SWJ_Pins 请求 / Handle DAP_SWJ_Pins command
-  static ErrorCode HandleSWJPins(LibXR::GPIO* nreset_gpio, uint8_t& swj_shadow,
-                                 bool& last_nreset_level_high, const uint8_t* req,
+  static ErrorCode HandleSWJPins(DapSwjPinState& pins, const uint8_t* req,
                                  uint16_t req_len, uint8_t* resp, uint16_t resp_cap,
                                  uint16_t& out_len);
 

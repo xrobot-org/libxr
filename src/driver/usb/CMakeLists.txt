@@ -21,6 +21,7 @@ set(XRUSB_ALL_CPP
     "${CMAKE_CURRENT_LIST_DIR}/device/cdc/cdc_uart.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/device/dap/daplink_v2_framing.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/device/dap/daplink_v2_jtag.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/device/dap/daplink_v2_wake.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/device/dev_core.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/device/device_class.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/device/device_composition.cpp"

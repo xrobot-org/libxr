@@ -129,7 +129,6 @@ class DapLinkV2Class : public DeviceClass
                           LibXR::GPIO* nreset_gpio = nullptr,
                           const char* interface_string = DEFAULT_INTERFACE_STRING)
       : swd_(swd_link),
-        nreset_gpio_(nreset_gpio),
         interface_string_(interface_string),
         data_in_num_(data_in_ep_num),
         data_out_num_(data_out_ep_num),
@@ -138,6 +137,7 @@ class DapLinkV2Class : public DeviceClass
         data_in_cb_(
             Callback<const Endpoint::Completion&>::Create(OnDataInCompleteStatic, this))
   {
+    swj_pins_.nreset_gpio = nreset_gpio;
   }
 
   /// 设置 DAP_Info 的字符串；启动前 / Set the DAP_Info strings; before start
@@ -258,14 +258,17 @@ class DapLinkV2Class : public DeviceClass
    */
   ErrorCode Step(uint32_t timeout_ms = UINT32_MAX)
   {
-    const uint32_t start_ms =
-        (timeout_ms != 0u && timeout_ms != UINT32_MAX)
-            ? static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds())
-            : 0u;
-    const WaitStatus cmd_status = AcquireCurrentCommand(start_ms, timeout_ms);
-    if (cmd_status != WaitStatus::READY)
+    const uint32_t start_ms = Detail::DapLinkV2Wake::StartTimestampMs(timeout_ms);
+    CommandPollCtx cmd_ctx{this, false};
+    const ErrorCode cmd_wait = wake_.WaitUntil(
+        start_ms, timeout_ms, false, &DapLinkV2Class::PollAcquireCommand, &cmd_ctx);
+    if (cmd_wait != ErrorCode::OK)
     {
-      return (cmd_status == WaitStatus::DONE_OK) ? ErrorCode::OK : ErrorCode::TIMEOUT;
+      return cmd_wait;
+    }
+    if (cmd_ctx.epoch_synced)
+    {
+      return ErrorCode::OK;
     }
     if (!StepStillBound())
     {
@@ -274,53 +277,64 @@ class DapLinkV2Class : public DeviceClass
       return ErrorCode::OK;
     }
     SyncSession(cur_epoch_);
-    const WaitStatus resp_status = AcquireResponseSlot(start_ms, timeout_ms);
-    if (resp_status != WaitStatus::READY)
+    RespPollCtx resp_ctx{this, false};
+    const ErrorCode resp_wait = wake_.WaitUntil(
+        start_ms, timeout_ms, false, &DapLinkV2Class::PollAcquireRespSlot, &resp_ctx);
+    if (resp_wait != ErrorCode::OK)
     {
-      return (resp_status == WaitStatus::DONE_OK) ? ErrorCode::OK : ErrorCode::TIMEOUT;
+      return resp_wait;
+    }
+    if (resp_ctx.abandoned)
+    {
+      return ErrorCode::OK;
+    }
+    if (!StepStillBound())
+    {
+      AbandonCurrent();
+      SyncSession(epoch_.load(std::memory_order_acquire));
+      return ErrorCode::OK;
     }
     ExecuteCurrent();
     return ErrorCode::OK;
   }
 
-  /// 查询是否仍有 Step() 未处理完的当前 USB 命令 / Return whether Step() still holds
-  /// an unfinished current USB command (for example while waiting for a response slot)
+  /// @brief 查询是否仍有 Step() 未处理完的当前 USB 命令 / Return whether Step() still
+  ///        holds an unfinished current USB command
+  /// @return true 表示存在待完成的当前命令 / true if a current command is held
   bool HasPendingStepCommand() const { return cur_cmd_ != SLOT_NONE; }
 
   /**
-   * @brief 等到下一次 Step(0) 有事可做，不执行；有 USB 工作时归还信号量计数 / Wait
-   *        until the next Step(0) has work to do without executing; restores the wake
-   *        token when USB work is pending
+   * @brief 等待下一次 USB DAP 工作或外部唤醒 / Wait until USB DAP work or an external
+   *        wake becomes available
    *
-   * 仅由调用 Step() 的线程调用，且不能与 Step() 并发。consume_wake 为 true 时直接消费
-   * 唤醒状态（供 USB 步进被门控、命令由其他路径消费时使用）；当异步响应等待暂存槽时，
-   * 不会仅因排队命令未取而提前返回，避免空转。
-   * Call only from the Step thread, never concurrently with Step(). When consume_wake is
-   * true, consumes wake state directly (for gated USB stepping); while async response
-   * submission waits for a staging slot, queued commands alone will not wake early.
+   * @param timeout_ms 最长等待时间（毫秒）；0 为非阻塞检查，UINT32_MAX 为永久等待 /
+   *                   Timeout in milliseconds (0 polls, UINT32_MAX waits forever)
+   * @param consume_wake 为 true 时消费 WakeStep() 外部唤醒并在异步响应等暂存槽期间忽略
+   *                     未取命令，避免忙等 / When true, consumes WakeStep() external
+   *                     wakes and suppresses queued-command spins while async responses
+   *                     wait for a staging slot
+   * @return ErrorCode::OK 表示有可推进工作；ErrorCode::TIMEOUT 表示超时或仅有被抑制的
+   *         外部唤醒 / ErrorCode::OK when work is actionable; ErrorCode::TIMEOUT
+   * otherwise
+   *
+   * @note 仅由 Step 线程调用，不可与 Step() 并发。当 consume_wake 为 false 时，
+   *       timeout_ms == 0 不会偷走外部唤醒令牌；timeout_ms > 0 遇外部唤醒时返回
+   *       TIMEOUT 并消费该令牌（SendStagedResponses 释槽后通过 resp_seq 唤醒）。
+   *       Call from the Step thread only, never concurrently with Step(). With
+   *       consume_wake == false, timeout_ms == 0 preserves external wake tokens and
+   *       timeout_ms > 0 wakes with TIMEOUT while consuming the token.
    */
   ErrorCode WaitForWork(uint32_t timeout_ms, bool consume_wake = false)
   {
-    auto has_epoch_change = [this]() -> bool
-    { return epoch_.load(std::memory_order_acquire) != session_epoch_; };
-    auto has_held_ready = [this]() -> bool
-    {
-      return cur_resp_ != SLOT_NONE || cur_in_.Valid() || !StepStillBound() ||
-             !wake_.IsRespSlotWait();
-    };
-    auto has_usb_work = [this, &has_epoch_change, &has_held_ready]() -> bool
-    {
-      if (cur_cmd_ != SLOT_NONE)
-      {
-        return has_held_ready();
-      }
-      return cmd_queued_.load(std::memory_order_acquire) != 0u || has_epoch_change();
-    };
-    return wake_.Wait(timeout_ms, consume_wake, has_usb_work, has_epoch_change);
+    const uint32_t start_ms = Detail::DapLinkV2Wake::StartTimestampMs(timeout_ms);
+    WorkPollCtx ctx{this, consume_wake};
+    return wake_.WaitUntil(start_ms, timeout_ms, consume_wake,
+                           &DapLinkV2Class::PollUsbWork, &ctx);
   }
 
-  /// 从任何线程或中断叫醒等在 WaitForWork / Step 里的线程 / Wake the thread waiting in
-  /// WaitForWork / Step from any thread or an interrupt
+  /// @brief 从任何线程或中断叫醒等待中的 Step 线程 / Wake the waiting Step thread
+  ///        from any thread or an interrupt
+  /// @param in_isr 是否处于中断上下文 / Whether invoked from an ISR context
   void WakeStep(bool in_isr = false) { wake_.WakeExternal(in_isr); }
 
   /**
@@ -378,12 +392,18 @@ class DapLinkV2Class : public DeviceClass
    * @brief 异步提交一条 USB DAP 响应（必须按原命令顺序在 Step 线程调用） /
    *        Asynchronously submit one USB DAP response in command order from the Step
    *        thread
+   * @param cmd_epoch 原命令所属 USB 会话代次 / Session epoch captured with the command
+   * @param resp 响应数据指针 / Pointer to response bytes
+   * @param len 响应长度（字节） / Response byte count
+   * @return true 表示已受理或因会话结束/空响应丢弃；false 表示响应暂存池已满需等待
+   *         WaitForWork 后重试 / true if staged or safely dropped; false if staging pool
+   *         is full (caller should retry after WaitForWork)
    */
   bool SubmitAsyncResponse(uint32_t cmd_epoch, const uint8_t* resp, uint16_t len)
   {
     if (!IsInited() || cmd_epoch != epoch_.load(std::memory_order_acquire))
     {
-      wake_.ClearAsyncRespWait();
+      async_resp_waiting_ = false;
       return true;
     }
     if (len == 0u || resp == nullptr)
@@ -394,19 +414,16 @@ class DapLinkV2Class : public DeviceClass
     size_t rslot = SLOT_NONE;
     if (resp_pool_.Acquire(rslot) != ErrorCode::OK)
     {
-      const uint32_t seq = wake_.ArmRespSlotWaitAndReadSeq();
+      const uint32_t pre_seq = wake_.ReadRespSeq();
+      std::atomic_thread_fence(std::memory_order_seq_cst);
       if (resp_pool_.Acquire(rslot) != ErrorCode::OK)
       {
-        wake_.ArmAsyncRespWait(seq);
+        async_resp_seq_ = pre_seq;
+        async_resp_waiting_ = true;
         return false;
       }
-      wake_.ClearRespSlotWait();
     }
-    else if (wake_.IsRespSlotWait())
-    {
-      wake_.ClearRespSlotWait();
-    }
-    wake_.ClearAsyncRespFlagOnly();
+    async_resp_waiting_ = false;
     if (!IsInited() || cmd_epoch != epoch_.load(std::memory_order_acquire))
     {
       resp_pool_.Release(rslot);
@@ -423,7 +440,9 @@ class DapLinkV2Class : public DeviceClass
     return true;
   }
 
-  /// 查询等待唤醒标志是否挂好（供白盒测试同步） / Return whether wake-wait flag is armed
+  /// @brief 查询等待唤醒标志是否挂好（供白盒测试同步） / Return whether the Step wake
+  ///        wait flag is currently armed (for white-box test synchronization)
+  /// @return true 表示已挂起等待信号量 / true if armed for WaitUntil notification
   bool IsStepWaitArmed() const { return wake_.IsArmed(); }
 
  protected:
@@ -529,176 +548,173 @@ class DapLinkV2Class : public DeviceClass
   /// @}
 
  private:
-  enum class WaitStatus : uint8_t
+  struct CommandPollCtx
   {
-    READY,
-    DONE_OK,
-    TIMED_OUT,
+    DapLinkV2Class* self = nullptr;
+    bool epoch_synced = false;
   };
 
-  WaitStatus AcquireCurrentCommand(uint32_t start_ms, uint32_t timeout_ms)
+  struct RespPollCtx
   {
-    if (cur_cmd_ != SLOT_NONE)
-    {
-      return WaitStatus::READY;
-    }
-    size_t slot = SLOT_NONE;
-    while (true)
-    {
-      if (cmd_pool_.Take(slot) == ErrorCode::OK)
-      {
-        cmd_queued_.fetch_sub(1u, std::memory_order_acq_rel);
-        break;
-      }
-      const uint32_t cur_epoch = epoch_.load(std::memory_order_acquire);
-      if (cur_epoch != session_epoch_)
-      {
-        SyncSession(cur_epoch);
-        return WaitStatus::DONE_OK;
-      }
-      if (timeout_ms == 0u || wake_.ConsumeExternalWake())
-      {
-        return WaitStatus::TIMED_OUT;
-      }
-      const uint32_t rem =
-          Detail::DapLinkV2Wake::RemainingTimeoutMs(start_ms, timeout_ms);
-      if (rem == 0u)
-      {
-        return WaitStatus::TIMED_OUT;
-      }
-      wake_.ArmWait();
-      std::atomic_thread_fence(std::memory_order_seq_cst);
-      if (cmd_pool_.Take(slot) == ErrorCode::OK)
-      {
-        wake_.DisarmWait();
-        cmd_queued_.fetch_sub(1u, std::memory_order_acq_rel);
-        break;
-      }
-      const uint32_t recheck_epoch = epoch_.load(std::memory_order_acquire);
-      if (recheck_epoch != session_epoch_)
-      {
-        wake_.DisarmWait();
-        SyncSession(recheck_epoch);
-        return WaitStatus::DONE_OK;
-      }
-      if (wake_.ConsumeExternalWake())
-      {
-        wake_.DisarmWait();
-        return WaitStatus::TIMED_OUT;
-      }
-      if (wake_.WaitSem(rem) != ErrorCode::OK)
-      {
-        wake_.DisarmWait();
-        if (cmd_pool_.Take(slot) == ErrorCode::OK)
-        {
-          cmd_queued_.fetch_sub(1u, std::memory_order_acq_rel);
-          break;
-        }
-        const uint32_t late_epoch = epoch_.load(std::memory_order_acquire);
-        if (late_epoch != session_epoch_)
-        {
-          SyncSession(late_epoch);
-          return WaitStatus::DONE_OK;
-        }
-        return WaitStatus::TIMED_OUT;
-      }
-      wake_.DisarmWait();
-    }
-    cur_cmd_ = slot;
-    cur_epoch_ = cmd_pool_.At(slot).epoch;
-    return WaitStatus::READY;
+    DapLinkV2Class* self = nullptr;
+    bool abandoned = false;
+  };
+
+  struct WorkPollCtx
+  {
+    DapLinkV2Class* self = nullptr;
+    bool consume_wake = false;
+  };
+
+  bool HasEpochChange() const
+  {
+    return epoch_.load(std::memory_order_acquire) != session_epoch_;
   }
 
-  WaitStatus AcquireResponseSlot(uint32_t start_ms, uint32_t timeout_ms)
+  bool HasHeldUsbWork() const
   {
-    if (cur_resp_ == SLOT_NONE && !cur_in_.Valid())
+    return cur_resp_ != SLOT_NONE || cur_in_.Valid() || !StepStillBound() ||
+           wake_.ReadRespSeq() != step_resp_seq_;
+  }
+
+  static Detail::DapLinkV2Wake::PollResult PollAcquireCommand(void* raw_ctx,
+                                                              bool allow_ext)
+  {
+    auto* ctx = static_cast<CommandPollCtx*>(raw_ctx);
+    DapLinkV2Class* self = ctx->self;
+    if (self->cur_cmd_ != SLOT_NONE)
     {
-      TakeInSlot();
+      return Detail::DapLinkV2Wake::PollResult::READY_OK;
     }
-    if (cur_resp_ != SLOT_NONE || cur_in_.Valid())
+    size_t slot = SLOT_NONE;
+    if (self->cmd_pool_.Take(slot) == ErrorCode::OK)
     {
-      wake_.ClearRespSlotWait();
-      return WaitStatus::READY;
+      self->cmd_queued_.fetch_sub(1u, std::memory_order_acq_rel);
+      self->cur_cmd_ = slot;
+      self->cur_epoch_ = self->cmd_pool_.At(slot).epoch;
+      return Detail::DapLinkV2Wake::PollResult::READY_OK;
     }
-    while (cur_resp_ == SLOT_NONE && !cur_in_.Valid())
+    const uint32_t cur_epoch = self->epoch_.load(std::memory_order_acquire);
+    if (cur_epoch != self->session_epoch_)
     {
-      if (resp_pool_.Acquire(cur_resp_) == ErrorCode::OK)
+      self->SyncSession(cur_epoch);
+      ctx->epoch_synced = true;
+      return Detail::DapLinkV2Wake::PollResult::READY_OK;
+    }
+    if (allow_ext && self->wake_.ConsumeExternalWake())
+    {
+      return Detail::DapLinkV2Wake::PollResult::READY_TIMEOUT;
+    }
+    return Detail::DapLinkV2Wake::PollResult::SLEEP;
+  }
+
+  static Detail::DapLinkV2Wake::PollResult PollAcquireRespSlot(void* raw_ctx,
+                                                               bool allow_ext)
+  {
+    auto* ctx = static_cast<RespPollCtx*>(raw_ctx);
+    DapLinkV2Class* self = ctx->self;
+    if (self->cur_resp_ == SLOT_NONE && !self->cur_in_.Valid())
+    {
+      self->TakeInSlot();
+    }
+    if (self->cur_resp_ != SLOT_NONE || self->cur_in_.Valid())
+    {
+      if (!self->StepStillBound())
       {
-        wake_.ClearRespSlotWait();
-        break;
+        self->AbandonCurrent();
+        self->SyncSession(self->epoch_.load(std::memory_order_acquire));
+        ctx->abandoned = true;
       }
-      cur_resp_ = SLOT_NONE;
-      if (!StepStillBound())
-      {
-        AbandonCurrent();
-        SyncSession(epoch_.load(std::memory_order_acquire));
-        return WaitStatus::DONE_OK;
-      }
-      wake_.SetRespSlotWait();
-      if (timeout_ms == 0u)
-      {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (resp_pool_.Acquire(cur_resp_) == ErrorCode::OK)
-        {
-          wake_.ClearRespSlotWait();
-          break;
-        }
-        cur_resp_ = SLOT_NONE;
-        if (!StepStillBound())
-        {
-          AbandonCurrent();
-          SyncSession(epoch_.load(std::memory_order_acquire));
-          return WaitStatus::DONE_OK;
-        }
-        return WaitStatus::TIMED_OUT;
-      }
-      const uint32_t rem =
-          Detail::DapLinkV2Wake::RemainingTimeoutMs(start_ms, timeout_ms);
-      if (rem == 0u)
-      {
-        return WaitStatus::TIMED_OUT;
-      }
-      wake_.ArmWait();
+      return Detail::DapLinkV2Wake::PollResult::READY_OK;
+    }
+    if (!self->StepStillBound())
+    {
+      self->AbandonCurrent();
+      self->SyncSession(self->epoch_.load(std::memory_order_acquire));
+      ctx->abandoned = true;
+      return Detail::DapLinkV2Wake::PollResult::READY_OK;
+    }
+    while (true)
+    {
+      const uint32_t cur_seq = self->wake_.ReadRespSeq();
+      self->step_resp_seq_ = cur_seq;
       std::atomic_thread_fence(std::memory_order_seq_cst);
-      if (resp_pool_.Acquire(cur_resp_) == ErrorCode::OK)
+      if (self->resp_pool_.Acquire(self->cur_resp_) == ErrorCode::OK)
       {
-        wake_.DisarmWait();
-        wake_.ClearRespSlotWait();
-        break;
-      }
-      cur_resp_ = SLOT_NONE;
-      if (!StepStillBound())
-      {
-        wake_.DisarmWait();
-        AbandonCurrent();
-        SyncSession(epoch_.load(std::memory_order_acquire));
-        return WaitStatus::DONE_OK;
-      }
-      if (wake_.ConsumeExternalWake())
-      {
-        wake_.DisarmWait();
-        return WaitStatus::TIMED_OUT;
-      }
-      if (wake_.WaitSem(rem) != ErrorCode::OK)
-      {
-        wake_.DisarmWait();
-        if (resp_pool_.Acquire(cur_resp_) == ErrorCode::OK)
+        if (!self->StepStillBound())
         {
-          wake_.ClearRespSlotWait();
-          break;
+          self->AbandonCurrent();
+          self->SyncSession(self->epoch_.load(std::memory_order_acquire));
+          ctx->abandoned = true;
         }
-        cur_resp_ = SLOT_NONE;
-        if (!StepStillBound())
-        {
-          AbandonCurrent();
-          SyncSession(epoch_.load(std::memory_order_acquire));
-          return WaitStatus::DONE_OK;
-        }
-        return WaitStatus::TIMED_OUT;
+        return Detail::DapLinkV2Wake::PollResult::READY_OK;
       }
-      wake_.DisarmWait();
+      self->cur_resp_ = SLOT_NONE;
+      if (!self->StepStillBound())
+      {
+        self->AbandonCurrent();
+        self->SyncSession(self->epoch_.load(std::memory_order_acquire));
+        ctx->abandoned = true;
+        return Detail::DapLinkV2Wake::PollResult::READY_OK;
+      }
+      if (self->wake_.ReadRespSeq() != cur_seq)
+      {
+        continue;
+      }
+      break;
     }
-    return WaitStatus::READY;
+    if (allow_ext && self->wake_.ConsumeExternalWake())
+    {
+      return Detail::DapLinkV2Wake::PollResult::READY_TIMEOUT;
+    }
+    return Detail::DapLinkV2Wake::PollResult::SLEEP;
+  }
+
+  static Detail::DapLinkV2Wake::PollResult PollUsbWork(void* raw_ctx, bool allow_ext)
+  {
+    auto* ctx = static_cast<WorkPollCtx*>(raw_ctx);
+    DapLinkV2Class* self = ctx->self;
+    if (self->cur_cmd_ != SLOT_NONE)
+    {
+      if (self->HasHeldUsbWork())
+      {
+        return Detail::DapLinkV2Wake::PollResult::READY_OK;
+      }
+      if (allow_ext && self->wake_.ConsumeExternalWake())
+      {
+        return ctx->consume_wake ? Detail::DapLinkV2Wake::PollResult::READY_OK
+                                 : Detail::DapLinkV2Wake::PollResult::READY_TIMEOUT;
+      }
+      return Detail::DapLinkV2Wake::PollResult::SLEEP;
+    }
+    if (self->HasEpochChange())
+    {
+      return Detail::DapLinkV2Wake::PollResult::READY_OK;
+    }
+    if (ctx->consume_wake && self->async_resp_waiting_)
+    {
+      const uint32_t seq = self->wake_.ReadRespSeq();
+      if (seq != self->async_resp_seq_)
+      {
+        self->async_resp_seq_ = seq;
+        return Detail::DapLinkV2Wake::PollResult::READY_OK;
+      }
+      if (allow_ext && self->wake_.ConsumeExternalWake())
+      {
+        return Detail::DapLinkV2Wake::PollResult::READY_OK;
+      }
+      return Detail::DapLinkV2Wake::PollResult::SLEEP;
+    }
+    if (self->cmd_queued_.load(std::memory_order_acquire) != 0u)
+    {
+      return Detail::DapLinkV2Wake::PollResult::READY_OK;
+    }
+    if (allow_ext && self->wake_.ConsumeExternalWake())
+    {
+      return ctx->consume_wake ? Detail::DapLinkV2Wake::PollResult::READY_OK
+                               : Detail::DapLinkV2Wake::PollResult::READY_TIMEOUT;
+    }
+    return Detail::DapLinkV2Wake::PollResult::SLEEP;
   }
 
   static void OnDataOutCompleteStatic(bool in_isr, DapLinkV2Class* self,
@@ -777,6 +793,9 @@ class DapLinkV2Class : public DeviceClass
                                  std::memory_order_acquire))
       {
       }
+      // Release() 必须早于 NotifyRespSlotFreed()，保证 ReadRespSeq() 与空槽可见性同步
+      // Release() must precede NotifyRespSlotFreed() so ReadRespSeq() synchronizes with
+      // the newly freed staging slot
       wake_.NotifyRespSlotFreed(in_isr);
     }
   }
@@ -847,7 +866,6 @@ class DapLinkV2Class : public DeviceClass
     {
       staged_outstanding_.fetch_sub(drained, std::memory_order_acq_rel);
     }
-    wake_.ClearRespSlotWait();
   }
 
   void ResetStream()
@@ -1068,7 +1086,7 @@ class DapLinkV2Class : public DeviceClass
       return;
     }
     session_epoch_ = epoch;
-    wake_.ClearAsyncRespFlagOnly();
+    async_resp_waiting_ = false;
 
     if (session_reset_gate_ != nullptr && !session_reset_gate_(session_reset_gate_ctx_))
     {
@@ -1093,7 +1111,7 @@ class DapLinkV2Class : public DeviceClass
       jtag_.SetClockHz(swj_clock_hz_);
     }
 
-    Detail::DapLinkV2Framing::ResetSwjShadow(swj_shadow_, last_nreset_level_high_);
+    Detail::DapLinkV2Framing::ResetSwjShadow(swj_pins_);
     if constexpr (JTAG_ENABLED)
     {
       jtag_.ResetChainState();
@@ -1102,7 +1120,6 @@ class DapLinkV2Class : public DeviceClass
 
   void AbandonCurrent()
   {
-    wake_.ClearRespSlotWait();
     if (cur_in_.Valid())
     {
       (void)cur_in_ep_->ReleaseSlot(cur_in_);
@@ -1237,12 +1254,11 @@ class DapLinkV2Class : public DeviceClass
         return Detail::DapLinkV2Framing::HandleDelay(req, req_len, resp, resp_cap,
                                                      out_len);
       case Detail::DapToU8(DapLinkV2Def::CommandId::RESET_TARGET):
-        return Detail::DapLinkV2Framing::HandleResetTarget(
-            nreset_gpio_, swj_shadow_, last_nreset_level_high_, resp, resp_cap, out_len);
+        return Detail::DapLinkV2Framing::HandleResetTarget(swj_pins_, resp, resp_cap,
+                                                           out_len);
       case Detail::DapToU8(DapLinkV2Def::CommandId::SWJ_PINS):
-        return Detail::DapLinkV2Framing::HandleSWJPins(nreset_gpio_, swj_shadow_,
-                                                       last_nreset_level_high_, req,
-                                                       req_len, resp, resp_cap, out_len);
+        return Detail::DapLinkV2Framing::HandleSWJPins(swj_pins_, req, req_len, resp,
+                                                       resp_cap, out_len);
       case Detail::DapToU8(DapLinkV2Def::CommandId::SWJ_CLOCK):
         return HandleSWJClock(req, req_len, resp, resp_cap, out_len);
       case Detail::DapToU8(DapLinkV2Def::CommandId::SWJ_SEQUENCE):
@@ -1499,7 +1515,7 @@ class DapLinkV2Class : public DeviceClass
       resp[1] = Detail::DapToU8(DapLinkV2Def::Status::ERROR);
       return ErrorCode::OK;
     }
-    Detail::DapLinkV2Framing::UpdateSwjShadowAfterSeq(swj_shadow_, BIT_COUNT, data);
+    Detail::DapLinkV2Framing::UpdateSwjShadowAfterSeq(swj_pins_, BIT_COUNT, data);
     return ErrorCode::OK;
   }
 
@@ -1622,7 +1638,6 @@ class DapLinkV2Class : public DeviceClass
   /// @name 构造时固定 / Fixed at construction
   /// @{
   Detail::DapLinkV2Swd<SwdPort> swd_;
-  LibXR::GPIO* nreset_gpio_ = nullptr;
   const char* interface_string_;
   Endpoint::EPNumber data_in_num_;
   Endpoint::EPNumber data_out_num_;
@@ -1684,9 +1699,10 @@ class DapLinkV2Class : public DeviceClass
 #endif
   std::conditional_t<JTAG_ENABLED, Detail::DapLinkV2Jtag, Detail::DapLinkV2JtagDisabled>
       jtag_{};
-  uint8_t swj_shadow_ = static_cast<uint8_t>(DapLinkV2Def::DAP_SWJ_SWDIO_TMS |
-                                             DapLinkV2Def::DAP_SWJ_NRESET);
-  bool last_nreset_level_high_ = true;
+  Detail::DapSwjPinState swj_pins_{};
+  uint32_t step_resp_seq_ = 0u;
+  uint32_t async_resp_seq_ = 0u;
+  bool async_resp_waiting_ = false;
   DapLinkV2Def::State dap_state_{};
   uint32_t swj_clock_hz_ = 1000000u;
   uint32_t match_mask_ = 0xFFFFFFFFu;

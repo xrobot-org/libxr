@@ -3039,6 +3039,12 @@ void TestV2AsyncRespBackpressureNoSpin()
   TEST_ASSERT(wait_res.load(std::memory_order_acquire) ==
               static_cast<uint32_t>(ErrorCode::OK));
 
+  // 在尚未重试 SubmitAsyncResponse 前，即使 cmd_queued_ != 0 再次非阻塞
+  // WaitForWork(0, true) 也必须返回 TIMEOUT（resp_seq 已消费且不可清除背压标志）
+  // Before retrying SubmitAsyncResponse, an immediate 2nd WaitForWork(0, true) must
+  // return TIMEOUT even though cmd_queued_ != 0
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
   // 重试提交成功后 async_resp_waiting_ 清零，其余待取命令立即可被 WaitForWork 感知
   // Retry submit clears async_resp_waiting_, so remaining queued commands become visible
   TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, blocked_resp, sizeof(blocked_resp)));
@@ -3196,6 +3202,75 @@ void TestV2OwnerStepInterleaving()
       true);
 }
 
+/**
+ * @brief Phase 2 等响应槽期间解绑（ResetChannels）应放弃旧命令而不误执行
+ *        Phase 2 unbind (ResetChannels) while waiting for a response slot must abandon
+ *        the stale command without executing it
+ */
+void TestV2Phase2ResetChannelsUnbind()
+{
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);
+
+  std::atomic<uint32_t> hook_calls{0U};
+  b.dap.SetCommandHook(
+      +[](void* ctx, const uint8_t* req, uint16_t req_len, uint8_t* resp, uint16_t cap,
+          uint16_t& out_len) -> bool
+      {
+        if (req_len >= 1U && req[0] == 0x80U && cap >= 2U)
+        {
+          static_cast<std::atomic<uint32_t>*>(ctx)->fetch_add(1U,
+                                                              std::memory_order_acq_rel);
+          resp[0] = 0x80U;
+          resp[1] = 0x00U;
+          out_len = 2U;
+          return true;
+        }
+        return false;
+      },
+      &hook_calls);
+
+  // 填满 2 个 IN 槽 + 4 个暂存槽，再投递 0x80 厂商命令使其在 Phase 2 等响应槽
+  // Fill both IN slots + all 4 staging slots, then enqueue 0x80 vendor cmd so Phase 2
+  // blocks waiting for a response slot
+  for (int i = 0; i < 6; ++i)
+  {
+    b.Send({INFO, PACKET_COUNT_ID});
+  }
+  TEST_ASSERT(b.hw.ep1_in.inflight);
+  HostOut(b.dev, b.hw.ep2_out, {0x80U});
+  TEST_ASSERT(b.dap.Step(0U) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.HasPendingStepCommand());
+  TEST_ASSERT(hook_calls.load(std::memory_order_acquire) == 0U);
+
+  // 另起线程阻塞在 Step(1000)，挂起后在 owner 端解绑（ResetChannels）
+  // Block in Step(1000), then unbind on the owner thread once armed
+  std::atomic<uint32_t> step_res{99U};
+  std::thread stepper(
+      [&]
+      {
+        const ErrorCode ec = b.dap.Step(1000U);
+        step_res.store(static_cast<uint32_t>(ec), std::memory_order_release);
+      });
+  TEST_ASSERT(WaitUntil([&] { return b.dap.WaitArmed(); }));
+  SetConfiguration(b.dev, b.hw, 0U);
+  stepper.join();
+
+  TEST_ASSERT(step_res.load(std::memory_order_acquire) ==
+              static_cast<uint32_t>(ErrorCode::OK));
+  TEST_ASSERT(!b.dap.HasPendingStepCommand());
+  TEST_ASSERT(hook_calls.load(std::memory_order_acquire) == 0U);
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  // 重新绑定后新会话正常执行 / Re-enumerate and execute cleanly in new session
+  SetConfiguration(b.dev, b.hw, 1U);
+  TEST_ASSERT(b.dap.Step(0U) == ErrorCode::OK);
+  HostOut(b.dev, b.hw.ep2_out, {0x80U});
+  TEST_ASSERT(b.dap.Step(0U) == ErrorCode::OK);
+  TEST_ASSERT(hook_calls.load(std::memory_order_acquire) == 1U);
+}
+
 }  // namespace
 
 void test_usb_dap()
@@ -3222,4 +3297,5 @@ void test_usb_dap()
   TestV2AsyncForwardPipeline();
   TestV2AsyncRespBackpressureNoSpin();
   TestV2OwnerStepInterleaving();
+  TestV2Phase2ResetChannelsUnbind();
 }

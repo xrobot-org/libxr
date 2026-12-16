@@ -464,18 +464,18 @@ ErrorCode DapLinkV2Framing::HandleSWDConfigure(DapLinkV2Def::SwdConfig& swd_cfg,
   return ErrorCode::OK;
 }
 
-void DapLinkV2Framing::ResetSwjShadow(uint8_t& swj_shadow, bool& last_nreset_level_high)
+void DapLinkV2Framing::ResetSwjShadow(DapSwjPinState& pins)
 {
-  last_nreset_level_high = true;
-  swj_shadow = static_cast<uint8_t>(DapLinkV2Def::DAP_SWJ_SWDIO_TMS |
-                                    DapLinkV2Def::DAP_SWJ_NRESET);
+  pins.last_nreset_high = true;
+  pins.shadow = static_cast<uint8_t>(DapLinkV2Def::DAP_SWJ_SWDIO_TMS |
+                                     DapLinkV2Def::DAP_SWJ_NRESET);
 }
 
-void DapLinkV2Framing::UpdateSwjShadowAfterSeq(uint8_t& swj_shadow, uint32_t bit_count,
+void DapLinkV2Framing::UpdateSwjShadowAfterSeq(DapSwjPinState& pins, uint32_t bit_count,
                                                const uint8_t* data)
 {
-  swj_shadow = static_cast<uint8_t>(
-      swj_shadow & static_cast<uint8_t>(~DapLinkV2Def::DAP_SWJ_SWCLK_TCK));
+  pins.shadow = static_cast<uint8_t>(
+      pins.shadow & static_cast<uint8_t>(~DapLinkV2Def::DAP_SWJ_SWCLK_TCK));
   bool last_swdio = false;
   if (bit_count != 0u)
   {
@@ -484,40 +484,39 @@ void DapLinkV2Framing::UpdateSwjShadowAfterSeq(uint8_t& swj_shadow, uint32_t bit
   }
   if (last_swdio)
   {
-    swj_shadow |= DapLinkV2Def::DAP_SWJ_SWDIO_TMS;
+    pins.shadow |= DapLinkV2Def::DAP_SWJ_SWDIO_TMS;
   }
   else
   {
-    swj_shadow = static_cast<uint8_t>(
-        swj_shadow & static_cast<uint8_t>(~DapLinkV2Def::DAP_SWJ_SWDIO_TMS));
+    pins.shadow = static_cast<uint8_t>(
+        pins.shadow & static_cast<uint8_t>(~DapLinkV2Def::DAP_SWJ_SWDIO_TMS));
   }
 }
 
-void DapLinkV2Framing::DriveReset(LibXR::GPIO* nreset_gpio, uint8_t& swj_shadow,
-                                  bool& last_nreset_level_high, bool release)
+void DapLinkV2Framing::DriveReset(DapSwjPinState& pins, bool release)
 {
-  last_nreset_level_high = release;
+  pins.last_nreset_high = release;
   if (release)
   {
-    swj_shadow |= DapLinkV2Def::DAP_SWJ_NRESET;
+    pins.shadow |= DapLinkV2Def::DAP_SWJ_NRESET;
   }
   else
   {
-    swj_shadow = static_cast<uint8_t>(
-        swj_shadow & static_cast<uint8_t>(~DapLinkV2Def::DAP_SWJ_NRESET));
+    pins.shadow = static_cast<uint8_t>(
+        pins.shadow & static_cast<uint8_t>(~DapLinkV2Def::DAP_SWJ_NRESET));
   }
-  if (nreset_gpio != nullptr)
+  if (pins.nreset_gpio != nullptr)
   {
-    (void)nreset_gpio->Write(release);
+    (void)pins.nreset_gpio->Write(release);
   }
 }
 
-uint8_t DapLinkV2Framing::ReadSwjPins(LibXR::GPIO* nreset_gpio, uint8_t swj_shadow)
+uint8_t DapLinkV2Framing::ReadSwjPins(const DapSwjPinState& pins)
 {
-  uint8_t pin_in = swj_shadow;
-  if (nreset_gpio != nullptr)
+  uint8_t pin_in = pins.shadow;
+  if (pins.nreset_gpio != nullptr)
   {
-    if (nreset_gpio->Read())
+    if (pins.nreset_gpio->Read())
     {
       pin_in |= DapLinkV2Def::DAP_SWJ_NRESET;
     }
@@ -530,9 +529,7 @@ uint8_t DapLinkV2Framing::ReadSwjPins(LibXR::GPIO* nreset_gpio, uint8_t swj_shad
   return pin_in;
 }
 
-ErrorCode DapLinkV2Framing::HandleResetTarget(LibXR::GPIO* nreset_gpio,
-                                              uint8_t& swj_shadow,
-                                              bool& last_nreset_level_high, uint8_t* resp,
+ErrorCode DapLinkV2Framing::HandleResetTarget(DapSwjPinState& pins, uint8_t* resp,
                                               uint16_t resp_cap, uint16_t& out_len)
 {
   if (!resp || resp_cap < 3u)
@@ -542,11 +539,11 @@ ErrorCode DapLinkV2Framing::HandleResetTarget(LibXR::GPIO* nreset_gpio,
   }
   resp[0] = DapToU8(DapLinkV2Def::CommandId::RESET_TARGET);
   uint8_t execute = 0u;
-  if (nreset_gpio != nullptr)
+  if (pins.nreset_gpio != nullptr)
   {
-    DriveReset(nreset_gpio, swj_shadow, last_nreset_level_high, false);
+    DriveReset(pins, false);
     LibXR::Timebase::DelayMicroseconds(1000u);
-    DriveReset(nreset_gpio, swj_shadow, last_nreset_level_high, true);
+    DriveReset(pins, true);
     LibXR::Timebase::DelayMicroseconds(1000u);
     execute = 1u;
   }
@@ -556,11 +553,9 @@ ErrorCode DapLinkV2Framing::HandleResetTarget(LibXR::GPIO* nreset_gpio,
   return ErrorCode::OK;
 }
 
-ErrorCode DapLinkV2Framing::HandleSWJPins(LibXR::GPIO* nreset_gpio, uint8_t& swj_shadow,
-                                          bool& last_nreset_level_high,
-                                          const uint8_t* req, uint16_t req_len,
-                                          uint8_t* resp, uint16_t resp_cap,
-                                          uint16_t& out_len)
+ErrorCode DapLinkV2Framing::HandleSWJPins(DapSwjPinState& pins, const uint8_t* req,
+                                          uint16_t req_len, uint8_t* resp,
+                                          uint16_t resp_cap, uint16_t& out_len)
 {
   if (!resp || resp_cap < 2u)
   {
@@ -579,24 +574,24 @@ ErrorCode DapLinkV2Framing::HandleSWJPins(LibXR::GPIO* nreset_gpio, uint8_t& swj
   const uint8_t PIN_SEL = req[2];
   const uint32_t wait_us = LoadU32Le(&req[3]);
 
-  swj_shadow = static_cast<uint8_t>((swj_shadow & static_cast<uint8_t>(~PIN_SEL)) |
-                                    (PIN_OUT & PIN_SEL));
+  pins.shadow = static_cast<uint8_t>((pins.shadow & static_cast<uint8_t>(~PIN_SEL)) |
+                                     (PIN_OUT & PIN_SEL));
 
   if ((PIN_SEL & DapLinkV2Def::DAP_SWJ_NRESET) != 0u)
   {
     const bool LEVEL_HIGH = ((PIN_OUT & DapLinkV2Def::DAP_SWJ_NRESET) != 0u);
-    DriveReset(nreset_gpio, swj_shadow, last_nreset_level_high, LEVEL_HIGH);
+    DriveReset(pins, LEVEL_HIGH);
   }
 
   const uint8_t EXPECT = static_cast<uint8_t>(PIN_OUT & PIN_SEL);
-  uint8_t pin_in = ReadSwjPins(nreset_gpio, swj_shadow);
+  uint8_t pin_in = ReadSwjPins(pins);
   if (wait_us != 0u && PIN_SEL != 0u)
   {
     const uint64_t START = LibXR::Timebase::GetMicroseconds();
     while ((pin_in & PIN_SEL) != EXPECT &&
            (static_cast<uint64_t>(LibXR::Timebase::GetMicroseconds()) - START) < wait_us)
     {
-      pin_in = ReadSwjPins(nreset_gpio, swj_shadow);
+      pin_in = ReadSwjPins(pins);
     }
   }
 
