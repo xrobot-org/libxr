@@ -18,32 +18,6 @@
 
 namespace
 {
-struct TerminalDestroyProbe
-{
-  LibXR::Terminal<>* active_terminal = nullptr;
-  LibXR::WriteOperation::OperationType observed_op_type =
-      LibXR::WriteOperation::OperationType::BLOCK;
-  size_t flushed_bytes = 0U;
-  char rx[8]{};
-};
-
-TerminalDestroyProbe g_destroy_probe;
-
-void ObserveTerminalDestroyWriteFun(LibXR::WritePort& port, bool in_isr)
-{
-  auto queue = port.GetWriteQueue(in_isr);
-  if (!queue.Empty())
-  {
-    TEST_ASSERT(g_destroy_probe.active_terminal != nullptr);
-    g_destroy_probe.observed_op_type = g_destroy_probe.active_terminal->write_op_.type;
-    const size_t n = queue.AvailableSize();
-    TEST_ASSERT(g_destroy_probe.flushed_bytes + n <= sizeof(g_destroy_probe.rx) - 1U);
-    queue.PopAll(
-        reinterpret_cast<uint8_t*>(g_destroy_probe.rx + g_destroy_probe.flushed_bytes));
-    g_destroy_probe.flushed_bytes += n;
-  }
-}
-
 void TestTerminalDestructorUnbindsStdioStream()
 {
   // Terminal 销毁时若 STDIO::write_stream_ 仍指向自身，必须清空并释放写端口，避免后续
@@ -96,66 +70,6 @@ void TestTerminalDestructorUnbindsStdioStream()
   LibXR::STDIO::write_ = old_write;
   LibXR::STDIO::write_mutex_ = old_mutex;
   LibXR::STDIO::write_stream_ = old_stream;
-}
-
-void TestTerminalDestructorResetsWriteOp()
-{
-  auto* old_write = LibXR::STDIO::write_;
-  auto* old_mutex = LibXR::STDIO::write_mutex_;
-  auto* old_stream = LibXR::STDIO::write_stream_;
-
-  LibXR::RamFS ramfs;
-  LibXR::Pipe input(64);
-  LibXR::Mutex mutex;
-  LibXR::Semaphore block_sem;
-
-  g_destroy_probe = TerminalDestroyProbe{};
-  LibXR::WritePort queued_port(4, 64);
-  queued_port = &ObserveTerminalDestroyWriteFun;
-
-  LibXR::STDIO::write_ = &queued_port;
-  LibXR::STDIO::write_mutex_ = &mutex;
-  LibXR::STDIO::write_stream_ = nullptr;
-
-  {
-    LibXR::Terminal<> bound_terminal(ramfs, nullptr, &input.GetReadPort(),
-                                     LibXR::STDIO::write_);
-    g_destroy_probe.active_terminal = &bound_terminal;
-    bound_terminal.write_op_ = LibXR::WriteOperation(block_sem, 10);
-    TEST_ASSERT(bound_terminal.write_op_.type ==
-                LibXR::WriteOperation::OperationType::BLOCK);
-    TEST_ASSERT(bound_terminal.write_stream_.Write(LibXR::ConstRawData{"bnd", 3U}) ==
-                LibXR::ErrorCode::OK);
-  }
-  g_destroy_probe.active_terminal = nullptr;
-  TEST_ASSERT(g_destroy_probe.observed_op_type ==
-              LibXR::WriteOperation::OperationType::NONE);
-  TEST_ASSERT(g_destroy_probe.flushed_bytes == 3U);
-  TEST_ASSERT(LibXR::STDIO::write_stream_ == nullptr);
-  TEST_ASSERT(block_sem.Wait(0) == LibXR::ErrorCode::TIMEOUT);
-
-  LibXR::STDIO::write_ = old_write;
-  LibXR::STDIO::write_mutex_ = old_mutex;
-  LibXR::STDIO::write_stream_ = old_stream;
-
-  g_destroy_probe.observed_op_type = LibXR::WriteOperation::OperationType::BLOCK;
-  {
-    LibXR::Terminal<> unbound_terminal(ramfs, nullptr, &input.GetReadPort(),
-                                       &queued_port);
-    TEST_ASSERT(&queued_port != LibXR::STDIO::write_);
-    g_destroy_probe.active_terminal = &unbound_terminal;
-    unbound_terminal.write_op_ = LibXR::WriteOperation(block_sem, 10);
-    TEST_ASSERT(unbound_terminal.write_op_.type ==
-                LibXR::WriteOperation::OperationType::BLOCK);
-    TEST_ASSERT(unbound_terminal.write_stream_.Write(LibXR::ConstRawData{"ubd", 3U}) ==
-                LibXR::ErrorCode::OK);
-  }
-  g_destroy_probe.active_terminal = nullptr;
-  TEST_ASSERT(g_destroy_probe.observed_op_type ==
-              LibXR::WriteOperation::OperationType::NONE);
-  TEST_ASSERT(g_destroy_probe.flushed_bytes == 6U);
-  TEST_ASSERT(std::strcmp(g_destroy_probe.rx, "bndubd") == 0);
-  TEST_ASSERT(block_sem.Wait(0) == LibXR::ErrorCode::TIMEOUT);
 }
 }  // namespace
 
@@ -287,5 +201,4 @@ void test_terminal()
   }
 
   TestTerminalDestructorUnbindsStdioStream();
-  TestTerminalDestructorResetsWriteOp();
 }

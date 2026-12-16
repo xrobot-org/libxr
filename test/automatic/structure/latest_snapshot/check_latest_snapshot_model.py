@@ -14,7 +14,9 @@ def explore(max_seq: int = 3, drop_has_new: bool = False) -> int:
         front, back, mid, has_new, slots, p_pc, seq, c_pc, c_last, c_upd = q.popleft()
         if len({front, back, mid}) != 3:
             raise ModelViolation(f"Slot collision: {front}, {back}, {mid}")
-        if seq == max_seq and p_pc == 0 and not has_new and c_pc == 0 and c_last == max_seq:
+        if seq == max_seq and p_pc == 0 and not has_new and c_pc == 0:
+            if c_last != max_seq:
+                raise ModelViolation(f"Lost final snapshot: c_last={c_last}, expected={max_seq}")
             saw_final = True
         nexts = []
         if p_pc == 0 and seq < max_seq:

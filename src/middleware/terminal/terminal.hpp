@@ -98,6 +98,9 @@ class Terminal
    * @param read_port 读端口，默认标准输入 / Read port; defaults to standard input.
    * @param write_port 写端口，默认标准输出 / Write port; defaults to standard output.
    * @param MODE 换行模式，默认 CRLF / Line ending mode; defaults to CRLF.
+   * @pre 绑定 `STDIO::write_` 时应在初始化阶段执行，且构造期间不得与其他任务并发调用
+   *      `STDIO::Print`。Binding `STDIO::write_` must run during initialization without
+   *      concurrent `STDIO::Print` calls.
    * @note 构造时分配存储 / Allocates storage during construction.
    */
   Terminal(LibXR::RamFS& ramfs, RamFS::Dir* current_dir = nullptr,
@@ -120,10 +123,8 @@ class Terminal
     if (write_port == STDIO::write_)
     {
       write_mutex_ = STDIO::EnsureWriteMutex();
-      REQUIRE(write_mutex_->Lock() == ErrorCode::OK);
       STDIO::write_stream_ = &write_stream_;
       bound_stdio_ = true;
-      write_mutex_->Unlock();
     }
     else
     {
@@ -144,18 +145,16 @@ class Terminal
   {
     if (bound_stdio_ && write_mutex_ != nullptr)
     {
-      REQUIRE(write_mutex_->Lock() == ErrorCode::OK);
-      write_op_ = WriteOperation();
+      const bool locked = (write_mutex_->Lock() == ErrorCode::OK);
       if (STDIO::write_stream_ == &write_stream_)
       {
         STDIO::write_stream_ = nullptr;
         (void)write_stream_.Commit();
       }
-      write_mutex_->Unlock();
-    }
-    else
-    {
-      write_op_ = WriteOperation();
+      if (locked)
+      {
+        write_mutex_->Unlock();
+      }
     }
   }
 

@@ -235,8 +235,8 @@ void test_float_encoder()
     };
 
     const int prev_round = std::fegetround();
-    const int modes[] = {FE_TONEAREST, FE_TOWARDZERO, FE_DOWNWARD};
-    for (int mode : modes)
+    static constexpr int MODES[] = {FE_TONEAREST, FE_TOWARDZERO, FE_DOWNWARD};
+    for (int mode : MODES)
     {
       if (std::fesetround(mode) == 0)
       {
@@ -246,6 +246,14 @@ void test_float_encoder()
     if (std::fesetround(FE_UPWARD) == 0)
     {
       verify_boundary_range(-std::numeric_limits<float>::denorm_min(), FLT_MAX);
+    }
+    if (std::fesetround(FE_DOWNWARD) == 0)
+    {
+      FloatEncoder<24> cross_mode_enc(-0x1p103f, FLT_MAX);
+      if (std::fesetround(FE_UPWARD) == 0)
+      {
+        TEST_ASSERT(cross_mode_enc.Encode(FLT_MAX) == cross_mode_enc.MaxInt());
+      }
     }
     TEST_ASSERT(std::fesetround(prev_round) == 0);
   }

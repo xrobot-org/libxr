@@ -62,11 +62,7 @@ class FloatEncoder
                       : ((clamped - min_) / range_);
 
     const uint32_t encoded = static_cast<uint32_t>(std::round(norm * MaxInt()));
-    if constexpr (Bits > std::numeric_limits<Scalar>::digits)
-    {
-      return (encoded > MaxInt()) ? MaxInt() : encoded;
-    }
-    return encoded;
+    return (encoded > MaxInt()) ? MaxInt() : encoded;
   }
 
   /**
