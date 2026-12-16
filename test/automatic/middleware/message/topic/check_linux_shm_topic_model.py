@@ -93,7 +93,8 @@ def explore_lifecycle(
             if st.pub_pc == "USING" and st.owner_id == st.att_id:
                 raise ModelViolation("Detacher cleared subscriber state while inflight > 0")
             if free_while_borrowed or st.borrowed == 0:
-                nexts.append(st._replace(sub_state="FREE", owner_id=0, att_pc="DONE_RESET"))
+                ng = (st.owner_gen % 3) + 1
+                nexts.append(st._replace(sub_state="FREE", owner_gen=ng, owner_id=0, att_pc="DONE_RESET"))
             else:
                 nexts.append(st._replace(att_pc="DETACHED_HOLD"))
 

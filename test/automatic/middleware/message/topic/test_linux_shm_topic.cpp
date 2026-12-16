@@ -1196,6 +1196,46 @@ void RunForkInheritedCleanupIsolationScenario()
   UNUSED(SharedTopic::Remove(topic_name));
 }
 
+void RunNonDefaultConstructiblePayloadScenario()
+{
+  struct NoDefaultFrame
+  {
+    uint32_t seq;
+    NoDefaultFrame() = delete;
+    explicit NoDefaultFrame(uint32_t s) : seq(s) {}
+  };
+  static_assert(std::is_trivially_copyable_v<NoDefaultFrame>);
+  static_assert(!std::is_default_constructible_v<NoDefaultFrame>);
+
+  using NoDefTopic = LibXR::LinuxSharedTopic<NoDefaultFrame>;
+  using NoDefSub = typename NoDefTopic::Subscriber;
+  using NoDefData = typename NoDefTopic::SharedData;
+
+  char topic_name[96] = {};
+  MakeTopicName(topic_name, sizeof(topic_name), "linux_shm_no_def");
+  UNUSED(NoDefTopic::Remove(topic_name));
+
+  {
+    NoDefTopic pub(topic_name, {4, 1, 4});
+    TEST_ASSERT(pub.Valid());
+
+    NoDefSub sub(topic_name);
+    TEST_ASSERT(sub.Valid());
+
+    NoDefaultFrame tx(4242U);
+    TEST_ASSERT(pub.Publish(tx) == LibXR::ErrorCode::OK);
+
+    NoDefData rx;
+    TEST_ASSERT(sub.Wait(rx, SHORT_WAIT_MS) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(rx.Valid());
+    TEST_ASSERT(rx.GetData()->seq == 4242U);
+    rx.Reset();
+    sub.Reset();
+  }
+
+  UNUSED(NoDefTopic::Remove(topic_name));
+}
+
 }  // namespace
 }  // namespace LinuxShmTopicTest
 
@@ -1217,4 +1257,5 @@ void test_linux_shm_topic()
   LinuxShmTopicTest::RunSoleBalancedExitMixedModeScenario();
   LinuxShmTopicTest::RunInvalidConfigAndForkAttachScenario();
   LinuxShmTopicTest::RunForkInheritedCleanupIsolationScenario();
+  LinuxShmTopicTest::RunNonDefaultConstructiblePayloadScenario();
 }

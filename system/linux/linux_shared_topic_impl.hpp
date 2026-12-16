@@ -703,10 +703,6 @@ class LinuxSharedTopic : public Topic
                                                          std::memory_order_acq_rel,
                                                          std::memory_order_relaxed))
           {
-            if (mode == LinuxSharedSubscriberMode::BALANCE_RR)
-            {
-              topic.UnregisterBalancedSubscriber(i);
-            }
             continue;
           }
 
@@ -1478,8 +1474,6 @@ class LinuxSharedTopic : public Topic
     void FinishDetachSubscriber(BorrowGroup& group) const
     {
       SubscriberControl& control = subscribers[group.subscriber_index];
-      control.mode.store(static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
-                         std::memory_order_release);
       uint64_t expected_detaching = PackLifecycle(
           SUB_DETACHING, true, group.subscriber_gen, 0U, group.owner_identity.pid);
       (void)control.lifecycle.compare_exchange_strong(
@@ -1787,7 +1781,8 @@ class LinuxSharedTopic : public Topic
     size_t offset = sizeof(SharedHeader);
     size_t part = 0U;
 
-    if (!CheckedAdd(offset, static_cast<size_t>(topic_name_len) + 1U, offset))
+    if (!CheckedAdd(offset, static_cast<size_t>(topic_name_len), offset) ||
+        !CheckedAdd(offset, 1U, offset))
     {
       return false;
     }
@@ -2025,7 +2020,14 @@ class LinuxSharedTopic : public Topic
     {
       state->slots[i].owner_state.store(SLOT_FREE, std::memory_order_release);
       state->slots[i].timestamp_us = 0;
-      std::construct_at(&state->payloads[i], TopicData{});
+      if constexpr (std::is_default_constructible_v<TopicData>)
+      {
+        std::construct_at(&state->payloads[i]);
+      }
+      else
+      {
+        std::memset(&state->payloads[i], 0, sizeof(TopicData));
+      }
     }
 
     for (uint32_t i = 0; i < state->subscriber_capacity; ++i)
