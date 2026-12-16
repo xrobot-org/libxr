@@ -110,11 +110,10 @@ class Terminal
            ReadPort* read_port = STDIO::read_, WritePort* write_port = STDIO::write_,
            Mode MODE = Mode::CRLF)
       : read_status_(ReadOperation::OperationPollingStatus::READY),
-        write_status_(WriteOperation::OperationPollingStatus::READY),
         MODE(MODE),
         read_port_(read_port),
         write_port_(write_port),
-        write_stream_(write_port_, write_op_),
+        write_stream_(write_port_, WriteOperation()),
         ramfs_(ramfs),
         current_dir_(current_dir ? current_dir : &ramfs_.root_)
   {
@@ -168,15 +167,10 @@ class Terminal
 
   /// 读完成方发布、轮询入口读取的状态 / Read completion status used by the polling entry.
   std::atomic<ReadOperation::OperationPollingStatus> read_status_;
-  /// 保留的写轮询状态字段（默认 `write_op_` 为 `NONE`，不会由流完成自动更新）/
-  /// Retained write polling status field (default `write_op_` uses `NONE`, so stream
-  /// completions do not update it automatically).
-  std::atomic<WriteOperation::OperationPollingStatus> write_status_;
 
-  const Mode MODE;           ///< 终端换行模式 / Terminal line feed mode
-  WriteOperation write_op_;  ///< 终端写操作（默认 `NONE`）/ Terminal write op (`NONE`)
-  ReadPort* read_port_;      ///< 读取端口 / Read port
-  WritePort* write_port_;    ///< 写入端口 / Write port
+  const Mode MODE;                  ///< 终端换行模式 / Terminal line feed mode
+  ReadPort* read_port_;             ///< 读取端口 / Read port
+  WritePort* write_port_;           ///< 写入端口 / Write port
   WritePort::Stream write_stream_;  ///< 写入流 / Write stream
 
   LibXR::Mutex* write_mutex_ = nullptr;  ///< 写入端口互斥锁 / Write port mutex

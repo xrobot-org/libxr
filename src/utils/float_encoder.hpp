@@ -2,7 +2,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <limits>
 
 namespace LibXR
 {
@@ -35,16 +34,10 @@ class FloatEncoder
    *
    * @param min 最小浮点值 / Minimum float value.
    * @param max 最大浮点值 / Maximum float value.
-   * @pre `min` 与 `max` 均为有限值且满足 `min < max` / `min` and `max` must be finite
-   *      with `min < max`.
+   * @pre `min` 与 `max` 均为有限值、满足 `min < max` 且 `max - min` 为有限值 /
+   *      `min`, `max`, and `max - min` must be finite with `min < max`.
    */
-  FloatEncoder(Scalar min, Scalar max)
-      : min_(min),
-        max_(max),
-        range_(UseHalfScale(min, max) ? (max * Scalar(0.5) - min * Scalar(0.5))
-                                      : (max - min))
-  {
-  }
+  FloatEncoder(Scalar min, Scalar max) : min_(min), max_(max), range_(max - min) {}
 
   /**
    * @brief 编码：将浮点数映射为无符号整数。
@@ -57,9 +50,7 @@ class FloatEncoder
   uint32_t Encode(Scalar value) const
   {
     Scalar clamped = std::fmin(std::fmax(value, min_), max_);
-    Scalar norm = UseHalfScale(min_, max_)
-                      ? ((clamped * Scalar(0.5) - min_ * Scalar(0.5)) / range_)
-                      : ((clamped - min_) / range_);
+    Scalar norm = (clamped - min_) / range_;
 
     const uint32_t encoded = static_cast<uint32_t>(std::round(norm * MaxInt()));
     return (encoded > MaxInt()) ? MaxInt() : encoded;
@@ -85,27 +76,13 @@ class FloatEncoder
     }
 
     Scalar norm = static_cast<Scalar>(encoded) / MaxInt();
-    if (UseHalfScale(min_, max_))
-    {
-      const Scalar half_min = min_ * Scalar(0.5);
-      const Scalar half_max = max_ * Scalar(0.5);
-      const Scalar half_decoded =
-          std::fmin(std::fmax(half_min + norm * range_, half_min), half_max);
-      return std::fmin(std::fmax(half_decoded * Scalar(2), min_), max_);
-    }
     return std::fmin(std::fmax(min_ + norm * range_, min_), max_);
   }
 
  private:
-  static constexpr bool UseHalfScale(Scalar min, Scalar max) noexcept
-  {
-    constexpr Scalar HALF_LIMIT = std::numeric_limits<Scalar>::max() * Scalar(0.5);
-    return min < Scalar(0) && max > Scalar(0) && (max > HALF_LIMIT || min < -HALF_LIMIT);
-  }
-
   Scalar min_;    ///< 浮点区间最小值
   Scalar max_;    ///< 浮点区间最大值
-  Scalar range_;  ///< 区间跨度（常规为 max - min；极端大区间下为半跨度）
+  Scalar range_;  ///< 区间范围（max - min）
 };
 
 }  // namespace LibXR
