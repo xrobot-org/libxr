@@ -91,7 +91,7 @@ class FloatEncoder
       const Scalar half_max = max_ * Scalar(0.5);
       const Scalar half_decoded =
           std::fmin(std::fmax(half_min + norm * range_, half_min), half_max);
-      return half_decoded * Scalar(2);
+      return std::fmin(std::fmax(half_decoded * Scalar(2), min_), max_);
     }
     return std::fmin(std::fmax(min_ + norm * range_, min_), max_);
   }

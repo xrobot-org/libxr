@@ -246,6 +246,11 @@ void test_float_encoder()
     if (std::fesetround(FE_UPWARD) == 0)
     {
       verify_boundary_range(-std::numeric_limits<float>::denorm_min(), FLT_MAX);
+      FloatEncoder<25, float> subnormal_enc(-FLT_MAX,
+                                            std::numeric_limits<float>::denorm_min());
+      const float subnormal_decoded = subnormal_enc.Decode(subnormal_enc.MaxInt() - 1U);
+      TEST_ASSERT(subnormal_decoded >= -FLT_MAX &&
+                  subnormal_decoded <= std::numeric_limits<float>::denorm_min());
     }
     if (std::fesetround(FE_DOWNWARD) == 0)
     {
