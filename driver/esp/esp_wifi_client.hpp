@@ -10,6 +10,7 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "mutex.hpp"
 #include "net/wifi_client.hpp"
 
 namespace LibXR
@@ -20,6 +21,10 @@ namespace LibXR
  *
  * 基于 ESP-IDF 提供连接、断开、扫描、RSSI 查询等接口。
  * Provides connect/disconnect/scan/RSSI operations via ESP-IDF.
+ * @note ESP-IDF STA 与默认 netif 为全局单例，同一进程内应只保留单个活跃
+ *       `ESP32WifiClient` 实例。
+ *       The underlying ESP-IDF STA and default netif are global singletons; keep at
+ *       most one active `ESP32WifiClient` instance per process.
  */
 class ESP32WifiClient : public WifiClient
 {
@@ -45,10 +50,19 @@ class ESP32WifiClient : public WifiClient
   int GetRSSI() const override;
 
  private:
+  enum class ConnectPhase : uint8_t
+  {
+    IDLE = 0,
+    CONNECTING,
+    CONNECTED,
+    DISCONNECTING,
+  };
+
   bool RegisterHandlers();
   void UnregisterHandlers();
   void ResetConnectionState();
   void DrainEvents();
+  void CancelPendingConnect();
 
   /**
    * @brief 事件处理回调 / Event handler callback
@@ -69,12 +83,16 @@ class ESP32WifiClient : public WifiClient
   bool handlers_registered_ = false;
   bool connected_ = false;  ///< 是否连接 / Whether WiFi is connected
   bool got_ip_ = false;     ///< 是否获取 IP / Whether IP is acquired
-  char ip_str_[16] = {};    ///< 当前 IP 字符串 / Current IP string
+  ConnectPhase connect_phase_ = ConnectPhase::IDLE;  ///< 连接周期状态 / Connection phase
+  char ip_str_[16] = {};  ///< 当前 IP 字符串 / Current IP string
   esp_event_handler_instance_t wifi_connected_handler_ = nullptr;
   esp_event_handler_instance_t wifi_disconnected_handler_ = nullptr;
   esp_event_handler_instance_t got_ip_handler_ = nullptr;
   esp_event_handler_instance_t lost_ip_handler_ = nullptr;
 
+  mutable Mutex
+      state_mutex_;  ///< 同步连接状态与 IP 快照 / Protects state and IP snapshot.
+  Mutex op_mutex_;   ///< 串行化启停与连接操作 / Serializes control operations.
   LibXR::Semaphore semaphore_;  ///< 状态同步信号量 / Event wait semaphore
 };
 

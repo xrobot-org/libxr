@@ -109,6 +109,12 @@ void ESP32UARTReadPort::OnReadQueueSpaceAvailable(bool in_isr)
 uint8_t* ESP32UART::AllocateTxStorage(size_t size)
 {
   void* aligned = heap_caps_aligned_alloc(
+      64, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+  if (aligned != nullptr)
+  {
+    return static_cast<uint8_t*>(aligned);
+  }
+  aligned = heap_caps_aligned_alloc(
       4, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
   if (aligned != nullptr)
   {

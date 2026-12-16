@@ -1,5 +1,7 @@
 #include "esp_adc.hpp"
 
+#include <atomic>
+
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_clk_tree.h"
 #include "esp_private/adc_private.h"
@@ -7,7 +9,10 @@
 #include "esp_private/esp_clk_tree_common.h"
 #include "esp_private/gpio.h"
 #include "esp_private/sar_periph_ctrl.h"
+#include "esp_rom_sys.h"
+#include "esp_timer.h"
 #include "hal/adc_hal_common.h"
+#include "hal/adc_ll.h"
 #if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3
 #define sens_dev_t sens_dev_s
 #include "hal/adc_oneshot_hal.h"
@@ -37,6 +42,69 @@ namespace
 {
 
 constexpr uint32_t DEFAULT_LINE_FITTING_VREF_MV = 1100U;
+constexpr int64_t ONESHOT_CONVERT_TIMEOUT_US = 2000LL;
+#if CONFIG_IDF_TARGET_ESP32C3
+std::atomic<uint32_t> g_c3_oneshot_busy{0U};
+#endif
+
+bool ConvertOneshotBounded(adc_oneshot_hal_ctx_t* hal, int& out_raw)
+{
+  const uint32_t event = (hal->unit == ADC_UNIT_1) ? ADC_LL_EVENT_ADC1_ONESHOT_DONE
+                                                   : ADC_LL_EVENT_ADC2_ONESHOT_DONE;
+  uint32_t read_delay_us = 0U;
+
+  adc_oneshot_ll_clear_event(event);
+  adc_oneshot_ll_disable_all_unit();
+  adc_oneshot_ll_enable(hal->unit);
+
+#if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED
+  const uint32_t adc_ctrl_clk =
+      hal->clk_src_freq_hz / (ADC_LL_CLKM_DIV_NUM_DEFAULT +
+                              ADC_LL_CLKM_DIV_A_DEFAULT / ADC_LL_CLKM_DIV_B_DEFAULT + 1U);
+  uint32_t sample_delay_us = (adc_ctrl_clk > 0U && adc_ctrl_clk < APB_CLK_FREQ / 8U)
+                                 ? (((1000U * 1000U) / adc_ctrl_clk + 1U) * 3U)
+                                 : 0U;
+  adc_oneshot_ll_start(false);
+  esp_rom_delay_us(sample_delay_us);
+  adc_oneshot_ll_start(true);
+#if ADC_LL_DELAY_CYCLE_AFTER_DONE_SIGNAL
+  const uint32_t sar_clk = adc_ctrl_clk / ADC_LL_DIGI_SAR_CLK_DIV_DEFAULT;
+  if (sar_clk > 0U)
+  {
+    read_delay_us =
+        ((1000U * 1000U) / sar_clk + 1U) * ADC_LL_DELAY_CYCLE_AFTER_DONE_SIGNAL;
+  }
+#endif
+#else
+  adc_oneshot_ll_start(hal->unit);
+#endif
+
+  const int64_t start_us = esp_timer_get_time();
+  while (!adc_oneshot_ll_get_event(event))
+  {
+    if ((esp_timer_get_time() - start_us) >= ONESHOT_CONVERT_TIMEOUT_US)
+    {
+      adc_oneshot_ll_disable_all_unit();
+      return false;
+    }
+  }
+
+  esp_rom_delay_us(read_delay_us);
+  out_raw = adc_oneshot_ll_get_raw_result(hal->unit);
+  bool valid = true;
+#if SOC_ADC_ARBITER_SUPPORTED
+  if (hal->unit == ADC_UNIT_2)
+  {
+    valid = adc_oneshot_ll_raw_check_valid(ADC_UNIT_2, out_raw);
+    if (!valid)
+    {
+      out_raw = -1;
+    }
+  }
+#endif
+  adc_oneshot_ll_disable_all_unit();
+  return valid;
+}
 
 }  // namespace
 
@@ -184,6 +252,15 @@ float ESP32ADC::ReadChannel(uint8_t idx)
     return 0.f;
   }
 
+#if CONFIG_IDF_TARGET_ESP32C3
+  // ESP32-C3 ADC1 and ADC2 share APB_SARADC.onetime_sample; guard cross-unit oneshot.
+  if (g_c3_oneshot_busy.exchange(1U, std::memory_order_acq_rel) != 0U)
+  {
+    (void)adc_lock_release(unit_);
+    return 0.f;
+  }
+#endif
+
   int raw = 0;
   bool converted = false;
   bool clk_src_enabled = false;
@@ -206,41 +283,49 @@ float ESP32ADC::ReadChannel(uint8_t idx)
 #if SOC_ADC_CALIBRATION_V1_SUPPORTED
     adc_set_hw_calibration_code(unit_, attenuation_);
 #endif
-    converted = adc_oneshot_hal_convert(oneshot_hal_, &raw);
-    ANALOG_CLOCK_DISABLE();
+  }
+
+  portEXIT_CRITICAL(&rtc_spinlock);
+
+  if (clk_src_enabled)
+  {
+    converted = ConvertOneshotBounded(oneshot_hal_, raw);
   }
 
 #if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED
   if (clk_src_enabled)
   {
+    portENTER_CRITICAL(&rtc_spinlock);
+    ANALOG_CLOCK_DISABLE();
     const esp_err_t clk_off = esp_clk_tree_enable_src(
         static_cast<soc_module_clk_t>(oneshot_hal_->clk_src), false);
+    portEXIT_CRITICAL(&rtc_spinlock);
 
     if (clk_off != ESP_OK)
     {
       converted = false;
     }
   }
+#else
+  if (clk_src_enabled)
+  {
+    portENTER_CRITICAL(&rtc_spinlock);
+    ANALOG_CLOCK_DISABLE();
+    portEXIT_CRITICAL(&rtc_spinlock);
+  }
 #endif
 
-  portEXIT_CRITICAL(&rtc_spinlock);
-
+#if CONFIG_IDF_TARGET_ESP32C3
+  g_c3_oneshot_busy.store(0U, std::memory_order_release);
+#endif
   const esp_err_t unlock_err = adc_lock_release(unit_);
 
-  if (unlock_err != ESP_OK)
+  if ((unlock_err != ESP_OK) || !converted)
   {
     return 0.f;
   }
 
-  if (!converted)
-  {
-    return 0.f;
-  }
-
-  latest_raw_[idx] = static_cast<uint16_t>(raw);
-  latest_values_[idx] = RawToVoltage(idx, latest_raw_[idx]);
-  channel_ready_[idx] = true;
-  return latest_values_[idx];
+  return RawToVoltage(idx, static_cast<uint16_t>(raw));
 }
 
 adc_bitwidth_t ESP32ADC::ResolveBitwidth(adc_bitwidth_t bitwidth)

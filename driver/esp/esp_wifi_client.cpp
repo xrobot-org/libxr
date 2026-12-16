@@ -69,17 +69,6 @@ size_t BoundedStringLength(const char* text, size_t max_len)
   return len;
 }
 
-void CopyToWifiField(uint8_t* dst, size_t dst_size, const char* src)
-{
-  if (dst_size == 0) return;
-  const size_t copy_len = BoundedStringLength(src, dst_size - 1);
-  if (copy_len > 0)
-  {
-    std::memcpy(dst, src, copy_len);
-  }
-  dst[copy_len] = 0;
-}
-
 void CopyToCharField(char* dst, size_t dst_size, const char* src)
 {
   if (dst_size == 0) return;
@@ -89,6 +78,93 @@ void CopyToCharField(char* dst, size_t dst_size, const char* src)
     std::memcpy(dst, src, copy_len);
   }
   dst[copy_len] = '\0';
+}
+
+bool ValidateAndCopyString(uint8_t* dst, size_t dst_cap, const char* src,
+                           size_t src_buf_size, bool allow_empty)
+{
+  const size_t len = BoundedStringLength(src, src_buf_size);
+  if ((len >= src_buf_size) || (len > dst_cap) || (!allow_empty && (len == 0U)))
+  {
+    return false;
+  }
+  std::memset(dst, 0, dst_cap);
+  if (len > 0U)
+  {
+    std::memcpy(dst, src, len);
+  }
+  return true;
+}
+
+bool ApplyIpConfiguration(esp_netif_t* netif, const WifiClient::Config& config)
+{
+  if (netif == nullptr)
+  {
+    return false;
+  }
+  if (config.use_dhcp)
+  {
+    const esp_err_t err = esp_netif_dhcpc_start(netif);
+    return (err == ESP_OK) || (err == ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED);
+  }
+  if (config.static_ip_config == nullptr)
+  {
+    return false;
+  }
+  const auto& sc = *config.static_ip_config;
+  if ((sc.ip == IPAddressRaw{}) || (sc.netmask == IPAddressRaw{}))
+  {
+    return false;
+  }
+
+  esp_netif_dhcp_status_t prev_dhcp_status = ESP_NETIF_DHCP_INIT;
+  (void)esp_netif_dhcpc_get_status(netif, &prev_dhcp_status);
+  esp_netif_ip_info_t old_ip_info{};
+  const bool has_old_ip = (esp_netif_get_ip_info(netif, &old_ip_info) == ESP_OK);
+
+  const esp_err_t stop_err = esp_netif_dhcpc_stop(netif);
+  if ((stop_err != ESP_OK) && (stop_err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED))
+  {
+    return false;
+  }
+
+  auto rollback_ip = [&]()
+  {
+    if (has_old_ip)
+    {
+      (void)esp_netif_set_ip_info(netif, &old_ip_info);
+    }
+    if (prev_dhcp_status == ESP_NETIF_DHCP_STARTED)
+    {
+      (void)esp_netif_dhcpc_start(netif);
+    }
+  };
+
+  esp_netif_ip_info_t ip_info{};
+  esp_netif_set_ip4_addr(&ip_info.ip, sc.ip.bytes[0], sc.ip.bytes[1], sc.ip.bytes[2],
+                         sc.ip.bytes[3]);
+  esp_netif_set_ip4_addr(&ip_info.gw, sc.gateway.bytes[0], sc.gateway.bytes[1],
+                         sc.gateway.bytes[2], sc.gateway.bytes[3]);
+  esp_netif_set_ip4_addr(&ip_info.netmask, sc.netmask.bytes[0], sc.netmask.bytes[1],
+                         sc.netmask.bytes[2], sc.netmask.bytes[3]);
+  if (esp_netif_set_ip_info(netif, &ip_info) != ESP_OK)
+  {
+    rollback_ip();
+    return false;
+  }
+  if (sc.dns != IPAddressRaw{})
+  {
+    esp_netif_dns_info_t dns_info{};
+    dns_info.ip.type = ESP_IPADDR_TYPE_V4;
+    esp_netif_set_ip4_addr(&dns_info.ip.u_addr.ip4, sc.dns.bytes[0], sc.dns.bytes[1],
+                           sc.dns.bytes[2], sc.dns.bytes[3]);
+    if (esp_netif_set_dns_info(netif, ESP_NETIF_DNS_MAIN, &dns_info) != ESP_OK)
+    {
+      rollback_ip();
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -146,6 +222,7 @@ ESP32WifiClient::ESP32WifiClient()
 
 bool ESP32WifiClient::Enable()
 {
+  Mutex::LockGuard op_lock(op_mutex_);
   if (enabled_) return true;
 
   if (!init_ok_)
@@ -171,70 +248,174 @@ bool ESP32WifiClient::Enable()
     UnregisterHandlers();
     return false;
   }
-  enabled_ = true;
+  {
+    Mutex::LockGuard state_lock(state_mutex_);
+    enabled_ = true;
+  }
   return true;
 }
 
 void ESP32WifiClient::Disable()
 {
+  Mutex::LockGuard op_lock(op_mutex_);
   if (!enabled_) return;
 
+  CancelPendingConnect();
   (void)esp_wifi_stop();
-  enabled_ = false;
-  ResetConnectionState();
+  {
+    Mutex::LockGuard state_lock(state_mutex_);
+    enabled_ = false;
+  }
   UnregisterHandlers();
+  ResetConnectionState();
 }
 
 WifiClient::WifiError ESP32WifiClient::Connect(const Config& config)
 {
+  Mutex::LockGuard op_lock(op_mutex_);
   if (!enabled_) return WifiError::NOT_ENABLED;
 
-  ResetConnectionState();
-  DrainEvents();
+  if ((config.security == Security::WPA2_ENTERPRISE) ||
+      (config.security == Security::UNKNOWN) || (config.enterprise_config != nullptr))
+  {
+    return WifiError::INVALID_CONFIG;
+  }
 
   wifi_config_t wifi_config{};
-  CopyToWifiField(wifi_config.sta.ssid, sizeof(wifi_config.sta.ssid), config.ssid);
-  CopyToWifiField(wifi_config.sta.password, sizeof(wifi_config.sta.password),
-                  config.password);
+  if (!ValidateAndCopyString(wifi_config.sta.ssid, sizeof(wifi_config.sta.ssid),
+                             config.ssid, sizeof(config.ssid), false))
+  {
+    return WifiError::INVALID_CONFIG;
+  }
+  if (config.security != Security::OPEN)
+  {
+    if (!ValidateAndCopyString(wifi_config.sta.password, sizeof(wifi_config.sta.password),
+                               config.password, sizeof(config.password), true))
+    {
+      return WifiError::INVALID_CONFIG;
+    }
+    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+  }
+  else
+  {
+    wifi_config.sta.threshold.authmode = WIFI_AUTH_OPEN;
+  }
+
+  CancelPendingConnect();
+
   if (esp_wifi_set_config(WIFI_IF_STA, &wifi_config) != ESP_OK)
   {
     return WifiError::INVALID_CONFIG;
   }
+
+  if (!ApplyIpConfiguration(netif_, config))
+  {
+    return WifiError::INVALID_CONFIG;
+  }
+
+  {
+    Mutex::LockGuard state_lock(state_mutex_);
+    connected_ = false;
+    got_ip_ = false;
+    ip_str_[0] = '\0';
+    connect_phase_ = ConnectPhase::CONNECTING;
+  }
+  DrainEvents();
+
   if (esp_wifi_connect() != ESP_OK)
   {
+    ResetConnectionState();
     return WifiError::HARDWARE_FAILURE;
   }
 
-  if (!WaitForPredicate(semaphore_, WIFI_CONNECT_TIMEOUT_MS,
-                        [&]() { return connected_; }))
+  auto read_flags = [&](bool& conn, bool& ip, ConnectPhase& phase)
   {
+    Mutex::LockGuard state_lock(state_mutex_);
+    conn = connected_;
+    ip = got_ip_;
+    phase = connect_phase_;
+  };
+
+  if (!WaitForPredicate(semaphore_, WIFI_CONNECT_TIMEOUT_MS,
+                        [&]()
+                        {
+                          bool conn = false;
+                          bool ip = false;
+                          ConnectPhase phase = ConnectPhase::IDLE;
+                          read_flags(conn, ip, phase);
+                          return conn || (phase == ConnectPhase::IDLE);
+                        }))
+  {
+    CancelPendingConnect();
     return WifiError::CONNECTION_TIMEOUT;
   }
 
-  if (!WaitForPredicate(semaphore_, WIFI_DHCP_TIMEOUT_MS,
-                        [&]() { return got_ip_ || !connected_; }))
   {
+    bool conn = false;
+    bool ip = false;
+    ConnectPhase phase = ConnectPhase::IDLE;
+    read_flags(conn, ip, phase);
+    if (!conn)
+    {
+      CancelPendingConnect();
+      return WifiError::CONNECTION_TIMEOUT;
+    }
+  }
+
+  if (!WaitForPredicate(semaphore_, WIFI_DHCP_TIMEOUT_MS,
+                        [&]()
+                        {
+                          bool conn = false;
+                          bool ip = false;
+                          ConnectPhase phase = ConnectPhase::IDLE;
+                          read_flags(conn, ip, phase);
+                          return ip || !conn;
+                        }))
+  {
+    CancelPendingConnect();
     return WifiError::DHCP_FAILED;
   }
-  if (!connected_) return WifiError::CONNECTION_TIMEOUT;
-  if (!got_ip_) return WifiError::DHCP_FAILED;
+  bool conn = false;
+  bool ip = false;
+  ConnectPhase phase = ConnectPhase::IDLE;
+  read_flags(conn, ip, phase);
+  if (!conn)
+  {
+    CancelPendingConnect();
+    return WifiError::CONNECTION_TIMEOUT;
+  }
+  if (!ip)
+  {
+    CancelPendingConnect();
+    return WifiError::DHCP_FAILED;
+  }
 
   return WifiError::NONE;
 }
 
 WifiClient::WifiError ESP32WifiClient::Disconnect()
 {
+  Mutex::LockGuard op_lock(op_mutex_);
   if (!enabled_) return WifiError::NOT_ENABLED;
-  if (!connected_) return WifiError::NONE;
+  if (!IsConnected()) return WifiError::NONE;
 
+  {
+    Mutex::LockGuard state_lock(state_mutex_);
+    connect_phase_ = ConnectPhase::DISCONNECTING;
+  }
   DrainEvents();
   if (esp_wifi_disconnect() != ESP_OK)
   {
+    ResetConnectionState();
     return WifiError::HARDWARE_FAILURE;
   }
 
   if (!WaitForPredicate(semaphore_, WIFI_DISCONNECT_TIMEOUT_MS,
-                        [&]() { return !connected_; }))
+                        [&]()
+                        {
+                          Mutex::LockGuard state_lock(state_mutex_);
+                          return connect_phase_ == ConnectPhase::IDLE;
+                        }))
   {
     return WifiError::UNKNOWN;
   }
@@ -242,11 +423,20 @@ WifiClient::WifiError ESP32WifiClient::Disconnect()
   return WifiError::NONE;
 }
 
-bool ESP32WifiClient::IsConnected() const { return connected_; }
+bool ESP32WifiClient::IsConnected() const
+{
+  Mutex::LockGuard state_lock(state_mutex_);
+  return connected_;
+}
 
 IPAddressRaw ESP32WifiClient::GetIPAddress() const
 {
-  return IPAddressRaw::FromString(ip_str_);
+  char ip_copy[sizeof(ip_str_)] = {};
+  {
+    Mutex::LockGuard state_lock(state_mutex_);
+    std::memcpy(ip_copy, ip_str_, sizeof(ip_copy));
+  }
+  return IPAddressRaw::FromString(ip_copy);
 }
 
 MACAddressRaw ESP32WifiClient::GetMACAddress() const
@@ -262,6 +452,7 @@ WifiClient::WifiError ESP32WifiClient::Scan(ScanResult* out_list, size_t max_cou
                                             size_t& out_found)
 {
   out_found = 0;
+  Mutex::LockGuard op_lock(op_mutex_);
   if (!enabled_)
   {
     return WifiError::NOT_ENABLED;
@@ -280,6 +471,7 @@ WifiClient::WifiError ESP32WifiClient::Scan(ScanResult* out_list, size_t max_cou
   uint16_t ap_num = 0;
   if (esp_wifi_scan_get_ap_num(&ap_num) != ESP_OK)
   {
+    (void)esp_wifi_clear_ap_list();
     return WifiError::SCAN_FAILED;
   }
 
@@ -293,10 +485,16 @@ WifiClient::WifiError ESP32WifiClient::Scan(ScanResult* out_list, size_t max_cou
     copy_count = MAX_SCAN_RESULTS;
   }
 
-  wifi_ap_record_t ap_records[MAX_SCAN_RESULTS] = {};
-  if ((copy_count > 0U) &&
-      (esp_wifi_scan_get_ap_records(&copy_count, ap_records) != ESP_OK))
+  if (copy_count == 0U)
   {
+    (void)esp_wifi_clear_ap_list();
+    return WifiError::NONE;
+  }
+
+  wifi_ap_record_t ap_records[MAX_SCAN_RESULTS] = {};
+  if (esp_wifi_scan_get_ap_records(&copy_count, ap_records) != ESP_OK)
+  {
+    (void)esp_wifi_clear_ap_list();
     return WifiError::SCAN_FAILED;
   }
 
@@ -325,13 +523,24 @@ void ESP32WifiClient::EventHandler(void* arg, esp_event_base_t event_base,
     switch (event_id)
     {
       case WIFI_EVENT_STA_CONNECTED:
-        self->connected_ = true;
+      {
+        Mutex::LockGuard state_lock(self->state_mutex_);
+        if (self->connect_phase_ == ConnectPhase::CONNECTING)
+        {
+          self->connected_ = true;
+          self->connect_phase_ = ConnectPhase::CONNECTED;
+        }
+      }
         self->semaphore_.Post();
         break;
       case WIFI_EVENT_STA_DISCONNECTED:
+      {
+        Mutex::LockGuard state_lock(self->state_mutex_);
         self->connected_ = false;
         self->got_ip_ = false;
         self->ip_str_[0] = '\0';
+        self->connect_phase_ = ConnectPhase::IDLE;
+      }
         self->semaphore_.Post();
         break;
       default:
@@ -346,16 +555,36 @@ void ESP32WifiClient::EventHandler(void* arg, esp_event_base_t event_base,
       case IP_EVENT_STA_GOT_IP:
       {
         ip_event_got_ip_t* event = reinterpret_cast<ip_event_got_ip_t*>(event_data);
-        self->got_ip_ = true;
-        esp_ip4addr_ntoa(&event->ip_info.ip, self->ip_str_, sizeof(self->ip_str_));
+        if ((event == nullptr) || (event->esp_netif != self->netif_))
+        {
+          break;
+        }
+        {
+          Mutex::LockGuard state_lock(self->state_mutex_);
+          if ((self->connect_phase_ == ConnectPhase::CONNECTED) && self->connected_)
+          {
+            self->got_ip_ = true;
+            esp_ip4addr_ntoa(&event->ip_info.ip, self->ip_str_, sizeof(self->ip_str_));
+          }
+        }
         self->semaphore_.Post();
         break;
       }
       case IP_EVENT_STA_LOST_IP:
-        self->got_ip_ = false;
-        self->ip_str_[0] = '\0';
+      {
+        ip_event_got_ip_t* event = reinterpret_cast<ip_event_got_ip_t*>(event_data);
+        if ((event != nullptr) && (event->esp_netif != self->netif_))
+        {
+          break;
+        }
+        {
+          Mutex::LockGuard state_lock(self->state_mutex_);
+          self->got_ip_ = false;
+          self->ip_str_[0] = '\0';
+        }
         self->semaphore_.Post();
         break;
+      }
       default:
         break;
     }
@@ -364,7 +593,7 @@ void ESP32WifiClient::EventHandler(void* arg, esp_event_base_t event_base,
 
 int ESP32WifiClient::GetRSSI() const
 {
-  if (!connected_) return -127;
+  if (!IsConnected()) return -127;
 
   wifi_ap_record_t ap_info;
   if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK)
@@ -438,9 +667,38 @@ void ESP32WifiClient::UnregisterHandlers()
 
 void ESP32WifiClient::ResetConnectionState()
 {
+  Mutex::LockGuard state_lock(state_mutex_);
   connected_ = false;
   got_ip_ = false;
   ip_str_[0] = '\0';
+  connect_phase_ = ConnectPhase::IDLE;
+}
+
+void ESP32WifiClient::CancelPendingConnect()
+{
+  bool need_wait = false;
+  {
+    Mutex::LockGuard state_lock(state_mutex_);
+    if ((connect_phase_ != ConnectPhase::IDLE) || connected_)
+    {
+      connect_phase_ = ConnectPhase::DISCONNECTING;
+      need_wait = true;
+    }
+  }
+  if (!need_wait)
+  {
+    return;
+  }
+
+  DrainEvents();
+  (void)esp_wifi_disconnect();
+  (void)WaitForPredicate(semaphore_, WIFI_DISCONNECT_TIMEOUT_MS,
+                         [&]()
+                         {
+                           Mutex::LockGuard state_lock(state_mutex_);
+                           return connect_phase_ == ConnectPhase::IDLE;
+                         });
+  ResetConnectionState();
 }
 
 void ESP32WifiClient::DrainEvents()

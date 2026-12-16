@@ -41,6 +41,8 @@ bool ESP32ADC::InitOneshot()
                                    ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED,
                                    &unit_cfg.clk_src_freq_hz) != ESP_OK)
   {
+    delete oneshot_hal_;
+    oneshot_hal_ = nullptr;
     return false;
   }
   adc_apb_periph_claim();
