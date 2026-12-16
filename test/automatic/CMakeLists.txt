@@ -502,6 +502,14 @@ add_test(NAME webots_barrier_model
 )
 set_tests_properties(webots_barrier_model PROPERTIES TIMEOUT 30)
 
+add_test(
+  NAME linux_shm_topic_model
+  COMMAND
+    "${XR_TEST_PYTHON3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/middleware/message/topic/check_linux_shm_topic_model.py"
+)
+set_tests_properties(linux_shm_topic_model PROPERTIES TIMEOUT 30)
+
 add_test(NAME architecture_check
          COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B
                  "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/check_architecture.py"
