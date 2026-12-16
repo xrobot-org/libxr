@@ -342,7 +342,7 @@ ErrorCode ReserveKey(size_t name_len, size_t size, size_t& last_key_offset)
  */
 ErrorCode AddKey(const char* name, const void* data, size_t size)
 {
-  if (name == nullptr)
+  if (name == nullptr || (size > 0U && data == nullptr))
   {
     return ErrorCode::ARG_ERR;
   }
@@ -442,7 +442,8 @@ ErrorCode SetKeyAt(size_t key_offset, const char* name, const void* data, size_t
 
 ErrorCode SetKey(const char* name, const void* data, size_t size)
 {
-  if (name == nullptr || std::strlen(name) > MAX_KEY_NAME_LENGTH || size > MAX_DATA_SIZE)
+  if (name == nullptr || (size > 0U && data == nullptr) ||
+      std::strlen(name) > MAX_KEY_NAME_LENGTH || size > MAX_DATA_SIZE)
   {
     return ErrorCode::ARG_ERR;
   }

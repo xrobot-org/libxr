@@ -551,8 +551,27 @@ void TestReconfigIsolatesStaleEventsAndRecoversErrors()
   WaitUntil([&] { return st.calls.load(std::memory_order_acquire) == 2U; });
   TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 2U);
 
-  // 3. Reopen 失败后 request fd 归零无泄漏，随后重试可恢复。
-  // 3. Failed reopen leaves zero leaked request fds and later SetConfig recovers.
+  // 3. 切换中断方向时 Reopen 瞬时失败：释放旧 fd
+  // 后重试同一中断方向仍保留使能态并正常派发事件。
+  // 3. Transient reopen failure across interrupt edge switch preserves IRQ enable on
+  // retry.
+  chip.fail_get_line = true;
+  TEST_ASSERT(gpio.SetConfig({GPIO::Direction::RISING_INTERRUPT, GPIO::Pull::NONE}) ==
+              ErrorCode::FAILED);
+  TEST_ASSERT(chip.open_request_fds.load() == 0);
+  chip.fail_get_line = false;
+  TEST_ASSERT(gpio.SetConfig({GPIO::Direction::RISING_INTERRUPT, GPIO::Pull::NONE}) ==
+              ErrorCode::OK);
+  TEST_ASSERT(chip.open_request_fds.load() == 1);
+  TEST_ASSERT((chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) != 0U);
+  TEST_ASSERT((chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) == 0U);
+  chip.PushEvents(1U, GPIO_V2_LINE_EVENT_RISING_EDGE);
+  WaitUntil([&] { return st.calls.load(std::memory_order_acquire) == 3U; });
+  TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 3U);
+
+  // 4. 切换回 INPUT 时 Reopen 失败后 request fd 归零无泄漏，随后重试可恢复。
+  // 4. Failed reopen back to INPUT leaves zero leaked request fds and later SetConfig
+  // recovers.
   chip.fail_get_line = true;
   TEST_ASSERT(gpio.SetConfig({GPIO::Direction::INPUT, GPIO::Pull::NONE}) ==
               ErrorCode::FAILED);

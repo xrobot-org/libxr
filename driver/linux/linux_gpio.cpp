@@ -556,7 +556,7 @@ void LinuxGPIO::InterruptLoop()
         GPIO::Callback cb;
         {
           std::lock_guard<std::mutex> lock(state_mutex_);
-          if (interrupt_thread_exit_ || !interrupt_enabled_ ||
+          if (interrupt_thread_exit_ || !interrupt_enabled_ || (request_fd_ < 0) ||
               (event_generation_ != generation))
           {
             break;
@@ -621,8 +621,6 @@ void LinuxGPIO::CloseRequestLocked()
     ops_.close_fn(ops_.ctx, request_fd_);
     request_fd_ = -1;
   }
-
-  interrupt_enabled_ = false;
 }
 
 ErrorCode LinuxGPIO::InitInterruptWakePipe()

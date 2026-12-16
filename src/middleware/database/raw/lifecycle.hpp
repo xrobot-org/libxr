@@ -26,7 +26,8 @@
  */
 ErrorCode Get(Database::KeyBase& key) override
 {
-  if (key.name_ == nullptr)
+  if (key.name_ == nullptr ||
+      (key.raw_data_.size_ > 0U && key.raw_data_.addr_ == nullptr))
   {
     return ErrorCode::ARG_ERR;
   }

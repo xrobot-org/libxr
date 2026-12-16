@@ -27,12 +27,6 @@
     },
     {
       "rule": "no-narrow-atomic",
-      "path": "driver/linux/linux_gpio.hpp",
-      "target": "std::atomic<bool>",
-      "count": 4
-    },
-    {
-      "rule": "no-narrow-atomic",
       "path": "driver/linux/linux_uart.hpp",
       "target": "std::atomic<uint8_t>",
       "count": 1

@@ -141,7 +141,8 @@ void DatabaseRawSequential::Restore()
 
 ErrorCode DatabaseRawSequential::Get(Database::KeyBase& key)
 {
-  if (key.name_ == nullptr)
+  if (key.name_ == nullptr ||
+      (key.raw_data_.size_ > 0U && key.raw_data_.addr_ == nullptr))
   {
     return ErrorCode::ARG_ERR;
   }
@@ -338,7 +339,7 @@ bool DatabaseRawSequential::KeyNameCompare(size_t offset, const char* name)
 
 ErrorCode DatabaseRawSequential::AddKey(const char* name, const void* data, size_t size)
 {
-  if (name == nullptr)
+  if (name == nullptr || (size > 0U && data == nullptr))
   {
     return ErrorCode::ARG_ERR;
   }
@@ -380,7 +381,8 @@ ErrorCode DatabaseRawSequential::AddKey(const char* name, const void* data, size
 
 ErrorCode DatabaseRawSequential::SetKey(const char* name, const void* data, size_t size)
 {
-  if (name == nullptr || std::strlen(name) > MAX_KEY_NAME_LENGTH || size > MAX_DATA_SIZE)
+  if (name == nullptr || (size > 0U && data == nullptr) ||
+      std::strlen(name) > MAX_KEY_NAME_LENGTH || size > MAX_DATA_SIZE)
   {
     return ErrorCode::ARG_ERR;
   }
