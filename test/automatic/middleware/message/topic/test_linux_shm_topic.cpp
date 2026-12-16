@@ -1230,6 +1230,23 @@ void RunNonDefaultConstructiblePayloadScenario()
     TEST_ASSERT(rx.Valid());
     TEST_ASSERT(rx.GetData()->seq == 4242U);
     rx.Reset();
+
+    TEST_ASSERT(pub.Publish(NoDefaultFrame(4243U), LibXR::MicrosecondTimestamp(1234U)) ==
+                LibXR::ErrorCode::OK);
+    TEST_ASSERT(sub.Wait(rx, SHORT_WAIT_MS) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(rx.Valid());
+    TEST_ASSERT(rx.GetData()->seq == 4243U);
+    TEST_ASSERT(rx.GetTimestamp() == LibXR::MicrosecondTimestamp(1234U));
+    rx.Reset();
+
+    NoDefData slot;
+    TEST_ASSERT(pub.CreateData(slot) == LibXR::ErrorCode::OK);
+    std::construct_at(slot.GetData(), 4244U);
+    TEST_ASSERT(pub.Publish(slot) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(sub.Wait(rx, SHORT_WAIT_MS) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(rx.Valid());
+    TEST_ASSERT(rx.GetData()->seq == 4244U);
+    rx.Reset();
     sub.Reset();
   }
 

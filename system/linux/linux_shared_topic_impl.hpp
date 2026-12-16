@@ -823,12 +823,18 @@ class LinuxSharedTopic : public Topic
      * @return 数据指针；若句柄无效则返回 nullptr。
      *         Payload pointer, or nullptr if the handle is invalid.
      *
-     * @note 发布者可通过 `CreateData()` 获得的句柄写入 payload；订阅端多个广播
-     *       订阅者共享同一槽位，应只读访问，且在 `Publish()`、`Reset()` 或析构后
-     *       不得继续使用该指针。
-     *       Publishers write through handles from `CreateData()`; broadcast
-     *       subscribers share the same slot and should treat the payload as read-only.
-     *       Do not use the pointer after `Publish()`, `Reset()`, or destruction.
+     * @note 发布者可通过 `CreateData()` 获得的句柄写入 payload；若 `TopicData` 非默认
+     *       可构造，`InitializeLayout()` 仅清零原始存储，直接写入槽位前须通过
+     *       `std::construct_at(slot.GetData(), ...)` 原地构造以开启 C++20 对象生命周期。
+     *       订阅端多个广播订阅者共享同一槽位，应只读访问，且在 `Publish()`、`Reset()`
+     *       或析构后不得继续使用该指针。
+     *       Publishers write through handles from `CreateData()`; when `TopicData` is
+     *       not default-constructible, `InitializeLayout()` zero-fills raw slot
+     *       storage only and direct writers must begin C++20 lifetime with
+     *       `std::construct_at(slot.GetData(), ...)` before member access/assignment.
+     *       Broadcast subscribers share the same slot and should treat the payload
+     *       as read-only. Do not use the pointer after `Publish()`, `Reset()`, or
+     *       destruction.
      */
     TopicData* GetData()
     {
@@ -1075,8 +1081,15 @@ class LinuxSharedTopic : public Topic
    * @param data 输出句柄 / Output payload handle.
    * @return 错误码 / Error code indicating the acquisition result.
    *
-   * @note 调用方必须串行化同一发布者实例上的 `CreateData()` 与 `Publish()`。
+   * @note 调用方必须串行化同一发布者实例上的 `CreateData()` 与 `Publish()`。若
+   *       `TopicData` 非默认可构造，槽位在 `InitializeLayout()` 中仅清零原始存储，
+   *       直接通过 `CreateData()` 写入时须先以 `std::construct_at(data.GetData(), ...)`
+   *       原地构造再访问成员或赋值（`Publish(const TopicData&)` 已自动执行）。
    *       Callers must serialize `CreateData()` and `Publish()` on the same publisher.
+   *       When `TopicData` is not default-constructible, `InitializeLayout()` only
+   *       zero-fills raw slot storage and direct callers of `CreateData()` must
+   *       construct in-place via `std::construct_at(data.GetData(), ...)` before
+   *       member access or assignment (`Publish(const TopicData&)` does this).
    */
   ErrorCode CreateData(SharedData& data)
   {
@@ -1130,7 +1143,7 @@ class LinuxSharedTopic : public Topic
       return acquire_ans;
     }
 
-    *topic_data.GetData() = data;
+    std::construct_at(topic_data.GetData(), data);
     return Publish(topic_data);
   }
 
@@ -1153,7 +1166,7 @@ class LinuxSharedTopic : public Topic
       return acquire_ans;
     }
 
-    *topic_data.GetData() = data;
+    std::construct_at(topic_data.GetData(), data);
     return Publish(topic_data, timestamp);
   }
 
