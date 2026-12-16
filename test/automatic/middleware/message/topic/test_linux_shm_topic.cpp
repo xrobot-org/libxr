@@ -84,6 +84,13 @@ struct PipeSignal
     }
   }
 
+  int ReleaseWrite()
+  {
+    const int fd = fds[1];
+    fds[1] = -1;
+    return fd;
+  }
+
   bool Send(uint8_t value = 1U) const
   {
     return write(fds[1], &value, sizeof(value)) == static_cast<ssize_t>(sizeof(value));
@@ -774,8 +781,8 @@ void RunPthreadExitLeaderLiveWorkerScenario()
         SharedData held;
         int ack_fd = -1;
       };
-      auto* ctx =
-          new WorkerCtx{SharedSubscriber(topic_name), SharedData(), ack_pipe.fds[1]};
+      auto* ctx = new WorkerCtx{SharedSubscriber(topic_name), SharedData(),
+                                ack_pipe.ReleaseWrite()};
       if (!ctx->sub.Valid() ||
           ctx->sub.Wait(ctx->held, LONG_WAIT_MS) != LibXR::ErrorCode::OK)
       {
@@ -789,8 +796,10 @@ void RunPthreadExitLeaderLiveWorkerScenario()
         uint8_t ack = 1U;
         if (write(c->ack_fd, &ack, sizeof(ack)) != static_cast<ssize_t>(sizeof(ack)))
         {
+          close(c->ack_fd);
           _exit(83);
         }
+        close(c->ack_fd);
         usleep(120000);
         c->held.Reset();
         c->sub.Reset();
