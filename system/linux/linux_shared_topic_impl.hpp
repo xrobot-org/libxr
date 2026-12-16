@@ -90,12 +90,13 @@ struct LinuxSharedTopicConfig
  * @brief Linux 主机进程间共享 Topic / Linux-host shared-memory topic.
  *
  * 该类提供 Linux 主机上的固定大小进程间消息通道，使用共享内存保存 payload，
- * 使用原子变量和 futex 完成发布/接收同步。在 `Webots` 系统配置下仍复用这套实现，
- * 但超时语义遵循 `Webots` 的系统时间。
- * This class provides a fixed-size host-side IPC topic. Payloads live in shared memory,
- * while publish/receive synchronization is handled with atomics and futex. Under the
- * `Webots` system configuration it still reuses this implementation, but timeout behavior
- * follows the `Webots` system time model.
+ * 使用原子变量和 futex 完成发布/接收同步。在 `Webots` 系统配置下仍复用这套实现：
+ * 初始化阶段使用挂钟时间限期完成共享内存握手，数据接收等待的超时语义遵循 `Webots`
+ * 系统时间。 This class provides a fixed-size host-side IPC topic. Payloads live in
+ * shared memory, while publish/receive synchronization is handled with atomics and futex.
+ * Under the `Webots` system configuration it still reuses this implementation:
+ * initialization handshakes use wall-clock deadlines, while receive wait timeouts follow
+ * the `Webots` system time model.
  *
  * @note 同一 `LinuxSharedTopic` 发布者实例上的 `CreateData()` 与 `Publish()`
  *       调用并非并发安全；调用方必须在同一发布者实例上串行执行发布操作。
@@ -1228,11 +1229,11 @@ class LinuxSharedTopic : public Topic
    * @brief 发布一个已申请好的 payload 句柄 / Publish a pre-acquired payload handle.
    * @param data 由本 Topic 的 CreateData() 申请的句柄 / Handle acquired by CreateData()
    *        of this Topic.
-   * @return OK：已发布（没有订阅者时直接丢弃）；FULL：订阅者队列已满或没有可选的
-   *         BALANCE_RR 订阅者；STATE_ERR：句柄无效或不属于本 Topic。
+   * @return OK：已发布（没有订阅者时直接丢弃）；FULL：广播订阅者队列已满或仍有活跃
+   *         BALANCE_RR 成员但均无空闲队列空间；STATE_ERR：句柄无效或不属于本 Topic。
    *         OK: published (dropped when there is no subscriber); FULL: a subscriber
-   *         queue is full or no BALANCE_RR subscriber can be selected; STATE_ERR: the
-   *         handle is invalid or belongs to another Topic.
+   *         queue is full or active BALANCE_RR members all lack queue space;
+   *         STATE_ERR: the handle is invalid or belongs to another Topic.
    *
    * @note 除 STATE_ERR 外，每次返回时句柄都已交出或释放槽位，包括返回 FULL 时，此后
    *       `data.Valid()` 为 false。返回 FULL 后重试须重新调用 CreateData() 并重新填写
@@ -2213,12 +2214,6 @@ class LinuxSharedTopic : public Topic
     detached_cap = 0U;
     required_bytes = 0U;
 
-    if (topic_name_.size() >
-        static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 1U))
-    {
-      return ErrorCode::ARG_ERR;
-    }
-
     size_t detached_cap_sz = 0U;
     if (!CheckedMul(config_.slot_num, config_.subscriber_num, detached_cap_sz) ||
         detached_cap_sz == 0U ||
@@ -2247,13 +2242,14 @@ class LinuxSharedTopic : public Topic
     {
       return ErrorCode::INIT_ERR;
     }
-    if (ftruncate(fd_, static_cast<off_t>(bytes)) != 0)
+    if (ftruncate(fd_, static_cast<off_t>(bytes)) != 0 ||
+        posix_fallocate(fd_, 0, static_cast<off_t>(bytes)) != 0)
     {
       return ErrorCode::INIT_ERR;
     }
 
-    const struct stat st = GetStat(fd_);
-    if (st.st_size < static_cast<off_t>(bytes))
+    struct stat st = {};
+    if (!GetStat(fd_, st) || st.st_size < static_cast<off_t>(bytes))
     {
       return ErrorCode::INIT_ERR;
     }
@@ -2380,7 +2376,11 @@ class LinuxSharedTopic : public Topic
 
     while (true)
     {
-      struct stat st = GetStat(fd_);
+      struct stat st = {};
+      if (!GetStat(fd_, st))
+      {
+        return ErrorCode::INIT_ERR;
+      }
       while (st.st_size < static_cast<off_t>(sizeof(SharedHeader)))
       {
         if (!VerifyFdMatchesShmName(fd_))
@@ -2390,7 +2390,10 @@ class LinuxSharedTopic : public Topic
           {
             return reopen_err;
           }
-          st = GetStat(fd_);
+          if (!GetStat(fd_, st))
+          {
+            return ErrorCode::INIT_ERR;
+          }
           continue;
         }
         if (NowWallMonotonicMs() >= deadline_ms)
@@ -2402,7 +2405,10 @@ class LinuxSharedTopic : public Topic
           (void)wait_guard;
           usleep(INIT_POLL_US);
         }
-        st = GetStat(fd_);
+        if (!GetStat(fd_, st))
+        {
+          return ErrorCode::INIT_ERR;
+        }
       }
 
       const size_t map_bytes = static_cast<size_t>(st.st_size);
@@ -2546,7 +2552,13 @@ class LinuxSharedTopic : public Topic
       return true;
     }
 
-    const struct stat st = GetStat(stale_fd);
+    struct stat st = {};
+    if (!GetStat(stale_fd, st))
+    {
+      (void)UnlockFd(stale_fd);
+      close(stale_fd);
+      return false;
+    }
     bool reclaim = false;
     if (st.st_size < static_cast<off_t>(sizeof(SharedHeader)))
     {
@@ -2726,11 +2738,10 @@ class LinuxSharedTopic : public Topic
     open_ok_ = (open_status_ == ErrorCode::OK);
   }
 
-  static struct stat GetStat(int fd)
+  static bool GetStat(int fd, struct stat& st)
   {
-    struct stat st = {};
-    fstat(fd, &st);
-    return st;
+    st = {};
+    return fstat(fd, &st) == 0;
   }
 
   bool PublisherValid() const
@@ -2809,6 +2820,13 @@ class LinuxSharedTopic : public Topic
     const uint64_t starttime =
         mapping_->subscribers[subscriber_index].owner_starttime.load(
             std::memory_order_acquire);
+    const uint64_t recheck =
+        mapping_->subscribers[subscriber_index].lifecycle.load(std::memory_order_acquire);
+    constexpr uint64_t NON_INFLIGHT_MASK = ~(SUB_INFLIGHT_MASK << SUB_INFLIGHT_SHIFT);
+    if ((recheck & NON_INFLIGHT_MASK) != (lifecycle_val & NON_INFLIGHT_MASK))
+    {
+      return ProcessLiveness::UNKNOWN;
+    }
     return ProbeProcessLiveness({pid, starttime});
   }
 
@@ -2876,8 +2894,7 @@ class LinuxSharedTopic : public Topic
       {
         return false;
       }
-      if (cur != expected_base &&
-          CheckSubscriberLiveness(subscriber_index, cur) != ProcessLiveness::DEAD)
+      if (CheckSubscriberLiveness(subscriber_index, cur) != ProcessLiveness::DEAD)
       {
         return false;
       }
