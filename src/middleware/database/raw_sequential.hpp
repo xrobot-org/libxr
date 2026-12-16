@@ -28,6 +28,11 @@ namespace LibXR
 class DatabaseRawSequential : public Database
 {
  public:
+  /// 允许的最大键名字符串长度（不含结尾 `\0`，7 位长度字段最大编码 127 字节）
+  /// Maximum key-name string length excluding trailing `\0` (7-bit field encodes up to
+  /// 127 bytes).
+  static constexpr size_t MAX_KEY_NAME_LENGTH = 126U;
+
   /**
    * @brief 构造函数，初始化 Flash 存储和缓冲区
    *        Constructor initializing Flash storage and buffer.
@@ -38,10 +43,30 @@ class DatabaseRawSequential : public Database
    *
    * @note 包含动态内存分配。
    *       Contains dynamic memory allocation.
-   * @note `max_buffer_size` 必须不超过整片 Flash 容量的一半。
-   *       `max_buffer_size` must not exceed half of the total flash capacity.
+   * @note `max_buffer_size` 须大于 `sizeof(FlashInfo)`，不超过单个分区块大小
+   *       `(block_num / 2) * flash.MinEraseSize()`（其中 `block_num = flash.Size() /
+   *       flash.MinEraseSize() >= 2`），且满足底层 Flash 的写入对齐与长度要求（例如按
+   *       `flash.MinWriteSize()` 对齐）；重开已有镜像时须使用与创建时相同的
+   *       `max_buffer_size`，否则因尾标记或跨度不兼容可能导致镜像校验失败并重新初始化。
+   *       `max_buffer_size` must exceed `sizeof(FlashInfo)`, not exceed one partition
+   *       block size `(block_num / 2) * flash.MinEraseSize()` (where
+   *       `block_num = flash.Size() / flash.MinEraseSize() >= 2`), and satisfy the
+   *       underlying Flash write alignment/granularity requirements (e.g., multiple of
+   *       `flash.MinWriteSize()` when required); reopening an existing image must use
+   *       the same `max_buffer_size` as when created, otherwise incompatible trailing
+   *       markers or record spans may fail validation and re-initialize the database.
    */
   explicit DatabaseRawSequential(Flash& flash, size_t max_buffer_size = 256);
+
+  /**
+   * @brief 析构函数，释放内部缓冲区 / Destructor releasing the internal buffer.
+   */
+  ~DatabaseRawSequential();
+
+  /// 禁止拷贝构造 / Copy construction disabled.
+  DatabaseRawSequential(const DatabaseRawSequential&) = delete;
+  /// 禁止拷贝赋值 / Copy assignment disabled.
+  DatabaseRawSequential& operator=(const DatabaseRawSequential&) = delete;
 
   /**
    * @brief 初始化数据库存储区，确保主备块正确
@@ -71,10 +96,18 @@ class DatabaseRawSequential : public Database
    * @brief 获取数据库中的键值
    *        Retrieve the key's value from the database.
    * @param key 需要获取的键 / Key to retrieve.
-   * @return 找到且记录大小与键一致时返回 `ErrorCode::OK`；键不存在返回
-   *         `ErrorCode::NOT_FOUND`；记录大小与键不一致返回 `ErrorCode::FAILED`
+   * @return 找到且记录大小与键一致时返回 `ErrorCode::OK`；键不存在或键名超过
+   *         `MAX_KEY_NAME_LENGTH` 返回 `ErrorCode::NOT_FOUND`；记录大小与键不一致返回
+   *         `ErrorCode::FAILED`；键名为空指针或正长度配合空数据指针返回
+   *         `ErrorCode::ARG_ERR`（`{nullptr, 0}` 合法）。
    *         Returns `ErrorCode::OK` if found with a matching size, `ErrorCode::NOT_FOUND`
-   *         if the key does not exist, `ErrorCode::FAILED` if the stored size differs.
+   *         if absent or name exceeds `MAX_KEY_NAME_LENGTH`, `ErrorCode::FAILED` if the
+   *         stored size differs, and `ErrorCode::ARG_ERR` if `key.name_` is null or
+   *         `key.raw_data_.size_ > 0` with null `addr_` (`{nullptr, 0}` is valid).
+   * @note 对空指针键名返回 `ErrorCode::ARG_ERR` 时，`Database::Key` 构造函数不会调用
+   *       `Add()`，而是直接使用默认值。
+   *       When `Get()` returns `ErrorCode::ARG_ERR` for a null key name, `Database::Key`
+   *       constructors keep the default value without invoking `Add()`.
    */
   ErrorCode Get(Database::KeyBase& key) override;
 
@@ -83,7 +116,13 @@ class DatabaseRawSequential : public Database
    *        Set the key's value in the database.
    * @param key 目标键 / Target key.
    * @param data 需要存储的新值 / New value to store.
-   * @return 操作结果 / Operation result.
+   * @return 成功返回 `ErrorCode::OK`；键名为空指针、长度超限、数据尺寸超限或正长度配合
+   *         空数据指针返回 `ErrorCode::ARG_ERR`（`{nullptr, 0}`
+   * 合法）；键不存在或尺寸不匹配 返回 `ErrorCode::FAILED`。 Returns `ErrorCode::OK` on
+   * success, `ErrorCode::ARG_ERR` if `key.name_` is null or exceeds
+   * `MAX_KEY_NAME_LENGTH`, `data.size_` exceeds format limits, or `data.size_ > 0` with
+   * null `data.addr_` (`{nullptr, 0}` is valid), and `ErrorCode::FAILED` if missing or
+   * size mismatches.
    */
   ErrorCode Set(KeyBase& key, RawData data) override
   {
@@ -94,7 +133,13 @@ class DatabaseRawSequential : public Database
    * @brief 添加新键到数据库
    *        Add a new key to the database.
    * @param key 需要添加的键 / Key to add.
-   * @return 操作结果 / Operation result.
+   * @return 成功返回 `ErrorCode::OK`；键名为空指针、长度超限、数据尺寸超限或正长度配合
+   *         空数据指针返回 `ErrorCode::ARG_ERR`（`{nullptr, 0}`
+   * 合法）；缓冲区空间不足返回 `ErrorCode::FULL`；同名已存在且尺寸不同返回
+   * `ErrorCode::FAILED`。 Returns `ErrorCode::OK` on success, `ErrorCode::ARG_ERR` if
+   * `key.name_` is null or exceeds `MAX_KEY_NAME_LENGTH`, payload exceeds format limits,
+   * or `size > 0` with null `addr_` (`{nullptr, 0}` is valid), `ErrorCode::FULL` if the
+   * buffer is full, and `ErrorCode::FAILED` if an existing key has a different size.
    */
   ErrorCode Add(KeyBase& key) override
   {
@@ -194,9 +239,8 @@ class DatabaseRawSequential : public Database
   void ReadFlashOrExit(size_t offset, RawData data);
   void WriteFlashOrExit(size_t offset, ConstRawData data);
   void EraseFlashOrExit(size_t offset, size_t size);
-  bool IsBlockInited(BlockType block);
   bool IsBlockEmpty(BlockType block);
-  bool IsBlockError(BlockType block);
+  bool IsBlockValid(BlockType block);
   bool HasLastKey(size_t offset);
   size_t GetKeySize(size_t offset);
   size_t GetNextKey(size_t offset);
@@ -209,11 +253,13 @@ class DatabaseRawSequential : public Database
   static constexpr uint32_t FLASH_HEADER =
       0x12345678 + LIBXR_DATABASE_VERSION;  ///< Flash 头部标识 / Flash header identifier.
   static constexpr uint8_t CHECKSUM_BYTE = 0x56;  ///< 校验字节 / Checksum byte.
+  static constexpr size_t MAX_DATA_SIZE =
+      0x00FFFFFFU;  ///< 24 位数据长度上限 / 24-bit payload limit.
 
-  Flash& flash_;              ///< 目标 Flash 存储设备 / Target Flash storage device.
-  uint8_t* buffer_;           ///< 数据缓冲区 / Data buffer.
-  uint32_t block_size_;       ///< Flash 块大小 / Flash block size.
-  uint32_t max_buffer_size_;  ///< 最大缓冲区大小 / Maximum buffer size.
+  Flash& flash_;            ///< 目标 Flash 存储设备 / Target Flash storage device.
+  uint8_t* buffer_;         ///< 数据缓冲区 / Data buffer.
+  size_t block_size_;       ///< Flash 块大小 / Flash block size.
+  size_t max_buffer_size_;  ///< 最大缓冲区大小 / Maximum buffer size.
 };
 
 }  // namespace LibXR

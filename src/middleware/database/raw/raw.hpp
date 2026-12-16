@@ -56,6 +56,9 @@ class DatabaseRaw : public Database
    */
   static constexpr uint32_t CHECKSUM_BYTE = 0x9abcedf0;
 
+  /// 25 位数据长度字段能编码的最大值 / Maximum payload size encodable in 25 bits.
+  static constexpr size_t MAX_DATA_SIZE = 0x01FFFFFFU;
+
   // 存储布局定义：块角色、位图编码、键头与块头。
   // Storage layout definitions: block roles, bitmap encodings, key headers,
   // and block headers.
@@ -82,7 +85,7 @@ class DatabaseRaw : public Database
    * @brief 当前主块和备份块各自占用的物理块大小 / Physical block size occupied by each of
    *        the main and backup blocks
    */
-  uint32_t block_size_;
+  size_t block_size_;
 
   /**
    * @brief 复用的最小写入单元临时缓冲区 / Reused scratch buffer sized to one minimum
@@ -114,6 +117,11 @@ class DatabaseRaw : public Database
    *        `DatabaseRaw`
    */
  public:
+  /// 允许的最大键名字符串长度（不含结尾 `\0`，7 位长度字段最大编码 127 字节）
+  /// Maximum key-name string length excluding trailing `\0` (7-bit field encodes up to
+  /// 127 bytes).
+  static constexpr size_t MAX_KEY_NAME_LENGTH = 126U;
+
   // 对外生命周期与主流程：构造、初始化、读写、恢复、回收。
   // Public lifecycle and main flow: construction, initialization, read/write,
   // restore, and recycle.

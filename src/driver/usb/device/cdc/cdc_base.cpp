@@ -154,8 +154,14 @@ ErrorCode CDCBase::BindEndpoints(EndpointPool& pool, uint8_t first_interface, bo
     result = BindEndpoint(pool, comm_num_, COMM_CONFIG,
                           desc_block_.comm_ep.wMaxPacketSize, in_isr, comm_in_);
   }
+  if (result == ErrorCode::OK &&
+      comm_in_->MaxTransferSize() < sizeof(SerialStateNotification))
+  {
+    result = ErrorCode::NO_BUFF;
+  }
   if (result != ErrorCode::OK)
   {
+    CDCBase::UnbindEndpoints(pool, in_isr);
     return result;
   }
   comm_interface_ = first_interface;

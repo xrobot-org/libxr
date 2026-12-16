@@ -137,7 +137,8 @@ void WriteKeyHeader(size_t key_offset, size_t name_len, size_t size)
   KeyInfo key;
   key.SetNameLength(static_cast<uint8_t>(name_len));
   key.SetDataSize(static_cast<uint32_t>(size));
-  WriteFlashOrExit(key_offset + LibXR::OffsetOf(&KeyInfo::raw_info), key.raw_info);
+  const uint32_t raw_info = key.raw_info;
+  WriteFlashOrExit(key_offset + LibXR::OffsetOf(&KeyInfo::raw_info), raw_info);
 }
 
 /**
@@ -208,8 +209,6 @@ size_t GetLastKey(BlockType block)
  */
 bool KeyDataCompare(size_t offset, const void* data, size_t size)
 {
-  KeyInfo key;
-  ReadFlashOrExit(offset, key);
   size_t key_data_offset = GetKeyData(offset);
   uint8_t data_buffer = 0;
   for (size_t i = 0; i < size; i++)
@@ -235,11 +234,16 @@ bool KeyNameCompare(size_t offset, const char* name)
 {
   KeyInfo key;
   ReadFlashOrExit(offset, key);
-  for (size_t i = 0; i < key.GetNameLength(); i++)
+  const size_t expected_len = std::strlen(name) + 1U;
+  if (key.GetNameLength() != expected_len)
+  {
+    return true;
+  }
+  for (size_t i = 0; i < expected_len; i++)
   {
     uint8_t data_buffer = 0;
     ReadFlashOrExit(offset + AlignSize(sizeof(KeyInfo)) + i, data_buffer);
-    if (data_buffer != name[i])
+    if (data_buffer != static_cast<uint8_t>(name[i]))
     {
       return true;
     }
@@ -338,12 +342,21 @@ ErrorCode ReserveKey(size_t name_len, size_t size, size_t& last_key_offset)
  */
 ErrorCode AddKey(const char* name, const void* data, size_t size)
 {
-  if (SearchKey(name))
+  if (name == nullptr || (size > 0U && data == nullptr))
   {
-    return SetKey(name, data, size);
+    return ErrorCode::ARG_ERR;
+  }
+  const size_t name_str_len = std::strlen(name);
+  if (name_str_len > MAX_KEY_NAME_LENGTH || size > MAX_DATA_SIZE)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  if (const size_t existing_offset = SearchKey(name))
+  {
+    return SetKeyAt(existing_offset, name, data, size, true);
   }
 
-  const size_t name_len = strlen(name) + 1;
+  const size_t name_len = name_str_len + 1U;
   size_t last_key_offset = 0;
   const ErrorCode ec = ReserveKey(name_len, size, last_key_offset);
   if (ec != ErrorCode::OK)
@@ -363,9 +376,12 @@ ErrorCode AddKey(const char* name, const void* data, size_t size)
 }
 
 /**
- * @brief 按名称更新一个键，并在需要时触发回收
- *        Update one key by name and recycle storage when needed.
- * @param name 键名 / Key name.
+ * @brief 按偏移更新一个键，并在需要时触发回收
+ *        Update one key at a known offset and recycle storage when needed.
+ * @param key_offset 已有键头在主块中的偏移 / Existing key-header offset in the main
+ * block.
+ * @param name 键名（仅在需要回收后重定位键时使用） / Key name (used only to relocate
+ *        after recycle).
  * @param data 新数据地址 / Address of the new payload.
  * @param size 新数据字节数 / Payload size in bytes.
  * @param recycle 是否允许本次调用触发回收
@@ -381,14 +397,9 @@ ErrorCode AddKey(const char* name, const void* data, size_t size)
  *       The old version is marked dead only after the new one is committed,
  *       so a power loss leaves either the old or the new value.
  */
-ErrorCode SetKey(const char* name, const void* data, size_t size, bool recycle = true)
+ErrorCode SetKeyAt(size_t key_offset, const char* name, const void* data, size_t size,
+                   bool recycle)
 {
-  const size_t key_offset = SearchKey(name);
-  if (!key_offset)
-  {
-    return ErrorCode::FAILED;
-  }
-
   KeyInfo key;
   ReadFlashOrExit(key_offset, key);
   if (key.GetDataSize() != size)
@@ -409,7 +420,12 @@ ErrorCode SetKey(const char* name, const void* data, size_t size, bool recycle =
       return ErrorCode::FULL;
     }
     Recycle();
-    return SetKey(name, data, size, false);
+    const size_t relocated_offset = SearchKey(name);
+    if (!relocated_offset)
+    {
+      return ErrorCode::FAILED;
+    }
+    return SetKeyAt(relocated_offset, name, data, size, false);
   }
 
   const size_t last_key_offset = GetLastKey(BlockType::MAIN);
@@ -422,6 +438,21 @@ ErrorCode SetKey(const char* name, const void* data, size_t size, bool recycle =
   ClearKeyFlag(key_offset, &KeyInfo::available_flag);
   LinkKey(BlockType::MAIN, last_key_offset);
   return ErrorCode::OK;
+}
+
+ErrorCode SetKey(const char* name, const void* data, size_t size)
+{
+  if (name == nullptr || (size > 0U && data == nullptr) ||
+      std::strlen(name) > MAX_KEY_NAME_LENGTH || size > MAX_DATA_SIZE)
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  const size_t key_offset = SearchKey(name);
+  if (!key_offset)
+  {
+    return ErrorCode::FAILED;
+  }
+  return SetKeyAt(key_offset, name, data, size, true);
 }
 
 /**
