@@ -1231,9 +1231,9 @@ class LinuxSharedTopic : public Topic
    *        of this Topic.
    * @return OK：已发布（没有订阅者时直接丢弃）；FULL：广播订阅者队列已满或仍有活跃
    *         BALANCE_RR 成员但均无空闲队列空间；STATE_ERR：句柄无效或不属于本 Topic。
-   *         OK: published (dropped when there is no subscriber); FULL: a subscriber
-   *         queue is full or active BALANCE_RR members all lack queue space;
-   *         STATE_ERR: the handle is invalid or belongs to another Topic.
+   *         OK: published (dropped when there is no subscriber); FULL: a broadcast
+   *         subscriber queue is full or active BALANCE_RR members all lack queue
+   *         space; STATE_ERR: the handle is invalid or belongs to another Topic.
    *
    * @note 除 STATE_ERR 外，每次返回时句柄都已交出或释放槽位，包括返回 FULL 时，此后
    *       `data.Valid()` 为 false。返回 FULL 后重试须重新调用 CreateData() 并重新填写
@@ -2242,8 +2242,7 @@ class LinuxSharedTopic : public Topic
     {
       return ErrorCode::INIT_ERR;
     }
-    if (ftruncate(fd_, static_cast<off_t>(bytes)) != 0 ||
-        posix_fallocate(fd_, 0, static_cast<off_t>(bytes)) != 0)
+    if (posix_fallocate(fd_, 0, static_cast<off_t>(bytes)) != 0)
     {
       return ErrorCode::INIT_ERR;
     }
