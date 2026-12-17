@@ -81,7 +81,6 @@ bool ESP32ADC::InitOneshot()
     ConfigureAnalogPad(channel_ids_[i]);
     channel_ready_[i] = false;
     latest_values_[i] = 0.0f;
-    latest_raw_[i] = 0U;
   }
 
   backend_ = Backend::ONESHOT;

@@ -194,12 +194,7 @@ ESP32SPI::ESP32SPI(spi_host_device_t host, int sclk_pin, int miso_pin, int mosi_
         !config.double_buffer ||
         (IsDmaBufferAligned({dma_rx.addr_, dma_rx.size_ / 2U}, dma_cache_align_) &&
          IsDmaBufferAligned({dma_tx.addr_, dma_tx.size_ / 2U}, dma_cache_align_));
-    ASSERT(rx_ok && tx_ok && db_ok);
-    if (!rx_ok || !tx_ok || !db_ok)
-    {
-      REQUIRE(false);
-      return;
-    }
+    REQUIRE(rx_ok && tx_ok && db_ok);
   }
 
   if (InitializeHardware() != ErrorCode::OK)

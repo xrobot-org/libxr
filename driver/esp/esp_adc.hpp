@@ -153,7 +153,6 @@ class ESP32ADC
   uint8_t channel_idx_map_[SOC_ADC_MAX_CHANNEL_NUM] = {};
   bool* channel_ready_ = nullptr;
   float* latest_values_ = nullptr;
-  uint16_t* latest_raw_ = nullptr;
 
   adc_cali_handle_t cali_handles_[SOC_ADC_MAX_CHANNEL_NUM] = {};
 

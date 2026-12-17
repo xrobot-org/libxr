@@ -169,7 +169,6 @@ ESP32ADC::ESP32ADC(adc_unit_t unit, const adc_channel_t* channels, uint8_t num_c
   channel_ids_ = new adc_channel_t[num_channels_];
   channel_ready_ = new bool[num_channels_];
   latest_values_ = new float[num_channels_];
-  latest_raw_ = new uint16_t[num_channels_];
 
   for (uint8_t i = 0; i < SOC_ADC_MAX_CHANNEL_NUM; ++i)
   {
@@ -192,7 +191,6 @@ ESP32ADC::ESP32ADC(adc_unit_t unit, const adc_channel_t* channels, uint8_t num_c
     channel_idx_map_[ch] = i;
     channel_ready_[i] = false;
     latest_values_[i] = 0.0f;
-    latest_raw_[i] = 0U;
   }
 
 #if defined(CONFIG_IDF_TARGET_ESP32) && CONFIG_IDF_TARGET_ESP32 && \

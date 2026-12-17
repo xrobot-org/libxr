@@ -763,11 +763,8 @@ bool ESP32WifiClient::SyncEventLoop(uint32_t timeout_ms)
   }
 
   const int64_t remaining_us = deadline_us - esp_timer_get_time();
-  if (remaining_us <= 0)
-  {
-    return false;
-  }
-  const uint32_t wait_ms = static_cast<uint32_t>((remaining_us + 999LL) / 1000LL);
+  const uint32_t wait_ms =
+      (remaining_us > 0) ? static_cast<uint32_t>((remaining_us + 999LL) / 1000LL) : 0U;
   return WaitForPredicate(semaphore_, wait_ms,
                           [&]()
                           {
