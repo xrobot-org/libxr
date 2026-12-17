@@ -637,128 +637,142 @@ void CH32SPI::TxDmaIRQHandler()
 
 void CH32SPI::SpiIRQHandler()
 {
-  auto finish_it = [this](ErrorCode result)
-  {
-    Callback cb;
-    bool active = false;
-    {
-      Ch32SpiIrqGuard guard;
-      SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, DISABLE);
-      SPI_I2S_ITConfig(instance_, SPI_I2S_IT_RXNE, DISABLE);
-      SPI_I2S_ITConfig(instance_, SPI_I2S_IT_ERR, DISABLE);
-      if (result != ErrorCode::OK)
-      {
-        if ((instance_->STATR & SPI_I2S_FLAG_RXNE) != 0U)
-        {
-          DiscardReg(instance_->DATAR);
-        }
-        if ((instance_->STATR & SPI_I2S_FLAG_OVR) != 0U)
-        {
-          DiscardReg(instance_->DATAR);
-          DiscardReg(instance_->STATR);
-        }
-        SPI_Cmd(instance_, DISABLE);
-        SPI_Cmd(instance_, ENABLE);
-      }
-      if (busy_)
-      {
-        cb = completion_;
-        completion_ = {};
-        read_buff_ = {};
-        it_rx_ptr_ = nullptr;
-        it_tx_ptr_ = nullptr;
-        it_rx_len_ = 0U;
-        it_tx_len_ = 0U;
-        it_rx_idx_ = 0U;
-        it_tx_idx_ = 0U;
-        it_total_ = 0U;
-        busy_ = false;
-        active = true;
-      }
-    }
-    if (active)
-    {
-      cb.Run(true, result);
-    }
-  };
+  Callback cb;
+  bool active = false;
+  ErrorCode result = ErrorCode::OK;
+  bool need_wait_idle = false;
 
-  const uint16_t sr = instance_->STATR;
-  if ((sr & (SPI_I2S_FLAG_OVR | SPI_FLAG_MODF | SPI_FLAG_CRCERR)) != 0U)
-  {
-    if ((sr & SPI_I2S_FLAG_OVR) != 0U)
-    {
-      DiscardReg(instance_->DATAR);
-      DiscardReg(instance_->STATR);
-    }
-    if ((sr & SPI_FLAG_MODF) != 0U)
-    {
-      DiscardReg(instance_->STATR);
-      instance_->CTLR1 = instance_->CTLR1;
-    }
-    if ((sr & SPI_FLAG_CRCERR) != 0U)
-    {
-      SPI_I2S_ClearFlag(instance_, SPI_FLAG_CRCERR);
-    }
-    finish_it(ErrorCode::FAILED);
-    return;
-  }
-
-  if (!busy_ || it_total_ == 0U)
+  auto retire_locked = [this, &cb, &active](ErrorCode res)
   {
     SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, DISABLE);
     SPI_I2S_ITConfig(instance_, SPI_I2S_IT_RXNE, DISABLE);
     SPI_I2S_ITConfig(instance_, SPI_I2S_IT_ERR, DISABLE);
-    return;
-  }
-
-  if ((sr & SPI_I2S_FLAG_RXNE) != 0U)
-  {
-    const uint8_t d = static_cast<uint8_t>(instance_->DATAR & 0xFFU);
-    if (it_rx_ptr_ != nullptr && it_rx_idx_ < it_rx_len_)
+    if (res != ErrorCode::OK)
     {
-      it_rx_ptr_[it_rx_idx_] = d;
+      if ((instance_->STATR & SPI_I2S_FLAG_RXNE) != 0U)
+      {
+        DiscardReg(instance_->DATAR);
+      }
+      if ((instance_->STATR & SPI_I2S_FLAG_OVR) != 0U)
+      {
+        DiscardReg(instance_->DATAR);
+        DiscardReg(instance_->STATR);
+      }
+      SPI_Cmd(instance_, DISABLE);
+      SPI_Cmd(instance_, ENABLE);
     }
-    ++it_rx_idx_;
-    if (it_rx_idx_ >= it_total_)
+    if (busy_)
     {
-      const auto idle_ec = WaitTransferIdle(true);
-      finish_it(idle_ec);
+      cb = completion_;
+      completion_ = {};
+      read_buff_ = {};
+      it_rx_ptr_ = nullptr;
+      it_tx_ptr_ = nullptr;
+      it_rx_len_ = 0U;
+      it_tx_len_ = 0U;
+      it_rx_idx_ = 0U;
+      it_tx_idx_ = 0U;
+      it_total_ = 0U;
+      busy_ = false;
+      active = true;
+    }
+  };
+
+  {
+    Ch32SpiIrqGuard guard;
+    if (!busy_ || it_total_ == 0U)
+    {
+      SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, DISABLE);
+      SPI_I2S_ITConfig(instance_, SPI_I2S_IT_RXNE, DISABLE);
+      SPI_I2S_ITConfig(instance_, SPI_I2S_IT_ERR, DISABLE);
       return;
     }
-    if (mode_ == SPI_Mode_Master && it_tx_idx_ < it_total_)
-    {
-      if ((instance_->STATR & SPI_I2S_FLAG_TXE) != 0U)
-      {
-        instance_->DATAR = NextItTxByte();
-      }
-      else
-      {
-        SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, ENABLE);
-      }
-    }
-  }
 
-  if (SPI_I2S_GetITStatus(instance_, SPI_I2S_IT_TXE) != RESET)
-  {
-    if (mode_ == SPI_Mode_Master)
+    const uint16_t sr = instance_->STATR;
+    if ((sr & (SPI_I2S_FLAG_OVR | SPI_FLAG_MODF | SPI_FLAG_CRCERR)) != 0U)
     {
-      if (it_tx_idx_ == it_rx_idx_ && it_tx_idx_ < it_total_)
+      if ((sr & SPI_I2S_FLAG_OVR) != 0U)
       {
-        instance_->DATAR = NextItTxByte();
+        DiscardReg(instance_->DATAR);
+        DiscardReg(instance_->STATR);
       }
-      SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, DISABLE);
+      if ((sr & SPI_FLAG_MODF) != 0U)
+      {
+        DiscardReg(instance_->STATR);
+        instance_->CTLR1 = instance_->CTLR1;
+      }
+      if ((sr & SPI_FLAG_CRCERR) != 0U)
+      {
+        SPI_I2S_ClearFlag(instance_, SPI_FLAG_CRCERR);
+      }
+      result = ErrorCode::FAILED;
+      retire_locked(result);
     }
     else
     {
-      if (it_tx_idx_ < it_total_)
+      if ((sr & SPI_I2S_FLAG_RXNE) != 0U)
       {
-        instance_->DATAR = NextItTxByte();
+        const uint8_t d = static_cast<uint8_t>(instance_->DATAR & 0xFFU);
+        if (it_rx_ptr_ != nullptr && it_rx_idx_ < it_rx_len_)
+        {
+          it_rx_ptr_[it_rx_idx_] = d;
+        }
+        ++it_rx_idx_;
+        if (it_rx_idx_ >= it_total_)
+        {
+          SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, DISABLE);
+          SPI_I2S_ITConfig(instance_, SPI_I2S_IT_RXNE, DISABLE);
+          SPI_I2S_ITConfig(instance_, SPI_I2S_IT_ERR, DISABLE);
+          need_wait_idle = true;
+        }
+        else if (mode_ == SPI_Mode_Master && it_tx_idx_ < it_total_)
+        {
+          if ((instance_->STATR & SPI_I2S_FLAG_TXE) != 0U)
+          {
+            instance_->DATAR = NextItTxByte();
+          }
+          else
+          {
+            SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, ENABLE);
+          }
+        }
       }
-      if (it_tx_idx_ >= it_total_)
+
+      if (!need_wait_idle && SPI_I2S_GetITStatus(instance_, SPI_I2S_IT_TXE) != RESET)
       {
-        SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, DISABLE);
+        if (mode_ == SPI_Mode_Master)
+        {
+          if (it_tx_idx_ == it_rx_idx_ && it_tx_idx_ < it_total_)
+          {
+            instance_->DATAR = NextItTxByte();
+          }
+          SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, DISABLE);
+        }
+        else
+        {
+          if (it_tx_idx_ < it_total_)
+          {
+            instance_->DATAR = NextItTxByte();
+          }
+          if (it_tx_idx_ >= it_total_)
+          {
+            SPI_I2S_ITConfig(instance_, SPI_I2S_IT_TXE, DISABLE);
+          }
+        }
       }
     }
+  }
+
+  if (need_wait_idle)
+  {
+    result = WaitTransferIdle(true);
+    Ch32SpiIrqGuard guard;
+    retire_locked(result);
+  }
+
+  if (active)
+  {
+    cb.Run(true, result);
   }
 }
 

@@ -225,20 +225,41 @@ static bool ResolveDCacheRange(const void* addr, uint32_t size, uint32_t& start,
   aligned_size = static_cast<uint32_t>(range_size);
   return aligned_size > 0U;
 }
+
+static void RunDCacheCctlRange(uint8_t cmd, const void* addr, uint32_t size)
+{
+  if (addr == nullptr || size == 0U || !l1c_dc_is_enabled())
+  {
+    return;
+  }
+
+  uint32_t start = 0U;
+  uint32_t aligned_size = 0U;
+  if (!ResolveDCacheRange(addr, size, start, aligned_size))
+  {
+    return;
+  }
+
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  // Save and restore CSR_MCCTLBEGINADDR per cache line inside an IRQ guard because
+  // hpm_sdk's default l1c_dc_* loops are non-reentrant across ISR preemption.
+  for (uint32_t cur = start, remaining = aligned_size; remaining > 0U;
+       cur += HPM_L1C_CACHELINE_SIZE, remaining -= HPM_L1C_CACHELINE_SIZE)
+  {
+    HPMI2CIrqGuard irq_guard;
+    const uint32_t saved_cctl = l1c_cctl_get_address();
+    l1c_cctl_address(cur);
+    l1c_cctl_cmd(cmd);
+    l1c_cctl_address(saved_cctl);
+  }
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+}
 #endif
 
 static void FlushDCacheIfNeeded(const void* addr, uint32_t size)
 {
 #if LIBXR_HPM_I2C_HAS_L1C
-  if (addr != nullptr && size > 0U && l1c_dc_is_enabled())
-  {
-    uint32_t start = 0U;
-    uint32_t aligned_size = 0U;
-    if (ResolveDCacheRange(addr, size, start, aligned_size))
-    {
-      l1c_dc_flush(start, aligned_size);
-    }
-  }
+  RunDCacheCctlRange(static_cast<uint8_t>(HPM_L1C_CCTL_CMD_L1D_VA_WB), addr, size);
 #else
   UNUSED(addr);
   UNUSED(size);
@@ -248,15 +269,7 @@ static void FlushDCacheIfNeeded(const void* addr, uint32_t size)
 static void InvalidateDCacheIfNeeded(const void* addr, uint32_t size)
 {
 #if LIBXR_HPM_I2C_HAS_L1C
-  if (addr != nullptr && size > 0U && l1c_dc_is_enabled())
-  {
-    uint32_t start = 0U;
-    uint32_t aligned_size = 0U;
-    if (ResolveDCacheRange(addr, size, start, aligned_size))
-    {
-      l1c_dc_invalidate(start, aligned_size);
-    }
-  }
+  RunDCacheCctlRange(static_cast<uint8_t>(HPM_L1C_CCTL_CMD_L1D_VA_INVAL), addr, size);
 #else
   UNUSED(addr);
   UNUSED(size);
