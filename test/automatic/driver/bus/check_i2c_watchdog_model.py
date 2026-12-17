@@ -21,7 +21,7 @@ arbitration across both `HPMI2C` (`driver/hpm/hpm_i2c.cpp`) and `CH32I2C`
    (`owner`, `published_events`), peripheral `ev_ie_enabled` masking on non-owner EV
    preemption, separate TX DMA (gen 1 WRITE) and RX DMA (gen 2 READ) IRQ paths, and
    entry `NVIC_ClearPendingIRQ` in `ErrorIRQHandler()` vs mid-handler Tick preemption.
-4. Negative controls (8 single-defect injections) proving every invariant.
+4. Negative controls (11 single-defect injections) proving every invariant.
 """
 
 from collections import deque
@@ -358,8 +358,12 @@ class HpmEventState:
   running_gen: int
   timeout_gen: int
   mem_addr_phase: bool
+  dma_starting: bool
+  tx_use_dma: bool
+  tx_cursor_pending: bool
   dma_done: bool
   cmpl_done: bool
+  copying_rx: bool
   # Hardware peripheral & DMA controller state
   hw_cmpl_pending: bool
   dma_hw_enabled: bool
@@ -378,8 +382,12 @@ def explore_hpm_events(mode: str) -> Tuple[int, int, str]:
       running_gen=1,
       timeout_gen=0,
       mem_addr_phase=True,
+      dma_starting=False,
+      tx_use_dma=False,
+      tx_cursor_pending=False,
       dma_done=False,
       cmpl_done=False,
+      copying_rx=False,
       hw_cmpl_pending=True,
       dma_hw_enabled=False,
       dma_irq_pending=False,
@@ -393,37 +401,76 @@ def explore_hpm_events(mode: str) -> Tuple[int, int, str]:
 
   while q:
     s = q.popleft()
-    if not s.active and s.async_gen == 2 and not s.dma_irq_pending:
+    if (
+        not s.active
+        and not s.copying_rx
+        and not s.dma_starting
+        and s.async_gen == 2
+        and not s.dma_irq_pending
+    ):
       assert [g for g, _ in s.outcomes] == [1, 2], s.outcomes
       terminal += 1
       continue
 
     candidates: List[HpmEventState] = []
 
-    # Start successor transfer gen 2 (`StartReadAsync`: sets dma_gen=2, arms DMA)
+    # Step 1 of successor gen 2 start (`hpm_i2c.cpp:1446-1448,1476-1479`):
+    # Bind `async_dma_gen_ = transfer_gen` under IrqGuard, then leave IrqGuard before
+    # `StartAsyncWriteDma`/`StartAsyncReadDma` clears DMA status (`dma_starting=True`).
     if not s.active and s.async_gen == 1:
-      # StartAsyncReadDma clears DMA IRQ only unless buggy! Keep any un-cleared IRQ if neg test omitted clear.
+      if s.copying_rx:
+        return terminal, len(visited), (
+            f"DATA RACE: started gen 2 while gen {s.async_gen} was copying RX "
+            f"outside IRQ lock"
+        )
+      for mem_addr_phase, tx_use_dma in (
+          (False, False),  # READ (RX DMA)
+          (False, True),   # WRITE (TX DMA)
+          (True, True),    # WRITE_READ (write-phase TX DMA -> phase-2 RX DMA)
+      ):
+        candidates.append(
+            HpmEventState(
+                active=True,
+                async_gen=2,
+                dma_gen=2,
+                running_gen=2,
+                timeout_gen=0,
+                mem_addr_phase=mem_addr_phase,
+                dma_starting=True,
+                tx_use_dma=tx_use_dma,
+                tx_cursor_pending=tx_use_dma,
+                dma_done=False,
+                cmpl_done=False,
+                copying_rx=False,
+                hw_cmpl_pending=False,
+                dma_hw_enabled=False,
+                dma_irq_pending=s.dma_irq_pending,
+                dma_irq_kind=s.dma_irq_kind,
+                oracle_dma_irq_gen=s.oracle_dma_irq_gen,
+                outcomes=s.outcomes,
+            )
+        )
+
+    # Step 2 of successor gen 2 start (`hpm_i2c.cpp:960-961,1037-1038`):
+    # `StartAsyncReadDma` / `StartAsyncWriteDma` clears DMA status, enables DMA, and
+    # `EnableAsyncI2cIrq` enables CMPL delivery.
+    if s.active and s.dma_starting:
       candidates.append(
           HpmEventState(
-              active=True,
-              async_gen=2,
-              dma_gen=2,
-              running_gen=2,
-              timeout_gen=0,
-              mem_addr_phase=False,
-              dma_done=False,
-              cmpl_done=False,
-              hw_cmpl_pending=True,
-              dma_hw_enabled=True,
-              dma_irq_pending=s.dma_irq_pending,
-              dma_irq_kind=s.dma_irq_kind,
-              oracle_dma_irq_gen=s.oracle_dma_irq_gen,
-              outcomes=s.outcomes,
+              **{
+                  **s.__dict__,
+                  "dma_starting": False,
+                  "hw_cmpl_pending": True,
+                  "dma_hw_enabled": True,
+                  "dma_irq_pending": False,
+                  "dma_irq_kind": "",
+                  "oracle_dma_irq_gen": 0,
+              }
           )
       )
 
     # Injection 1: Timeout watchdog sets timeout_gen while active
-    if s.active and s.running_gen == s.async_gen and s.timeout_gen == 0:
+    if s.active and not s.copying_rx and s.running_gen == s.async_gen and s.timeout_gen == 0:
       candidates.append(
           HpmEventState(**{**s.__dict__, "timeout_gen": s.running_gen})
       )
@@ -453,11 +500,10 @@ def explore_hpm_events(mode: str) -> Tuple[int, int, str]:
           )
       )
 
-    # Injection 3: Orphan DMA spurious wake during mem_addr_phase (dma_gen == 0)
+    # Injection 3: Orphan DMA spurious wake during FIFO mem_addr_phase or unlocked copying_rx (dma_gen == 0)
     if (
         mode != "neg_hpm_stop_dma_no_clear"
-        and s.active
-        and s.mem_addr_phase
+        and ((s.mem_addr_phase and not s.tx_use_dma and not s.dma_starting) or s.copying_rx)
         and not s.dma_irq_pending
     ):
       candidates.append(
@@ -504,26 +550,57 @@ def explore_hpm_events(mode: str) -> Tuple[int, int, str]:
           )
         if s.dma_irq_kind == "TC":
           if s.cmpl_done:
-            # CompleteAsyncTransferLocked(): Disarm, dma_gen=0, StopAsyncDma(), active=False
-            clear_irq = mode != "neg_hpm_stop_dma_no_clear"
-            candidates.append(
-                HpmEventState(
-                    active=False,
-                    async_gen=s.async_gen,
-                    dma_gen=0,
-                    running_gen=0,
-                    timeout_gen=0,
-                    mem_addr_phase=False,
-                    dma_done=False,
-                    cmpl_done=False,
-                    hw_cmpl_pending=False,
-                    dma_hw_enabled=False,
-                    dma_irq_pending=False if clear_irq else True,
-                    dma_irq_kind="" if clear_irq else s.dma_irq_kind,
-                    oracle_dma_irq_gen=0 if clear_irq else s.oracle_dma_irq_gen,
-                    outcomes=s.outcomes + ((s.async_gen, "OK"),),
-                )
-            )
+            if s.tx_use_dma:
+              clear_irq = mode != "neg_hpm_stop_dma_no_clear"
+              candidates.append(
+                  HpmEventState(
+                      active=False,
+                      async_gen=s.async_gen,
+                      dma_gen=0,
+                      running_gen=0,
+                      timeout_gen=0,
+                      mem_addr_phase=False,
+                      dma_starting=False,
+                      tx_use_dma=False,
+                      tx_cursor_pending=False,
+                      dma_done=False,
+                      cmpl_done=False,
+                      copying_rx=False,
+                      hw_cmpl_pending=False,
+                      dma_hw_enabled=False,
+                      dma_irq_pending=False if clear_irq else True,
+                      dma_irq_kind="" if clear_irq else s.dma_irq_kind,
+                      oracle_dma_irq_gen=0 if clear_irq else s.oracle_dma_irq_gen,
+                      outcomes=s.outcomes + ((s.async_gen, "OK"),),
+                  )
+              )
+            else:
+              # Stage 1: CompleteAsyncTransferLocked(..., copy_dma_rx=True): Disarm,
+              # dma_gen=0, StopAsyncDma(), keep async_busy_=1 until
+              # FinishPendingCompletion() copies RX.
+              clear_irq = mode != "neg_hpm_stop_dma_no_clear"
+              candidates.append(
+                  HpmEventState(
+                      active=(mode != "neg_hpm_release_busy_before_rx_copy"),
+                      async_gen=s.async_gen,
+                      dma_gen=0,
+                      running_gen=0,
+                      timeout_gen=0,
+                      mem_addr_phase=False,
+                      dma_starting=False,
+                      tx_use_dma=False,
+                      tx_cursor_pending=False,
+                      dma_done=False,
+                      cmpl_done=False,
+                      copying_rx=True,
+                      hw_cmpl_pending=False,
+                      dma_hw_enabled=False,
+                      dma_irq_pending=False if clear_irq else True,
+                      dma_irq_kind="" if clear_irq else s.dma_irq_kind,
+                      oracle_dma_irq_gen=0 if clear_irq else s.oracle_dma_irq_gen,
+                      outcomes=s.outcomes,
+                  )
+              )
           else:
             candidates.append(
                 HpmEventState(
@@ -545,8 +622,12 @@ def explore_hpm_events(mode: str) -> Tuple[int, int, str]:
                   running_gen=0,
                   timeout_gen=0,
                   mem_addr_phase=False,
+                  dma_starting=False,
+                  tx_use_dma=False,
+                  tx_cursor_pending=False,
                   dma_done=False,
                   cmpl_done=False,
+                  copying_rx=False,
                   hw_cmpl_pending=False,
                   dma_hw_enabled=False,
                   dma_irq_pending=False,
@@ -556,10 +637,22 @@ def explore_hpm_events(mode: str) -> Tuple[int, int, str]:
               )
           )
 
-    # Event B: `HandleAsyncInterrupt()` runs
-    if s.active:
+    # Event B: `HandleAsyncInterrupt()` runs (ignored when async_ctx_.kind == NONE /
+    # copying_rx / before EnableAsyncI2cIrq during dma_starting)
+    if s.active and not s.copying_rx and not s.dma_starting:
       if s.hw_cmpl_pending:
         if s.mem_addr_phase:
+          if s.tx_use_dma:
+            has_more_tx = (
+                s.tx_cursor_pending
+                if mode == "neg_hpm_writeread_dma_tx_checks_fifo_cursor"
+                else False
+            )
+            if has_more_tx:
+              return terminal, len(visited), (
+                  f"FALSE DMA WRITEREAD TX-PHASE FAILURE: HasMoreTxBytesLocked() failed "
+                  f"write-phase DMA on gen {s.async_gen} despite remaining==0"
+              )
           if s.timeout_gen != 0 and s.timeout_gen == s.running_gen:
             if mode == "neg_hpm_mem_addr_phase_ignores_timeout":
               return terminal, len(visited), (
@@ -575,8 +668,12 @@ def explore_hpm_events(mode: str) -> Tuple[int, int, str]:
                     running_gen=0,
                     timeout_gen=0,
                     mem_addr_phase=False,
+                    dma_starting=False,
+                    tx_use_dma=False,
+                    tx_cursor_pending=False,
                     dma_done=False,
                     cmpl_done=False,
+                    copying_rx=False,
                     hw_cmpl_pending=False,
                     dma_hw_enabled=False,
                     dma_irq_pending=False,
@@ -586,42 +683,86 @@ def explore_hpm_events(mode: str) -> Tuple[int, int, str]:
                 )
             )
           else:
-            # Transition cleanly to phase-2 RX DMA (`async_dma_gen_ = async_generation_`)
+            # Transition cleanly to phase-2 RX DMA (`StopAsyncDma` +
+            # `AsyncCompletionStateMachine::Reset` + `async_dma_gen_ = async_generation_`)
+            clear_irq = mode != "neg_hpm_stop_dma_no_clear"
             candidates.append(
                 HpmEventState(
                     **{
                         **s.__dict__,
                         "mem_addr_phase": False,
+                        "tx_use_dma": False,
+                        "tx_cursor_pending": False,
+                        "dma_done": False,
+                        "cmpl_done": False,
                         "dma_gen": s.async_gen,
                         "hw_cmpl_pending": True,
                         "dma_hw_enabled": True,
-                        "dma_irq_pending": False,
-                        "dma_irq_kind": "",
-                        "oracle_dma_irq_gen": 0,
+                        "dma_irq_pending": False if clear_irq else s.dma_irq_pending,
+                        "dma_irq_kind": "" if clear_irq else s.dma_irq_kind,
+                        "oracle_dma_irq_gen": 0 if clear_irq else s.oracle_dma_irq_gen,
                     }
                 )
             )
         else:
-          # Final CMPL arrived
-          if s.dma_done:
-            candidates.append(
-                HpmEventState(
-                    active=False,
-                    async_gen=s.async_gen,
-                    dma_gen=0,
-                    running_gen=0,
-                    timeout_gen=0,
-                    mem_addr_phase=False,
-                    dma_done=False,
-                    cmpl_done=False,
-                    hw_cmpl_pending=False,
-                    dma_hw_enabled=False,
-                    dma_irq_pending=False,
-                    dma_irq_kind="",
-                    oracle_dma_irq_gen=0,
-                    outcomes=s.outcomes + ((s.async_gen, "OK"),),
-                )
+          # Final CMPL arrived; DMA TX never advances FIFO cursor (`!use_dma && HasMoreTxBytesLocked()`).
+          has_more_tx = (
+              s.tx_cursor_pending
+              if mode == "neg_hpm_dma_tx_checks_fifo_cursor"
+              else (not s.tx_use_dma and s.tx_cursor_pending)
+          )
+          if s.tx_use_dma and has_more_tx:
+            return terminal, len(visited), (
+                f"FALSE DMA TX FAILURE: HasMoreTxBytesLocked() failed DMA write on gen "
+                f"{s.async_gen} despite remaining==0"
             )
+          if s.dma_done:
+            if s.tx_use_dma:
+              candidates.append(
+                  HpmEventState(
+                      active=False,
+                      async_gen=s.async_gen,
+                      dma_gen=0,
+                      running_gen=0,
+                      timeout_gen=0,
+                      mem_addr_phase=False,
+                      dma_starting=False,
+                      tx_use_dma=False,
+                      tx_cursor_pending=False,
+                      dma_done=False,
+                      cmpl_done=False,
+                      copying_rx=False,
+                      hw_cmpl_pending=False,
+                      dma_hw_enabled=False,
+                      dma_irq_pending=False,
+                      dma_irq_kind="",
+                      oracle_dma_irq_gen=0,
+                      outcomes=s.outcomes + ((s.async_gen, "OK"),),
+                  )
+              )
+            else:
+              candidates.append(
+                  HpmEventState(
+                      active=(mode != "neg_hpm_release_busy_before_rx_copy"),
+                      async_gen=s.async_gen,
+                      dma_gen=0,
+                      running_gen=0,
+                      timeout_gen=0,
+                      mem_addr_phase=False,
+                      dma_starting=False,
+                      tx_use_dma=False,
+                      tx_cursor_pending=False,
+                      dma_done=False,
+                      cmpl_done=False,
+                      copying_rx=True,
+                      hw_cmpl_pending=False,
+                      dma_hw_enabled=False,
+                      dma_irq_pending=False,
+                      dma_irq_kind="",
+                      oracle_dma_irq_gen=0,
+                      outcomes=s.outcomes,
+                  )
+              )
           elif s.timeout_gen != 0 and s.timeout_gen == s.running_gen:
             clear_irq = mode != "neg_hpm_stop_dma_no_clear"
             candidates.append(
@@ -632,8 +773,12 @@ def explore_hpm_events(mode: str) -> Tuple[int, int, str]:
                     running_gen=0,
                     timeout_gen=0,
                     mem_addr_phase=False,
+                    dma_starting=False,
+                    tx_use_dma=False,
+                    tx_cursor_pending=False,
                     dma_done=False,
                     cmpl_done=False,
+                    copying_rx=False,
                     hw_cmpl_pending=False,
                     dma_hw_enabled=False,
                     dma_irq_pending=False if clear_irq else s.dma_irq_pending,
@@ -660,8 +805,12 @@ def explore_hpm_events(mode: str) -> Tuple[int, int, str]:
                 running_gen=0,
                 timeout_gen=0,
                 mem_addr_phase=False,
+                dma_starting=False,
+                tx_use_dma=False,
+                tx_cursor_pending=False,
                 dma_done=False,
                 cmpl_done=False,
+                copying_rx=False,
                 hw_cmpl_pending=False,
                 dma_hw_enabled=False,
                 dma_irq_pending=False if clear_irq else s.dma_irq_pending,
@@ -670,6 +819,31 @@ def explore_hpm_events(mode: str) -> Tuple[int, int, str]:
                 outcomes=s.outcomes + ((s.async_gen, "TIMEOUT"),),
             )
         )
+
+    # Event C: FinishPendingCompletion completes unlocked RX copy and executes ResetAsyncState()
+    if s.copying_rx and (not s.dma_irq_pending or s.oracle_dma_irq_gen != 0):
+      candidates.append(
+          HpmEventState(
+              active=False,
+              async_gen=s.async_gen,
+              dma_gen=0,
+              running_gen=0,
+              timeout_gen=0,
+              mem_addr_phase=False,
+              dma_starting=False,
+              tx_use_dma=False,
+              tx_cursor_pending=False,
+              dma_done=False,
+              cmpl_done=False,
+              copying_rx=False,
+              hw_cmpl_pending=False,
+              dma_hw_enabled=False,
+              dma_irq_pending=s.dma_irq_pending,
+              dma_irq_kind=s.dma_irq_kind,
+              oracle_dma_irq_gen=s.oracle_dma_irq_gen,
+              outcomes=s.outcomes + ((s.async_gen, "OK"),),
+          )
+      )
 
     for s2 in candidates:
       if s2 not in visited:
@@ -1037,7 +1211,7 @@ def main() -> int:
 
   terms2, vis2, err2 = explore_hpm_events("positive")
   assert err2 == "", f"Positive hpm_mid_transfer failed: {err2}"
-  assert (terms2, vis2) == (9, 72), f"Unexpected hpm_mid_transfer count: {(terms2, vis2)}"
+  assert (terms2, vis2) == (9, 164), f"Unexpected hpm_mid_transfer count: {(terms2, vis2)}"
   print(
       f"POS_MODEL PASS [hpm_mid_transfer_event_injection]: "
       f"terminal_paths={terms2} visited={vis2}"
@@ -1058,6 +1232,9 @@ def main() -> int:
       (explore_hpm_events, "neg_hpm_no_dma_gen_binding"),
       (explore_hpm_events, "neg_hpm_stop_dma_no_clear"),
       (explore_hpm_events, "neg_hpm_mem_addr_phase_ignores_timeout"),
+      (explore_hpm_events, "neg_hpm_release_busy_before_rx_copy"),
+      (explore_hpm_events, "neg_hpm_dma_tx_checks_fifo_cursor"),
+      (explore_hpm_events, "neg_hpm_writeread_dma_tx_checks_fifo_cursor"),
       (explore_ch32_events, "neg_ch32_clear_er_pending_at_exit"),
       (explore_ch32_events, "neg_ch32_ev_no_mask_on_non_owner"),
   ]:

@@ -12,13 +12,15 @@ namespace LibXR
 /**
  * @brief MSPM0 SPI 控制器 / MSPM0 SPI controller.
  *
- * @note 构造时开启 DMA 收发完成中断、设置 RX FIFO 触发阈值为 1 帧，并按 `irq_priority`
- *       （默认 1，低于 SysTick 时基 0）设置 SPI 中断优先级；SysConfig 中该实例的中断、
- *       FIFO 阈值和优先级设置会被覆盖。
- *       The constructor enables the DMA RX/TX done interrupts, sets the RX FIFO
- *       threshold to 1 frame, and sets the SPI interrupt to `irq_priority` (default 1,
- *       below SysTick timebase priority 0), replacing SysConfig interrupt, FIFO
- * threshold, and priority settings for the instance.
+ * @note 构造时禁用 SPI 中断、设置 RX 与 TX FIFO 触发阈值均为 1 帧，并按
+ *       `irq_priority`（默认 1，低于 SysTick 时基 0）设置 SPI 中断优先级；异步传输
+ *       按需开启 `DMA_DONE_RX`/FIFO 及错误中断；SysConfig 中该实例的中断、FIFO 阈值和
+ *       优先级设置会被覆盖。
+ *       The constructor disables SPI interrupts, sets both the RX and TX FIFO
+ *       thresholds to 1 frame, and configures NVIC `irq_priority` (default 1, below
+ *       SysTick timebase priority 0), while async transfers enable `DMA_DONE_RX`/FIFO
+ *       and error interrupts on demand; SysConfig interrupt, FIFO threshold, and
+ *       priority settings for the instance are overridden.
  */
 class MSPM0SPI : public SPI
 {

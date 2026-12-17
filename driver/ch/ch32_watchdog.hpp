@@ -36,9 +36,7 @@ class CH32Watchdog : public Watchdog
   ErrorCode Stop() override;
 
  private:
-  uint32_t lsi_hz_;        ///< LSI 频率 / LSI frequency (Hz)
-  uint8_t prescaler_ = 0;  ///< IWDG_PSCR 分频值 / IWDG_PSCR prescaler code
-  uint16_t reload_ = 0;    ///< IWDG_RLDR 重装载值 / IWDG_RLDR reload value
+  uint32_t lsi_hz_;  ///< LSI 频率 / LSI frequency (Hz)
 };
 
 }  // namespace LibXR

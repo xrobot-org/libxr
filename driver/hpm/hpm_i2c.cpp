@@ -1184,11 +1184,11 @@ bool HPMI2C::TryAbortAsyncStart(uint32_t transfer_gen, bool stop_dma, bool disab
   return claimed;
 }
 
-HPMI2C::PendingAsyncCompletion HPMI2C::CompleteAsyncTransferLocked(ErrorCode ans,
-                                                                   bool copy_dma_rx)
+HPMI2C::PendingAsyncCompletion HPMI2C::CompleteAsyncTransferLocked(ErrorCode ans)
 {
   PendingAsyncCompletion pending{};
-  if (!TryClaimAsyncCompletion())
+  if (!AsyncTransferActive() || async_ctx_.kind == AsyncTransferKind::NONE ||
+      !TryClaimAsyncCompletion())
   {
     return pending;
   }
@@ -1201,7 +1201,11 @@ HPMI2C::PendingAsyncCompletion HPMI2C::CompleteAsyncTransferLocked(ErrorCode ans
   pending.claimed = true;
   pending.should_recover =
       (ans != ErrorCode::OK) && AsyncCompletionStateMachine::ShouldRecover(async_ctx_);
-  pending.copy_dma_rx = copy_dma_rx && (ans == ErrorCode::OK) && !pending.should_recover;
+  pending.copy_dma_rx = (ans == ErrorCode::OK) && !pending.should_recover &&
+                        async_ctx_.use_dma && !async_ctx_.write_phase &&
+                        (async_ctx_.kind == AsyncTransferKind::READ ||
+                         async_ctx_.kind == AsyncTransferKind::WRITE_READ) &&
+                        async_ctx_.read_data.size_ > 0U;
   pending.read_data = pending.copy_dma_rx ? async_ctx_.read_data : RawData{nullptr, 0U};
   pending.ans = ans;
   pending.completion = async_ctx_.completion;
@@ -1836,7 +1840,7 @@ void HPMI2C::HandleAsyncInterrupt(bool in_isr)
         {
           i2c_clear_status(i2c_, I2C_STATUS_CMPL_MASK);
           if ((status & I2C_STATUS_ADDRHIT_MASK) == 0U || !I2C_STATUS_ACK_GET(status) ||
-              HasMoreTxBytesLocked() || remaining != 0U)
+              (!async_ctx_.use_dma && HasMoreTxBytesLocked()) || remaining != 0U)
           {
             hpm_stat_t err_stat = status_i2c_transmit_not_completed;
             if ((status & I2C_STATUS_ADDRHIT_MASK) == 0U)
@@ -1924,8 +1928,8 @@ void HPMI2C::HandleAsyncInterrupt(bool in_isr)
             pending = CompleteAsyncTransferLocked(ErrorCode::NO_RESPONSE);
           }
           else if (async_ctx_.kind == AsyncTransferKind::WRITE &&
-                   (!I2C_STATUS_ACK_GET(status) || HasMoreTxBytesLocked() ||
-                    remaining != 0U))
+                   (!I2C_STATUS_ACK_GET(status) ||
+                    (!async_ctx_.use_dma && HasMoreTxBytesLocked()) || remaining != 0U))
           {
             const hpm_stat_t err_stat = !I2C_STATUS_ACK_GET(status)
                                             ? status_i2c_no_ack
@@ -1988,11 +1992,7 @@ HPMI2C::PendingAsyncCompletion HPMI2C::MaybeCompleteAsyncTransferLocked()
     final_status = status_i2c_transmit_not_completed;
     AsyncCompletionStateMachine::SetFinalStatus(async_ctx_, final_status);
   }
-  const bool copy_dma_rx = (async_ctx_.kind == AsyncTransferKind::READ ||
-                            async_ctx_.kind == AsyncTransferKind::WRITE_READ) &&
-                           final_status == status_success &&
-                           async_ctx_.read_data.size_ > 0U;
-  return CompleteAsyncTransferLocked(ConvertStatus(final_status), copy_dma_rx);
+  return CompleteAsyncTransferLocked(ConvertStatus(final_status));
 }
 
 bool HPMI2C::TryClaimAsyncCompletion()

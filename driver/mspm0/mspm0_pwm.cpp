@@ -208,7 +208,10 @@ ErrorCode MSPM0PWM::SetConfig(Configuration config)
   const uint32_t mode_mul = (count_mode == DL_TIMER_COUNT_MODE_UP_DOWN) ? 2U : 1U;
   const uint64_t denom = static_cast<uint64_t>(config.frequency) * mode_mul;
   const uint32_t TOTAL_CYCLES_NEEDED = static_cast<uint32_t>(SOURCE_CLOCK / denom);
-  uint32_t min_total_prescale = (TOTAL_CYCLES_NEEDED + MAX_TIMER_LOAD) >> 16;
+  uint32_t min_total_prescale =
+      (count_mode == DL_TIMER_COUNT_MODE_UP_DOWN)
+          ? ((TOTAL_CYCLES_NEEDED + MAX_TIMER_LOAD - 1U) / MAX_TIMER_LOAD)
+          : ((TOTAL_CYCLES_NEEDED + MAX_TIMER_LOAD) >> 16);
   if (min_total_prescale == 0)
   {
     min_total_prescale = 1;

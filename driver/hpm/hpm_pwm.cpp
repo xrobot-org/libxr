@@ -61,38 +61,86 @@ ErrorCode HPMPWM::SetDutyCycle(float value)
     return ErrorCode::FAILED;
   }
 #elif LIBXR_HPM_GPTMR_PWM_FALLBACK
-  const bool active_high = (polarity_ == Polarity::ACTIVE_HIGH);
-  const uint32_t cmp = static_cast<uint32_t>(static_cast<float>(reload_) * value);
-  const bool force_inactive = (value <= 0.0f) || (cmp == 0u);
-  const bool force_active = !force_inactive && ((value >= 1.0f) || (cmp >= reload_));
-
-  if (force_inactive || force_active)
+  const uint8_t reload_cmp_index = ResolveGptmrReloadCmpIndex(cmp_index_);
+  if (reload_cmp_index == INVALID_CMP_INDEX)
   {
-    const bool init_high = force_active ? active_high : !active_high;
-    if (init_high)
+    return ErrorCode::ARG_ERR;
+  }
+
+  const bool active_high = (polarity_ == Polarity::ACTIVE_HIGH);
+  bool force_inactive = (value <= 0.0f);
+  bool force_active = (value >= 1.0f);
+  uint32_t cmp = 0u;
+  if (!force_inactive && !force_active)
+  {
+    if (reload_ <= 1u)
     {
-      gptmr_->CHANNEL[pwm_index_].CR |= GPTMR_CHANNEL_CR_CMPINIT_MASK;
+      // A 1-cycle period cannot place a compare edge inside (0, reload_).
+      force_inactive = (value < 0.5f);
+      force_active = !force_inactive;
     }
     else
     {
-      gptmr_->CHANNEL[pwm_index_].CR &= ~GPTMR_CHANNEL_CR_CMPINIT_MASK;
+      // Keep interior (0, 1) compare values inside [1, reload_ - 1] so rounding
+      // near endpoints never forces a constant-level switch and phase reset.
+      cmp = static_cast<uint32_t>(static_cast<float>(reload_) * value);
+      if (cmp == 0u)
+      {
+        cmp = 1u;
+      }
+      else if (cmp >= reload_)
+      {
+        cmp = reload_ - 1u;
+      }
     }
-    // Setting CMP past reload disables comparator toggles so CR.CMPINIT holds steady
-    // 0%/100%.
-    gptmr_update_cmp(gptmr_, pwm_index_, cmp_index_, 0xFFFFFFFFu);
+  }
+  const bool constant_level = force_inactive || force_active;
+  const bool init_high =
+      constant_level ? (force_active ? active_high : !active_high) : active_high;
+  if (constant_level && gptmr_constant_level_ && (init_high == gptmr_init_high_))
+  {
+    return ErrorCode::OK;
+  }
+
+  if (!constant_level && !gptmr_constant_level_)
+  {
+    gptmr_update_cmp(gptmr_, pwm_index_, cmp_index_, cmp);
+    return ErrorCode::OK;
+  }
+
+  const bool was_enabled =
+      (gptmr_->CHANNEL[pwm_index_].CR & GPTMR_CHANNEL_CR_CEN_MASK) != 0u;
+
+  // Update CMPINIT and both comparators with CEN/CMPEN disabled so the output toggle
+  // flip-flop cannot latch an inverted phase across 0%/100% <-> active transitions.
+  gptmr_->CHANNEL[pwm_index_].CR &=
+      ~(GPTMR_CHANNEL_CR_CEN_MASK | GPTMR_CHANNEL_CR_CMPEN_MASK);
+  if (init_high)
+  {
+    gptmr_->CHANNEL[pwm_index_].CR |= GPTMR_CHANNEL_CR_CMPINIT_MASK;
   }
   else
   {
-    if (active_high)
-    {
-      gptmr_->CHANNEL[pwm_index_].CR |= GPTMR_CHANNEL_CR_CMPINIT_MASK;
-    }
-    else
-    {
-      gptmr_->CHANNEL[pwm_index_].CR &= ~GPTMR_CHANNEL_CR_CMPINIT_MASK;
-    }
-    gptmr_update_cmp(gptmr_, pwm_index_, cmp_index_, cmp);
+    gptmr_->CHANNEL[pwm_index_].CR &= ~GPTMR_CHANNEL_CR_CMPINIT_MASK;
   }
+  if (constant_level)
+  {
+    gptmr_update_cmp(gptmr_, pwm_index_, cmp_index_, 0xFFFFFFFFu);
+    gptmr_update_cmp(gptmr_, pwm_index_, reload_cmp_index, 0xFFFFFFFFu);
+  }
+  else
+  {
+    gptmr_update_cmp(gptmr_, pwm_index_, cmp_index_, cmp);
+    gptmr_update_cmp(gptmr_, pwm_index_, reload_cmp_index, reload_);
+  }
+  gptmr_channel_reset_count(gptmr_, pwm_index_);
+  gptmr_->CHANNEL[pwm_index_].CR |= GPTMR_CHANNEL_CR_CMPEN_MASK;
+  if (was_enabled)
+  {
+    gptmr_start_counter(gptmr_, pwm_index_);
+  }
+  gptmr_constant_level_ = constant_level;
+  gptmr_init_high_ = init_high;
 #else
   (void)value;
   return ErrorCode::NOT_SUPPORT;
@@ -172,13 +220,15 @@ ErrorCode HPMPWM::SetConfig(Configuration config)
   cfg.enable_cmp_output = true;
   cfg.reload = reload_;
   cfg.cmp[cmp_index_] = 0xFFFFFFFFu;
-  cfg.cmp[reload_cmp_index] = reload_;
+  cfg.cmp[reload_cmp_index] = 0xFFFFFFFFu;
 
   if (gptmr_channel_config(gptmr_, pwm_index_, &cfg, false) != status_success)
   {
     return ErrorCode::INIT_ERR;
   }
   gptmr_channel_reset_count(gptmr_, pwm_index_);
+  gptmr_constant_level_ = true;
+  gptmr_init_high_ = (polarity_ != Polarity::ACTIVE_HIGH);
 #else
   return ErrorCode::NOT_SUPPORT;
 #endif

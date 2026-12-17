@@ -16,18 +16,23 @@ bool WaitWithTimeout(bool (*ready)(), uint32_t timeout_us)
   {
     return true;
   }
-  const bool has_timebase = Timebase::IsReady();
-  const auto begin = has_timebase ? Timebase::GetMicroseconds() : MicrosecondTimestamp{};
+  if (Timebase::IsReady())
+  {
+    const auto begin = Timebase::GetMicroseconds();
+    while ((Timebase::GetMicroseconds() - begin).ToMicrosecond() < timeout_us)
+    {
+      if (ready())
+      {
+        return true;
+      }
+    }
+    return ready();
+  }
   for (uint32_t spins = 0U; spins < FALLBACK_MAX_SPINS; ++spins)
   {
     if (ready())
     {
       return true;
-    }
-    if (has_timebase &&
-        (Timebase::GetMicroseconds() - begin).ToMicrosecond() >= timeout_us)
-    {
-      return ready();
     }
   }
   return ready();
@@ -49,9 +54,12 @@ CH32Watchdog::CH32Watchdog(uint32_t timeout_ms, uint32_t feed_ms, uint32_t lsi_h
 {
   ASSERT(lsi_hz > 0);
   const ErrorCode config_result = SetConfig({timeout_ms, feed_ms});
-  ASSERT(config_result == ErrorCode::OK);
-  const ErrorCode start_result = Start();
-  ASSERT(start_result == ErrorCode::OK);
+  REQUIRE(config_result == ErrorCode::OK);
+  if (config_result == ErrorCode::OK)
+  {
+    const ErrorCode start_result = Start();
+    REQUIRE(start_result == ErrorCode::OK);
+  }
 }
 
 ErrorCode CH32Watchdog::SetConfig(const Configuration& config)
@@ -109,10 +117,10 @@ ErrorCode CH32Watchdog::SetConfig(const Configuration& config)
   IWDG_SetPrescaler(next_prescaler);
   IWDG_SetReload(next_reload);
   IWDG_WriteAccessCmd(IWDG_WriteAccess_Disable);
-  prescaler_ = next_prescaler;
-  reload_ = next_reload;
-  timeout_ms_ = config.timeout_ms;
-  auto_feed_interval_ms = config.feed_ms;
+  if (auto_feed_interval_ms == 0U || config.feed_ms < auto_feed_interval_ms)
+  {
+    auto_feed_interval_ms = config.feed_ms;
+  }
   // 计数器还是旧配置留下的值，新超时要到下一次喂狗才生效；等更新完成后喂一次，让它
   // 立即生效，否则旧的剩余时间可能比新的喂狗周期短。
   // The counter still holds what the old configuration left, and the new timeout applies
@@ -125,6 +133,8 @@ ErrorCode CH32Watchdog::SetConfig(const Configuration& config)
     return ErrorCode::TIMEOUT;
   }
   IWDG_ReloadCounter();
+  timeout_ms_ = config.timeout_ms;
+  auto_feed_interval_ms = config.feed_ms;
   return ErrorCode::OK;
 }
 

@@ -133,7 +133,7 @@ ErrorCode MSPM0SPI::SetConfig(SPI::Configuration config)
     DL_SPI_setFrameFormat(res_.instance, frame_format);
     DL_SPI_setBitRateSerialClockDivider(res_.instance, SCR);
     DL_SPI_setFIFOThreshold(res_.instance, DL_SPI_RX_FIFO_LEVEL_ONE_FRAME,
-                            DL_SPI_TX_FIFO_LEVEL_EMPTY);
+                            DL_SPI_TX_FIFO_LEVEL_ONE_FRAME);
     DL_SPI_enable(res_.instance);
 
     GetConfig() = config;
