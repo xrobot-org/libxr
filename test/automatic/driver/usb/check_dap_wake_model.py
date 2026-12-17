@@ -1022,7 +1022,6 @@ def explore_async_backpressure(
 # ============================================================================
 def explore_step_phase2_unbind(
     bad_skip_post_acq_epoch_check: bool = False,
-    bad_no_resp_seq_recheck: bool = False,
 ) -> int:
     # State tuple:
     # (epoch, cur_epoch, resp_free, resp_seq, step_resp_seq, step_wait, sem,
@@ -1313,7 +1312,8 @@ def explore_step_phase2_unbind(
                         executed_stale,
                     )
                 )
-            elif (not bad_no_resp_seq_recheck) and (resp_seq != step_resp_seq):
+            elif resp_seq != step_resp_seq:
+                # Immediate fast-path retry; liveness is already guaranteed by POLL_CHECK2.
                 push(
                     (
                         epoch,

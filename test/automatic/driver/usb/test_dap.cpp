@@ -6298,6 +6298,134 @@ void TestV2AbortOutcomeAndFaultPreservation()
   }
 }
 
+/**
+ * @brief RequestExternalAbort() 契约测试：空闲调用不污染后续 ExecuteExternal()，在途
+ *        ExecuteExternal() 可被跨上下文即时中止且后续恢复正常，Active Step() 期间调用不
+ *        得打断 USB 传输 / RequestExternalAbort() contract: idle call does not poison a
+ *        later ExecuteExternal(), in-flight ExecuteExternal() aborts promptly and leaves
+ *        next call clean, and calls during active Step() do not abort the USB transfer
+ */
+void TestV2RequestExternalAbort()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+  using Ack = LibXR::Debug::SwdProtocol::Ack;
+
+  struct HookSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    bool return_wait = false;
+    std::function<void(unsigned)> on_transfer;
+
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (on_transfer)
+      {
+        on_transfer(transfer_calls);
+      }
+      if (return_wait)
+      {
+        resp.rdata = 0U;
+        resp.ack = Ack::WAIT;
+        resp.parity_ok = true;
+        return ErrorCode::OK;
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  Hw hw;
+  HookSwd swd;
+  LibXR::USB::DapLinkV2Class<HookSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+  FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+  Enumerate(dev, hw);
+  Run(dap);
+
+  uint8_t resp[64] = {};
+  uint16_t out_len = 0U;
+  const uint8_t conn[] = {CONNECT, SWD};
+  const uint8_t xfer_cfg[] = {
+      static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 4U, 0U, 0U, 0U};
+  const uint8_t dp_read[] = {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW};
+
+  TEST_ASSERT(dap.ExecuteExternal(conn, sizeof(conn), resp, sizeof(resp), out_len) ==
+              ErrorCode::OK);
+  TEST_ASSERT(dap.ExecuteExternal(xfer_cfg, sizeof(xfer_cfg), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+
+  // 1. 空闲时调用 RequestExternalAbort()，后续 ExecuteExternal() 入口自动清除且不被中止
+  //    Idle RequestExternalAbort() is cleared on next ExecuteExternal() entry
+  dap.RequestExternalAbort();
+  TEST_ASSERT(dap.ExecuteExternal(dp_read, sizeof(dp_read), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(out_len == 7U && resp[0] == TRANSFER && resp[1] == 1U &&
+              resp[2] == DDef::DAP_TRANSFER_OK);
+
+  // 2. 在途 ExecuteExternal() 重试 WAIT 时跨上下文调用 RequestExternalAbort()，立即中止
+  //    In-flight ExecuteExternal() WAIT retry aborts cleanly on RequestExternalAbort()
+  swd.transfer_calls = 0U;
+  swd.return_wait = true;
+  swd.on_transfer = [&](unsigned n)
+  {
+    if (n == 1U)
+    {
+      dap.RequestExternalAbort();
+    }
+  };
+  TEST_ASSERT(dap.ExecuteExternal(dp_read, sizeof(dp_read), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(swd.transfer_calls == 1U);
+  TEST_ASSERT(out_len == 3U && resp[0] == TRANSFER && resp[1] == 0U &&
+              resp[2] == DDef::DAP_TRANSFER_OK);
+
+  swd.on_transfer = nullptr;
+  swd.return_wait = false;
+  TEST_ASSERT(dap.ExecuteExternal(dp_read, sizeof(dp_read), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(out_len == 7U && resp[0] == TRANSFER && resp[1] == 1U &&
+              resp[2] == DDef::DAP_TRANSFER_OK);
+
+  // 3. USB Step() 正在执行期间（DAP_EXEC_ACTIVE_BIT == 1）调用 RequestExternalAbort()，
+  //    必须被忽略、不得打断 USB 传输 / Guarded while USB Step() is active
+  hw.ep1_in.transfers.clear();
+  HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+  HostOut(dev, hw.ep2_out,
+          {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 4U, 0U, 0U, 0U});
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+  hw.ep1_in.transfers.clear();
+
+  swd.transfer_calls = 0U;
+  swd.return_wait = true;
+  swd.on_transfer = [&](unsigned n)
+  {
+    if (n == 1U)
+    {
+      dap.RequestExternalAbort();
+    }
+    if (n == 3U)
+    {
+      swd.return_wait = false;
+    }
+  };
+  HostOut(dev, hw.ep2_out, {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW});
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+  const auto resps = Responses(hw.ep1_in);
+  TEST_ASSERT(swd.transfer_calls == 3U);
+  TEST_ASSERT(resps.size() == 1U && resps[0].size() == 7U && resps[0][0] == TRANSFER &&
+              resps[0][1] == 1U && resps[0][2] == DDef::DAP_TRANSFER_OK);
+}
+
 }  // namespace
 
 void test_usb_dap()
@@ -6352,4 +6480,5 @@ void test_usb_dap()
   TestV2TailAbortPreservesObservedRealFault();
   TestV2SubmitAsyncDropsAbortAndSwdSignatureCompat();
   TestV2AbortOutcomeAndFaultPreservation();
+  TestV2RequestExternalAbort();
 }

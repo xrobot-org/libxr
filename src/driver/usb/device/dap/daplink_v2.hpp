@@ -223,11 +223,16 @@ class DapLinkV2Class : public DeviceClass
    * @param resp_cap 响应缓冲容量 / Response buffer capacity
    * @param out_len 响应长度，0 表示没有响应 / Response length; 0 means no response
    * @return 命令处理结果 / Result of the command
-   * @note 延时类命令在本调用里等到完成。本入口不检查、也不排他 USB：调用方先停掉 USB，
-   *       二者不能同时驱动同一个实例。
-   *       Delay-type commands are waited for inside this call. This entry neither checks
-   *       nor excludes USB: the caller stops USB first, and the two must not drive the
-   *       same instance at the same time.
+   * @note 延时类命令在本调用里等到完成。本入口要求单调用方串行执行，不可与 `Step()`
+   *       或另一次 `ExecuteExternal()` 并发，也不检查、不排他 USB；跨线程或中断中止在途
+   *       外部传输请调用 `RequestExternalAbort()`，勿并发调用
+   *       `ExecuteExternal(TRANSFER_ABORT)`。
+   *       Delay-type commands are waited for inside this call. This entry requires
+   *       single-caller serial invocation (must not run concurrently with `Step()` or
+   *       another `ExecuteExternal()` call) and neither checks nor excludes USB; to
+   *       cancel an in-flight external transfer from another thread or ISR, call
+   *       `RequestExternalAbort()` instead of calling `ExecuteExternal(TRANSFER_ABORT)`
+   *       concurrently.
    */
   ErrorCode ExecuteExternal(const uint8_t* req, uint16_t req_len, uint8_t* resp,
                             uint16_t resp_cap, uint16_t& out_len)
@@ -237,6 +242,36 @@ class DapLinkV2Class : public DeviceClass
     const ErrorCode EC = ProcessOneCommand(req, req_len, resp, resp_cap, out_len);
     exec_state_.fetch_and(~DapLinkV2Def::DAP_EXEC_ABORT_BIT, std::memory_order_acq_rel);
     return EC;
+  }
+
+  /**
+   * @brief 从其他线程或中断请求中止当前正在执行的 ExecuteExternal() 传输 / Request
+   *        cancellation of an in-flight ExecuteExternal() transfer from another thread
+   *        or ISR
+   *
+   * @note 仅当没有 USB `Step()` 正在执行（`DAP_EXEC_ACTIVE_BIT == 0`）时置位中止标记，
+   *       不触碰 `DAP_EXEC_ACTIVE_BIT` 与执行序号，也不会并发进入 `ProcessOneCommand()`；
+   *       若调用时没有在途的 `ExecuteExternal()`，下一次 `ExecuteExternal()` 入口会清除
+   *       该滞后标记。请勿并发调用 `ExecuteExternal(TRANSFER_ABORT)` 来打断传输。
+   *       Sets the abort bit only while no USB `Step()` is active (`DAP_EXEC_ACTIVE_BIT
+   *       == 0`), leaving `DAP_EXEC_ACTIVE_BIT` and the execution sequence untouched
+   *       without entering `ProcessOneCommand()` concurrently; if no `ExecuteExternal()`
+   *       is in flight, the next `ExecuteExternal()` entry clears the stale bit. Do not
+   *       call `ExecuteExternal(TRANSFER_ABORT)` concurrently to abort a transfer.
+   */
+  void RequestExternalAbort()
+  {
+    uint32_t cur = exec_state_.load(std::memory_order_acquire);
+    while ((cur & DapLinkV2Def::DAP_EXEC_ACTIVE_BIT) == 0u &&
+           (cur & DapLinkV2Def::DAP_EXEC_ABORT_BIT) == 0u)
+    {
+      if (exec_state_.compare_exchange_weak(cur, cur | DapLinkV2Def::DAP_EXEC_ABORT_BIT,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire))
+      {
+        return;
+      }
+    }
   }
 
   /**

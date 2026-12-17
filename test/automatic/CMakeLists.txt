@@ -275,6 +275,13 @@ endif()
 add_test(NAME test_power_hooks COMMAND test_power_hooks)
 set_tests_properties(test_power_hooks PROPERTIES TIMEOUT 10)
 
+find_program(XR_TEST_PYTHON3_EXECUTABLE python3)
+if(NOT XR_TEST_PYTHON3_EXECUTABLE)
+  message(
+    FATAL_ERROR "Automatic tests require python3 for model and architecture checks."
+  )
+endif()
+
 # USB 仿真后端和 DAP 仿真（driver/usb/sim/usb_sim.cmake）。
 # The USB simulation backend and the DAP simulation (driver/usb/sim/usb_sim.cmake).
 include(driver/usb/sim/usb_sim.cmake)
@@ -465,10 +472,6 @@ add_test(
 )
 set_tests_properties(config_options PROPERTIES TIMEOUT 120)
 
-find_program(XR_TEST_PYTHON3_EXECUTABLE python3)
-if(NOT XR_TEST_PYTHON3_EXECUTABLE)
-  message(FATAL_ERROR "Automatic tests require python3 for shared_resource_model.")
-endif()
 add_test(
   NAME shared_resource_model
   COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"

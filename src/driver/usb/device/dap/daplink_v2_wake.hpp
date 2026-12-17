@@ -13,7 +13,7 @@ namespace LibXR::USB::Detail
  * @brief DAPLink v2 跨上下文合并唤醒与有界等待原语 / Coalesced cross-context
  *        wakeup and bounded wait primitive for DapLinkV2Class
  *
- * 仅维护 3 个 32 位原子（step_wait_、wake_pending_、resp_seq_）和 1 个二值信号量；
+ * 仅维护 3 个 32 位原子（step_wait_、wake_pending_、resp_seq_）和 1 个信号量；
  * 策略与状态机由调用方通过 PollFun 提供，不内置具体 DAP/异步转发策略。由于 Notify() 的
  * step_wait_.exchange(0) 与 cmd_sem_.PostFromCallback() 分两步非阻塞执行，可能在
  * DisarmWait() 之后才投递滞后信号量令牌，下一次 WaitUntil() 挂起前会排空全部积压令牌。
