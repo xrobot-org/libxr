@@ -106,16 +106,30 @@ class Swd
    *
    * @param req 请求包 / Request.
    * @param resp 响应包 / Response.
+   * @return ErrorCode 操作结果（传输流程级） / Error code (flow-level).
+   */
+  ErrorCode TransferWithRetry(const SwdProtocol::Request& req,
+                              SwdProtocol::Response& resp)
+  {
+    return TransferWithRetryAbortable(req, resp, nullptr, 0u);
+  }
+
+  /**
+   * @brief 带中止轮询的 SWD 重试传输封装（WAIT 重试 + IdleCycles 插入）。
+   *        Abort-pollable SWD transfer wrapper with retry (WAIT retry + IdleCycles).
+   *
+   * @param req 请求包 / Request.
+   * @param resp 响应包 / Response.
    * @param abort_state 可选原子中止状态字；非空时用 `abort_mask` 轮询中止请求 / Optional
    *                    atomic abort state polled with `abort_mask`.
    * @param abort_mask `abort_state` 中表示中止的位掩码 / Bitmask indicating abort in
    *                   `abort_state`.
    * @return ErrorCode 操作结果（传输流程级） / Error code (flow-level).
    */
-  ErrorCode TransferWithRetry(const SwdProtocol::Request& req,
-                              SwdProtocol::Response& resp,
-                              const std::atomic<uint32_t>* abort_state = nullptr,
-                              uint32_t abort_mask = 0u)
+  ErrorCode TransferWithRetryAbortable(const SwdProtocol::Request& req,
+                                       SwdProtocol::Response& resp,
+                                       const std::atomic<uint32_t>* abort_state,
+                                       uint32_t abort_mask)
   {
     ResetResponse(resp);
     auto abort_requested = [&]() -> bool

@@ -808,7 +808,9 @@ ErrorCode DapLinkV2Jtag::HandleTransfer(const DapLinkV2Def::TransferConfig& tran
     }
     if (!ok)
     {
-      if (IsAbortRequested(abort_state))
+      if ((ctx.response_value == DapLinkV2Def::DAP_TRANSFER_WAIT ||
+           ctx.response_value == DapLinkV2Def::DAP_TRANSFER_OK) &&
+          IsAbortRequested(abort_state))
       {
         ctx.response_value = DapLinkV2Def::DAP_TRANSFER_OK;
         aborted = true;
@@ -836,10 +838,11 @@ ErrorCode DapLinkV2Jtag::HandleTransfer(const DapLinkV2Def::TransferConfig& tran
     {
       ctx.response_value = PRIOR_RESPONSE;
     }
-  }
-  if (IsAbortRequested(abort_state))
-  {
-    ctx.response_value = DapLinkV2Def::DAP_TRANSFER_OK;
+    else if (ctx.response_value == DapLinkV2Def::DAP_TRANSFER_WAIT &&
+             IsAbortRequested(abort_state))
+    {
+      ctx.response_value = PRIOR_RESPONSE;
+    }
   }
 
   resp[1] = ctx.response_count;
@@ -941,7 +944,8 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
       }
       if (ack != Debug::JtagProtocol::Ack::OK)
       {
-        if (IsAbortRequested(abort_state))
+        if (ack == Debug::JtagProtocol::Ack::WAIT && ec == ErrorCode::OK &&
+            IsAbortRequested(abort_state))
         {
           xresp = DapLinkV2Def::DAP_TRANSFER_OK;
           aborted = true;
@@ -964,7 +968,8 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
     {
       Debug::JtagProtocol::Ack ack = Debug::JtagProtocol::Ack::PROTOCOL;
       const ErrorCode ec = env.CheckPostedApWrite(ack);
-      if (IsAbortRequested(abort_state))
+      if (ack == Debug::JtagProtocol::Ack::WAIT && ec == ErrorCode::OK &&
+          IsAbortRequested(abort_state))
       {
         xresp = DapLinkV2Def::DAP_TRANSFER_OK;
       }
@@ -1012,7 +1017,8 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
     }
     if (ack != Debug::JtagProtocol::Ack::OK)
     {
-      if (IsAbortRequested(abort_state))
+      if (ack == Debug::JtagProtocol::Ack::WAIT && ec == ErrorCode::OK &&
+          IsAbortRequested(abort_state))
       {
         xresp = DapLinkV2Def::DAP_TRANSFER_OK;
       }

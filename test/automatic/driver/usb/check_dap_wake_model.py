@@ -15,7 +15,7 @@ protocol:
      - Neg 3: WaitUntil omits pre-arm cmd_sem_ drain under split Notify() ->
               unbounded semaphore accumulation across wait cycles
   2) Async forwarder backpressure protocol (SubmitAsyncResponse + Wait(consume_wake=False/True)
-     vs split SendStagedResponses slot release / drain / resp_seq update / split Notify):
+     vs split SendStagedResponses staged decrement / resp_seq update / split Notify):
      - Neg 4/5: Wait(consume_wake=True/False) returns READY_OK on queued commands
                 while async_resp_waiting_ == 1 and staged > 0 -> busy-spin under backpressure
      - Neg 6/7: Wait(consume_wake=True/False) omits resp_seq != async_resp_seq
@@ -24,6 +24,8 @@ protocol:
      - Neg 9: Wait(consume_wake=True) skips resp_seq advance -> busy-spin on double poll
      - Neg 10: Wait(consume_wake=False) advances async_seq on non-consuming peek ->
                lost consumer wakeup when Executor::Run() follows up with Wait(0, True)
+     - Neg 11: PollUsbWork clears async_waiting on drained BEFORE checking resp_seq ->
+               lost-wakeup deadlock when cmd_queued == 0 and all staged drain (R8 P1-2)
   3) Phase 2 PollAcquireRespSlot (split claim vs post-acquire epoch check, timeout
      path) vs Owner ResetChannels & Unbind (split epoch / drain / notify) and split ISR:
      - Neg 10: PollAcquireRespSlot skips post-acquire epoch check -> stale execution
@@ -535,12 +537,15 @@ def explore_async_backpressure(
     bad_clear_waiting_on_wait: bool = False,
     bad_no_seq_advance: bool = False,
     bad_consume_false_advances_seq: bool = False,
+    bad_clear_before_seq_check: bool = False,
 ) -> int:
     # State tuple:
     # (resp_free, cmd_queued, resp_seq, async_waiting, async_seq, step_wait, sem,
     #  pending_posts, epoch_changed, seq_visible, isr_pc, fwd_pc, wait_spins)
     starts = [
-        (0, 1, 0, 0, 0, 0, 0, 0, ec, True, "FULL", "TRY_SUBMIT", 0) for ec in (0, 1)
+        (0, cq, 0, 0, 0, 0, 0, 0, ec, True, "FULL", "TRY_SUBMIT", 0)
+        for cq in (0, 1)
+        for ec in (0, 1)
     ]
     visited: Set[Tuple] = set(starts)
     q = deque(starts)
@@ -802,7 +807,12 @@ def explore_async_backpressure(
             staged_empty = resp_free == 2
             cur_seq = resp_seq if (seq_vis or fwd_pc != "WAIT_CHECK1") else async_seq
             seq_changed = (cur_seq != async_seq) and (not bad_no_seq_recheck)
-            eff_waiting = 0 if (async_waiting != 0 and staged_empty) else async_waiting
+            if bad_clear_before_seq_check and async_waiting != 0 and staged_empty:
+                eff_waiting = 0
+                wake_on_drain = False
+            else:
+                eff_waiting = async_waiting
+                wake_on_drain = staged_empty
             if bad_spin_on_cmd and cmd_queued != 0:
                 spin_inc = 1 if (resp_free == 0 and not epoch_changed) else 0
                 new_sem = sem
@@ -825,11 +835,14 @@ def explore_async_backpressure(
                         wait_spins + spin_inc,
                     )
                 )
-            elif eff_waiting != 0 and (epoch_changed or seq_changed):
+            elif eff_waiting != 0 and (wake_on_drain or epoch_changed or seq_changed):
                 new_sem = sem
                 if fwd_pc == "WAIT_CHECK2" and step_wait == 0 and sem > 0:
                     new_sem -= 1
-                next_waiting = 0 if bad_clear_waiting_on_wait else eff_waiting
+                if bad_clear_waiting_on_wait or (poll_consume and wake_on_drain):
+                    next_waiting = 0
+                else:
+                    next_waiting = eff_waiting
                 if poll_consume:
                     next_seq = async_seq if bad_no_seq_advance else cur_seq
                 else:
@@ -837,7 +850,12 @@ def explore_async_backpressure(
                 next_pc = "DONE_WAKE" if fwd_pc == "POLL2" else "POLL2"
                 extra_spin = (
                     1
-                    if (consume_wake and fwd_pc == "POLL2" and not epoch_changed)
+                    if (
+                        consume_wake
+                        and fwd_pc == "POLL2"
+                        and not epoch_changed
+                        and not (staged_empty and eff_waiting == 0)
+                    )
                     else 0
                 )
                 push(
@@ -885,7 +903,13 @@ def explore_async_backpressure(
                         wait_spins + spin_inc,
                     )
                 )
-            elif fwd_pc == "POLL2" and (not consume_wake) and resp_free > 0 and not epoch_changed:
+            elif (
+                fwd_pc == "POLL2"
+                and (not consume_wake)
+                and resp_free > 0
+                and not epoch_changed
+                and not (staged_empty and eff_waiting == 0)
+            ):
                 raise InvariantViolation(
                     f"[async consume={consume_wake}] lost consumer wakeup after "
                     f"non-consuming peek: resp_seq={resp_seq}, async_seq={async_seq}"
@@ -897,7 +921,7 @@ def explore_async_backpressure(
                         resp_free,
                         cmd_queued,
                         resp_seq,
-                        async_waiting,
+                        eff_waiting,
                         async_seq,
                         1,
                         0,
@@ -915,7 +939,7 @@ def explore_async_backpressure(
                         resp_free,
                         cmd_queued,
                         resp_seq,
-                        async_waiting,
+                        eff_waiting,
                         async_seq,
                         step_wait,
                         sem,
@@ -1486,10 +1510,22 @@ def main() -> int:
         ),
     )
     expect_counterexample(
+        "neg_clear_before_seq_check_empty_queue_consume_true",
+        lambda: explore_async_backpressure(
+            consume_wake=True, bad_clear_before_seq_check=True
+        ),
+    )
+    expect_counterexample(
+        "neg_clear_before_seq_check_empty_queue_consume_false",
+        lambda: explore_async_backpressure(
+            consume_wake=False, bad_clear_before_seq_check=True
+        ),
+    )
+    expect_counterexample(
         "neg_skip_post_acq_epoch_check",
         lambda: explore_step_phase2_unbind(bad_skip_post_acq_epoch_check=True),
     )
-    print("ALL dap_wake_model CHECKS PASSED (5 models, 11 negative controls)")
+    print("ALL dap_wake_model CHECKS PASSED (5 models, 13 negative controls)")
     return 0
 
 

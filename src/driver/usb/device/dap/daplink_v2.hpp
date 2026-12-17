@@ -410,9 +410,9 @@ class DapLinkV2Class : public DeviceClass
    * @param cmd_epoch 原命令所属 USB 会话代次 / Session epoch captured with the command
    * @param resp 响应数据指针 / Pointer to response bytes
    * @param len 响应长度（字节） / Response byte count
-   * @return true 表示已受理或因会话结束/空响应丢弃；false 表示响应暂存池已满需等待
-   *         WaitForWork 后重试 / true if staged or safely dropped; false if staging pool
-   *         is full (caller should retry after WaitForWork)
+   * @return true 表示已受理或因会话结束/空响应/无响应命令丢弃；false
+   * 表示响应暂存池已满需等待 WaitForWork 后重试 / true if staged or safely dropped; false
+   * if staging pool is full (caller should retry after WaitForWork)
    */
   bool SubmitAsyncResponse(uint32_t cmd_epoch, const uint8_t* resp, uint16_t len)
   {
@@ -421,7 +421,8 @@ class DapLinkV2Class : public DeviceClass
       async_resp_waiting_ = false;
       return true;
     }
-    if (len == 0u || resp == nullptr)
+    if (len == 0u || resp == nullptr ||
+        resp[0] == Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT))
     {
       async_resp_waiting_ = false;
       RequestService(false);
@@ -713,28 +714,27 @@ class DapLinkV2Class : public DeviceClass
     }
     if (self->async_resp_waiting_)
     {
-      if (self->staged_outstanding_.load(std::memory_order_acquire) == 0u)
+      const uint32_t seq = self->wake_.ReadRespSeq();
+      const bool drained =
+          (self->staged_outstanding_.load(std::memory_order_acquire) == 0u);
+      if (drained || seq != self->async_resp_seq_)
       {
-        self->async_resp_waiting_ = false;
-      }
-      else
-      {
-        const uint32_t seq = self->wake_.ReadRespSeq();
-        if (seq != self->async_resp_seq_)
+        if (ctx->consume_wake)
         {
-          if (ctx->consume_wake)
+          self->async_resp_seq_ = seq;
+          if (drained)
           {
-            self->async_resp_seq_ = seq;
+            self->async_resp_waiting_ = false;
           }
-          return Detail::DapLinkV2Wake::PollResult::READY_OK;
         }
-        if (allow_ext && self->wake_.ConsumeExternalWake())
-        {
-          return ctx->consume_wake ? Detail::DapLinkV2Wake::PollResult::READY_OK
-                                   : Detail::DapLinkV2Wake::PollResult::READY_TIMEOUT;
-        }
-        return Detail::DapLinkV2Wake::PollResult::SLEEP;
+        return Detail::DapLinkV2Wake::PollResult::READY_OK;
       }
+      if (allow_ext && self->wake_.ConsumeExternalWake())
+      {
+        return ctx->consume_wake ? Detail::DapLinkV2Wake::PollResult::READY_OK
+                                 : Detail::DapLinkV2Wake::PollResult::READY_TIMEOUT;
+      }
+      return Detail::DapLinkV2Wake::PollResult::SLEEP;
     }
     if (static_cast<int32_t>(self->cmd_queued_.load(std::memory_order_acquire)) > 0)
     {
@@ -784,21 +784,27 @@ class DapLinkV2Class : public DeviceClass
     }
     const uint16_t size = static_cast<uint16_t>(completion.actual);
     const uint8_t* pkt = static_cast<const uint8_t*>(completion.slot.data.addr_);
+    bool abort_decided_idle = false;
     if (held_n_ == 0u && rx_off_ == 0u && pad_skip_ == 0u && size >= 1u &&
-        pkt[0] == Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT) &&
-        RequestUsbAbort())
+        pkt[0] == Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT))
     {
-      const uint16_t mps = OutChunkSize();
-      const uint16_t packet = GetDapPacketSize();
-      pad_base_ = ((size % mps) == 0u && size < packet) ? size : 0u;
-      (void)data_out_->ReleaseSlot(completion.slot);
-      TopUpReceives(in_isr);
-      return;
+      const UsbAbortResult abort_res = RequestUsbAbort();
+      if (abort_res != UsbAbortResult::IDLE)
+      {
+        const uint16_t mps = OutChunkSize();
+        const uint16_t packet = GetDapPacketSize();
+        pad_base_ = ((size % mps) == 0u && size < packet) ? size : 0u;
+        (void)data_out_->ReleaseSlot(completion.slot);
+        TopUpReceives(in_isr);
+        return;
+      }
+      abort_decided_idle = true;
     }
-    if (held_n_ > 0u || !ConsumePacket(completion.slot, size, in_isr))
+    if (held_n_ > 0u || !ConsumePacket(completion.slot, size, in_isr, abort_decided_idle))
     {
       ASSERT_FROM_CALLBACK(held_n_ < HELD_RING_SIZE, in_isr);
-      held_[RingAt(held_head_, held_n_, HELD_RING_SIZE)] = {completion.slot, size};
+      held_[RingAt(held_head_, held_n_, HELD_RING_SIZE)] = {completion.slot, size,
+                                                            abort_decided_idle};
       ++held_n_;
     }
     TopUpReceives(in_isr);
@@ -924,7 +930,8 @@ class DapLinkV2Class : public DeviceClass
     pad_skip_ = 0u;
   }
 
-  bool ConsumePacket(const Endpoint::Slot& slot, uint16_t n, bool in_isr)
+  bool ConsumePacket(const Endpoint::Slot& slot, uint16_t n, bool in_isr,
+                     bool abort_decided_idle = false)
   {
     const uint16_t mps = OutChunkSize();
     const uint16_t packet = GetDapPacketSize();
@@ -1007,7 +1014,7 @@ class DapLinkV2Class : public DeviceClass
     }
     else if (command.data[0] ==
                  Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT) &&
-             RequestUsbAbort())
+             !abort_decided_idle && RequestUsbAbort() != UsbAbortResult::IDLE)
     {
       cmd_pool_.Release(rx_slot_);
     }
@@ -1032,7 +1039,7 @@ class DapLinkV2Class : public DeviceClass
     while (held_n_ > 0u)
     {
       const HeldPacket& held = held_[held_head_];
-      if (!ConsumePacket(held.slot, held.size, in_isr))
+      if (!ConsumePacket(held.slot, held.size, in_isr, held.abort_decided_idle))
       {
         return;
       }
@@ -1135,12 +1142,19 @@ class DapLinkV2Class : public DeviceClass
             DapLinkV2Def::DAP_EXEC_ABORT_BIT) != 0u;
   }
 
-  bool RequestUsbAbort()
+  enum class UsbAbortResult : uint8_t
+  {
+    IDLE,
+    ABORTED,
+    ALREADY_ENDED,
+  };
+
+  UsbAbortResult RequestUsbAbort()
   {
     uint32_t cur = exec_state_.load(std::memory_order_acquire);
     if ((cur & DapLinkV2Def::DAP_EXEC_ACTIVE_BIT) == 0u)
     {
-      return false;
+      return UsbAbortResult::IDLE;
     }
     const uint32_t seq_mask =
         ~(DapLinkV2Def::DAP_EXEC_ACTIVE_BIT | DapLinkV2Def::DAP_EXEC_ABORT_BIT);
@@ -1150,16 +1164,16 @@ class DapLinkV2Class : public DeviceClass
     {
       if ((cur & DapLinkV2Def::DAP_EXEC_ABORT_BIT) != 0u)
       {
-        return true;
+        return UsbAbortResult::ABORTED;
       }
       if (exec_state_.compare_exchange_weak(cur, cur | DapLinkV2Def::DAP_EXEC_ABORT_BIT,
                                             std::memory_order_acq_rel,
                                             std::memory_order_acquire))
       {
-        return true;
+        return UsbAbortResult::ABORTED;
       }
     }
-    return false;
+    return UsbAbortResult::ALREADY_ENDED;
   }
 
   bool StepStillBound() const
@@ -1725,6 +1739,7 @@ class DapLinkV2Class : public DeviceClass
   {
     Endpoint::Slot slot;
     uint16_t size = 0u;
+    bool abort_decided_idle = false;
   };
 
   LIBXR_PACKED_BEGIN
