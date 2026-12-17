@@ -538,6 +538,7 @@ def explore_async_backpressure(
     bad_no_seq_advance: bool = False,
     bad_consume_false_advances_seq: bool = False,
     bad_clear_before_seq_check: bool = False,
+    bad_consume_false_clears_on_drain: bool = False,
 ) -> int:
     # State tuple:
     # (resp_free, cmd_queued, resp_seq, async_waiting, async_seq, step_wait, sem,
@@ -839,7 +840,9 @@ def explore_async_backpressure(
                 new_sem = sem
                 if fwd_pc == "WAIT_CHECK2" and step_wait == 0 and sem > 0:
                     new_sem -= 1
-                if bad_clear_waiting_on_wait or (poll_consume and wake_on_drain):
+                if bad_clear_waiting_on_wait or (
+                    (poll_consume or bad_consume_false_clears_on_drain) and wake_on_drain
+                ):
                     next_waiting = 0
                 else:
                     next_waiting = eff_waiting
@@ -908,7 +911,6 @@ def explore_async_backpressure(
                 and (not consume_wake)
                 and resp_free > 0
                 and not epoch_changed
-                and not (staged_empty and eff_waiting == 0)
             ):
                 raise InvariantViolation(
                     f"[async consume={consume_wake}] lost consumer wakeup after "
@@ -1522,10 +1524,16 @@ def main() -> int:
         ),
     )
     expect_counterexample(
+        "neg_consume_false_clears_on_drain",
+        lambda: explore_async_backpressure(
+            consume_wake=False, bad_consume_false_clears_on_drain=True
+        ),
+    )
+    expect_counterexample(
         "neg_skip_post_acq_epoch_check",
         lambda: explore_step_phase2_unbind(bad_skip_post_acq_epoch_check=True),
     )
-    print("ALL dap_wake_model CHECKS PASSED (5 models, 13 negative controls)")
+    print("ALL dap_wake_model CHECKS PASSED (5 models, 14 negative controls)")
     return 0
 
 

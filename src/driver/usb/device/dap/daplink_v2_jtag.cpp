@@ -32,6 +32,35 @@ constexpr uint8_t MapJtagAckToDapResp(LibXR::Debug::JtagProtocol::Ack ack)
   }
 }
 
+bool EvalJtagOutcome(const std::atomic<uint32_t>& abort_state,
+                     LibXR::Debug::JtagProtocol::Ack ack, ErrorCode ec, uint8_t& out_resp,
+                     bool& out_aborted)
+{
+  if (ack == LibXR::Debug::JtagProtocol::Ack::WAIT && ec == ErrorCode::OK &&
+      IsAbortRequested(abort_state))
+  {
+    out_resp = DapLinkV2Def::DAP_TRANSFER_OK;
+    out_aborted = true;
+    return false;
+  }
+  out_aborted = false;
+  out_resp = MapJtagAckToDapResp(ack);
+  if (out_resp == 0u || ack != LibXR::Debug::JtagProtocol::Ack::OK)
+  {
+    if (ec != ErrorCode::OK)
+    {
+      out_resp |= DapLinkV2Def::DAP_TRANSFER_ERROR;
+    }
+    return false;
+  }
+  if (ec != ErrorCode::OK)
+  {
+    out_resp |= DapLinkV2Def::DAP_TRANSFER_ERROR;
+    return false;
+  }
+  return true;
+}
+
 struct JtagTxnEnv
 {
   LibXR::Debug::Jtag& jtag;
@@ -189,6 +218,7 @@ struct JtagTransferCtx
   uint16_t resp_off = 3u;
   uint8_t response_count = 0u;
   uint8_t response_value = 0u;
+  bool aborted = false;
   bool pending_ap_write = false;
 
   bool EnsureSpace(uint16_t bytes) const { return (resp_off + bytes) <= resp_cap; }
@@ -226,15 +256,8 @@ struct JtagTransferCtx
     }
     LibXR::Debug::JtagProtocol::Ack ack = LibXR::Debug::JtagProtocol::Ack::PROTOCOL;
     const ErrorCode ec = env.CheckPostedApWrite(ack);
-    const uint8_t v = MapJtagAckToDapResp(ack);
-    if (v != DapLinkV2Def::DAP_TRANSFER_OK)
+    if (!EvalJtagOutcome(env.abort_flag, ack, ec, response_value, aborted))
     {
-      response_value = v;
-      return false;
-    }
-    if (ec != ErrorCode::OK)
-    {
-      response_value = DapLinkV2Def::DAP_TRANSFER_ERROR;
       return false;
     }
     pending_ap_write = false;
@@ -264,14 +287,8 @@ struct JtagTransferCtx
     LibXR::Debug::JtagProtocol::Ack ack = LibXR::Debug::JtagProtocol::Ack::PROTOCOL;
     const ErrorCode ec =
         ap ? env.ApWriteRetry(addr2b, wdata, ack) : env.DpWriteRetry(addr2b, wdata, ack);
-    response_value = MapJtagAckToDapResp(ack);
-    if (response_value != DapLinkV2Def::DAP_TRANSFER_OK)
+    if (!EvalJtagOutcome(env.abort_flag, ack, ec, response_value, aborted))
     {
-      return false;
-    }
-    if (ec != ErrorCode::OK)
-    {
-      response_value = DapLinkV2Def::DAP_TRANSFER_ERROR;
       return false;
     }
     if (ts && !PushU32(static_cast<uint32_t>(LibXR::Timebase::GetMicroseconds())))
@@ -309,24 +326,15 @@ struct JtagTransferCtx
       if (IsAbortRequested(env.abort_flag))
       {
         response_value = DapLinkV2Def::DAP_TRANSFER_OK;
+        aborted = true;
         return false;
       }
       LibXR::Debug::JtagProtocol::Ack ack = LibXR::Debug::JtagProtocol::Ack::PROTOCOL;
       uint32_t rdata = 0u;
       const ErrorCode ec =
           ap ? env.ApReadRetry(addr2b, rdata, ack) : env.DpReadRetry(addr2b, rdata, ack);
-      response_value = MapJtagAckToDapResp(ack);
-      if (response_value != DapLinkV2Def::DAP_TRANSFER_OK)
+      if (!EvalJtagOutcome(env.abort_flag, ack, ec, response_value, aborted))
       {
-        if (IsAbortRequested(env.abort_flag))
-        {
-          response_value = DapLinkV2Def::DAP_TRANSFER_OK;
-        }
-        return false;
-      }
-      if (ec != ErrorCode::OK)
-      {
-        response_value = DapLinkV2Def::DAP_TRANSFER_ERROR;
         return false;
       }
       if ((rdata & match_mask) == (match_val & match_mask))
@@ -337,6 +345,7 @@ struct JtagTransferCtx
       if (IsAbortRequested(env.abort_flag))
       {
         response_value = DapLinkV2Def::DAP_TRANSFER_OK;
+        aborted = true;
         return false;
       }
       if (retry == 0u)
@@ -366,14 +375,8 @@ struct JtagTransferCtx
     uint32_t rdata = 0u;
     const ErrorCode ec =
         ap ? env.ApReadRetry(addr2b, rdata, ack) : env.DpReadRetry(addr2b, rdata, ack);
-    response_value = MapJtagAckToDapResp(ack);
-    if (response_value != DapLinkV2Def::DAP_TRANSFER_OK)
+    if (!EvalJtagOutcome(env.abort_flag, ack, ec, response_value, aborted))
     {
-      return false;
-    }
-    if (ec != ErrorCode::OK)
-    {
-      response_value = DapLinkV2Def::DAP_TRANSFER_ERROR;
       return false;
     }
     if (!EnsureSpace(static_cast<uint16_t>(ts ? 8u : 4u)) || !EmitReadWithTs(ts, rdata))
@@ -808,13 +811,7 @@ ErrorCode DapLinkV2Jtag::HandleTransfer(const DapLinkV2Def::TransferConfig& tran
     }
     if (!ok)
     {
-      if ((ctx.response_value == DapLinkV2Def::DAP_TRANSFER_WAIT ||
-           ctx.response_value == DapLinkV2Def::DAP_TRANSFER_OK) &&
-          IsAbortRequested(abort_state))
-      {
-        ctx.response_value = DapLinkV2Def::DAP_TRANSFER_OK;
-        aborted = true;
-      }
+      aborted = ctx.aborted;
       break;
     }
 
@@ -834,12 +831,7 @@ ErrorCode DapLinkV2Jtag::HandleTransfer(const DapLinkV2Def::TransferConfig& tran
   if (ctx.pending_ap_write && check_tail)
   {
     const uint8_t PRIOR_RESPONSE = ctx.response_value;
-    if (ctx.CheckPostedApWriteIfPending(env))
-    {
-      ctx.response_value = PRIOR_RESPONSE;
-    }
-    else if (ctx.response_value == DapLinkV2Def::DAP_TRANSFER_WAIT &&
-             IsAbortRequested(abort_state))
+    if (ctx.CheckPostedApWriteIfPending(env) || ctx.aborted)
     {
       ctx.response_value = PRIOR_RESPONSE;
     }
@@ -936,25 +928,8 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
       Debug::JtagProtocol::Ack ack = Debug::JtagProtocol::Ack::PROTOCOL;
       const ErrorCode ec = AP ? env.ApWriteRetry(ADDR2B, wdata, ack)
                               : env.DpWriteRetry(ADDR2B, wdata, ack);
-      xresp = MapJtagAckToDapResp(ack);
-      if (xresp == 0u)
+      if (!EvalJtagOutcome(abort_state, ack, ec, xresp, aborted))
       {
-        xresp |= DapLinkV2Def::DAP_TRANSFER_ERROR;
-        break;
-      }
-      if (ack != Debug::JtagProtocol::Ack::OK)
-      {
-        if (ack == Debug::JtagProtocol::Ack::WAIT && ec == ErrorCode::OK &&
-            IsAbortRequested(abort_state))
-        {
-          xresp = DapLinkV2Def::DAP_TRANSFER_OK;
-          aborted = true;
-        }
-        break;
-      }
-      if (ec != ErrorCode::OK)
-      {
-        xresp |= DapLinkV2Def::DAP_TRANSFER_ERROR;
         break;
       }
       done = static_cast<uint16_t>(i + 1u);
@@ -968,23 +943,8 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
     {
       Debug::JtagProtocol::Ack ack = Debug::JtagProtocol::Ack::PROTOCOL;
       const ErrorCode ec = env.CheckPostedApWrite(ack);
-      if (ack == Debug::JtagProtocol::Ack::WAIT && ec == ErrorCode::OK &&
-          IsAbortRequested(abort_state))
-      {
-        xresp = DapLinkV2Def::DAP_TRANSFER_OK;
-      }
-      else
-      {
-        const uint8_t v = MapJtagAckToDapResp(ack);
-        if (v != DapLinkV2Def::DAP_TRANSFER_OK)
-        {
-          xresp = v;
-        }
-        else if (ec != ErrorCode::OK)
-        {
-          xresp |= DapLinkV2Def::DAP_TRANSFER_ERROR;
-        }
-      }
+      bool tail_aborted = false;
+      (void)EvalJtagOutcome(abort_state, ack, ec, xresp, tail_aborted);
     }
 
     StoreU16Le(&resp[1], done);
@@ -993,6 +953,7 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
     return ErrorCode::OK;
   }
 
+  bool read_aborted = false;
   for (uint32_t i = 0; i < count; ++i)
   {
     if (IsAbortRequested(abort_state))
@@ -1009,24 +970,8 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
     uint32_t rdata = 0u;
     const ErrorCode ec =
         AP ? env.ApReadRetry(ADDR2B, rdata, ack) : env.DpReadRetry(ADDR2B, rdata, ack);
-    xresp = MapJtagAckToDapResp(ack);
-    if (xresp == 0u)
+    if (!EvalJtagOutcome(abort_state, ack, ec, xresp, read_aborted))
     {
-      xresp |= DapLinkV2Def::DAP_TRANSFER_ERROR;
-      break;
-    }
-    if (ack != Debug::JtagProtocol::Ack::OK)
-    {
-      if (ack == Debug::JtagProtocol::Ack::WAIT && ec == ErrorCode::OK &&
-          IsAbortRequested(abort_state))
-      {
-        xresp = DapLinkV2Def::DAP_TRANSFER_OK;
-      }
-      break;
-    }
-    if (ec != ErrorCode::OK)
-    {
-      xresp |= DapLinkV2Def::DAP_TRANSFER_ERROR;
       break;
     }
     StoreU32Le(&resp[resp_off], rdata);
