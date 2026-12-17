@@ -1084,6 +1084,144 @@ def verify_long_transfer_budgets() -> None:
   assert v1_budget > v1_wire_ms, (v1_budget, v1_wire_ms)
 
 
+def verify_gpdma_abort_settle(mode: str = "ok") -> None:
+  class GpdmaHw:
+    def __init__(self, state: str, en: bool, tcf: bool, linked_list: bool = False):
+      self.state = state
+      self.en = en
+      self.tcf = tcf
+      self.susp = False
+      self.suspie = False
+      self.suspf = False
+      self.locked = True
+      self.linked_list = linked_list
+      self.queue_ready = not linked_list
+      self.cbr1 = 16 if linked_list else 0
+
+    def hal_abort_it(self) -> bool:
+      if self.state != "BUSY":
+        return False
+      self.state = "ABORT"
+      self.susp = True
+      self.suspie = True
+      return True
+
+    def hal_abort(self) -> bool:
+      if self.state != "BUSY":
+        self.locked = False
+        return False
+      self.susp = True
+      if not self.suspf:
+        self.state = "ERROR"
+        self.locked = False
+        return False
+      self.en = False
+      self.susp = False
+      self.tcf = False
+      self.suspf = False
+      self.state = "READY"
+      self.queue_ready = True
+      self.cbr1 = 0
+      self.locked = False
+      return True
+
+    def hal_irq_tc(self) -> None:
+      # Models ST GPDMA HAL_DMA_IRQHandler TC branch when TCF=1 (CDM0066217):
+      # sets READY and unlocks without CCR.RESET, leaving CCR.SUSP / SUSPIE armed.
+      if self.tcf and not self.suspf:
+        self.tcf = False
+        self.state = "READY"
+        if self.linked_list:
+          self.queue_ready = True
+        self.locked = False
+
+    def is_stopped(self) -> bool:
+      return (not self.en) or self.suspf
+
+    def needs_resettle(self) -> bool:
+      if mode == "only_check_abort_state":
+        return self.state == "ABORT"
+      return self.state == "ABORT" or self.susp or self.suspie or self.suspf
+
+    def settle(self) -> None:
+      self.suspie = False
+      self.en = False
+      self.susp = False  # CCR.RESET clears internal FSM, FIFO, EN, and SUSP
+      self.tcf = False
+      self.suspf = False
+      self.state = "READY"
+      if self.linked_list:
+        self.queue_ready = True
+        self.cbr1 = 0
+      self.locked = False
+
+    def abort_dma_transfer(self, in_isr: bool) -> None:
+      if in_isr:
+        self.hal_abort_it()
+        if self.needs_resettle() and self.is_stopped():
+          if mode == "call_irqhandler_before_settle":
+            self.hal_irq_tc()
+            if self.state != "ABORT":
+              return
+          self.settle()
+      else:
+        self.hal_abort()
+        if self.needs_resettle() and self.is_stopped():
+          self.settle()
+
+    def assert_ready_for_next_dma(self, label: str) -> None:
+      assert (
+          self.state == "READY"
+          and not self.en
+          and not self.susp
+          and not self.suspie
+          and not self.suspf
+          and not self.locked
+          and self.queue_ready
+          and self.cbr1 == 0
+      ), f"{label} ({mode}): stuck GPDMA state {self.__dict__}"
+
+  # 1. Normal in-flight timeout: BUSY, EN=1 -> Abort_IT -> SUSPF=1 -> settle
+  d1 = GpdmaHw("BUSY", en=True, tcf=False, linked_list=True)
+  d1.hal_abort_it()
+  d1.en = False
+  d1.suspf = True
+  if d1.needs_resettle() and d1.is_stopped():
+    d1.settle()
+  d1.assert_ready_for_next_dma("in_flight_suspend")
+
+  # 2. LibXR CDM0066217: BUSY, EN=0, TCF=1 -> Abort_IT -> EN=0 -> direct settle
+  d2 = GpdmaHw("BUSY", en=False, tcf=True)
+  d2.abort_dma_transfer(in_isr=True)
+  d2.assert_ready_for_next_dma("cdm0066217_en0_tcf1")
+
+  # 3. HAL-initiated abort + TC race: I2C_ITError Abort_IT then DMA TC sets READY leaving SUSP/SUSPIE=1
+  d3 = GpdmaHw("BUSY", en=False, tcf=True, linked_list=True)
+  assert d3.hal_abort_it()
+  d3.hal_irq_tc()
+  d3.abort_dma_transfer(in_isr=True)
+  d3.assert_ready_for_next_dma("hal_abort_tc_race_isr")
+
+  # 4. Non-ISR AbortDmaTransfer after HAL abort + TC race and after CDM0066217 timeout
+  d4a = GpdmaHw("BUSY", en=False, tcf=True)
+  assert d4a.hal_abort_it()
+  d4a.hal_irq_tc()
+  d4a.abort_dma_transfer(in_isr=False)
+  d4a.assert_ready_for_next_dma("hal_abort_tc_race_task")
+
+  d4b = GpdmaHw("BUSY", en=False, tcf=True)
+  d4b.abort_dma_transfer(in_isr=False)
+  d4b.assert_ready_for_next_dma("cdm0066217_hal_abort_timeout_task")
+
+
+def expect_gpdma_fails(mode: str) -> None:
+  try:
+    verify_gpdma_abort_settle(mode)
+  except AssertionError:
+    return
+  raise AssertionError(f"GPDMA negative control {mode} unexpectedly passed")
+
+
 if __name__ == "__main__":
   states, terminals, max_nesting = explore("ok", max_gens=3)
   assert max_nesting == 1, max_nesting
@@ -1099,7 +1237,10 @@ if __name__ == "__main__":
   expect_fails("allow_ev_preempt_dma")
   expect_fails("allow_dma_preempt_er")
   verify_long_transfer_budgets()
+  verify_gpdma_abort_settle("ok")
+  expect_gpdma_fails("only_check_abort_state")
+  expect_gpdma_fails("call_irqhandler_before_settle")
   print(
       f"stm32_i2c_watchdog_model PASS: {states} states, {terminals} terminal paths, "
-      f"max_nesting={max_nesting}, 10 negative controls failed as expected"
+      f"max_nesting={max_nesting}, 10 negative controls + 4 GPDMA scenarios (2 negative controls) passed"
   )

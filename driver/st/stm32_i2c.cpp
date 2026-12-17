@@ -164,8 +164,9 @@ static void ResolveI2CIrqns(const I2C_TypeDef* instance, IRQn_Type& ev_irqn,
 #ifdef I2C2
   if (instance == I2C2)
   {
-#if defined(STM32G0) && \
-    (defined(STM32G0B0xx) || defined(STM32G0B1xx) || defined(STM32G0C1xx))
+#if (defined(STM32G0) &&                                                        \
+     (defined(STM32G0B0xx) || defined(STM32G0B1xx) || defined(STM32G0C1xx))) || \
+    (defined(STM32U0) && defined(STM32U031xx))
     ev_irqn = I2C2_3_IRQn;
 #elif defined(STM32U0)
     ev_irqn = I2C2_3_4_IRQn;
@@ -179,7 +180,7 @@ static void ResolveI2CIrqns(const I2C_TypeDef* instance, IRQn_Type& ev_irqn,
 #ifdef I2C3
   if (instance == I2C3)
   {
-#if defined(STM32G0)
+#if defined(STM32G0) || (defined(STM32U0) && defined(STM32U031xx))
     ev_irqn = I2C2_3_IRQn;
 #elif defined(STM32U0)
     ev_irqn = I2C2_3_4_IRQn;
@@ -395,80 +396,83 @@ static bool IsDmaAborting(StateT state)
   return false;
 }
 
-static bool IsDmaHardwareEnabled(const DMA_HandleTypeDef* hdma)
+#if defined(DMA_SxCR_EN)
+static bool IsStreamDmaHandle(const DMA_HandleTypeDef* hdma)
 {
   if (hdma == nullptr || hdma->Instance == nullptr)
   {
     return false;
   }
-#if defined(DMA_SxCR_EN)
 #if defined(IS_DMA_STREAM_INSTANCE)
-  if (IS_DMA_STREAM_INSTANCE(hdma->Instance) == 0U)
-  {
-    return false;
-  }
-#endif
-  return (static_cast<const DMA_Stream_TypeDef*>(hdma->Instance)->CR & DMA_SxCR_EN) != 0U;
-#elif defined(DMA_CCR_EN)
-#if defined(IS_GPDMA_INSTANCE)
-  if (IS_GPDMA_INSTANCE(hdma->Instance) == 0U)
-  {
-    return false;
-  }
-#endif
-  return (static_cast<const DMA_Channel_TypeDef*>(hdma->Instance)->CCR & DMA_CCR_EN) !=
-         0U;
+  return IS_DMA_STREAM_INSTANCE(hdma->Instance) != 0U;
 #else
-  UNUSED(hdma);
-  return false;
+  return true;
 #endif
+}
+
+static bool IsDmaHardwareStopped(const DMA_HandleTypeDef* hdma)
+{
+  return (static_cast<const DMA_Stream_TypeDef*>(hdma->Instance)->CR & DMA_SxCR_EN) == 0U;
 }
 
 static void SettleStoppedDmaHandle(DMA_HandleTypeDef* hdma)
 {
-  if (hdma == nullptr || hdma->Instance == nullptr)
+  auto* stream = static_cast<DMA_Stream_TypeDef*>(hdma->Instance);
+  stream->CR &= ~(DMA_IT_TC | DMA_IT_TE | DMA_IT_DME | DMA_IT_HT);
+  stream->FCR &= ~(DMA_IT_FE);
+  struct DmaBaseRegs
   {
-    return;
-  }
-#if defined(DMA_SxCR_EN)
-#if defined(IS_DMA_STREAM_INSTANCE)
-  if (IS_DMA_STREAM_INSTANCE(hdma->Instance) != 0U)
-#endif
-  {
-    auto* stream = static_cast<DMA_Stream_TypeDef*>(hdma->Instance);
-    stream->CR &= ~(DMA_IT_TC | DMA_IT_TE | DMA_IT_DME | DMA_IT_HT);
-    stream->FCR &= ~(DMA_IT_FE);
-    struct DmaBaseRegs
-    {
-      __IO uint32_t ISR;
-      __IO uint32_t Reserved0;
-      __IO uint32_t IFCR;
-    };
-    auto* regs =
-        reinterpret_cast<DmaBaseRegs*>(static_cast<uintptr_t>(hdma->StreamBaseAddress));
-    regs->IFCR = 0x3FUL << (hdma->StreamIndex & 0x1FU);
-  }
-#elif defined(DMA_CCR_EN) && defined(IS_GPDMA_INSTANCE)
-  if (IS_GPDMA_INSTANCE(hdma->Instance) != 0U)
-  {
-#if defined(DMA_IT_TC) && defined(DMA_IT_HT) && defined(DMA_IT_DTE) &&    \
-    defined(DMA_IT_ULE) && defined(DMA_IT_USE) && defined(DMA_IT_SUSP) && \
-    defined(DMA_IT_TO)
-    __HAL_DMA_DISABLE_IT(hdma, DMA_IT_TC | DMA_IT_HT | DMA_IT_DTE | DMA_IT_ULE |
-                                   DMA_IT_USE | DMA_IT_SUSP | DMA_IT_TO);
-#endif
-#if defined(DMA_FLAG_TC) && defined(DMA_FLAG_HT) && defined(DMA_FLAG_DTE) &&    \
-    defined(DMA_FLAG_ULE) && defined(DMA_FLAG_USE) && defined(DMA_FLAG_SUSP) && \
-    defined(DMA_FLAG_TO)
-    __HAL_DMA_CLEAR_FLAG(hdma, DMA_FLAG_TC | DMA_FLAG_HT | DMA_FLAG_DTE | DMA_FLAG_ULE |
-                                   DMA_FLAG_USE | DMA_FLAG_SUSP | DMA_FLAG_TO);
-#endif
-  }
-#endif
+    __IO uint32_t ISR;
+    __IO uint32_t Reserved0;
+    __IO uint32_t IFCR;
+  };
+  auto* regs =
+      reinterpret_cast<DmaBaseRegs*>(static_cast<uintptr_t>(hdma->StreamBaseAddress));
+  regs->IFCR = 0x3FUL << (hdma->StreamIndex & 0x1FU);
   hdma->ErrorCode = HAL_DMA_ERROR_NONE;
   hdma->State = HAL_DMA_STATE_READY;
   __HAL_UNLOCK(hdma);
 }
+#elif defined(DMA_CCR_EN) && defined(DMA_CCR_SUSP) && defined(DMA_CCR_RESET) && \
+    defined(DMA_CSR_SUSPF)
+static bool IsDmaHardwareStopped(const DMA_HandleTypeDef* hdma)
+{
+  return ((hdma->Instance->CCR & DMA_CCR_EN) == 0U) ||
+         ((hdma->Instance->CSR & DMA_CSR_SUSPF) != 0U);
+}
+
+static bool NeedsGpdmaResettle(const DMA_HandleTypeDef* hdma)
+{
+  return hdma->Instance != nullptr &&
+         (IsDmaAborting(hdma->State) ||
+          (hdma->Instance->CCR & (DMA_CCR_SUSP | DMA_CCR_SUSPIE)) != 0U ||
+          (hdma->Instance->CSR & DMA_CSR_SUSPF) != 0U);
+}
+
+static void SettleStoppedDmaHandle(DMA_HandleTypeDef* hdma)
+{
+  __HAL_DMA_DISABLE_IT(hdma, (DMA_IT_TC | DMA_IT_HT | DMA_IT_DTE | DMA_IT_ULE |
+                              DMA_IT_USE | DMA_IT_SUSP | DMA_IT_TO));
+  // CCR.RESET clears internal FSM, FIFO, EN, and SUSP (handles both SUSPF == 1
+  // normal suspend and ST CDM0066217 where EN was already 0 before Abort_IT).
+  hdma->Instance->CCR |= DMA_CCR_RESET;
+  __HAL_DMA_CLEAR_FLAG(hdma, (DMA_FLAG_TC | DMA_FLAG_HT | DMA_FLAG_DTE | DMA_FLAG_ULE |
+                              DMA_FLAG_USE | DMA_FLAG_SUSP | DMA_FLAG_TO));
+  hdma->ErrorCode = HAL_DMA_ERROR_NONE;
+  hdma->State = HAL_DMA_STATE_READY;
+#if defined(DMA_LINKEDLIST)
+  if ((hdma->Mode & DMA_LINKEDLIST) == DMA_LINKEDLIST)
+  {
+    if (hdma->LinkedListQueue != nullptr)
+    {
+      hdma->LinkedListQueue->State = HAL_DMA_QUEUE_STATE_READY;
+    }
+    hdma->Instance->CBR1 = 0U;
+  }
+#endif
+  __HAL_UNLOCK(hdma);
+}
+#endif
 
 static void AbortDmaTransfer(DMA_HandleTypeDef* hdma, bool in_isr)
 {
@@ -479,15 +483,20 @@ static void AbortDmaTransfer(DMA_HandleTypeDef* hdma, bool in_isr)
   if (in_isr)
   {
     (void)HAL_DMA_Abort_IT(hdma);
-    if (IsDmaAborting(hdma->State))
+#if defined(DMA_SxCR_EN) || (defined(DMA_CCR_EN) && defined(DMA_CCR_SUSP) && \
+                             defined(DMA_CCR_RESET) && defined(DMA_CSR_SUSPF))
+    constexpr uint32_t MAX_DMA_DISABLE_POLLS = 512U;
+#endif
+#if defined(DMA_SxCR_EN)
+    if (IsDmaAborting(hdma->State) && IsStreamDmaHandle(hdma))
     {
       // ResetI2CPeripheral already cut I2C DRQ; poll briefly for hardware EN == 0 so
-      // Stream/GPDMA handles settle synchronously without calling HAL_GetTick() in ISR.
-      constexpr uint32_t MAX_DMA_DISABLE_POLLS = 128U;
-      bool stopped = !IsDmaHardwareEnabled(hdma);
+      // Stream DMA (F2/F4/F7/H7) handles settle synchronously without calling
+      // HAL_GetTick() in ISR.
+      bool stopped = IsDmaHardwareStopped(hdma);
       for (uint32_t i = 0U; !stopped && i < MAX_DMA_DISABLE_POLLS; ++i)
       {
-        stopped = !IsDmaHardwareEnabled(hdma);
+        stopped = IsDmaHardwareStopped(hdma);
       }
       if (stopped)
       {
@@ -498,10 +507,35 @@ static void AbortDmaTransfer(DMA_HandleTypeDef* hdma, bool in_isr)
         }
       }
     }
+#elif defined(DMA_CCR_EN) && defined(DMA_CCR_SUSP) && defined(DMA_CCR_RESET) && \
+    defined(DMA_CSR_SUSPF)
+    if (NeedsGpdmaResettle(hdma))
+    {
+      // ResetI2CPeripheral already cut I2C DRQ; poll briefly for EN == 0 or SUSPF != 0
+      // and reset directly so GPDMA settles synchronously without hitting CDM0066217
+      // inside HAL_DMA_IRQHandler() and clears SUSP/SUSPIE after HAL-initiated aborts.
+      bool stopped = IsDmaHardwareStopped(hdma);
+      for (uint32_t i = 0U; !stopped && i < MAX_DMA_DISABLE_POLLS; ++i)
+      {
+        stopped = IsDmaHardwareStopped(hdma);
+      }
+      if (stopped)
+      {
+        SettleStoppedDmaHandle(hdma);
+      }
+    }
+#endif
   }
   else
   {
     (void)HAL_DMA_Abort(hdma);
+#if defined(DMA_CCR_EN) && defined(DMA_CCR_SUSP) && defined(DMA_CCR_RESET) && \
+    defined(DMA_CSR_SUSPF)
+    if (NeedsGpdmaResettle(hdma) && IsDmaHardwareStopped(hdma))
+    {
+      SettleStoppedDmaHandle(hdma);
+    }
+#endif
   }
 }
 
