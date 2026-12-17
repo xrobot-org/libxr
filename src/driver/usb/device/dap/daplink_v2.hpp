@@ -197,12 +197,11 @@ class DapLinkV2Class : public DeviceClass
    *
    * 探针被 USB 以外的传输（ExecuteExternal）占用时，USB 绑定或解绑默认会关闭 SWD 并复位
    * DAP 状态。闸门在 Step 线程复位之前调用；返回 false 时只记下新的 epoch 并清掉解绑置位
-   * 的 transfer_abort_，SWD 与 DAP 状态保持不变。绑定变化前收到的 USB 命令仍按旧 epoch
-   * 丢弃。
+   * 的中止位，SWD 与 DAP 状态保持不变。绑定变化前收到的 USB 命令仍按旧 epoch 丢弃。
    * When a transport other than USB (ExecuteExternal) owns the probe, a USB bind/unbind
    * would otherwise close SWD and reset the DAP state. The gate is called in the Step
    * thread before the reset; when it returns false, only the new epoch is recorded and
-   * transfer_abort_ is cleared, keeping SWD and DAP state intact. USB commands received
+   * the abort bit is cleared, keeping SWD and DAP state intact. USB commands received
    * before the binding change are still dropped as stale.
    *
    * @param gate 会话复位闸门回调 / Session reset gate callback
@@ -234,12 +233,10 @@ class DapLinkV2Class : public DeviceClass
                             uint16_t resp_cap, uint16_t& out_len)
   {
     out_len = 0u;
-    if (req != nullptr && req_len >= 1u &&
-        req[0] != Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT))
-    {
-      transfer_abort_.store(0U, std::memory_order_release);
-    }
-    return ProcessOneCommand(req, req_len, resp, resp_cap, out_len);
+    exec_state_.fetch_and(~DapLinkV2Def::DAP_EXEC_ABORT_BIT, std::memory_order_acq_rel);
+    const ErrorCode EC = ProcessOneCommand(req, req_len, resp, resp_cap, out_len);
+    exec_state_.fetch_and(~DapLinkV2Def::DAP_EXEC_ABORT_BIT, std::memory_order_acq_rel);
+    return EC;
   }
 
   /**
@@ -400,6 +397,7 @@ class DapLinkV2Class : public DeviceClass
     Memory::FastCopy(out_buf, command.data, len);
     out_len = len;
     out_epoch = cmd_epoch;
+    async_resp_waiting_ = false;
     cmd_pool_.Release(slot);
     RequestService(false);
     return true;
@@ -545,10 +543,7 @@ class DapLinkV2Class : public DeviceClass
     in_ep_ref_.store(nullptr, std::memory_order_release);
     ResetChannels();
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (usb_exec_active_.load(std::memory_order_acquire) != 0u)
-    {
-      transfer_abort_.store(1U, std::memory_order_release);
-    }
+    (void)RequestUsbAbort();
     wake_.Notify(in_isr);
     UnbindEndpoint(pool, data_in_, in_isr);
     UnbindEndpoint(pool, data_out_, in_isr);
@@ -718,18 +713,28 @@ class DapLinkV2Class : public DeviceClass
     }
     if (self->async_resp_waiting_)
     {
-      const uint32_t seq = self->wake_.ReadRespSeq();
-      if (seq != self->async_resp_seq_)
+      if (self->staged_outstanding_.load(std::memory_order_acquire) == 0u)
       {
-        self->async_resp_seq_ = seq;
-        return Detail::DapLinkV2Wake::PollResult::READY_OK;
+        self->async_resp_waiting_ = false;
       }
-      if (allow_ext && self->wake_.ConsumeExternalWake())
+      else
       {
-        return ctx->consume_wake ? Detail::DapLinkV2Wake::PollResult::READY_OK
-                                 : Detail::DapLinkV2Wake::PollResult::READY_TIMEOUT;
+        const uint32_t seq = self->wake_.ReadRespSeq();
+        if (seq != self->async_resp_seq_)
+        {
+          if (ctx->consume_wake)
+          {
+            self->async_resp_seq_ = seq;
+          }
+          return Detail::DapLinkV2Wake::PollResult::READY_OK;
+        }
+        if (allow_ext && self->wake_.ConsumeExternalWake())
+        {
+          return ctx->consume_wake ? Detail::DapLinkV2Wake::PollResult::READY_OK
+                                   : Detail::DapLinkV2Wake::PollResult::READY_TIMEOUT;
+        }
+        return Detail::DapLinkV2Wake::PollResult::SLEEP;
       }
-      return Detail::DapLinkV2Wake::PollResult::SLEEP;
     }
     if (static_cast<int32_t>(self->cmd_queued_.load(std::memory_order_acquire)) > 0)
     {
@@ -780,12 +785,12 @@ class DapLinkV2Class : public DeviceClass
     const uint16_t size = static_cast<uint16_t>(completion.actual);
     const uint8_t* pkt = static_cast<const uint8_t*>(completion.slot.data.addr_);
     if (held_n_ == 0u && rx_off_ == 0u && pad_skip_ == 0u && size >= 1u &&
-        pkt[0] == Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT))
+        pkt[0] == Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT) &&
+        RequestUsbAbort())
     {
-      if (usb_exec_active_.load(std::memory_order_acquire) != 0u)
-      {
-        transfer_abort_.store(1U, std::memory_order_release);
-      }
+      const uint16_t mps = OutChunkSize();
+      const uint16_t packet = GetDapPacketSize();
+      pad_base_ = ((size % mps) == 0u && size < packet) ? size : 0u;
       (void)data_out_->ReleaseSlot(completion.slot);
       TopUpReceives(in_isr);
       return;
@@ -1000,12 +1005,10 @@ class DapLinkV2Class : public DeviceClass
     {
       cmd_pool_.Release(rx_slot_);
     }
-    else if (command.data[0] == Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT))
+    else if (command.data[0] ==
+                 Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT) &&
+             RequestUsbAbort())
     {
-      if (usb_exec_active_.load(std::memory_order_acquire) != 0u)
-      {
-        transfer_abort_.store(1U, std::memory_order_release);
-      }
       cmd_pool_.Release(rx_slot_);
     }
     else
@@ -1099,18 +1102,22 @@ class DapLinkV2Class : public DeviceClass
       resp = resp_pool_.At(cur_resp_).payload;
     }
     uint16_t size = 0;
-    transfer_abort_.store(0U, std::memory_order_release);
-    usb_exec_active_.store(1u, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const uint32_t base_seq =
+        exec_state_.load(std::memory_order_relaxed) &
+        ~(DapLinkV2Def::DAP_EXEC_ACTIVE_BIT | DapLinkV2Def::DAP_EXEC_ABORT_BIT);
+    const uint32_t next_seq =
+        static_cast<uint32_t>(base_seq + DapLinkV2Def::DAP_EXEC_SEQ_STEP);
+    exec_state_.store(base_seq | DapLinkV2Def::DAP_EXEC_ACTIVE_BIT,
+                      std::memory_order_seq_cst);
     if (!StepStillBound())
     {
-      usb_exec_active_.store(0u, std::memory_order_release);
+      exec_state_.store(next_seq, std::memory_order_release);
       AbandonCurrent();
       SyncSession(epoch_.load(std::memory_order_acquire));
       return;
     }
     const auto result = ProcessOneCommand(command.data, command.len, resp, cap, size);
-    usb_exec_active_.store(0u, std::memory_order_release);
+    exec_state_.store(next_seq, std::memory_order_release);
     UNUSED(result);
     if (size == 0u)
     {
@@ -1120,6 +1127,39 @@ class DapLinkV2Class : public DeviceClass
     }
     ASSERT(size <= cap);
     CompleteResponse(size);
+  }
+
+  bool IsAbortRequested() const
+  {
+    return (exec_state_.load(std::memory_order_acquire) &
+            DapLinkV2Def::DAP_EXEC_ABORT_BIT) != 0u;
+  }
+
+  bool RequestUsbAbort()
+  {
+    uint32_t cur = exec_state_.load(std::memory_order_acquire);
+    if ((cur & DapLinkV2Def::DAP_EXEC_ACTIVE_BIT) == 0u)
+    {
+      return false;
+    }
+    const uint32_t seq_mask =
+        ~(DapLinkV2Def::DAP_EXEC_ACTIVE_BIT | DapLinkV2Def::DAP_EXEC_ABORT_BIT);
+    const uint32_t target_seq = cur & seq_mask;
+    while ((cur & DapLinkV2Def::DAP_EXEC_ACTIVE_BIT) != 0u &&
+           (cur & seq_mask) == target_seq)
+    {
+      if ((cur & DapLinkV2Def::DAP_EXEC_ABORT_BIT) != 0u)
+      {
+        return true;
+      }
+      if (exec_state_.compare_exchange_weak(cur, cur | DapLinkV2Def::DAP_EXEC_ABORT_BIT,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire))
+      {
+        return true;
+      }
+    }
+    return false;
   }
 
   bool StepStillBound() const
@@ -1138,7 +1178,7 @@ class DapLinkV2Class : public DeviceClass
 
     if (session_reset_gate_ != nullptr && !session_reset_gate_(session_reset_gate_ctx_))
     {
-      transfer_abort_.store(0U, std::memory_order_release);
+      exec_state_.fetch_and(~DapLinkV2Def::DAP_EXEC_ABORT_BIT, std::memory_order_acq_rel);
       return;
     }
 
@@ -1151,7 +1191,7 @@ class DapLinkV2Class : public DeviceClass
     dap_state_ = {};
     dap_state_.debug_port = DapLinkV2Def::DebugPort::DISABLED;
     match_mask_ = 0xFFFFFFFFu;
-    transfer_abort_.store(0U, std::memory_order_release);
+    exec_state_.fetch_and(~DapLinkV2Def::DAP_EXEC_ABORT_BIT, std::memory_order_acq_rel);
 
     swj_clock_hz_ = 1'000'000u;
     (void)swd_.Link().SetClockHz(swj_clock_hz_);
@@ -1295,7 +1335,7 @@ class DapLinkV2Class : public DeviceClass
       case Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_BLOCK):
         return HandleTransferBlock(req, req_len, resp, resp_cap, out_len);
       case Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT):
-        transfer_abort_.store(1U, std::memory_order_release);
+        exec_state_.fetch_or(DapLinkV2Def::DAP_EXEC_ABORT_BIT, std::memory_order_acq_rel);
         out_len = 0u;
         return ErrorCode::OK;
       case Detail::DapToU8(DapLinkV2Def::CommandId::WRITE_ABORT):
@@ -1303,10 +1343,11 @@ class DapLinkV2Class : public DeviceClass
         {
           if (dap_state_.debug_port == DapLinkV2Def::DebugPort::JTAG)
           {
-            return jtag_.HandleWriteAbort(req, req_len, resp, resp_cap, out_len);
+            return jtag_.HandleWriteAbort(exec_state_, req, req_len, resp, resp_cap,
+                                          out_len);
           }
         }
-        return swd_.HandleWriteAbort(req, req_len, resp, resp_cap, out_len);
+        return swd_.HandleWriteAbort(exec_state_, req, req_len, resp, resp_cap, out_len);
       case Detail::DapToU8(DapLinkV2Def::CommandId::DELAY):
         return Detail::DapLinkV2Framing::HandleDelay(req, req_len, resp, resp_cap,
                                                      out_len);
@@ -1372,7 +1413,6 @@ class DapLinkV2Class : public DeviceClass
       (void)swd_.Link().EnterSwd();
       (void)swd_.Link().SetClockHz(swj_clock_hz_);
       dap_state_.debug_port = DapLinkV2Def::DebugPort::SWD;
-      transfer_abort_.store(0U, std::memory_order_release);
       resp[1] = Detail::DapToU8(DapLinkV2Def::Port::SWD);
     }
     else if (port == Detail::DapToU8(DapLinkV2Def::Port::JTAG))
@@ -1389,7 +1429,6 @@ class DapLinkV2Class : public DeviceClass
           jtag_.SetClockHz(swj_clock_hz_);
           jtag_.ResetTap();
           dap_state_.debug_port = DapLinkV2Def::DebugPort::JTAG;
-          transfer_abort_.store(0U, std::memory_order_release);
           jtag_.ResetChainState();
           resp[1] = Detail::DapToU8(DapLinkV2Def::Port::JTAG);
         }
@@ -1425,7 +1464,6 @@ class DapLinkV2Class : public DeviceClass
       jtag_.Close();
     }
     dap_state_.debug_port = DapLinkV2Def::DebugPort::DISABLED;
-    transfer_abort_.store(0U, std::memory_order_release);
     return Detail::BuildCmdStatusResponse(
         Detail::DapToU8(DapLinkV2Def::CommandId::DISCONNECT), Detail::DAP_OK_STATUS, resp,
         resp_cap, out_len);
@@ -1476,11 +1514,11 @@ class DapLinkV2Class : public DeviceClass
     {
       if (dap_state_.debug_port == DapLinkV2Def::DebugPort::JTAG)
       {
-        return jtag_.HandleTransfer(dap_state_.transfer_cfg, transfer_abort_, match_mask_,
+        return jtag_.HandleTransfer(dap_state_.transfer_cfg, exec_state_, match_mask_,
                                     req, req_len, resp, resp_cap, out_len);
       }
     }
-    return swd_.HandleTransfer(dap_state_.transfer_cfg, transfer_abort_, match_mask_, req,
+    return swd_.HandleTransfer(dap_state_.transfer_cfg, exec_state_, match_mask_, req,
                                req_len, resp, resp_cap, out_len);
   }
 
@@ -1496,12 +1534,11 @@ class DapLinkV2Class : public DeviceClass
     {
       if (dap_state_.debug_port == DapLinkV2Def::DebugPort::JTAG)
       {
-        return jtag_.HandleTransferBlock(dap_state_.transfer_cfg, transfer_abort_, req,
+        return jtag_.HandleTransferBlock(dap_state_.transfer_cfg, exec_state_, req,
                                          req_len, resp, resp_cap, out_len);
       }
     }
-    return swd_.HandleTransferBlock(transfer_abort_, req, req_len, resp, resp_cap,
-                                    out_len);
+    return swd_.HandleTransferBlock(exec_state_, req, req_len, resp, resp_cap, out_len);
   }
 
   ErrorCode HandleSWJClock(const uint8_t* req, uint16_t req_len, uint8_t* resp,
@@ -1607,13 +1644,14 @@ class DapLinkV2Class : public DeviceClass
     uint16_t resp_off = 2u;
     for (uint32_t i = 0u; i < count; ++i)
     {
-      if (usb_exec_active_.load(std::memory_order_acquire) != 0u && !StepStillBound())
+      if ((exec_state_.load(std::memory_order_acquire) &
+           DapLinkV2Def::DAP_EXEC_ACTIVE_BIT) != 0u &&
+          !StepStillBound())
       {
         return false;
       }
-      if (transfer_abort_.load(std::memory_order_acquire) != 0U)
+      if (IsAbortRequested())
       {
-        transfer_abort_.store(0U, std::memory_order_release);
         resp[1] = static_cast<uint8_t>(i);
         out_len = resp_off;
         return true;
@@ -1730,8 +1768,7 @@ class DapLinkV2Class : public DeviceClass
   std::atomic<uint32_t> epoch_{0u};
   std::atomic<uint32_t> dap_packet_size_{MAX_DAP_PACKET_SIZE};
   std::atomic<Endpoint*> in_ep_ref_{nullptr};
-  std::atomic<uint32_t> transfer_abort_{0U};
-  std::atomic<uint32_t> usb_exec_active_{0U};
+  std::atomic<uint32_t> exec_state_{0u};
   /// @}
 
   /// @name 仅 owner / Owner only

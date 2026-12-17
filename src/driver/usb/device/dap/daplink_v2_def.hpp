@@ -289,6 +289,13 @@ struct CommandResult
                                           ///< generated.
 };
 
+/// USB Step 命令执行状态位（活跃标记）/ Active USB Step command bit in exec_state_.
+static constexpr uint32_t DAP_EXEC_ACTIVE_BIT = 1u << 0;
+/// 当前命令中止请求位 / Abort requested bit for the active command in exec_state_.
+static constexpr uint32_t DAP_EXEC_ABORT_BIT = 1u << 1;
+/// 单调命令序号步进值 / Monotonic command sequence increment in exec_state_.
+static constexpr uint32_t DAP_EXEC_SEQ_STEP = 1u << 2;
+
 }  // namespace DapLinkV2Def
 
 }  // namespace LibXR::USB

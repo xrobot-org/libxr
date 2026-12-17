@@ -15,13 +15,15 @@ protocol:
      - Neg 3: WaitUntil omits pre-arm cmd_sem_ drain under split Notify() ->
               unbounded semaphore accumulation across wait cycles
   2) Async forwarder backpressure protocol (SubmitAsyncResponse + Wait(consume_wake=False/True)
-     vs split SendStagedResponses slot release / resp_seq update / split Notify):
+     vs split SendStagedResponses slot release / drain / resp_seq update / split Notify):
      - Neg 4/5: Wait(consume_wake=True/False) returns READY_OK on queued commands
-                while async_resp_waiting_ == 1 -> busy-spin under backpressure
+                while async_resp_waiting_ == 1 and staged > 0 -> busy-spin under backpressure
      - Neg 6/7: Wait(consume_wake=True/False) omits resp_seq != async_resp_seq
                 recheck -> lost-wakeup deadlock if staging slot frees before sleep
-     - Neg 8/9: Wait(consume_wake=False) clears async_waiting or skips resp_seq advance ->
-                busy-spin on repeated poll before SubmitAsyncResponse retry
+     - Neg 8: Wait(consume_wake=True) clears async_waiting while staged > 0 -> busy-spin
+     - Neg 9: Wait(consume_wake=True) skips resp_seq advance -> busy-spin on double poll
+     - Neg 10: Wait(consume_wake=False) advances async_seq on non-consuming peek ->
+               lost consumer wakeup when Executor::Run() follows up with Wait(0, True)
   3) Phase 2 PollAcquireRespSlot (split claim vs post-acquire epoch check, timeout
      path) vs Owner ResetChannels & Unbind (split epoch / drain / notify) and split ISR:
      - Neg 10: PollAcquireRespSlot skips post-acquire epoch check -> stale execution
@@ -532,6 +534,7 @@ def explore_async_backpressure(
     bad_no_seq_recheck: bool = False,
     bad_clear_waiting_on_wait: bool = False,
     bad_no_seq_advance: bool = False,
+    bad_consume_false_advances_seq: bool = False,
 ) -> int:
     # State tuple:
     # (resp_free, cmd_queued, resp_seq, async_waiting, async_seq, step_wait, sem,
@@ -570,12 +573,14 @@ def explore_async_backpressure(
                 f"[async consume={consume_wake}] sem out of range: {sem}"
             )
 
-        # Busy-spin invariant:
+        # Busy-spin & level-triggered peek invariants:
         # 1) Under full pool (resp_free==0) and unchanged epoch, Wait(consume_wake=False/True)
         #    must NEVER spin on queued commands.
-        # 2) Even after one Wait(0, consume_wake) observes a slot-free wake and advances
-        #    async_seq, an immediate 2nd Wait(0, consume_wake) before retrying
-        #    SubmitAsyncResponse must STILL return TIMEOUT / block rather than spinning!
+        # 2) Under consume_wake=True, even after Wait(True) observes a slot-free wake and
+        #    advances async_seq, an immediate 2nd Wait(0, True) before retrying
+        #    SubmitAsyncResponse must return TIMEOUT rather than spinning.
+        # 3) Under consume_wake=False, peeking must NOT advance async_seq, so a follow-up
+        #    consumer Wait(0, True) (e.g. Executor::Run() top of loop) still wakes!
         if wait_spins > 0:
             raise InvariantViolation(
                 f"[async consume={consume_wake}] busy-spin / spurious ready: "
@@ -616,25 +621,26 @@ def explore_async_backpressure(
                 )
             )
 
-        # ISR: SendStagedResponses splits slot release, resp_seq++, fence, split Notify:
+        # ISR: SendStagedResponses splits slot release / full drain, resp_seq++, fence, split Notify:
         if isr_pc == "FULL":
-            push(
-                (
-                    1,
-                    cmd_queued,
-                    resp_seq,
-                    async_waiting,
-                    async_seq,
-                    step_wait,
-                    sem,
-                    pending_posts,
-                    epoch_changed,
-                    seq_vis,
-                    "ISR_SEQ_INC",
-                    fwd_pc,
-                    wait_spins,
+            for free_val in (1, 2):  # 1: 1 slot free (staged>0); 2: all drained (staged==0)
+                push(
+                    (
+                        free_val,
+                        cmd_queued,
+                        resp_seq,
+                        async_waiting,
+                        async_seq,
+                        step_wait,
+                        sem,
+                        pending_posts,
+                        epoch_changed,
+                        seq_vis,
+                        "ISR_SEQ_INC",
+                        fwd_pc,
+                        wait_spins,
+                    )
                 )
-            )
         elif isr_pc == "ISR_SEQ_INC":
             push(
                 (
@@ -790,8 +796,13 @@ def explore_async_backpressure(
                     )
                 )
         elif fwd_pc in ("WAIT_CHECK1", "WAIT_CHECK2", "POLL2"):
+            # In consume_wake=False mode, POLL2 models the follow-up consumer Wait(0, True)
+            # at the top of Executor::Run().
+            poll_consume = consume_wake or (fwd_pc == "POLL2")
+            staged_empty = resp_free == 2
             cur_seq = resp_seq if (seq_vis or fwd_pc != "WAIT_CHECK1") else async_seq
             seq_changed = (cur_seq != async_seq) and (not bad_no_seq_recheck)
+            eff_waiting = 0 if (async_waiting != 0 and staged_empty) else async_waiting
             if bad_spin_on_cmd and cmd_queued != 0:
                 spin_inc = 1 if (resp_free == 0 and not epoch_changed) else 0
                 new_sem = sem
@@ -802,7 +813,7 @@ def explore_async_backpressure(
                         resp_free,
                         cmd_queued,
                         resp_seq,
-                        async_waiting,
+                        eff_waiting,
                         async_seq,
                         0,
                         new_sem,
@@ -814,14 +825,21 @@ def explore_async_backpressure(
                         wait_spins + spin_inc,
                     )
                 )
-            elif async_waiting != 0 and (epoch_changed or seq_changed):
+            elif eff_waiting != 0 and (epoch_changed or seq_changed):
                 new_sem = sem
                 if fwd_pc == "WAIT_CHECK2" and step_wait == 0 and sem > 0:
                     new_sem -= 1
-                next_waiting = 0 if bad_clear_waiting_on_wait else 1
-                next_seq = async_seq if bad_no_seq_advance else cur_seq
+                next_waiting = 0 if bad_clear_waiting_on_wait else eff_waiting
+                if poll_consume:
+                    next_seq = async_seq if bad_no_seq_advance else cur_seq
+                else:
+                    next_seq = cur_seq if bad_consume_false_advances_seq else async_seq
                 next_pc = "DONE_WAKE" if fwd_pc == "POLL2" else "POLL2"
-                extra_spin = 1 if (fwd_pc == "POLL2" and not epoch_changed) else 0
+                extra_spin = (
+                    1
+                    if (consume_wake and fwd_pc == "POLL2" and not epoch_changed)
+                    else 0
+                )
                 push(
                     (
                         resp_free,
@@ -839,10 +857,15 @@ def explore_async_backpressure(
                         wait_spins + extra_spin,
                     )
                 )
-            elif async_waiting == 0 and (cmd_queued != 0 or epoch_changed):
+            elif eff_waiting == 0 and (cmd_queued != 0 or epoch_changed):
                 spin_inc = (
                     1
-                    if (fwd_pc == "POLL2" and not epoch_changed and cmd_queued != 0)
+                    if (
+                        fwd_pc == "POLL2"
+                        and not staged_empty
+                        and not epoch_changed
+                        and cmd_queued != 0
+                    )
                     else 0
                 )
                 push(
@@ -850,7 +873,7 @@ def explore_async_backpressure(
                         resp_free,
                         cmd_queued,
                         resp_seq,
-                        async_waiting,
+                        eff_waiting,
                         async_seq,
                         step_wait,
                         sem,
@@ -861,6 +884,11 @@ def explore_async_backpressure(
                         "DONE_WAKE" if fwd_pc == "POLL2" else "TRY_SUBMIT",
                         wait_spins + spin_inc,
                     )
+                )
+            elif fwd_pc == "POLL2" and (not consume_wake) and resp_free > 0 and not epoch_changed:
+                raise InvariantViolation(
+                    f"[async consume={consume_wake}] lost consumer wakeup after "
+                    f"non-consuming peek: resp_seq={resp_seq}, async_seq={async_seq}"
                 )
             elif fwd_pc == "WAIT_CHECK1":
                 # Pre-arm drain (sem -> 0 when step_wait == 0), then step_wait = 1
@@ -1442,20 +1470,26 @@ def main() -> int:
         lambda: explore_async_backpressure(consume_wake=False, bad_no_seq_recheck=True),
     )
     expect_counterexample(
-        "neg_clear_async_waiting_on_double_poll",
+        "neg_clear_async_waiting_while_staged",
         lambda: explore_async_backpressure(
-            consume_wake=False, bad_clear_waiting_on_wait=True
+            consume_wake=True, bad_clear_waiting_on_wait=True
         ),
     )
     expect_counterexample(
-        "neg_consume_false_no_seq_advance_double_poll",
-        lambda: explore_async_backpressure(consume_wake=False, bad_no_seq_advance=True),
+        "neg_consume_true_no_seq_advance_double_poll",
+        lambda: explore_async_backpressure(consume_wake=True, bad_no_seq_advance=True),
+    )
+    expect_counterexample(
+        "neg_consume_false_consumes_seq",
+        lambda: explore_async_backpressure(
+            consume_wake=False, bad_consume_false_advances_seq=True
+        ),
     )
     expect_counterexample(
         "neg_skip_post_acq_epoch_check",
         lambda: explore_step_phase2_unbind(bad_skip_post_acq_epoch_check=True),
     )
-    print("ALL dap_wake_model CHECKS PASSED (5 models, 10 negative controls)")
+    print("ALL dap_wake_model CHECKS PASSED (5 models, 11 negative controls)")
     return 0
 
 

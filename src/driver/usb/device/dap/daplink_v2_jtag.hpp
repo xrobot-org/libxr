@@ -51,21 +51,22 @@ struct DapLinkV2JtagDisabled
     return ErrorCode::NOT_SUPPORT;
   }
   /// @brief 返回 NOT_SUPPORT / Stub returning NOT_SUPPORT
-  constexpr ErrorCode HandleWriteAbort(const uint8_t*, uint16_t, uint8_t*, uint16_t,
-                                       uint16_t&)
+  constexpr ErrorCode HandleWriteAbort(const std::atomic<uint32_t>&, const uint8_t*,
+                                       uint16_t, uint8_t*, uint16_t, uint16_t&)
   {
     return ErrorCode::NOT_SUPPORT;
   }
   /// @brief 返回 NOT_SUPPORT / Stub returning NOT_SUPPORT
   constexpr ErrorCode HandleTransfer(const DapLinkV2Def::TransferConfig&,
-                                     std::atomic<uint32_t>&, uint32_t&, const uint8_t*,
-                                     uint16_t, uint8_t*, uint16_t, uint16_t&)
+                                     const std::atomic<uint32_t>&, uint32_t&,
+                                     const uint8_t*, uint16_t, uint8_t*, uint16_t,
+                                     uint16_t&)
   {
     return ErrorCode::NOT_SUPPORT;
   }
   /// @brief 返回 NOT_SUPPORT / Stub returning NOT_SUPPORT
   constexpr ErrorCode HandleTransferBlock(const DapLinkV2Def::TransferConfig&,
-                                          std::atomic<uint32_t>&, const uint8_t*,
+                                          const std::atomic<uint32_t>&, const uint8_t*,
                                           uint16_t, uint8_t*, uint16_t, uint16_t&)
   {
     return ErrorCode::NOT_SUPPORT;
@@ -107,18 +108,19 @@ class DapLinkV2Jtag
                          uint16_t req_len, uint8_t* resp, uint16_t resp_cap,
                          uint16_t& out_len);
   /// @brief 处理 JTAG 模式 DAP_WriteABORT 请求 / Handle JTAG-mode DAP_WriteABORT
-  ErrorCode HandleWriteAbort(const uint8_t* req, uint16_t req_len, uint8_t* resp,
-                             uint16_t resp_cap, uint16_t& out_len);
+  ErrorCode HandleWriteAbort(const std::atomic<uint32_t>& abort_state, const uint8_t* req,
+                             uint16_t req_len, uint8_t* resp, uint16_t resp_cap,
+                             uint16_t& out_len);
   /// @brief 处理 JTAG 模式 DAP_Transfer 请求 / Handle JTAG-mode DAP_Transfer
   ErrorCode HandleTransfer(const DapLinkV2Def::TransferConfig& transfer_cfg,
-                           std::atomic<uint32_t>& transfer_abort, uint32_t& match_mask,
+                           const std::atomic<uint32_t>& abort_state, uint32_t& match_mask,
                            const uint8_t* req, uint16_t req_len, uint8_t* resp,
                            uint16_t resp_cap, uint16_t& out_len);
   /// @brief 处理 JTAG 模式 DAP_TransferBlock 请求 / Handle JTAG-mode DAP_TransferBlock
   ErrorCode HandleTransferBlock(const DapLinkV2Def::TransferConfig& transfer_cfg,
-                                std::atomic<uint32_t>& transfer_abort, const uint8_t* req,
-                                uint16_t req_len, uint8_t* resp, uint16_t resp_cap,
-                                uint16_t& out_len);
+                                const std::atomic<uint32_t>& abort_state,
+                                const uint8_t* req, uint16_t req_len, uint8_t* resp,
+                                uint16_t resp_cap, uint16_t& out_len);
 
  private:
   LibXR::Debug::Jtag* jtag_ = nullptr;
