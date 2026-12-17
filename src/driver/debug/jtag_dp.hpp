@@ -251,6 +251,8 @@ class JtagDp final
     return ErrorCode::OK;
   }
 
+  static constexpr uint32_t MAX_BITS = 512u;  ///< 最大扫描链位数 / Max scan-chain bits.
+
   /**
    * @brief 执行一次底层 DPACC/APACC DR 移位传输 / Execute one low-level DPACC/APACC DR
    *        transfer.
@@ -284,7 +286,6 @@ class JtagDp final
 
  private:
   static constexpr uint32_t DEFAULT_IR_BITS = 4u;
-  static constexpr uint32_t MAX_BITS = 512u;
   static constexpr uint32_t MAX_BYTES = (MAX_BITS + 7u) / 8u;
 
   uint32_t IrBits() const
@@ -354,6 +355,10 @@ class JtagDp final
     }
 
     const uint32_t ir_bits = IrBits();
+    if (ir_bits == 0u || ir_bits > 32u)
+    {
+      return ErrorCode::ARG_ERR;
+    }
     const uint32_t pre = IrBeforeBits();
     const uint32_t post = IrAfterBits();
     const uint32_t total_bits = pre + ir_bits + post;
@@ -418,7 +423,7 @@ class JtagDp final
   {
     for (uint32_t i = 0; i < bits; ++i)
     {
-      const bool bit = ((value >> i) & 0x1u) != 0u;
+      const bool bit = (i < 32u) ? (((value >> i) & 0x1u) != 0u) : false;
       const uint32_t idx = bit_off + i;
       const uint32_t byte = idx / 8u;
       const uint32_t shift = idx & 7u;
@@ -437,7 +442,7 @@ class JtagDp final
   {
     for (uint32_t i = 0; i < bits; ++i)
     {
-      const bool bit = ((value >> i) & 0x1u) != 0u;
+      const bool bit = (i < 64u) ? (((value >> i) & 0x1u) != 0u) : false;
       const uint32_t idx = bit_off + i;
       const uint32_t byte = idx / 8u;
       const uint32_t shift = idx & 7u;
@@ -457,6 +462,10 @@ class JtagDp final
     uint64_t v = 0u;
     for (uint32_t i = 0; i < bits; ++i)
     {
+      if (i >= 64u)
+      {
+        break;
+      }
       const uint32_t idx = bit_off + i;
       const uint32_t byte = idx / 8u;
       const uint32_t shift = idx & 7u;

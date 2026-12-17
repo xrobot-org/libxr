@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #include "libxr_def.hpp"
@@ -110,7 +111,38 @@ class Swd
   ErrorCode TransferWithRetry(const SwdProtocol::Request& req,
                               SwdProtocol::Response& resp)
   {
+    return TransferWithRetryAbortable(req, resp, nullptr, 0u);
+  }
+
+  /**
+   * @brief 带中止轮询的 SWD 重试传输封装（WAIT 重试 + IdleCycles 插入）。
+   *        Abort-pollable SWD transfer wrapper with retry (WAIT retry + IdleCycles).
+   *
+   * @param req 请求包 / Request.
+   * @param resp 响应包 / Response.
+   * @param abort_state 可选原子中止状态字；非空时用 `abort_mask` 轮询中止请求 / Optional
+   *                    atomic abort state polled with `abort_mask`.
+   * @param abort_mask `abort_state` 中表示中止的位掩码 / Bitmask indicating abort in
+   *                   `abort_state`.
+   * @return ErrorCode 操作结果（传输流程级） / Error code (flow-level).
+   */
+  ErrorCode TransferWithRetryAbortable(const SwdProtocol::Request& req,
+                                       SwdProtocol::Response& resp,
+                                       const std::atomic<uint32_t>* abort_state,
+                                       uint32_t abort_mask)
+  {
     ResetResponse(resp);
+    auto abort_requested = [&]() -> bool
+    {
+      return abort_state != nullptr &&
+             (abort_state->load(std::memory_order_acquire) & abort_mask) != 0u;
+    };
+
+    if (abort_requested())
+    {
+      resp.ack = SwdProtocol::Ack::WAIT;
+      return ErrorCode::OK;
+    }
 
     uint32_t retries = 0;
 
@@ -131,11 +163,8 @@ class Swd
         IdleClocks(policy_.idle_cycles);
       }
 
-      if (resp.ack != SwdProtocol::Ack::WAIT)
-      {
-        break;
-      }
-      if (retries >= policy_.wait_retry)
+      if (resp.ack != SwdProtocol::Ack::WAIT || retries >= policy_.wait_retry ||
+          abort_requested())
       {
         break;
       }
@@ -147,7 +176,8 @@ class Swd
       InvalidateSelectCache();
     }
 
-    if (resp.ack == SwdProtocol::Ack::FAULT && policy_.clear_sticky_on_fault)
+    if (resp.ack == SwdProtocol::Ack::FAULT && policy_.clear_sticky_on_fault &&
+        !abort_requested())
     {
       (void)ClearStickyErrors();
     }
@@ -416,6 +446,7 @@ class Swd
     return EC;
   }
 
+ public:
   /**
    * @brief 失效 SELECT 缓存 / Invalidate SELECT cache.
    */
@@ -425,7 +456,6 @@ class Swd
     select_cache_ = 0u;
   }
 
- public:
   /**
    * @brief 构造函数 / Constructor.
    */

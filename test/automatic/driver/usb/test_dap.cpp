@@ -226,6 +226,10 @@ class Dap2 : public DapLinkV2Class<FakeSwd>
   bool block_service = false;
   size_t services = 0;
 
+  /// 查询阻塞等待标志是否已挂起（避免白盒测试依赖 sleep） / Query whether wait flag
+  /// is armed (avoids sleep-based timing in white-box tests)
+  bool WaitArmed() const { return IsStepWaitArmed(); }
+
  protected:
   void OnService(bool in_isr) override
   {
@@ -2329,6 +2333,4099 @@ void RunDapJtagSuite(bool pad_to_64)
 void TestV1Jtag() { RunDapJtagSuite<V1Bench>(true); }
 void TestV2Jtag() { RunDapJtagSuite<V2Bench>(false); }
 
+/**
+ * @brief CommandLengthHook：单包与多包厂商命令拼装、批命令混排 0x80..0x9F、无钩子
+ *        拒绝与非法长度（0 或超界）拒绝 / CommandLengthHook: single/multi-packet
+ *        vendor framing, batch interleaving of 0x80..0x9F, rejection without hook and
+ *        rejection of invalid lengths (0 or > avail)
+ */
+void TestV2CommandLengthHook()
+{
+  struct VendorCtx
+  {
+    enum class LengthMode
+    {
+      NORMAL,
+      RETURN_ZERO,
+      RETURN_OVERFLOW,
+    };
+    LengthMode mode = LengthMode::NORMAL;
+    size_t handled = 0U;
+    std::vector<Bytes> seen_reqs;
+  };
+
+  // 厂商命令格式：[0x80|0x9F, payload_len, payload...]，总长 = 2 + payload_len
+  // Vendor command format: [0x80|0x9F, payload_len, payload...], total = 2 + payload_len
+  auto length_hook = [](void* raw, const uint8_t* req, uint16_t avail,
+                        uint16_t& len) -> bool
+  {
+    auto* ctx = static_cast<VendorCtx*>(raw);
+    if (ctx->mode == VendorCtx::LengthMode::RETURN_ZERO)
+    {
+      len = 0U;
+      return true;
+    }
+    if (ctx->mode == VendorCtx::LengthMode::RETURN_OVERFLOW)
+    {
+      len = static_cast<uint16_t>(avail + 1U);
+      return true;
+    }
+    if (avail < 2U)
+    {
+      return false;
+    }
+    if (req[0] != 0x80U && req[0] != 0x9FU)
+    {
+      return false;
+    }
+    const uint16_t total = static_cast<uint16_t>(2U + req[1]);
+    if (avail < total)
+    {
+      return false;
+    }
+    len = total;
+    return true;
+  };
+
+  auto cmd_hook = [](void* raw, const uint8_t* req, uint16_t req_len, uint8_t* resp,
+                     uint16_t resp_cap, uint16_t& out_len) -> bool
+  {
+    if (req[0] < 0x80U || req[0] > 0x9FU)
+    {
+      return false;
+    }
+    auto* ctx = static_cast<VendorCtx*>(raw);
+    ++ctx->handled;
+    ctx->seen_reqs.emplace_back(req, req + req_len);
+    if (resp_cap < 3U)
+    {
+      return false;
+    }
+    resp[0] = req[0];
+    resp[1] = 0x00U;
+    resp[2] = static_cast<uint8_t>(req_len);
+    out_len = 3U;
+    return true;
+  };
+
+  // 1. 整包（64B）和跨包（128B）厂商命令通过 CommandLengthHook 无 ZLP 直接成帧
+  // Whole-packet (64B) and multi-packet (128B) vendor commands frame via length hook
+  {
+    V2Bench b;
+    VendorCtx ctx;
+    b.dap.SetCommandHook(cmd_hook, &ctx, length_hook);
+    Enumerate(b.dev, b.hw);
+
+    // 精确 64 字节厂商命令：无需 ZLP 即完成 / Exact 64-byte vendor command needs no ZLP
+    Bytes v64(64U, 0x5AU);
+    v64[0] = 0x80U;
+    v64[1] = 62U;
+    b.Send(v64);
+    TEST_ASSERT(ctx.handled == 1U && ctx.seen_reqs[0] == v64);
+    b.DrainIn();
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 1U);
+    TEST_ASSERT(Responses(b.hw.ep1_in)[0] == (Bytes{0x80U, 0x00U, 64U}));
+
+    // 128 字节厂商命令分两个 64 字节 OUT 包发送：第一包未完成，第二包完成后立即触发
+    // 128-byte vendor command split into two 64B packets: waits on first, completes on
+    // second
+    Bytes v128(128U, 0xA5U);
+    v128[0] = 0x9FU;
+    v128[1] = 126U;
+    HostOut(b.dev, b.hw.ep2_out, Bytes(v128.begin(), v128.begin() + 64));
+    TEST_ASSERT(b.dap.Step(0) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(ctx.handled == 1U);
+    HostOut(b.dev, b.hw.ep2_out, Bytes(v128.begin() + 64, v128.end()));
+    Run(b.dap);
+    TEST_ASSERT(ctx.handled == 2U && ctx.seen_reqs[1] == v128);
+    b.DrainIn();
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 2U);
+    TEST_ASSERT(Responses(b.hw.ep1_in)[1] == (Bytes{0x9FU, 0x00U, 128U}));
+  }
+
+  // 2. DAP_ExecuteCommands / DAP_QueueCommands 混排标准命令与 0x80..0x9F 厂商命令
+  // DAP_ExecuteCommands and DAP_QueueCommands interleaving standard and vendor commands
+  {
+    V2Bench b;
+    VendorCtx ctx;
+    b.dap.SetCommandHook(cmd_hook, &ctx, length_hook);
+    Enumerate(b.dev, b.hw);
+
+    const Bytes batch_exec = {
+        EXECUTE, 4U,    INFO, PACKET_COUNT_ID, 0x80U, 2U, 0x11U, 0x22U, 0x9FU,
+        1U,      0x33U, INFO, PACKET_COUNT_ID,
+    };
+    b.Send(batch_exec);
+    b.DrainIn();
+    TEST_ASSERT(ctx.handled == 2U);
+    const Bytes expected = {
+        EXECUTE, 4U, INFO, 1U, 0x04U, 0x80U, 0x00U, 4U, 0x9FU, 0x00U, 3U, INFO, 1U, 0x04U,
+    };
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 1U &&
+                Responses(b.hw.ep1_in)[0] == expected);
+
+    // DAP_QueueCommands 同样支持厂商命令且按 ExecuteCommands 响应格式返回
+    // DAP_QueueCommands also accepts vendor commands and answers in ExecuteCommands form
+    Bytes batch_queue = batch_exec;
+    batch_queue[0] = QUEUE;
+    b.Send(batch_queue);
+    b.DrainIn();
+    TEST_ASSERT(ctx.handled == 4U);
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 2U &&
+                Responses(b.hw.ep1_in)[1] == expected);
+
+    // 恰好 64 字节的混排批次无需 ZLP 即可成帧 / Exact 64B mixed batch frames without ZLP
+    Bytes batch64 = {EXECUTE, 2U, 0x80U, 58U};
+    batch64.insert(batch64.end(), 58U, 0x77U);
+    batch64.push_back(INFO);
+    batch64.push_back(PACKET_COUNT_ID);
+    TEST_ASSERT(batch64.size() == 64U);
+    b.Send(batch64);
+    b.DrainIn();
+    TEST_ASSERT(ctx.handled == 5U);
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 3U &&
+                Responses(b.hw.ep1_in)[2] ==
+                    (Bytes{EXECUTE, 2U, 0x80U, 0x00U, 60U, INFO, 1U, 0x04U}));
+  }
+
+  // 3. 无 CommandLengthHook 时批命令含厂商命令被拒绝（返回 DAP_ERROR）
+  // Without CommandLengthHook, batches containing vendor commands are rejected
+  {
+    V2Bench b;
+    VendorCtx ctx;
+    b.dap.SetCommandHook(cmd_hook, &ctx);  // length == nullptr
+    Enumerate(b.dev, b.hw);
+
+    const Bytes batch_exec = {EXECUTE, 2U, INFO, PACKET_COUNT_ID, 0x80U, 1U, 0xAAU};
+    b.Send(batch_exec);
+    b.DrainIn();
+    TEST_ASSERT(ctx.handled == 0U);
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 1U &&
+                Responses(b.hw.ep1_in)[0] == (Bytes{EXECUTE, 0xFFU}));
+
+    Bytes batch_queue = batch_exec;
+    batch_queue[0] = QUEUE;
+    b.Send(batch_queue);
+    b.DrainIn();
+    TEST_ASSERT(ctx.handled == 0U);
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 2U &&
+                Responses(b.hw.ep1_in)[1] == (Bytes{EXECUTE, 0xFFU}));
+  }
+
+  // 4. 长度钩子返回 len == 0 或 len > avail 时均拒绝
+  // Length hook returning len == 0 or len > avail is rejected
+  {
+    V2Bench b;
+    VendorCtx ctx;
+    b.dap.SetCommandHook(cmd_hook, &ctx, length_hook);
+    Enumerate(b.dev, b.hw);
+
+    const Bytes batch = {EXECUTE, 1U, 0x80U, 1U, 0x55U};
+    uint8_t resp[64] = {};
+    uint16_t out_len = 0U;
+
+    ctx.mode = VendorCtx::LengthMode::RETURN_ZERO;
+    (void)b.dap.ExecuteExternal(batch.data(), static_cast<uint16_t>(batch.size()), resp,
+                                sizeof(resp), out_len);
+    TEST_ASSERT(out_len == 2U && resp[0] == EXECUTE && resp[1] == 0xFFU);
+    TEST_ASSERT(ctx.handled == 0U);
+
+    ctx.mode = VendorCtx::LengthMode::RETURN_OVERFLOW;
+    (void)b.dap.ExecuteExternal(batch.data(), static_cast<uint16_t>(batch.size()), resp,
+                                sizeof(resp), out_len);
+    TEST_ASSERT(out_len == 2U && resp[0] == EXECUTE && resp[1] == 0xFFU);
+    TEST_ASSERT(ctx.handled == 0U);
+  }
+}
+
+/**
+ * @brief SessionResetGate：返回 false 时 USB 绑定/解绑保留 SWD 状态与时钟、仅清
+ *        transfer_abort_ 并照常丢弃旧 epoch USB 命令；返回 true 时照常复位
+ *        SessionResetGate: false preserves SWD state/clock across USB bind/unbind while
+ *        clearing transfer_abort_ and dropping stale USB commands; true resets normally
+ */
+void TestV2SessionResetGate()
+{
+  bool allow_reset = false;
+  auto gate = [](void* raw) -> bool { return *static_cast<bool*>(raw); };
+
+  V2Bench b;
+  b.dap.SetSessionResetGate(gate, &allow_reset);
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);  // 吸收初始 bind 的 SyncSession / absorb initial bind SyncSession
+
+  // 通过 ExecuteExternal 建立 SWD 会话并设置 4 MHz 时钟
+  // Establish an SWD session at 4 MHz via ExecuteExternal
+  uint8_t resp[64] = {};
+  uint16_t out_len = 0U;
+  const uint8_t swj_clock_4m[] = {static_cast<uint8_t>(CommandId::SWJ_CLOCK), 0x00U,
+                                  0x09U, 0x3DU, 0x00U};
+  const uint8_t connect_swd[] = {CONNECT, SWD};
+  TEST_ASSERT(b.dap.ExecuteExternal(swj_clock_4m, sizeof(swj_clock_4m), resp,
+                                    sizeof(resp), out_len) == ErrorCode::OK);
+  TEST_ASSERT(out_len == 2U && resp[1] == 0x00U && b.swd.clock_hz == 4000000U);
+  TEST_ASSERT(b.dap.ExecuteExternal(connect_swd, sizeof(connect_swd), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+  TEST_ASSERT(out_len == 2U && resp[1] == SWD);
+  TEST_ASSERT(b.dap.GetState().debug_port == LibXR::USB::DapLinkV2Def::DebugPort::SWD);
+
+  const unsigned closes_before = b.swd.closes;
+
+  // 先在当前 USB 会话发一条命令但不 Step，然后解绑（同时置 transfer_abort_）
+  // Queue a USB command without stepping, then unbind (also raises transfer_abort_)
+  HostOut(b.dev, b.hw.ep2_out, {SWJ_SEQUENCE, 8U, 0xFFU});
+  SetConfiguration(b.dev, b.hw, 0U);
+  Run(b.dap);
+
+  // gate == false：旧 USB 命令被丢弃，SWD 未被 Close，端口与 4 MHz 时钟保持不变
+  // gate == false: stale USB cmd dropped, SWD not closed, port and 4 MHz clock kept
+  TEST_ASSERT(b.swd.sequences == 0U);
+  TEST_ASSERT(b.swd.closes == closes_before);
+  TEST_ASSERT(b.swd.clock_hz == 4000000U);
+  TEST_ASSERT(b.dap.GetState().debug_port == LibXR::USB::DapLinkV2Def::DebugPort::SWD);
+
+  // transfer_abort_ 已被清除：外部 TRANSFER 正常执行不被中止
+  // transfer_abort_ was cleared: external TRANSFER succeeds without abort
+  const uint8_t xfer_read[] = {
+      TRANSFER, 0U, 1U, static_cast<uint8_t>(LibXR::USB::DapLinkV2Def::DAP_TRANSFER_RNW)};
+  TEST_ASSERT(b.dap.ExecuteExternal(xfer_read, sizeof(xfer_read), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+  TEST_ASSERT(out_len == 7U && resp[0] == TRANSFER && resp[1] == 1U &&
+              resp[2] == LibXR::USB::DapLinkV2Def::DAP_TRANSFER_OK);
+
+  // 重绑且 gate 仍为 false：SWD 会话依旧保持 / Rebind with gate == false keeps session
+  SetConfiguration(b.dev, b.hw, 1U);
+  Run(b.dap);
+  TEST_ASSERT(b.swd.closes == closes_before);
+  TEST_ASSERT(b.swd.clock_hz == 4000000U);
+  TEST_ASSERT(b.dap.GetState().debug_port == LibXR::USB::DapLinkV2Def::DebugPort::SWD);
+
+  // gate 放开为 true：再次解绑后照常关闭 SWD 并恢复默认 1 MHz 与 DISABLED
+  // gate == true: next unbind closes SWD and restores 1 MHz default and DISABLED
+  allow_reset = true;
+  SetConfiguration(b.dev, b.hw, 0U);
+  Run(b.dap);
+  TEST_ASSERT(b.swd.closes == closes_before + 1U);
+  TEST_ASSERT(b.swd.clock_hz == 1000000U);
+  TEST_ASSERT(b.dap.GetState().debug_port ==
+              LibXR::USB::DapLinkV2Def::DebugPort::DISABLED);
+}
+
+/**
+ * @brief WaitForWork / WakeStep / HasPendingStepCommand：空等超时、WakeStep 不误重投、
+ *        consume_wake 消费令牌、cur_cmd_ 等响应槽期间状态与 IN 释放唤醒
+ *        WaitForWork / WakeStep / HasPendingStepCommand: idle timeout, no spurious
+ *        repost on WakeStep, consume_wake token consumption, and wake on IN slot release
+ *        while cur_cmd_ is pending
+ */
+void TestV2WaitForWorkAndWakeStep()
+{
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);  // 落实初始会话 / Apply initial session
+
+  // 1. 无工作时 WaitForWork(0) 和 WaitForWork(15) 均返回 TIMEOUT
+  // Idle WaitForWork(0) and WaitForWork(15) return TIMEOUT
+  TEST_ASSERT(!b.dap.HasPendingStepCommand());
+  TEST_ASSERT(b.dap.WaitForWork(0U) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.WaitForWork(15U) == ErrorCode::TIMEOUT);
+
+  // 2. WakeStep 不触发误 repost：无 USB 工作时唤醒后返回 TIMEOUT 且不留下多余计数
+  // WakeStep without USB work returns TIMEOUT and does not repost
+  b.dap.WakeStep(false);
+  // WaitForWork(0, false) 在无 USB 工作时不偷走 WakeStep 令牌
+  // WaitForWork(0, false) does not steal a pending WakeStep token when idle
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.WaitForWork(500U, false) == ErrorCode::TIMEOUT);
+  // 令牌已被消费且未重投：consume_wake=true 的非阻塞检查返回 TIMEOUT
+  // Token was consumed and not reposted: non-blocking consume_wake sees TIMEOUT
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  // 2b. 线程阻塞在 WaitForWork(5000, false) 时由外部 WakeStep 立即唤醒并返回 TIMEOUT
+  // Blocked WaitForWork(5000, false) wakes on external WakeStep and returns TIMEOUT
+  {
+    std::atomic<uint32_t> blocked_done{0U};
+    std::atomic<uint32_t> blocked_res{99U};
+    std::thread idle_waiter(
+        [&]
+        {
+          const ErrorCode ec = b.dap.WaitForWork(5000U, false);
+          blocked_res.store(static_cast<uint32_t>(ec), std::memory_order_release);
+          blocked_done.store(1U, std::memory_order_release);
+        });
+    TEST_ASSERT(WaitUntil([&] { return b.dap.WaitArmed(); }));
+    b.dap.WakeStep(false);
+    TEST_ASSERT(
+        WaitUntil([&] { return blocked_done.load(std::memory_order_acquire) != 0U; }));
+    idle_waiter.join();
+    TEST_ASSERT(blocked_res.load(std::memory_order_acquire) ==
+                static_cast<uint32_t>(ErrorCode::TIMEOUT));
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+  }
+
+  // 3. consume_wake=true 精确消费唤醒计数 / consume_wake=true consumes the wake token
+  b.dap.WakeStep(false);
+  TEST_ASSERT(b.dap.WaitForWork(100U, true) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  // 4. cur_cmd_ 等响应槽期间 HasPendingStepCommand()==true，IN 完成释放槽后通过
+  //    resp_slot_wait_ 唤醒 WaitForWork 并完成执行
+  // While cur_cmd_ waits for a response slot, HasPendingStepCommand() is true and IN
+  // completion wakes WaitForWork via resp_slot_wait_
+  for (int i = 0; i < 6; ++i)
+  {
+    b.Send({INFO, PACKET_COUNT_ID});
+  }
+  TEST_ASSERT(b.hw.ep1_in.inflight);
+  // 2 个 IN 槽 + 4 个暂存槽全满，再送第 7 条命令使 Step(0) 持住 cur_cmd_ 返回 TIMEOUT
+  // Both IN slots + all 4 staging slots are full; 7th command parks in cur_cmd_
+  HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+  TEST_ASSERT(b.dap.Step(0) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.HasPendingStepCommand());
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
+
+  // 另起线程阻塞在 WaitForWork(1000, false)，确认挂起等待后完成一次 IN 将其唤醒
+  // Block in WaitForWork(1000, false), confirm armed wait, then wake via InDone
+  std::atomic<uint32_t> wait_res{99U};
+  std::thread waiter(
+      [&]
+      {
+        const ErrorCode ec = b.dap.WaitForWork(1000U, false);
+        wait_res.store(static_cast<uint32_t>(ec), std::memory_order_release);
+      });
+  TEST_ASSERT(WaitUntil([&] { return b.dap.WaitArmed(); }));
+  InDone(b.dev, b.hw.ep1_in);
+  waiter.join();
+  TEST_ASSERT(wait_res.load(std::memory_order_acquire) ==
+              static_cast<uint32_t>(ErrorCode::OK));
+  // 槽已释放使 WaitForWork(0, false) 同样看到可继续推进，随后 Step(0) 完成该命令
+  // Freed slot lets WaitForWork(0, false) report OK too, then Step(0) completes it
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.Step(0) == ErrorCode::OK);
+  TEST_ASSERT(!b.dap.HasPendingStepCommand());
+
+  b.DrainIn();
+  TEST_ASSERT(Responses(b.hw.ep1_in).size() == 7U);
+}
+
+/**
+ * @brief TryTakeCommand / SubmitAsyncResponse 全边界：流水提交、旧 epoch 静默丢弃不泄
+ *        漏暂存槽与 staged_outstanding_、resp_pool_ 满返 false 后释放重试、cur_cmd_ 占
+ *        用时拒取、out_buf 为空/len>cap 释放槽并恢复 held_ OUT 包
+ *        TryTakeCommand / SubmitAsyncResponse full boundaries: pipelined submit, stale
+ *        epoch drop without leaking resp_pool_/staged_outstanding_, full-pool retry,
+ *        rejection while cur_cmd_ is held, and null/oversized release draining held OUT
+ */
+void TestV2AsyncForwardPipeline()
+{
+  // 1. 正常异步流水 + resp_pool_ 满返 false 后释放重试
+  // Normal async pipeline + full resp_pool_ returning false then succeeding after drain
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+
+    // 发送 2 条命令，异步取出并提交响应，验证主机按序收到
+    // Send 2 commands, take and submit asynchronously, verify ordered host reception
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    HostOut(b.dev, b.hw.ep2_out, {INFO, VENDOR_ID});
+
+    uint8_t buf[64] = {};
+    uint16_t len = 0U;
+    uint32_t ep1 = 0U;
+    uint32_t ep2 = 0U;
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, ep1));
+    TEST_ASSERT(len == 2U && buf[0] == INFO && buf[1] == PACKET_COUNT_ID);
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, ep2));
+    TEST_ASSERT(len == 2U && buf[0] == INFO && buf[1] == VENDOR_ID);
+    TEST_ASSERT(ep1 == ep2);
+    TEST_ASSERT(!b.dap.TryTakeCommand(buf, sizeof(buf), len, ep2));
+
+    const uint8_t r1[] = {INFO, 1U, 0x11U};
+    const uint8_t r2[] = {INFO, 2U, 0x22U, 0x33U};
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(ep1, r1, sizeof(r1)));
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(ep2, r2, sizeof(r2)));
+    // len == 0 或 resp == nullptr 安全丢弃且不占槽
+    // len == 0 or null resp is safely ignored without taking a slot
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(ep1, r1, 0U));
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(ep1, nullptr, 3U));
+
+    // 此时 2 个 IN 槽已被 r1（在途）与 r2（排队）占满，再提交 4 条填满全部暂存槽
+    // Both IN slots are occupied by r1 (in flight) and r2 (queued); next 4 fill
+    // resp_pool_
+    TEST_ASSERT(b.hw.ep1_in.inflight);
+    for (uint8_t i = 0U; i < 4U; ++i)
+    {
+      const uint8_t ri[] = {INFO, 1U, static_cast<uint8_t>(0xA0U + i)};
+      TEST_ASSERT(b.dap.SubmitAsyncResponse(ep1, ri, sizeof(ri)));
+    }
+    // resp_pool_ 已满：第 5 次提交返回 false / resp_pool_ is full: 5th submit returns
+    // false
+    const uint8_t r_extra[] = {INFO, 1U, 0xEEU};
+    TEST_ASSERT(!b.dap.SubmitAsyncResponse(ep1, r_extra, sizeof(r_extra)));
+    // InDone 之前 cmd_sem_ 无残留令牌 / No leaked cmd_sem_ tokens before InDone
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+    // 完成 1 个 IN 传输释放暂存槽并通知 cmd_sem_，随后重试提交成功
+    // Completing one IN frees a staging slot and posts cmd_sem_; retry succeeds
+    InDone(b.dev, b.hw.ep1_in);
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::OK);
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(ep1, r_extra, sizeof(r_extra)));
+
+    b.DrainIn();
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+    const auto resps = Responses(b.hw.ep1_in);
+    TEST_ASSERT(resps.size() == 7U);
+    TEST_ASSERT(resps[0] == (Bytes{INFO, 1U, 0x11U}));
+    TEST_ASSERT(resps[1] == (Bytes{INFO, 2U, 0x22U, 0x33U}));
+    TEST_ASSERT(resps[2] == (Bytes{INFO, 1U, 0xA0U}));
+    TEST_ASSERT(resps[3] == (Bytes{INFO, 1U, 0xA1U}));
+    TEST_ASSERT(resps[4] == (Bytes{INFO, 1U, 0xA2U}));
+    TEST_ASSERT(resps[5] == (Bytes{INFO, 1U, 0xA3U}));
+    TEST_ASSERT(resps[6] == (Bytes{INFO, 1U, 0xEEU}));
+  }
+
+  // 2. 旧 epoch 静默丢弃且不泄漏 resp_pool_ 与 staged_outstanding_
+  // Stale epoch is dropped silently without leaking resp_pool_ or staged_outstanding_
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    uint8_t buf[64] = {};
+    uint16_t len = 0U;
+    uint32_t old_epoch = 0U;
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, old_epoch));
+
+    // 解绑后用旧 epoch 提交：返回 true、不发响应 / Unbound submit returns true, sends
+    // nothing
+    SetConfiguration(b.dev, b.hw, 0U);
+    const uint8_t stale[] = {INFO, 1U, 0x99U};
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(old_epoch, stale, sizeof(stale)));
+    TEST_ASSERT(Responses(b.hw.ep1_in).empty());
+
+    // 重新绑定：再多次用旧 epoch 提交仍返回 true 且不占 resp_pool_/staged_outstanding_
+    // Rebind: repeated stale submits return true and leak neither resp_pool_ nor counter
+    SetConfiguration(b.dev, b.hw, 1U);
+    Run(b.dap);
+    for (int i = 0; i < 8; ++i)
+    {
+      TEST_ASSERT(b.dap.SubmitAsyncResponse(old_epoch, stale, sizeof(stale)));
+    }
+    TEST_ASSERT(!b.hw.ep1_in.inflight);
+    TEST_ASSERT(Responses(b.hw.ep1_in).empty());
+
+    // 新会话仍可完整使用 2 个 IN 槽 + 全部 4 个暂存槽，且清空后 Step 直写 IN 槽正常
+    // New session has all 2 IN + 4 staging slots intact and direct IN submit works
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    uint32_t new_epoch = 0U;
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, new_epoch));
+    TEST_ASSERT(new_epoch != old_epoch);
+    for (uint8_t i = 0U; i < 6U; ++i)
+    {
+      const uint8_t ok_resp[] = {INFO, 1U, i};
+      TEST_ASSERT(b.dap.SubmitAsyncResponse(new_epoch, ok_resp, sizeof(ok_resp)));
+    }
+    b.DrainIn();
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 6U);
+    // staged_outstanding_ 已归零：普通 Step 直接走 IN 槽（不触发额外 OnService 发送）
+    // staged_outstanding_ is 0: normal Step uses direct IN slot cleanly
+    b.Send({INFO, PACKET_COUNT_ID});
+    b.DrainIn();
+    TEST_ASSERT(Responses(b.hw.ep1_in).size() == 7U);
+  }
+
+  // 3. cur_cmd_ 占用时 TryTakeCommand 拒取，不破坏待执行的 cur_cmd_
+  // While cur_cmd_ is held by Step, TryTakeCommand refuses without disturbing cur_cmd_
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    for (int i = 0; i < 6; ++i)
+    {
+      b.Send({INFO, PACKET_COUNT_ID});
+    }
+    HostOut(b.dev, b.hw.ep2_out, {INFO, VENDOR_ID});
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    TEST_ASSERT(b.dap.Step(0) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(b.dap.HasPendingStepCommand());
+
+    uint8_t buf[64] = {};
+    uint16_t len = 0U;
+    uint32_t epoch = 0U;
+    TEST_ASSERT(!b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+    TEST_ASSERT(b.dap.HasPendingStepCommand());
+
+    // 放开一个 IN 槽后 Step 完成 VENDOR_ID，随后 TryTakeCommand 可正常取到下一条命令
+    // Freeing an IN slot lets Step finish VENDOR_ID, then TryTakeCommand takes the next
+    InDone(b.dev, b.hw.ep1_in);
+    TEST_ASSERT(b.dap.Step(0) == ErrorCode::OK);
+    TEST_ASSERT(!b.dap.HasPendingStepCommand());
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+    TEST_ASSERT(len == 2U && buf[0] == INFO && buf[1] == PACKET_COUNT_ID);
+    b.DrainIn();
+  }
+
+  // 4. out_buf == nullptr 拒取不丢命令；len > cap 释放命令槽并恢复 held_ OUT 包
+  // Null out_buf refuses without dropping; len > cap releases slot and drains held OUT
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+
+    // 发 6 条命令：4 条进命令池，2 条被 held_ 留住导致 ep2_out 停止挂接收
+    // Send 6 commands: 4 fill cmd_pool_, 2 stay in held_ so ep2_out has no armed receive
+    HostOut(b.dev, b.hw.ep2_out, {SWJ_SEQUENCE, 16U, 0x11U, 0x22U});  // 4 bytes
+    for (int i = 0; i < 4; ++i)
+    {
+      HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    }
+    HostOut(b.dev, b.hw.ep2_out, {INFO, VENDOR_ID});
+    TEST_ASSERT(!b.hw.ep2_out.inflight);
+
+    uint16_t len = 0U;
+    uint32_t epoch = 0U;
+    TEST_ASSERT(!b.dap.TryTakeCommand(nullptr, 64U, len, epoch));
+    TEST_ASSERT(!b.hw.ep2_out.inflight);
+
+    // 用 cap=2 取第一条 4 字节命令：返回 false、释放槽、通过 RequestService 排空 1 个
+    // held_ Take first 4-byte command with cap=2: fails, releases slot, drains one held
+    // packet
+    uint8_t small_buf[2] = {};
+    TEST_ASSERT(!b.dap.TryTakeCommand(small_buf, sizeof(small_buf), len, epoch));
+    TEST_ASSERT(b.hw.ep2_out.inflight);
+
+    // 剩余 5 条（4 条 PACKET_COUNT + 1 条 VENDOR_ID）均可正常取出
+    // All 5 remaining commands (4 PACKET_COUNT + 1 VENDOR_ID) are taken in order
+    uint8_t buf[64] = {};
+    for (int i = 0; i < 4; ++i)
+    {
+      TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+      TEST_ASSERT(len == 2U && buf[0] == INFO && buf[1] == PACKET_COUNT_ID);
+    }
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+    TEST_ASSERT(len == 2U && buf[0] == INFO && buf[1] == VENDOR_ID);
+    TEST_ASSERT(!b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+  }
+
+  // 5. 连续 64+ 次 Step(0) 快路径与 TryTakeCommand+SubmitAsyncResponse 异步流水均不泄
+  //    漏 cmd_sem_ 令牌；cur_cmd_ 等槽恢复后亦无残留令牌
+  // 64+ fast-path Step(0) calls and 64+ TryTakeCommand+SubmitAsyncResponse calls leak
+  // zero cmd_sem_ tokens; recovering a waiting cur_cmd_ also leaves zero stale tokens
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+    for (int i = 0; i < 72; ++i)
+    {
+      HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+      TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::OK);
+      TEST_ASSERT(b.dap.Step(0) == ErrorCode::OK);
+      InDone(b.dev, b.hw.ep1_in);
+    }
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+    uint8_t buf[64] = {};
+    uint16_t len = 0U;
+    uint32_t epoch = 0U;
+    const uint8_t ok_resp[] = {INFO, 1U, 0x04U};
+    for (int i = 0; i < 72; ++i)
+    {
+      HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+      TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+      TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, ok_resp, sizeof(ok_resp)));
+      InDone(b.dev, b.hw.ep1_in);
+    }
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+    // Step(0) 遇满暂存池返 TIMEOUT -> InDone 释放 -> Step(0) 恢复完成，cmd_sem_ 归零
+    // Step(0) full-pool TIMEOUT -> InDone frees slot -> Step(0) completes with 0 tokens
+    for (int i = 0; i < 6; ++i)
+    {
+      b.Send({INFO, PACKET_COUNT_ID});
+    }
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    TEST_ASSERT(b.dap.Step(0) == ErrorCode::TIMEOUT);
+    TEST_ASSERT(b.dap.HasPendingStepCommand());
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+    InDone(b.dev, b.hw.ep1_in);
+    TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::OK);
+    TEST_ASSERT(b.dap.Step(0) == ErrorCode::OK);
+    TEST_ASSERT(!b.dap.HasPendingStepCommand());
+    b.DrainIn();
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+  }
+
+  // 6. SubmitAsyncResponse 按有效 GetDapPacketSize() 截断响应长度（与 ExecuteCurrent
+  // 一致） SubmitAsyncResponse clips response length by GetDapPacketSize() like
+  // ExecuteCurrent
+  {
+    V2Bench b(Speed::FULL, USBSpec::USB_2_0, 512U);
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_SIZE_ID});
+    uint8_t buf[64] = {};
+    uint16_t len = 0U;
+    uint32_t epoch = 0U;
+    TEST_ASSERT(b.dap.TryTakeCommand(buf, sizeof(buf), len, epoch));
+
+    Bytes oversized(300U, 0x5CU);
+    oversized[0] = INFO;
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, oversized.data(),
+                                          static_cast<uint16_t>(oversized.size())));
+    b.DrainIn();
+    const auto resps = Responses(b.hw.ep1_in);
+    TEST_ASSERT(resps.size() == 1U && resps[0].size() == 256U && resps[0][0] == INFO &&
+                resps[0][255] == 0x5CU);
+  }
+}
+
+/**
+ * @brief 异步响应等暂存槽背压期间（async_resp_waiting_ != 0）即使命令队列非空也不空转
+ *        Backpressure regression (Greptile Issue 1): while SubmitAsyncResponse waits on
+ *        full staging slots, queued OUT commands must not cause WaitForWork(consume_wake)
+ *        to return OK immediately and busy-spin
+ */
+void TestV2AsyncRespBackpressureNoSpin()
+{
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);
+
+  // 发 3 条命令先填满 2 个 IN 槽 + 1 个暂存槽（并再放 1 条待取命令在 cmd_pool_ 里）
+  // Queue 4 commands; take 2 to occupy IN, submit 4 more staged responses to fill pool,
+  // and keep the 3rd/4th commands queued inside cmd_pool_ (cmd_queued_ != 0)
+  for (int i = 0; i < 4; ++i)
+  {
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+  }
+  uint8_t cmd_buf[64] = {};
+  uint16_t cmd_len = 0U;
+  uint32_t epoch = 0U;
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  // 此刻仍有 2 条命令留在 cmd_pool_ (cmd_queued_ == 2) / 2 commands remain queued
+  for (uint8_t i = 0U; i < 6U; ++i)
+  {
+    const uint8_t ok_resp[] = {INFO, 1U, i};
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, ok_resp, sizeof(ok_resp)));
+  }
+
+  // 再提交第 7 条触发暂存池满（async_resp_waiting_ = 1）
+  // 7th submit hits full staging pool and arms async_resp_waiting_ = 1
+  const uint8_t blocked_resp[] = {INFO, 1U, 0xEEU};
+  TEST_ASSERT(!b.dap.SubmitAsyncResponse(epoch, blocked_resp, sizeof(blocked_resp)));
+
+  // 虽然 cmd_queued_ != 0，非阻塞 WaitForWork(0, true) 必须返回 TIMEOUT（不得空转）
+  // Even though cmd_queued_ != 0, WaitForWork(0, true) must return TIMEOUT (no spin)
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  // 阻塞调用 WaitForWork(1000, true) 必须真正挂起 WaitArmed()，直到 InDone 释放暂存槽
+  // Blocking WaitForWork(1000, true) must arm sleep until InDone frees a staging slot
+  std::atomic<uint32_t> wait_res{99U};
+  std::thread waiter(
+      [&]
+      {
+        const ErrorCode ec = b.dap.WaitForWork(1000U, true);
+        wait_res.store(static_cast<uint32_t>(ec), std::memory_order_release);
+      });
+  TEST_ASSERT(WaitUntil([&] { return b.dap.WaitArmed(); }));
+  InDone(b.dev, b.hw.ep1_in);
+  waiter.join();
+  TEST_ASSERT(wait_res.load(std::memory_order_acquire) ==
+              static_cast<uint32_t>(ErrorCode::OK));
+
+  // 在尚未重试 SubmitAsyncResponse 前，即使 cmd_queued_ != 0 再次非阻塞
+  // WaitForWork(0, true) 也必须返回 TIMEOUT（resp_seq 已消费且不可清除背压标志）
+  // Before retrying SubmitAsyncResponse, an immediate 2nd WaitForWork(0, true) must
+  // return TIMEOUT even though cmd_queued_ != 0
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  // 重试提交成功后 async_resp_waiting_ 清零，其余待取命令立即可被 WaitForWork 感知
+  // Retry submit clears async_resp_waiting_, so remaining queued commands become visible
+  TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, blocked_resp, sizeof(blocked_resp)));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  b.DrainIn();
+  TEST_ASSERT(Responses(b.hw.ep1_in).size() == 7U);
+
+  // 背压触发后若重试提交为空响应，也必须清零 async_resp_waiting_
+  // Clearing backpressure via an empty/null retry must restore queued command visibility
+  for (uint8_t i = 0U; i < 6U; ++i)
+  {
+    const uint8_t ok_resp[] = {INFO, 1U, static_cast<uint8_t>(0xB0U + i)};
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, ok_resp, sizeof(ok_resp)));
+  }
+  HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+  TEST_ASSERT(!b.dap.SubmitAsyncResponse(epoch, blocked_resp, sizeof(blocked_resp)));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, nullptr, 0U));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  b.DrainIn();
+  TEST_ASSERT(Responses(b.hw.ep1_in).size() == 13U);
+}
+
+template <typename WorkerFn>
+void RunConcurrentInterleaving(size_t count, WorkerFn&& make_worker,
+                               bool run_initial_sync = false)
+{
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  if (run_initial_sync)
+  {
+    Run(b.dap);
+  }
+  const std::vector<Exchange> script = Script(count);
+  const size_t total = StreamLength(script);
+  size_t next = 0U;  // 仅 owner / Owner only
+  std::atomic<uint32_t> stop{0U};
+
+  auto irq = [&](bool isr)
+  {
+    if (b.hw.ep1_in.inflight)
+    {
+      b.hw.ep1_in.Done(isr, b.hw.ep1_in.LastLength());
+    }
+    if (b.hw.ep2_out.inflight && next < script.size())
+    {
+      b.hw.ep2_out.HostSends(isr, script[next++].command);
+    }
+  };
+
+  std::thread worker = make_worker(b, stop);
+  std::thread interrupt(
+      [&]
+      {
+        while (stop.load(std::memory_order_acquire) == 0U)
+        {
+          b.dev.Irq(irq);
+        }
+      });
+
+  TEST_ASSERT(WaitUntil([&] { return b.hw.ep1_in.transfer_count.load() >= total; }, 120));
+  stop.store(1U, std::memory_order_release);
+  worker.join();
+  interrupt.join();
+
+  CheckStream(b.hw.ep1_in.transfers, script);
+  TEST_ASSERT(!b.dap.HasPendingStepCommand());
+  TEST_ASSERT(b.dap.Step(0U) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.Step(10U) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+}
+
+/**
+ * @brief Owner 与 Step 并发交错：覆盖 fast-path Step / WaitForWork 阻塞及
+ *        TryTakeCommand / SubmitAsyncResponse 异步流水；空闲后 Step(0/10) 与
+ *        WaitForWork(0) 严格返回 TIMEOUT（无残留令牌或虚假 OK）
+ *        Owner vs Step concurrent interleaving: covers fast-path Step / WaitForWork
+ *        blocking and TryTakeCommand / SubmitAsyncResponse pipeline; once idle, Step
+ *        and WaitForWork strictly return TIMEOUT with no phantom tokens or spurious OK
+ */
+void TestV2OwnerStepInterleaving()
+{
+  // 1. 并发 Step(0) + WaitForWork(2, false) / 阻塞 Step(2) 与 Owner 无休眠交错
+  // Concurrent Step(0)+WaitForWork(2, false) and Step(2) interleaved with tight Owner
+  std::atomic<uint32_t> spurious_ok{0U};
+  RunConcurrentInterleaving(
+      400U,
+      [&](V2Bench& b, std::atomic<uint32_t>& stop)
+      {
+        return std::thread(
+            [&]
+            {
+              uint32_t iter = 0U;
+              while (stop.load(std::memory_order_acquire) == 0U)
+              {
+                if ((iter++ & 1U) == 0U)
+                {
+                  if (b.dap.WaitForWork(2U, false) == ErrorCode::OK &&
+                      b.dap.Step(0U) != ErrorCode::OK)
+                  {
+                    std::this_thread::yield();
+                  }
+                }
+                else
+                {
+                  (void)b.dap.Step(2U);
+                }
+              }
+              if (b.dap.Step(0U) == ErrorCode::OK)
+              {
+                spurious_ok.fetch_add(1U, std::memory_order_release);
+              }
+            });
+      },
+      false);
+  TEST_ASSERT(spurious_ok.load(std::memory_order_acquire) == 0U);
+
+  // 2. 并发 Owner 与 TryTakeCommand / SubmitAsyncResponse + WaitForWork(2, true)
+  // Concurrent Owner with TryTakeCommand / SubmitAsyncResponse + WaitForWork(2, true)
+  RunConcurrentInterleaving(
+      300U,
+      [](V2Bench& b, std::atomic<uint32_t>& stop)
+      {
+        return std::thread(
+            [&]
+            {
+              uint8_t cmd[1024] = {};
+              uint8_t resp[1024] = {};
+              uint16_t cmd_len = 0U;
+              uint32_t cmd_epoch = 0U;
+              bool pending_resp = false;
+              uint16_t pending_len = 0U;
+              uint32_t pending_epoch = 0U;
+
+              while (stop.load(std::memory_order_acquire) == 0U)
+              {
+                if (pending_resp)
+                {
+                  if (b.dap.SubmitAsyncResponse(pending_epoch, resp, pending_len))
+                  {
+                    pending_resp = false;
+                  }
+                  else
+                  {
+                    (void)b.dap.WaitForWork(2U, true);
+                  }
+                  continue;
+                }
+                if (b.dap.TryTakeCommand(cmd, sizeof(cmd), cmd_len, cmd_epoch))
+                {
+                  uint16_t rlen = 0U;
+                  (void)b.dap.ExecuteExternal(cmd, cmd_len, resp, sizeof(resp), rlen);
+                  if (rlen > 0U && !b.dap.SubmitAsyncResponse(cmd_epoch, resp, rlen))
+                  {
+                    pending_resp = true;
+                    pending_len = rlen;
+                    pending_epoch = cmd_epoch;
+                  }
+                  continue;
+                }
+                (void)b.dap.WaitForWork(2U, true);
+              }
+            });
+      },
+      true);
+}
+
+/**
+ * @brief Phase 2 等响应槽期间解绑（ResetChannels）应放弃旧命令而不误执行
+ *        Phase 2 unbind (ResetChannels) while waiting for a response slot must abandon
+ *        the stale command without executing it
+ */
+void TestV2Phase2ResetChannelsUnbind()
+{
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);
+
+  std::atomic<uint32_t> hook_calls{0U};
+  b.dap.SetCommandHook(
+      +[](void* ctx, const uint8_t* req, uint16_t req_len, uint8_t* resp, uint16_t cap,
+          uint16_t& out_len) -> bool
+      {
+        if (req_len >= 1U && req[0] == 0x80U && cap >= 2U)
+        {
+          static_cast<std::atomic<uint32_t>*>(ctx)->fetch_add(1U,
+                                                              std::memory_order_acq_rel);
+          resp[0] = 0x80U;
+          resp[1] = 0x00U;
+          out_len = 2U;
+          return true;
+        }
+        return false;
+      },
+      &hook_calls);
+
+  // 填满 2 个 IN 槽 + 4 个暂存槽，再投递 0x80 厂商命令使其在 Phase 2 等响应槽
+  // Fill both IN slots + all 4 staging slots, then enqueue 0x80 vendor cmd so Phase 2
+  // blocks waiting for a response slot
+  for (int i = 0; i < 6; ++i)
+  {
+    b.Send({INFO, PACKET_COUNT_ID});
+  }
+  TEST_ASSERT(b.hw.ep1_in.inflight);
+  HostOut(b.dev, b.hw.ep2_out, {0x80U});
+  TEST_ASSERT(b.dap.Step(0U) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.HasPendingStepCommand());
+  TEST_ASSERT(hook_calls.load(std::memory_order_acquire) == 0U);
+
+  // 另起线程阻塞在 Step(1000)，挂起后在 owner 端解绑（ResetChannels）
+  // Block in Step(1000), then unbind on the owner thread once armed
+  std::atomic<uint32_t> step_res{99U};
+  std::thread stepper(
+      [&]
+      {
+        const ErrorCode ec = b.dap.Step(1000U);
+        step_res.store(static_cast<uint32_t>(ec), std::memory_order_release);
+      });
+  TEST_ASSERT(WaitUntil([&] { return b.dap.WaitArmed(); }));
+  SetConfiguration(b.dev, b.hw, 0U);
+  stepper.join();
+
+  TEST_ASSERT(step_res.load(std::memory_order_acquire) ==
+              static_cast<uint32_t>(ErrorCode::OK));
+  TEST_ASSERT(!b.dap.HasPendingStepCommand());
+  TEST_ASSERT(hook_calls.load(std::memory_order_acquire) == 0U);
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  // 重新绑定后新会话正常执行 / Re-enumerate and execute cleanly in new session
+  SetConfiguration(b.dev, b.hw, 1U);
+  TEST_ASSERT(b.dap.Step(0U) == ErrorCode::OK);
+  HostOut(b.dev, b.hw.ep2_out, {0x80U});
+  TEST_ASSERT(b.dap.Step(0U) == ErrorCode::OK);
+  TEST_ASSERT(hook_calls.load(std::memory_order_acquire) == 1U);
+}
+
+/**
+ * @brief P0-1: consume_wake == false 下异步响应背压等待必须抑制 queued 命令空转，
+ *        且 InDone 释槽后应立刻唤醒；重连提交前再次 WaitForWork(0, false) 不空转 /
+ *        With consume_wake == false, async response backpressure must suppress queued
+ *        command spins and wake on InDone without spinning on an immediate re-poll
+ */
+void TestV2AsyncRespBackpressureNoSpinConsumeFalse()
+{
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);
+
+  for (int i = 0; i < 4; ++i)
+  {
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+  }
+  uint8_t cmd_buf[64] = {};
+  uint16_t cmd_len = 0U;
+  uint32_t epoch = 0U;
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  for (uint8_t i = 0U; i < 6U; ++i)
+  {
+    const uint8_t ok_resp[] = {INFO, 1U, i};
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, ok_resp, sizeof(ok_resp)));
+  }
+
+  const uint8_t blocked_resp[] = {INFO, 1U, 0xEEU};
+  TEST_ASSERT(!b.dap.SubmitAsyncResponse(epoch, blocked_resp, sizeof(blocked_resp)));
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
+
+  std::atomic<uint32_t> wait_res{99U};
+  std::thread waiter(
+      [&]
+      {
+        const ErrorCode ec = b.dap.WaitForWork(1000U, false);
+        wait_res.store(static_cast<uint32_t>(ec), std::memory_order_release);
+      });
+  TEST_ASSERT(WaitUntil([&] { return b.dap.WaitArmed(); }));
+  InDone(b.dev, b.hw.ep1_in);
+  waiter.join();
+  TEST_ASSERT(wait_res.load(std::memory_order_acquire) ==
+              static_cast<uint32_t>(ErrorCode::OK));
+
+  // consume_wake == false 为非消费窥视：响应槽已释放且未调用
+  // Wait(true)/SubmitAsyncResponse 前，Wait(0, false) 与随后的 Wait(0, true) 均应返回
+  // OK（不丢失 Executor::Run() 唤醒）； 一旦 Wait(0, true) 消费唤醒，二次 Wait(0, true)
+  // 在重试 SubmitAsyncResponse 前保持 TIMEOUT。
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, blocked_resp, sizeof(blocked_resp)));
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
+
+  b.DrainIn();
+  TEST_ASSERT(Responses(b.hw.ep1_in).size() == 7U);
+}
+
+/**
+ * @brief P1-1: 空队列且 USB 重绑后 TryTakeCommand 须同步 session_epoch_，使
+ *        WaitForWork(0, true) 返回 TIMEOUT 而非永久空转 /
+ *        On an empty queue after USB unbind, TryTakeCommand must sync session_epoch_
+ *        so WaitForWork(0, true) returns TIMEOUT rather than spinning
+ */
+void TestV2TryTakeEmptyEpochSync()
+{
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);
+
+  SetConfiguration(b.dev, b.hw, 0U);
+
+  uint8_t cmd_buf[64] = {};
+  uint16_t cmd_len = 0U;
+  uint32_t epoch = 0U;
+  TEST_ASSERT(!b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  SetConfiguration(b.dev, b.hw, 1U);
+  TEST_ASSERT(!b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+}
+
+/**
+ * @brief P1-4: SessionResetGate 返回 false 时 USB 解绑不得中断在执行的外部 TRANSFER，
+ *        而在途 USB Step() TRANSFER 则必须被及时中止 /
+ *        When SessionResetGate returns false, UnbindEndpoints must not abort an active
+ *        ExecuteExternal TRANSFER, whereas an in-flight USB Step() TRANSFER is aborted
+ */
+void TestV2ExternalTransferNotAbortedByUnbind()
+{
+  struct HookSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    std::function<void(unsigned)> on_transfer;
+
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (on_transfer)
+      {
+        on_transfer(transfer_calls);
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  bool allow_reset = false;
+  auto gate = [](void* raw) -> bool { return *static_cast<bool*>(raw); };
+
+  Hw hw;
+  HookSwd swd;
+  LibXR::USB::DapLinkV2Class<HookSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+  FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+  dap.SetSessionResetGate(gate, &allow_reset);
+  Enumerate(dev, hw);
+  Run(dap);
+
+  uint8_t resp[64] = {};
+  uint16_t out_len = 0U;
+  const uint8_t conn[] = {CONNECT, SWD};
+  TEST_ASSERT(dap.ExecuteExternal(conn, sizeof(conn), resp, sizeof(resp), out_len) ==
+              ErrorCode::OK);
+
+  const uint8_t xfer2[] = {TRANSFER, 0U, 2U, LibXR::USB::DapLinkV2Def::DAP_TRANSFER_RNW,
+                           LibXR::USB::DapLinkV2Def::DAP_TRANSFER_RNW};
+  bool did_unbind = false;
+  swd.on_transfer = [&](unsigned n)
+  {
+    if (n == 1U && !did_unbind)
+    {
+      did_unbind = true;
+      SetConfiguration(dev, hw, 0U);
+    }
+  };
+  TEST_ASSERT(dap.ExecuteExternal(xfer2, sizeof(xfer2), resp, sizeof(resp), out_len) ==
+              ErrorCode::OK);
+  TEST_ASSERT(did_unbind);
+  TEST_ASSERT(swd.transfer_calls == 2U);
+  TEST_ASSERT(resp[1] == 2U && resp[2] == LibXR::USB::DapLinkV2Def::DAP_TRANSFER_OK);
+
+  // 允许复位 + 重绑后再测 USB Step() 途中解绑会中止剩余 TRANSFER
+  // Rebind and test that unbind mid USB Step() TRANSFER aborts remaining ops
+  allow_reset = true;
+  SetConfiguration(dev, hw, 1U);
+  Run(dap);
+  HostOut(dev, hw.ep2_out, Bytes(conn, conn + sizeof(conn)));
+  Run(dap);
+  for (size_t g = 0; hw.ep1_in.inflight && g < 100U; ++g)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+
+  swd.transfer_calls = 0U;
+  did_unbind = false;
+  swd.on_transfer = [&](unsigned n)
+  {
+    if (n == 1U && !did_unbind)
+    {
+      did_unbind = true;
+      SetConfiguration(dev, hw, 0U);
+    }
+  };
+  HostOut(dev, hw.ep2_out, Bytes(xfer2, xfer2 + sizeof(xfer2)));
+  Run(dap);
+  TEST_ASSERT(did_unbind);
+  TEST_ASSERT(swd.transfer_calls == 1U);
+}
+
+/**
+ * @brief P0-2: JTAG_CONFIGURE 拒绝 ir_len==0 或 ir_len==33 并保留原扫描链状态；
+ *        JtagDp::SelectIr 直接传入非法 ir_bits 返回 ARG_ERR /
+ *        JTAG_CONFIGURE rejects ir_len==0 or 33 while preserving prior chain state;
+ *        JtagDp::SelectIr returns ARG_ERR for invalid ir_bits
+ */
+void TestV2JtagConfigureValidation()
+{
+  namespace JSim = LibXR::Debug::Sim;
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+  constexpr uint8_t JTAG_CONFIGURE = static_cast<uint8_t>(CommandId::JTAG_CONFIGURE);
+  constexpr uint8_t JTAG_IDCODE = static_cast<uint8_t>(CommandId::JTAG_IDCODE);
+  constexpr uint8_t JTAG_PORT = static_cast<uint8_t>(Port::JTAG);
+
+  JSim::JtagTarget target({
+      JSim::JtagTapSpec{5U, 0x1BA00477U, 0x01U, false},
+      JSim::JtagTapSpec{4U, JSim::JtagDebugPort::JTAG_DP_IDCODE,
+                        LibXR::Debug::JtagProtocol::JTAG_IR_IDCODE, true},
+  });
+  JSim::SimTckPin tck(target.wire);
+  JSim::SimTmsPin tms(target.wire);
+  JSim::SimTdiPin tdi(target.wire);
+  JSim::SimTdoPin tdo(target.wire);
+  LibXR::Debug::JtagGeneralGPIO<JSim::SimTckPin, JSim::SimTmsPin, JSim::SimTdiPin,
+                                JSim::SimTdoPin>
+      jtag(tck, tms, tdi, tdo, 0U);
+
+  V2Bench b;
+  b.dap.SetJtag(&jtag);
+  Enumerate(b.dev, b.hw);
+
+  TEST_ASSERT(ExchangeDapCmd(b, {CONNECT, JTAG_PORT}, false)[1] == JTAG_PORT);
+  TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 2U, 5U, 4U}, false)[1] == 0U);
+  TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 1U, 33U}, false)[1] == 0xFFU);
+  TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 2U, 4U, 0U}, false)[1] == 0xFFU);
+
+  // 非法配置不得破坏原有 2-TAP 链 / Invalid configure must leave prior chain intact
+  const Bytes id1 = ExchangeDapCmd(b, {JTAG_IDCODE, 1U}, false);
+  TEST_ASSERT(id1[0] == JTAG_IDCODE && id1[1] == 0U &&
+              ReadLe32(id1, 2U) == JSim::JtagDebugPort::JTAG_DP_IDCODE);
+
+  // 直接校验 JtagDp 对越界 ir_bits 的防御 / Direct JtagDp check for out-of-range ir_bits
+  uint8_t bad_lens[1] = {33U};
+  LibXR::Debug::JtagProtocol::ChainConfig bad_chain{};
+  bad_chain.count = 1U;
+  bad_chain.index = 0U;
+  bad_chain.ir_length = bad_lens;
+  LibXR::Debug::JtagDp dp(jtag, &bad_chain);
+  LibXR::Debug::JtagProtocol::Response jresp = {};
+  TEST_ASSERT(dp.Transfer(LibXR::Debug::JtagProtocol::MakeDpRequest(true, 0U, 0U),
+                          jresp) == ErrorCode::ARG_ERR);
+}
+
+/**
+ * @brief P1-5 & P1-7: AP 块读 i>=1 校验失败不读 RDBUFF 且不错位；TransferTxnFast
+ *        遵守 wait_retry=0 并在每次尝试后插入 idle_cycles /
+ *        SWD AP block read parity failure on i>=1 avoids RDBUFF read/shift;
+ *        TransferTxnFast obeys wait_retry=0 and inserts idle_cycles per attempt
+ */
+void TestV2SwdBlockApReadParityAndFastRetryIdle()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct DetailedSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    unsigned rdbuff_calls = 0U;
+    unsigned idle_cycles_sum = 0U;
+    std::function<void(const LibXR::Debug::SwdProtocol::Request&,
+                       LibXR::Debug::SwdProtocol::Response&, unsigned)>
+        handler;
+
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (req.port == LibXR::Debug::SwdProtocol::Port::DP && req.rnw && req.addr2b == 3U)
+      {
+        ++rdbuff_calls;
+      }
+      if (handler)
+      {
+        handler(req, resp, transfer_calls);
+        return ErrorCode::OK;
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+
+    void IdleClocks(uint32_t cycles) override { idle_cycles_sum += cycles; }
+  };
+
+  Hw hw;
+  DetailedSwd swd;
+  LibXR::USB::DapLinkV2Class<DetailedSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+  FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+
+  uint8_t resp[64] = {};
+  uint16_t out_len = 0U;
+  const uint8_t conn[] = {CONNECT, SWD};
+  TEST_ASSERT(dap.ExecuteExternal(conn, sizeof(conn), resp, sizeof(resp), out_len) ==
+              ErrorCode::OK);
+
+  // P1-5 Case A: i == 1 返回 Ack::OK 但 !parity_ok -> done=0, 无 RDBUFF 补读
+  swd.transfer_calls = 0U;
+  swd.rdbuff_calls = 0U;
+  swd.handler = [](const LibXR::Debug::SwdProtocol::Request&,
+                   LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+  {
+    r.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+    r.parity_ok = (n != 2U);
+    r.rdata = 0xDEAD0000U + n;
+  };
+  const uint8_t blk_ap_read3[] = {
+      TRANSFER_BLOCK, 0U, 3U, 0U,
+      static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
+                           DDef::DAP_TRANSFER_A2 | DDef::DAP_TRANSFER_A3)};
+  TEST_ASSERT(dap.ExecuteExternal(blk_ap_read3, sizeof(blk_ap_read3), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT((resp[1] | (resp[2] << 8U)) == 0U);
+  TEST_ASSERT(resp[3] == (DDef::DAP_TRANSFER_OK | DDef::DAP_TRANSFER_ERROR));
+  TEST_ASSERT(out_len == 4U);
+  TEST_ASSERT(swd.rdbuff_calls == 0U);
+
+  // P1-5 Case B: i == 1 成功返回 word 0，i == 2 返回 Ack::OK && !parity_ok -> done=1
+  swd.transfer_calls = 0U;
+  swd.rdbuff_calls = 0U;
+  swd.handler = [](const LibXR::Debug::SwdProtocol::Request&,
+                   LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+  {
+    r.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+    r.parity_ok = (n != 3U);
+    r.rdata = (n == 2U) ? 0x11223344U : 0xBAD00000U;
+  };
+  TEST_ASSERT(dap.ExecuteExternal(blk_ap_read3, sizeof(blk_ap_read3), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT((resp[1] | (resp[2] << 8U)) == 1U);
+  TEST_ASSERT(resp[3] == (DDef::DAP_TRANSFER_OK | DDef::DAP_TRANSFER_ERROR));
+  TEST_ASSERT(out_len == 8U);
+  TEST_ASSERT((static_cast<uint32_t>(resp[4]) | (static_cast<uint32_t>(resp[5]) << 8U) |
+               (static_cast<uint32_t>(resp[6]) << 16U) |
+               (static_cast<uint32_t>(resp[7]) << 24U)) == 0x11223344U);
+  TEST_ASSERT(swd.rdbuff_calls == 0U);
+
+  // P1-7: TRANSFER_CONFIGURE idle_cycles=3, retry_count=0 -> 1) 每次 OK 插 3 idle；2)
+  // WAIT 不重试
+  const uint8_t cfg[] = {
+      static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 3U, 0U, 0U, 0U, 0U};
+  TEST_ASSERT(dap.ExecuteExternal(cfg, sizeof(cfg), resp, sizeof(resp), out_len) ==
+              ErrorCode::OK);
+
+  swd.transfer_calls = 0U;
+  swd.idle_cycles_sum = 0U;
+  swd.handler = nullptr;
+  const uint8_t blk_ap_read1[] = {
+      TRANSFER_BLOCK, 0U, 1U, 0U,
+      static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
+                           DDef::DAP_TRANSFER_A2 | DDef::DAP_TRANSFER_A3)};
+  TEST_ASSERT(dap.ExecuteExternal(blk_ap_read1, sizeof(blk_ap_read1), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(swd.transfer_calls == 2U);
+  TEST_ASSERT(swd.idle_cycles_sum == 6U);
+
+  swd.transfer_calls = 0U;
+  swd.idle_cycles_sum = 0U;
+  swd.handler = [](const LibXR::Debug::SwdProtocol::Request&,
+                   LibXR::Debug::SwdProtocol::Response& r, unsigned)
+  { r.ack = LibXR::Debug::SwdProtocol::Ack::WAIT; };
+  TEST_ASSERT(dap.ExecuteExternal(blk_ap_read1, sizeof(blk_ap_read1), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(swd.transfer_calls == 1U);
+  TEST_ASSERT(swd.idle_cycles_sum == 3U);
+  TEST_ASSERT(resp[3] == DDef::DAP_TRANSFER_WAIT);
+}
+
+/**
+ * @brief P1-6: SWD 与 JTAG 的 TransferBlock 及 MatchValue 在收到 TRANSFER_ABORT 后必须
+ *        立刻停止且不再产生尾随 AP 检查或 RDBUFF 读取 /
+ *        SWD & JTAG TransferBlock and MatchValue must stop immediately on TRANSFER_ABORT
+ *        without trailing AP checks or RDBUFF reads
+ */
+void TestV2SwdAndJtagAbortInBlockAndMatch()
+{
+  namespace JSim = LibXR::Debug::Sim;
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct AbortHookSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    unsigned rdbuff_calls = 0U;
+    std::function<void(unsigned)> on_transfer;
+
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (req.port == LibXR::Debug::SwdProtocol::Port::DP && req.rnw && req.addr2b == 3U)
+      {
+        ++rdbuff_calls;
+      }
+      if (req.rnw)
+      {
+        resp.rdata = 0x12345678U;
+      }
+      resp.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+      resp.parity_ok = true;
+      if (on_transfer)
+      {
+        on_transfer(transfer_calls);
+      }
+      return ErrorCode::OK;
+    }
+  };
+
+  struct AbortHookJtag : LibXR::Debug::Jtag
+  {
+    explicit AbortHookJtag(LibXR::Debug::Jtag& inner) : inner_(inner) {}
+    ErrorCode SetClockHz(uint32_t hz) override { return inner_.SetClockHz(hz); }
+    void Close() override { inner_.Close(); }
+    ErrorCode ResetTap() override { return inner_.ResetTap(); }
+    ErrorCode GotoState(LibXR::Debug::TapState t) override { return inner_.GotoState(t); }
+    ErrorCode ShiftIR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+    {
+      return inner_.ShiftIR(bits, in_lsb, out_lsb);
+    }
+    ErrorCode ShiftDR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+    {
+      ++dr_calls;
+      if (on_dr)
+      {
+        on_dr(dr_calls);
+      }
+      return inner_.ShiftDR(bits, in_lsb, out_lsb);
+    }
+    ErrorCode Sequence(uint32_t c, bool tms, const uint8_t* tdi, uint8_t* tdo) override
+    {
+      return inner_.Sequence(c, tms, tdi, tdo);
+    }
+    void IdleClocks(uint32_t c) override { inner_.IdleClocks(c); }
+
+    LibXR::Debug::Jtag& inner_;
+    unsigned dr_calls = 0U;
+    std::function<void(unsigned)> on_dr;
+  };
+
+  // SWD: Block AP Read, Block AP Write, MatchValue
+  {
+    Hw hw;
+    AbortHookSwd swd;
+    LibXR::USB::DapLinkV2Class<AbortHookSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+    Run(dap);
+    HostOut(dev, hw.ep2_out,
+            {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 0U, 0U, 10U, 0U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    const Bytes blk_r{
+        TRANSFER_BLOCK, 0U, 4U, 0U,
+        static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
+                             DDef::DAP_TRANSFER_A2 | DDef::DAP_TRANSFER_A3)};
+    swd.transfer_calls = 0U;
+    swd.rdbuff_calls = 0U;
+    swd.on_transfer = [&](unsigned n)
+    {
+      if (n == 2U)
+      {
+        HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+      }
+    };
+    HostOut(dev, hw.ep2_out, blk_r);
+    Run(dap);
+    TEST_ASSERT(hw.ep1_in.inflight);
+    const Bytes r1 = hw.ep1_in.InFlight();
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+    TEST_ASSERT((r1[1] | (r1[2] << 8U)) == 1U && r1[3] == DDef::DAP_TRANSFER_OK);
+    TEST_ASSERT(swd.rdbuff_calls == 0U);
+
+    Bytes blk_w{TRANSFER_BLOCK, 0U, 4U, 0U,
+                static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_A2 |
+                                     DDef::DAP_TRANSFER_A3)};
+    for (uint32_t i = 0; i < 4U; ++i)
+    {
+      AppendLe32(blk_w, 0xA000U + i);
+    }
+    swd.transfer_calls = 0U;
+    swd.rdbuff_calls = 0U;
+    HostOut(dev, hw.ep2_out, blk_w);
+    Run(dap);
+    const Bytes r2 = hw.ep1_in.InFlight();
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+    TEST_ASSERT((r2[1] | (r2[2] << 8U)) == 2U && r2[3] == DDef::DAP_TRANSFER_OK);
+    TEST_ASSERT(swd.rdbuff_calls == 0U);
+
+    Bytes match_req{TRANSFER, 0U, 1U,
+                    static_cast<uint8_t>(DDef::DAP_TRANSFER_RNW | DDef::DAP_TRANSFER_A2 |
+                                         DDef::DAP_TRANSFER_MATCH_VALUE)};
+    AppendLe32(match_req, 0xFFFFFFFFU);  // 不会匹配 FakeSwd 0x12345678
+    swd.transfer_calls = 0U;
+    HostOut(dev, hw.ep2_out, match_req);
+    Run(dap);
+    const Bytes r3 = hw.ep1_in.InFlight();
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+    TEST_ASSERT(swd.transfer_calls == 2U);
+    TEST_ASSERT(r3[2] == DDef::DAP_TRANSFER_OK);
+  }
+
+  // JTAG: Block Read & MatchValue 中止
+  {
+    JSim::JtagTarget target({
+        JSim::JtagTapSpec{4U, JSim::JtagDebugPort::JTAG_DP_IDCODE,
+                          LibXR::Debug::JtagProtocol::JTAG_IR_IDCODE, true},
+    });
+    JSim::SimTckPin tck(target.wire);
+    JSim::SimTmsPin tms(target.wire);
+    JSim::SimTdiPin tdi(target.wire);
+    JSim::SimTdoPin tdo(target.wire);
+    LibXR::Debug::JtagGeneralGPIO<JSim::SimTckPin, JSim::SimTmsPin, JSim::SimTdiPin,
+                                  JSim::SimTdoPin>
+        raw_jtag(tck, tms, tdi, tdo, 0U);
+    AbortHookJtag jtag(raw_jtag);
+
+    Hw hw;
+    FakeSwd swd;
+    LibXR::USB::DapLinkV2Class<FakeSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    dap.SetJtag(&jtag);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    auto run_jtag_cmd = [&](const Bytes& cmd) -> Bytes
+    {
+      HostOut(dev, hw.ep2_out, cmd);
+      Run(dap);
+      TEST_ASSERT(hw.ep1_in.inflight);
+      const Bytes resp = hw.ep1_in.InFlight();
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+      return resp;
+    };
+
+    TEST_ASSERT(run_jtag_cmd({CONNECT, static_cast<uint8_t>(Port::JTAG)})[1] ==
+                static_cast<uint8_t>(Port::JTAG));
+    TEST_ASSERT(
+        run_jtag_cmd({static_cast<uint8_t>(CommandId::JTAG_CONFIGURE), 1U, 4U})[1] == 0U);
+    TEST_ASSERT(run_jtag_cmd({static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U,
+                              10U, 0U, 10U, 0U})[1] == 0U);
+
+    jtag.dr_calls = 0U;
+    jtag.on_dr = [&](unsigned n)
+    {
+      if (n == 2U)
+      {
+        HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+      }
+    };
+    const Bytes jb = run_jtag_cmd(
+        {TRANSFER_BLOCK, 0U, 5U, 0U,
+         static_cast<uint8_t>(DDef::DAP_TRANSFER_RNW | DDef::DAP_TRANSFER_A2)});
+    TEST_ASSERT((jb[1] | (jb[2] << 8U)) < 5U && jb[3] == DDef::DAP_TRANSFER_OK);
+
+    Bytes jm{TRANSFER, 0U, 1U,
+             static_cast<uint8_t>(DDef::DAP_TRANSFER_RNW | DDef::DAP_TRANSFER_A2 |
+                                  DDef::DAP_TRANSFER_MATCH_VALUE)};
+    AppendLe32(jm, 0xCAFEBABEU);
+    jtag.dr_calls = 0U;
+    jtag.on_dr = [&](unsigned n)
+    {
+      if (n == 2U)
+      {
+        HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+      }
+    };
+    const Bytes jmr = run_jtag_cmd(jm);
+    TEST_ASSERT(jtag.dr_calls <= 3U);
+    TEST_ASSERT(jmr[2] == DDef::DAP_TRANSFER_OK);
+  }
+}
+
+/**
+ * @brief P1-8: 全速下正好 64 字节无 ZLP 的 JTAG_SEQUENCE 须立刻成帧，且批命令须接受
+ *        JTAG_CONFIGURE + JTAG_IDCODE + JTAG_SEQUENCE /
+ *        Exactly-64-byte JTAG_SEQUENCE at FS without ZLP must frame immediately, and
+ *        QUEUE/EXECUTE must support JTAG_CONFIGURE + JTAG_IDCODE + JTAG_SEQUENCE
+ */
+void TestV2JtagFullSpeed64AndBatchedQueue()
+{
+  namespace JSim = LibXR::Debug::Sim;
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+  constexpr uint8_t JTAG_SEQUENCE = static_cast<uint8_t>(CommandId::JTAG_SEQUENCE);
+  constexpr uint8_t JTAG_CONFIGURE = static_cast<uint8_t>(CommandId::JTAG_CONFIGURE);
+  constexpr uint8_t JTAG_IDCODE = static_cast<uint8_t>(CommandId::JTAG_IDCODE);
+
+  JSim::JtagTarget target({
+      JSim::JtagTapSpec{4U, JSim::JtagDebugPort::JTAG_DP_IDCODE,
+                        LibXR::Debug::JtagProtocol::JTAG_IR_IDCODE, true},
+  });
+  JSim::SimTckPin tck(target.wire);
+  JSim::SimTmsPin tms(target.wire);
+  JSim::SimTdiPin tdi(target.wire);
+  JSim::SimTdoPin tdo(target.wire);
+  LibXR::Debug::JtagGeneralGPIO<JSim::SimTckPin, JSim::SimTmsPin, JSim::SimTdiPin,
+                                JSim::SimTdoPin>
+      jtag(tck, tms, tdi, tdo, 0U);
+
+  V2Bench b(Speed::FULL);
+  b.dap.SetJtag(&jtag);
+  Enumerate(b.dev, b.hw);
+  TEST_ASSERT(ExchangeDapCmd(b, {CONNECT, static_cast<uint8_t>(Port::JTAG)}, false)[1] ==
+              static_cast<uint8_t>(Port::JTAG));
+
+  // 构造正好 64 字节的 JTAG_SEQUENCE：2 字节头 + 6*9 字节(64 周期 TMS=1) + 1*8 字节(56
+  // 周期) Build an exact 64-byte JTAG_SEQUENCE at FS and verify framing without a closing
+  // ZLP
+  Bytes seq64{JTAG_SEQUENCE, 7U};
+  for (int i = 0; i < 6; ++i)
+  {
+    seq64.push_back(DDef::JTAG_SEQUENCE_TMS);  // cycles=0 -> 64 (8 bytes)
+    for (int j = 0; j < 8; ++j)
+    {
+      seq64.push_back(0x00U);
+    }
+  }
+  seq64.push_back(56U);  // 56 cycles -> 7 bytes
+  for (int j = 0; j < 7; ++j)
+  {
+    seq64.push_back(0x00U);
+  }
+  TEST_ASSERT(seq64.size() == 64U);
+  HostOut(b.dev, b.hw.ep2_out, seq64);
+  Run(b.dap);
+  TEST_ASSERT(b.hw.ep1_in.inflight);
+  TEST_ASSERT(b.hw.ep1_in.InFlight()[0] == JTAG_SEQUENCE &&
+              b.hw.ep1_in.InFlight()[1] == 0U);
+  b.DrainIn();
+
+  // QUEUE_COMMANDS / EXECUTE_COMMANDS 混排 JTAG_CONFIGURE + JTAG_IDCODE + JTAG_SEQUENCE
+  // Batch JTAG_CONFIGURE + JTAG_IDCODE + JTAG_SEQUENCE inside QUEUE_COMMANDS & EXECUTE
+  const Bytes batch_q{QUEUE,
+                      3U,
+                      JTAG_CONFIGURE,
+                      1U,
+                      4U,
+                      JTAG_IDCODE,
+                      0U,
+                      JTAG_SEQUENCE,
+                      1U,
+                      static_cast<uint8_t>(DDef::JTAG_SEQUENCE_TMS | 5U),
+                      0x00U};
+  const Bytes qr = ExchangeDapCmd(b, batch_q, false);
+  TEST_ASSERT(qr[0] == EXECUTE && qr[1] == 3U);
+  TEST_ASSERT(qr[2] == JTAG_CONFIGURE && qr[3] == 0U);
+  TEST_ASSERT(qr[4] == JTAG_IDCODE && qr[5] == 0U &&
+              ReadLe32(qr, 6U) == JSim::JtagDebugPort::JTAG_DP_IDCODE);
+  TEST_ASSERT(qr[10] == JTAG_SEQUENCE && qr[11] == 0U);
+
+  Bytes batch_e = batch_q;
+  batch_e[0] = EXECUTE;
+  const Bytes er = ExchangeDapCmd(b, batch_e, false);
+  TEST_ASSERT(er[0] == EXECUTE && er[1] == 3U);
+  TEST_ASSERT(er[2] == JTAG_CONFIGURE && er[3] == 0U);
+  TEST_ASSERT(er[4] == JTAG_IDCODE && er[5] == 0U &&
+              ReadLe32(er, 6U) == JSim::JtagDebugPort::JTAG_DP_IDCODE);
+  TEST_ASSERT(er[10] == JTAG_SEQUENCE && er[11] == 0U);
+}
+
+/**
+ * @brief P1-9: SyncSession 须恢复 match_mask_、SWD TransferPolicy 及拉低中的物理 nRESET /
+ *        SyncSession must reset match_mask_, SWD TransferPolicy, and held-low nRESET pin
+ */
+void TestV2SyncSessionResetsMaskPolicyAndNreset()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct MockResetGpio : LibXR::GPIO
+  {
+    bool state = true;
+    bool Read() override { return state; }
+    void Write(bool value) override { state = value; }
+    ErrorCode EnableInterrupt() override { return ErrorCode::OK; }
+    ErrorCode DisableInterrupt() override { return ErrorCode::OK; }
+    ErrorCode SetConfig(Configuration) override { return ErrorCode::OK; }
+  };
+
+  Hw hw;
+  FakeSwd swd;
+  MockResetGpio nreset_pin;
+  DapLinkV2Class<FakeSwd> dap(EPNumber::EP1, EPNumber::EP2, swd, &nreset_pin);
+  FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+  Enumerate(dev, hw);
+  Run(dap);
+
+  uint8_t resp[64] = {};
+  uint16_t out_len = 0U;
+  const uint8_t conn[] = {CONNECT, SWD};
+  TEST_ASSERT(dap.ExecuteExternal(conn, sizeof(conn), resp, sizeof(resp), out_len) ==
+              ErrorCode::OK);
+  const uint8_t cfg[] = {
+      static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 4U, 5U, 0U, 0U, 0U};
+  TEST_ASSERT(dap.ExecuteExternal(cfg, sizeof(cfg), resp, sizeof(resp), out_len) ==
+              ErrorCode::OK);
+  TEST_ASSERT(swd.GetTransferPolicy().idle_cycles == 4U &&
+              swd.GetTransferPolicy().wait_retry == 5U);
+
+  // 将 match_mask_ 设为仅低 16 位并拉低物理 nRESET / Mask high bits & assert physical
+  // nRESET
+  const uint8_t set_mask[] = {TRANSFER, 0U,    1U,    DDef::DAP_TRANSFER_MATCH_MASK,
+                              0xFFU,    0xFFU, 0x00U, 0x00U};
+  TEST_ASSERT(dap.ExecuteExternal(set_mask, sizeof(set_mask), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  const uint8_t drive_low[] = {static_cast<uint8_t>(CommandId::SWJ_PINS),
+                               0x00U,
+                               DDef::DAP_SWJ_NRESET,
+                               0U,
+                               0U,
+                               0U,
+                               0U};
+  TEST_ASSERT(dap.ExecuteExternal(drive_low, sizeof(drive_low), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(!nreset_pin.state);
+
+  // 解绑触发 SyncSession / Unbind triggers SyncSession
+  SetConfiguration(dev, hw, 0U);
+  Run(dap);
+  TEST_ASSERT(nreset_pin.state);
+  TEST_ASSERT(swd.GetTransferPolicy().idle_cycles == 0U &&
+              swd.GetTransferPolicy().wait_retry == 100U);
+
+  // 重建 SWD 连接并用 0xAAAA5678 进行 MATCH_VALUE（FakeSwd 返回 0x12345678），
+  // 若 match_mask_ 已恢复为 0xFFFFFFFF 则高 16 位不匹配，返回 DAP_TRANSFER_MISMATCH
+  TEST_ASSERT(dap.ExecuteExternal(conn, sizeof(conn), resp, sizeof(resp), out_len) ==
+              ErrorCode::OK);
+  const uint8_t match_chk[] = {
+      TRANSFER,
+      0U,
+      1U,
+      static_cast<uint8_t>(DDef::DAP_TRANSFER_RNW | DDef::DAP_TRANSFER_MATCH_VALUE),
+      0x78U,
+      0x56U,
+      0xAAU,
+      0xAAU};
+  TEST_ASSERT(dap.ExecuteExternal(match_chk, sizeof(match_chk), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT((resp[2] & DDef::DAP_TRANSFER_MISMATCH) != 0U);
+}
+
+/**
+ * @brief P2-1 & P2-2: 超过 255 字节的 DAP_Info 字符串须截断至 255 字节且带 NUL 结尾；
+ *        resp_cap < 4 的 ExecuteExternal(TRANSFER_BLOCK) 对 SWD 和 JTAG 均返回 ARG_ERR /
+ *        Over-255-byte DAP_Info strings clamp to 255 NUL-terminated bytes, and
+ *        ExecuteExternal(TRANSFER_BLOCK) with resp_cap < 4 returns ARG_ERR for SWD & JTAG
+ */
+void TestV2InfoStringClampAndSmallBlockCap()
+{
+  namespace JSim = LibXR::Debug::Sim;
+  JSim::JtagTarget target({
+      JSim::JtagTapSpec{4U, JSim::JtagDebugPort::JTAG_DP_IDCODE,
+                        LibXR::Debug::JtagProtocol::JTAG_IR_IDCODE, true},
+  });
+  JSim::SimTckPin tck(target.wire);
+  JSim::SimTmsPin tms(target.wire);
+  JSim::SimTdiPin tdi(target.wire);
+  JSim::SimTdoPin tdo(target.wire);
+  LibXR::Debug::JtagGeneralGPIO<JSim::SimTckPin, JSim::SimTmsPin, JSim::SimTdiPin,
+                                JSim::SimTdoPin>
+      jtag(tck, tms, tdi, tdo, 0U);
+
+  std::string long_vendor(300U, 'X');
+  Hw hw;
+  FakeSwd swd;
+  DapLinkV2Class<FakeSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+  DapLinkV2Class<FakeSwd>::InfoStrings info{};
+  info.vendor = long_vendor.c_str();
+  dap.SetInfoStrings(info);
+  dap.SetJtag(&jtag);
+
+  uint8_t big_resp[512] = {};
+  uint16_t out_len = 0U;
+  const uint8_t q_vendor[] = {INFO, VENDOR_ID};
+  TEST_ASSERT(dap.ExecuteExternal(q_vendor, sizeof(q_vendor), big_resp, sizeof(big_resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(out_len == 2U + 255U);
+  TEST_ASSERT(big_resp[0] == INFO && big_resp[1] == 255U);
+  TEST_ASSERT(big_resp[2U + 253U] == static_cast<uint8_t>('X'));
+  TEST_ASSERT(big_resp[2U + 254U] == 0x00U);
+
+  uint8_t tiny_resp[3] = {};
+  const uint8_t blk_req[] = {TRANSFER_BLOCK, 0U, 1U, 0U,
+                             LibXR::USB::DapLinkV2Def::DAP_TRANSFER_RNW};
+  TEST_ASSERT(dap.ExecuteExternal(blk_req, sizeof(blk_req), tiny_resp, sizeof(tiny_resp),
+                                  out_len) == ErrorCode::ARG_ERR);
+  const uint8_t conn_jtag[] = {CONNECT, static_cast<uint8_t>(Port::JTAG)};
+  TEST_ASSERT(dap.ExecuteExternal(conn_jtag, sizeof(conn_jtag), big_resp,
+                                  sizeof(big_resp), out_len) == ErrorCode::OK);
+  TEST_ASSERT(dap.ExecuteExternal(blk_req, sizeof(blk_req), tiny_resp, sizeof(tiny_resp),
+                                  out_len) == ErrorCode::ARG_ERR);
+}
+
+/**
+ * @brief R6 P0-2: JTAG Stage-2 RDBUFF WAIT 必须独立重试并计入空闲周期，且受
+ *        TRANSFER_ABORT 中止 /
+ *        JTAG Stage-2 RDBUFF WAIT must retry independently with IdleClocks and honor
+ *        TRANSFER_ABORT
+ */
+void TestV2JtagStage2WaitRetryAndAbort()
+{
+  namespace JSim = LibXR::Debug::Sim;
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct Stage2WaitJtag : LibXR::Debug::Jtag
+  {
+    explicit Stage2WaitJtag(LibXR::Debug::Jtag& inner) : inner_(inner) {}
+    ErrorCode SetClockHz(uint32_t hz) override { return inner_.SetClockHz(hz); }
+    void Close() override { inner_.Close(); }
+    ErrorCode ResetTap() override
+    {
+      current_ir = 0U;
+      return inner_.ResetTap();
+    }
+    ErrorCode GotoState(LibXR::Debug::TapState t) override { return inner_.GotoState(t); }
+    ErrorCode ShiftIR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+    {
+      if (in_lsb != nullptr && bits >= 4U)
+      {
+        current_ir = static_cast<uint32_t>(in_lsb[0] & 0x0FU);
+      }
+      return inner_.ShiftIR(bits, in_lsb, out_lsb);
+    }
+    ErrorCode ShiftDR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+    {
+      if (bits == 35U && in_lsb != nullptr && out_lsb != nullptr &&
+          current_ir == LibXR::Debug::JtagProtocol::JTAG_IR_DPACC &&
+          (in_lsb[0] & 0x07U) == 0x07U && wait_left > 0U)
+      {
+        --wait_left;
+        std::memset(out_lsb, 0, 5U);
+        out_lsb[0] = 0x01U;  // raw JTAG Ack::WAIT
+        return ErrorCode::OK;
+      }
+      return inner_.ShiftDR(bits, in_lsb, out_lsb);
+    }
+    ErrorCode Sequence(uint32_t c, bool tms, const uint8_t* tdi, uint8_t* tdo) override
+    {
+      return inner_.Sequence(c, tms, tdi, tdo);
+    }
+    void IdleClocks(uint32_t c) override
+    {
+      idle_sum += c;
+      inner_.IdleClocks(c);
+    }
+
+    LibXR::Debug::Jtag& inner_;
+    uint32_t current_ir = 0U;
+    unsigned wait_left = 0U;
+    unsigned idle_sum = 0U;
+  };
+
+  JSim::JtagTarget target({
+      JSim::JtagTapSpec{4U, JSim::JtagDebugPort::JTAG_DP_IDCODE,
+                        LibXR::Debug::JtagProtocol::JTAG_IR_IDCODE, true},
+  });
+  JSim::SimTckPin tck(target.wire);
+  JSim::SimTmsPin tms(target.wire);
+  JSim::SimTdiPin tdi(target.wire);
+  JSim::SimTdoPin tdo(target.wire);
+  LibXR::Debug::JtagGeneralGPIO<JSim::SimTckPin, JSim::SimTmsPin, JSim::SimTdiPin,
+                                JSim::SimTdoPin>
+      base_jtag(tck, tms, tdi, tdo, 0U);
+  Stage2WaitJtag jtag(base_jtag);
+
+  Hw hw;
+  FakeSwd swd;
+  DapLinkV2Class<FakeSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+  dap.SetJtag(&jtag);
+
+  uint8_t resp[64] = {};
+  uint16_t out_len = 0U;
+  const uint8_t conn_jtag[] = {CONNECT, static_cast<uint8_t>(Port::JTAG)};
+  TEST_ASSERT(dap.ExecuteExternal(conn_jtag, sizeof(conn_jtag), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  const uint8_t jtag_cfg[] = {static_cast<uint8_t>(CommandId::JTAG_CONFIGURE), 1U, 4U};
+  TEST_ASSERT(dap.ExecuteExternal(jtag_cfg, sizeof(jtag_cfg), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  const uint8_t cfg[] = {
+      static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 2U, 3U, 0U, 0U, 0U};
+  TEST_ASSERT(dap.ExecuteExternal(cfg, sizeof(cfg), resp, sizeof(resp), out_len) ==
+              ErrorCode::OK);
+
+  // 写入 DP CTRL/STAT (0x50000000 -> ACK=0xF0000000) 与 DP SELECT (0x000000F0 选中
+  // AP_IDR)
+  const uint8_t init_dp[] = {
+      TRANSFER, 0U,    2U,    DDef::DAP_TRANSFER_A2, 0x00U,
+      0x00U,    0x00U, 0x50U, DDef::DAP_TRANSFER_A3, 0xF0U,
+      0x00U,    0x00U, 0x00U,
+  };
+  TEST_ASSERT(dap.ExecuteExternal(init_dp, sizeof(init_dp), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(resp[1] == 2U && resp[2] == DDef::DAP_TRANSFER_OK);
+
+  // 1) DP 读 Stage-2 RDBUFF WAIT 2 次后在第 3 次成功（retry_count=3, idle_cycles=2）
+  jtag.wait_left = 2U;
+  jtag.idle_sum = 0U;
+  const uint8_t dp_ctrl_read[] = {
+      TRANSFER, 0U, 1U,
+      static_cast<uint8_t>(DDef::DAP_TRANSFER_RNW | DDef::DAP_TRANSFER_A2)};
+  TEST_ASSERT(dap.ExecuteExternal(dp_ctrl_read, sizeof(dp_ctrl_read), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(resp[1] == 1U && resp[2] == DDef::DAP_TRANSFER_OK);
+  TEST_ASSERT(out_len == 7U);
+  const uint32_t dp_val =
+      static_cast<uint32_t>(resp[3]) | (static_cast<uint32_t>(resp[4]) << 8U) |
+      (static_cast<uint32_t>(resp[5]) << 16U) | (static_cast<uint32_t>(resp[6]) << 24U);
+  TEST_ASSERT((dp_val & 0xF0000000U) == 0xF0000000U);
+  TEST_ASSERT(jtag.idle_sum == 8U);  // 1 stage1 + 3 stage2 attempts * 2 idle cycles
+
+  // 2) AP IDR 读 Stage-2 RDBUFF WAIT 2 次后成功
+  jtag.wait_left = 2U;
+  jtag.idle_sum = 0U;
+  const uint8_t ap_idr_read[] = {
+      TRANSFER, 0U, 1U,
+      static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
+                           DDef::DAP_TRANSFER_A2 | DDef::DAP_TRANSFER_A3)};
+  TEST_ASSERT(dap.ExecuteExternal(ap_idr_read, sizeof(ap_idr_read), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(resp[1] == 1U && resp[2] == DDef::DAP_TRANSFER_OK);
+  const uint32_t ap_val =
+      static_cast<uint32_t>(resp[3]) | (static_cast<uint32_t>(resp[4]) << 8U) |
+      (static_cast<uint32_t>(resp[5]) << 16U) | (static_cast<uint32_t>(resp[6]) << 24U);
+  TEST_ASSERT(ap_val == JSim::JtagDebugPort::AP_IDR);
+  TEST_ASSERT(jtag.idle_sum == 8U);
+
+  // 3) Stage-2 WAIT 超出 retry_count 后返回 DAP_TRANSFER_WAIT
+  jtag.wait_left = 10U;
+  TEST_ASSERT(dap.ExecuteExternal(dp_ctrl_read, sizeof(dp_ctrl_read), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(resp[1] == 0U && resp[2] == DDef::DAP_TRANSFER_WAIT);
+  jtag.wait_left = 0U;
+}
+
+/**
+ * @brief R6 P0-3: EXECUTE_COMMANDS 序列中，若前一条命令期间 USB 解绑或收到
+ *        TRANSFER_ABORT，后续 TRANSFER_BLOCK 不得执行 /
+ *        Inside EXECUTE_COMMANDS, if USB unbinds or receives TRANSFER_ABORT during an
+ *        earlier subcommand, a subsequent TRANSFER_BLOCK must not execute
+ */
+void TestV2ExecuteCommandsUnbindAndAbortBeforeBlock()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct CountingSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  auto build_exec_seq_then_block = []() -> Bytes
+  {
+    return Bytes{
+        EXECUTE,      2U,
+        SWJ_SEQUENCE, 1U,
+        0xFFU,        TRANSFER_BLOCK,
+        0U,           1U,
+        0U,           static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP),
+        0x78U,        0x56U,
+        0x34U,        0x12U,
+    };
+  };
+
+  // Case A: USB unbind during SWJ_SEQUENCE stops EXECUTE_COMMANDS before TRANSFER_BLOCK
+  {
+    Hw hw;
+    CountingSwd swd;
+    Dap2 dap(EPNumber::EP1, EPNumber::EP2, swd);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+    Run(dap);
+    InDone(dev, hw.ep1_in);
+    hw.ep1_in.transfers.clear();
+
+    swd.on_sequence = [&] { SetConfiguration(dev, hw, 0U); };
+    HostOut(dev, hw.ep2_out, build_exec_seq_then_block());
+    Run(dap);
+    TEST_ASSERT(swd.sequences == 1U);
+    TEST_ASSERT(swd.transfer_calls == 0U);
+  }
+
+  // Case B: TRANSFER_ABORT during SWJ_SEQUENCE prevents trailing TRANSFER_BLOCK
+  {
+    Hw hw;
+    CountingSwd swd;
+    Dap2 dap(EPNumber::EP1, EPNumber::EP2, swd);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+    Run(dap);
+    InDone(dev, hw.ep1_in);
+    hw.ep1_in.transfers.clear();
+
+    swd.on_sequence = [&] { HostOut(dev, hw.ep2_out, {TRANSFER_ABORT}); };
+    HostOut(dev, hw.ep2_out, build_exec_seq_then_block());
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+    TEST_ASSERT(swd.sequences == 1U);
+    TEST_ASSERT(swd.transfer_calls == 0U);
+    const auto resps = Responses(hw.ep1_in);
+    TEST_ASSERT(resps.size() == 1U);
+    TEST_ASSERT(resps[0].size() == 4U);
+    TEST_ASSERT(resps[0][0] == EXECUTE && resps[0][1] == 1U);
+    TEST_ASSERT(resps[0][2] == SWJ_SEQUENCE && resps[0][3] == 0U);
+  }
+}
+
+/**
+ * @brief R6 P1-2 & P1-3: 普通 SWD TRANSFER 第 2 次 AP 读校验错不得用 RDBUFF 提交第 1 笔；
+ *        SWD wait_retry=1000 期间收到 TRANSFER_ABORT 必须立即终止 /
+ *        Normal SWD TRANSFER 2nd AP read parity error must not commit the 1st read via
+ *        RDBUFF; SWD wait_retry=1000 must abort promptly on TRANSFER_ABORT
+ */
+void TestV2SwdNormalTransferParityAndWaitAbort()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct ParityWaitSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    unsigned rdbuff_calls = 0U;
+    std::function<void(const LibXR::Debug::SwdProtocol::Request&,
+                       LibXR::Debug::SwdProtocol::Response&, unsigned)>
+        handler;
+
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (req.port == LibXR::Debug::SwdProtocol::Port::DP && req.rnw && req.addr2b == 3U)
+      {
+        ++rdbuff_calls;
+      }
+      if (handler)
+      {
+        handler(req, resp, transfer_calls);
+        return ErrorCode::OK;
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  // Case 1 (P1-2): normal TRANSFER AP reads parity error on 2nd / 3rd transfer
+  {
+    Hw hw;
+    ParityWaitSwd swd;
+    DapLinkV2Class<ParityWaitSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+
+    uint8_t resp[64] = {};
+    uint16_t out_len = 0U;
+    const uint8_t conn[] = {CONNECT, SWD};
+    TEST_ASSERT(dap.ExecuteExternal(conn, sizeof(conn), resp, sizeof(resp), out_len) ==
+                ErrorCode::OK);
+
+    const uint8_t ap_rq =
+        static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
+                             DDef::DAP_TRANSFER_A2 | DDef::DAP_TRANSFER_A3);
+    const uint8_t xfer_2ap[] = {TRANSFER, 0U, 2U, ap_rq, ap_rq};
+    swd.transfer_calls = 0U;
+    swd.rdbuff_calls = 0U;
+    swd.handler = [](const LibXR::Debug::SwdProtocol::Request&,
+                     LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+    {
+      r.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+      r.parity_ok = (n != 2U);
+      r.rdata = 0xBAD00000U + n;
+    };
+    TEST_ASSERT(dap.ExecuteExternal(xfer_2ap, sizeof(xfer_2ap), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(resp[1] == 0U);
+    TEST_ASSERT(resp[2] == (DDef::DAP_TRANSFER_OK | DDef::DAP_TRANSFER_ERROR));
+    TEST_ASSERT(out_len == 3U);
+    TEST_ASSERT(swd.rdbuff_calls == 0U);
+
+    const uint8_t xfer_3ap[] = {TRANSFER, 0U, 3U, ap_rq, ap_rq, ap_rq};
+    swd.transfer_calls = 0U;
+    swd.rdbuff_calls = 0U;
+    swd.handler = [](const LibXR::Debug::SwdProtocol::Request&,
+                     LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+    {
+      r.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+      r.parity_ok = (n != 3U);
+      r.rdata = (n == 2U) ? 0xAABBCCDDU : 0xDEAD0000U;
+    };
+    TEST_ASSERT(dap.ExecuteExternal(xfer_3ap, sizeof(xfer_3ap), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(resp[1] == 1U);
+    TEST_ASSERT(resp[2] == (DDef::DAP_TRANSFER_OK | DDef::DAP_TRANSFER_ERROR));
+    TEST_ASSERT(out_len == 7U);
+    const uint32_t w0 =
+        static_cast<uint32_t>(resp[3]) | (static_cast<uint32_t>(resp[4]) << 8U) |
+        (static_cast<uint32_t>(resp[5]) << 16U) | (static_cast<uint32_t>(resp[6]) << 24U);
+    TEST_ASSERT(w0 == 0xAABBCCDDU);
+    TEST_ASSERT(swd.rdbuff_calls == 0U);
+  }
+
+  // Case 2 (P1-3): SWD WAIT retry=1000 aborted on 1st attempt across TRANSFER & BLOCK
+  {
+    Hw hw;
+    ParityWaitSwd swd;
+    DapLinkV2Class<ParityWaitSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+    HostOut(
+        dev, hw.ep2_out,
+        {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 0xE8U, 0x03U, 0U, 0U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+    hw.ep1_in.transfers.clear();
+
+    auto run_abort_wait = [&](const Bytes& req, size_t min_resp_len)
+    {
+      swd.transfer_calls = 0U;
+      swd.rdbuff_calls = 0U;
+      swd.handler = [&](const LibXR::Debug::SwdProtocol::Request&,
+                        LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+      {
+        r.ack = LibXR::Debug::SwdProtocol::Ack::WAIT;
+        r.parity_ok = true;
+        if (n == 1U)
+        {
+          HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+        }
+      };
+      HostOut(dev, hw.ep2_out, req);
+      Run(dap);
+      while (hw.ep1_in.inflight)
+      {
+        InDone(dev, hw.ep1_in);
+        Run(dap);
+      }
+      TEST_ASSERT(swd.transfer_calls <= 2U);
+      TEST_ASSERT(hw.ep1_in.transfers.size() == 1U);
+      TEST_ASSERT(hw.ep1_in.transfers[0].size() >= min_resp_len);
+      hw.ep1_in.transfers.clear();
+
+      // Verify transfer_abort_ does not leak into the following transfer
+      swd.handler = nullptr;
+      HostOut(dev, hw.ep2_out, {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW});
+      Run(dap);
+      while (hw.ep1_in.inflight)
+      {
+        InDone(dev, hw.ep1_in);
+        Run(dap);
+      }
+      TEST_ASSERT(hw.ep1_in.transfers.size() == 1U);
+      TEST_ASSERT(hw.ep1_in.transfers[0][1] == 1U);
+      TEST_ASSERT(hw.ep1_in.transfers[0][2] == DDef::DAP_TRANSFER_OK);
+      hw.ep1_in.transfers.clear();
+    };
+
+    run_abort_wait({TRANSFER, 0U, 1U, 0U, 0x11U, 0x22U, 0x33U, 0x44U}, 3U);
+    run_abort_wait({TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW}, 3U);
+    run_abort_wait(
+        {TRANSFER, 0U, 1U,
+         static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW)},
+        3U);
+    run_abort_wait(
+        {TRANSFER, 0U, 1U,
+         static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
+                              DDef::DAP_TRANSFER_MATCH_VALUE),
+         0x00U, 0x00U, 0x00U, 0x00U},
+        3U);
+    run_abort_wait({TRANSFER_BLOCK, 0U, 2U, 0U, 0U, 1U, 0U, 0U, 0U, 2U, 0U, 0U, 0U}, 4U);
+    run_abort_wait({TRANSFER_BLOCK, 0U, 2U, 0U, DDef::DAP_TRANSFER_RNW}, 4U);
+    run_abort_wait(
+        {TRANSFER_BLOCK, 0U, 2U, 0U,
+         static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW)},
+        4U);
+  }
+}
+
+/**
+ * @brief R6 P1-4: cmd_pool_ 已满时 TRANSFER_ABORT 快速路径直接生效且不占 held_，
+ *        同时 usb_exec_active_==0 时不得误中止 ExecuteExternal /
+ *        Full cmd_pool_ fast-paths TRANSFER_ABORT without holding OUT, while USB
+ *        TRANSFER_ABORT with usb_exec_active_==0 does not abort ExecuteExternal
+ */
+void TestV2TransferAbortFastPathAndExternalIsolation()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct WaitAbortSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    std::function<void(const LibXR::Debug::SwdProtocol::Request&,
+                       LibXR::Debug::SwdProtocol::Response&, unsigned)>
+        handler;
+
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (handler)
+      {
+        handler(req, resp, transfer_calls);
+        return ErrorCode::OK;
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  // Part A: cmd_pool_ (4 slots) full while Step() executes TRANSFER -> 5th packet is
+  // TRANSFER_ABORT fast-pathed, releasing OUT immediately and aborting TRANSFER
+  {
+    Hw hw;
+    WaitAbortSwd swd;
+    DapLinkV2Class<WaitAbortSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+    HostOut(dev, hw.ep2_out,
+            {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 20U, 0U, 0U, 0U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+    hw.ep1_in.transfers.clear();
+
+    bool abort_sent = false;
+    swd.transfer_calls = 0U;
+    swd.handler = [&](const LibXR::Debug::SwdProtocol::Request&,
+                      LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+    {
+      r.ack = LibXR::Debug::SwdProtocol::Ack::WAIT;
+      r.parity_ok = true;
+      if (n == 1U)
+      {
+        // Step() holds 1 slot for TRANSFER, so 3 INFO packets fill cmd_pool_ (4/4) with
+        // held_n_ == 0; the 4th packet (TRANSFER_ABORT) triggers the fast-path
+        for (int i = 0; i < 3; ++i)
+        {
+          HostOut(dev, hw.ep2_out, {INFO, PACKET_COUNT_ID});
+        }
+        TEST_ASSERT(hw.ep2_out.inflight);
+        HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+        TEST_ASSERT(hw.ep2_out.inflight);
+        abort_sent = true;
+      }
+    };
+
+    HostOut(dev, hw.ep2_out, {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+    TEST_ASSERT(abort_sent);
+    TEST_ASSERT(swd.transfer_calls == 1U);
+    TEST_ASSERT(Responses(hw.ep1_in).size() == 4U);
+    TEST_ASSERT(Responses(hw.ep1_in)[0][0] == TRANSFER);
+    for (size_t i = 1; i <= 3U; ++i)
+    {
+      TEST_ASSERT(Responses(hw.ep1_in)[i] == (Bytes{INFO, 1U, 0x04U}));
+    }
+  }
+
+  // Part B: usb_exec_active_ == 0 -> USB TRANSFER_ABORT does not abort ExecuteExternal
+  {
+    Hw hw;
+    WaitAbortSwd swd;
+    DapLinkV2Class<WaitAbortSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    uint8_t resp[64] = {};
+    uint16_t out_len = 0U;
+    const uint8_t conn[] = {CONNECT, SWD};
+    const uint8_t cfg[] = {
+        static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 3U, 0U, 0U, 0U};
+    TEST_ASSERT(dap.ExecuteExternal(conn, sizeof(conn), resp, sizeof(resp), out_len) ==
+                ErrorCode::OK);
+    TEST_ASSERT(dap.ExecuteExternal(cfg, sizeof(cfg), resp, sizeof(resp), out_len) ==
+                ErrorCode::OK);
+
+    swd.transfer_calls = 0U;
+    swd.handler = [&](const LibXR::Debug::SwdProtocol::Request&,
+                      LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+    {
+      if (n == 1U)
+      {
+        HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+      }
+      r.ack = (n <= 2U) ? LibXR::Debug::SwdProtocol::Ack::WAIT
+                        : LibXR::Debug::SwdProtocol::Ack::OK;
+      r.parity_ok = true;
+      r.rdata = 0x13572468U;
+    };
+    const uint8_t dp_read[] = {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW};
+    TEST_ASSERT(dap.ExecuteExternal(dp_read, sizeof(dp_read), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(swd.transfer_calls == 3U);
+    TEST_ASSERT(resp[1] == 1U && resp[2] == DDef::DAP_TRANSFER_OK);
+  }
+}
+
+/**
+ * @brief R6 P1-6: CancelAsyncResponseWait() 与 Step() 入口必须清除 async_resp_waiting_，
+ *        恢复 WaitForWork 对待取命令的可见性 /
+ *        CancelAsyncResponseWait() and Step() entry must clear async_resp_waiting_,
+ *        restoring WaitForWork visibility of queued commands
+ */
+void TestV2CancelAsyncWaitAndStepClearsBackpressure()
+{
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);
+
+  for (int i = 0; i < 4; ++i)
+  {
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+  }
+  uint8_t cmd_buf[64] = {};
+  uint16_t cmd_len = 0U;
+  uint32_t epoch = 0U;
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+
+  for (uint8_t i = 0U; i < 6U; ++i)
+  {
+    const uint8_t r[] = {INFO, 1U, i};
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, r, sizeof(r)));
+  }
+  const uint8_t blocked[] = {INFO, 1U, 0xEEU};
+  TEST_ASSERT(!b.dap.SubmitAsyncResponse(epoch, blocked, sizeof(blocked)));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+
+  // CancelAsyncResponseWait() clears async_resp_waiting_ -> queued commands visible
+  b.dap.CancelAsyncResponseWait();
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::OK);
+
+  // Re-arm async_resp_waiting_, then clear via Step()
+  TEST_ASSERT(!b.dap.SubmitAsyncResponse(epoch, blocked, sizeof(blocked)));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+  InDone(b.dev, b.hw.ep1_in);
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.Step(0U) == ErrorCode::OK);  // executes one queued command
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::OK);
+}
+
+/**
+ * @brief R6 P1-7 & P1-8: USB 提交上限须受 GetDapPacketSize() 约束；EXECUTE_COMMANDS
+ *        剩余仅 1 字节时仍须允许 1 字节 0xFF 非法命令响应 /
+ *        USB response staging must be capped by GetDapPacketSize(), and EXECUTE_COMMANDS
+ *        with 1 byte remaining must still emit a 1-byte 0xFF invalid-command response
+ */
+void TestV2FsPacketSizeLimitAndExecuteOneByteTail()
+{
+  // Full-Speed (in_size=128U -> 2x64B IN slots): GetDapPacketSize() == 64U while
+  // RESP_SLOT_SIZE == 1024U
+  V2Bench b(Speed::FULL, USBSpec::USB_2_0, 128U);
+  const std::string vendor58(58U, 'V');
+  Dap2::InfoStrings info{};
+  info.vendor = vendor58.c_str();
+  b.dap.SetInfoStrings(info);
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);
+
+  b.Send({CONNECT, SWD});
+  b.DrainIn();
+  b.hw.ep1_in.transfers.clear();
+
+  // P1-7: fill both IN slots first so subsequent commands use staged resp_pool_
+  // (!cur_in_.Valid()), then verify TRANSFER_BLOCK(16 words = 68B) and EXECUTE wrapping
+  // it are both capped at 64B GetDapPacketSize()
+  b.Send({INFO, PACKET_COUNT_ID});
+  b.Send({INFO, PACKET_COUNT_ID});
+  b.Send(Block(16U));
+  b.Send({EXECUTE, 1U, TRANSFER_BLOCK, 0U, 16U, 0U,
+          LibXR::USB::DapLinkV2Def::DAP_TRANSFER_RNW});
+  b.DrainIn();
+  const auto resps1 = Responses(b.hw.ep1_in);
+  TEST_ASSERT(resps1.size() == 4U);
+  TEST_ASSERT(resps1[2].size() == 4U);
+  TEST_ASSERT(resps1[2][0] == TRANSFER_BLOCK);
+  TEST_ASSERT(resps1[2][3] == LibXR::USB::DapLinkV2Def::DAP_TRANSFER_ERROR);
+  TEST_ASSERT(resps1[3].size() == 6U);
+  TEST_ASSERT(resps1[3][0] == EXECUTE && resps1[3][1] == 1U);
+  TEST_ASSERT(resps1[3][5] == LibXR::USB::DapLinkV2Def::DAP_TRANSFER_ERROR);
+  b.hw.ep1_in.transfers.clear();
+
+  // P1-8: EXECUTE header(2) + INFO(VENDOR)(2+59=61) = 63 bytes used (1 byte left),
+  // followed by vendor opcode 0x80 with len=1 and unhandled cmd_hook -> 1-byte 0xFF
+  // emitted at resp[63], total 64 bytes
+  auto noop_cmd_hook = [](void*, const uint8_t*, uint16_t, uint8_t*, uint16_t,
+                          uint16_t&) -> bool { return false; };
+  auto one_byte_len_hook = [](void*, const uint8_t* req, uint16_t avail,
+                              uint16_t& len) -> bool
+  {
+    if (avail >= 1U && req[0] == 0x80U)
+    {
+      len = 1U;
+      return true;
+    }
+    return false;
+  };
+  b.dap.SetCommandHook(noop_cmd_hook, nullptr, one_byte_len_hook);
+  b.Send({EXECUTE, 2U, INFO, VENDOR_ID, 0x80U});
+  b.DrainIn();
+  const auto resps2 = Responses(b.hw.ep1_in);
+  TEST_ASSERT(resps2.size() == 1U);
+  TEST_ASSERT(resps2[0].size() == 64U);
+  TEST_ASSERT(resps2[0][0] == EXECUTE && resps2[0][1] == 2U);
+  TEST_ASSERT(resps2[0][63] == 0xFFU);
+}
+
+/**
+ * @brief R7 P0: 单条 TRANSFER(AP_READ, AP_WRITE) 中 CompletePendingApRead 回读 RDBUFF
+ *        期间若 USB 解绑，后续 AP_WRITE 不得再触发物理 SWD 事务 /
+ *        If USB unbinds during RDBUFF in TRANSFER(AP_READ, AP_WRITE), the following
+ *        AP_WRITE must not issue a physical SWD transfer
+ */
+void TestV2TransferApReadThenWriteUnbindAbort()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct HookSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    std::function<void(const LibXR::Debug::SwdProtocol::Request&,
+                       LibXR::Debug::SwdProtocol::Response&, unsigned)>
+        handler;
+
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (handler)
+      {
+        handler(req, resp, transfer_calls);
+        return ErrorCode::OK;
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  Hw hw;
+  HookSwd swd;
+  DapLinkV2Class<HookSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+  FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+  Enumerate(dev, hw);
+  Run(dap);
+
+  HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+  HostOut(dev, hw.ep2_out,
+          {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 0U, 0U, 0U, 0U});
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+  hw.ep1_in.transfers.clear();
+
+  swd.transfer_calls = 0U;
+  swd.handler = [&](const LibXR::Debug::SwdProtocol::Request&,
+                    LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+  {
+    if (n == 2U)
+    {
+      // CompletePendingApRead() RDBUFF before AP_WRITE unbinds USB
+      SetConfiguration(dev, hw, 0U);
+    }
+    r.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+    r.parity_ok = true;
+    r.rdata = 0xCAFEBABEU;
+  };
+
+  const Bytes ap_read_then_write = {
+      TRANSFER,
+      0U,
+      2U,
+      static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW),
+      static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP),
+      0x11U,
+      0x22U,
+      0x33U,
+      0x44U,
+  };
+  HostOut(dev, hw.ep2_out, ap_read_then_write);
+  Run(dap);
+
+  TEST_ASSERT(swd.transfer_calls == 2U);  // 1=AP_READ, 2=RDBUFF, no 3rd AP_WRITE
+
+  SetConfiguration(dev, hw, 1U);
+  Run(dap);
+  swd.handler = nullptr;
+  swd.transfer_calls = 0U;
+  HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+  HostOut(dev, hw.ep2_out, {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW});
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+  const auto resps = Responses(hw.ep1_in);
+  TEST_ASSERT(resps.size() >= 2U);
+  TEST_ASSERT(resps.back()[0] == TRANSFER && resps.back()[1] == 1U &&
+              resps.back()[2] == DDef::DAP_TRANSFER_OK);
+}
+
+/**
+ * @brief R7 P1-1: EXECUTE_COMMANDS(TRANSFER, TRANSFER_BLOCK_WRITE) 与
+ *        EXECUTE_COMMANDS(CONNECT, TRANSFER_BLOCK_WRITE) 在首条期间收到 abort 后
+ *        不得清除并继续执行后续写块 /
+ *        Inside EXECUTE_COMMANDS, abort latched during TRANSFER or CONNECT must not be
+ *        cleared before the following TRANSFER_BLOCK_WRITE
+ */
+void TestV2ExecuteCommandsAbortAcrossTransferAndConnectBlock()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct HookSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    std::function<void()> on_enter_swd;
+    std::function<void(const LibXR::Debug::SwdProtocol::Request&,
+                       LibXR::Debug::SwdProtocol::Response&, unsigned)>
+        handler;
+
+    ErrorCode EnterSwd() override
+    {
+      if (on_enter_swd)
+      {
+        on_enter_swd();
+      }
+      return FakeSwd::EnterSwd();
+    }
+
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (handler)
+      {
+        handler(req, resp, transfer_calls);
+        return ErrorCode::OK;
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  // Case A: EXECUTE_COMMANDS(TRANSFER, TRANSFER_BLOCK_WRITE)
+  {
+    Hw hw;
+    HookSwd swd;
+    DapLinkV2Class<HookSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+    hw.ep1_in.transfers.clear();
+
+    swd.transfer_calls = 0U;
+    swd.handler = [&](const LibXR::Debug::SwdProtocol::Request&,
+                      LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+    {
+      if (n == 1U)
+      {
+        HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+      }
+      r.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+      r.parity_ok = true;
+      r.rdata = 0x12345678U;
+    };
+
+    const Bytes cmd = {
+        EXECUTE,
+        2U,
+        TRANSFER,
+        0U,
+        1U,
+        DDef::DAP_TRANSFER_RNW,
+        TRANSFER_BLOCK,
+        0U,
+        1U,
+        0U,
+        static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP),
+        0x78U,
+        0x56U,
+        0x34U,
+        0x12U,
+    };
+    HostOut(dev, hw.ep2_out, cmd);
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+    TEST_ASSERT(swd.transfer_calls == 1U);
+    const auto resps = Responses(hw.ep1_in);
+    TEST_ASSERT(resps.size() == 1U);
+    TEST_ASSERT(resps[0][0] == EXECUTE && resps[0][1] == 1U);
+  }
+
+  // Case B: EXECUTE_COMMANDS(CONNECT, TRANSFER_BLOCK_WRITE)
+  {
+    Hw hw;
+    HookSwd swd;
+    DapLinkV2Class<HookSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    swd.on_enter_swd = [&]() { HostOut(dev, hw.ep2_out, {TRANSFER_ABORT}); };
+    swd.transfer_calls = 0U;
+    const Bytes cmd = {
+        EXECUTE,
+        2U,
+        CONNECT,
+        SWD,
+        TRANSFER_BLOCK,
+        0U,
+        1U,
+        0U,
+        static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP),
+        0x78U,
+        0x56U,
+        0x34U,
+        0x12U,
+    };
+    HostOut(dev, hw.ep2_out, cmd);
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+    TEST_ASSERT(swd.transfer_calls == 0U);
+    const auto resps = Responses(hw.ep1_in);
+    TEST_ASSERT(resps.size() == 1U);
+    TEST_ASSERT(resps[0][0] == EXECUTE && resps[0][1] == 1U);
+  }
+}
+
+/**
+ * @brief R7 P1-2: FS 64B MPS + 256B DAP 包长下，带零填充多包 TRANSFER_ABORT 的快速路径
+ *        必须设置 pad_base_，使后续全零填充包及下一条真实命令成帧保持完好 /
+ *        Under FS 64B MPS and 256B DAP packet size, zero-padded multi-packet
+ *        TRANSFER_ABORT on the fast path must update pad_base_ so trailing zero chunks
+ *        and the next real command stay framed
+ */
+void TestV2TransferAbortFastPathZeroPaddedFsFraming()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct HookSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    std::function<void(const LibXR::Debug::SwdProtocol::Request&,
+                       LibXR::Debug::SwdProtocol::Response&, unsigned)>
+        handler;
+
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (handler)
+      {
+        handler(req, resp, transfer_calls);
+        return ErrorCode::OK;
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  Hw hw(2048U);
+  HookSwd swd;
+  DapLinkV2Class<HookSwd, 64U, 8U, 256U> dap(EPNumber::EP1, EPNumber::EP2, swd);
+  DapLinkV2Class<HookSwd, 64U, 8U, 256U>::InfoStrings info{};
+  info.vendor = "XRLINK";
+  dap.SetInfoStrings(info);
+  FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+  Enumerate(dev, hw);
+  Run(dap);
+
+  HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+  HostOut(dev, hw.ep2_out,
+          {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 20U, 0U, 0U, 0U});
+  HostOut(dev, hw.ep2_out, {INFO, PACKET_SIZE_ID});
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+  const auto init_resps = Responses(hw.ep1_in);
+  TEST_ASSERT(init_resps.size() == 3U);
+  TEST_ASSERT(init_resps[2].size() == 4U &&
+              (static_cast<uint16_t>(init_resps[2][2]) |
+               (static_cast<uint16_t>(init_resps[2][3]) << 8U)) == 256U);
+  hw.ep1_in.transfers.clear();
+
+  swd.transfer_calls = 0U;
+  swd.handler = [&](const LibXR::Debug::SwdProtocol::Request&,
+                    LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+  {
+    if (n == 1U)
+    {
+      Bytes abort_chunk0(64U, 0U);
+      abort_chunk0[0] = TRANSFER_ABORT;
+      const Bytes zeros64(64U, 0U);
+      HostOut(dev, hw.ep2_out, abort_chunk0);
+      HostOut(dev, hw.ep2_out, zeros64);
+      HostOut(dev, hw.ep2_out, zeros64);
+      HostOut(dev, hw.ep2_out, zeros64);
+      HostOut(dev, hw.ep2_out, {INFO, VENDOR_ID});
+    }
+    r.ack = LibXR::Debug::SwdProtocol::Ack::WAIT;
+    r.parity_ok = true;
+  };
+
+  HostOut(dev, hw.ep2_out, {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW});
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+
+  TEST_ASSERT(swd.transfer_calls == 1U);
+  const auto resps = Responses(hw.ep1_in);
+  TEST_ASSERT(resps.size() == 2U);
+  TEST_ASSERT(resps[0][0] == TRANSFER && resps[0][1] == 0U &&
+              resps[0][2] == DDef::DAP_TRANSFER_OK);
+  TEST_ASSERT(resps[1].size() == 9U && resps[1][0] == INFO && resps[1][1] == 7U);
+}
+
+/**
+ * @brief R7 P1-3 & P1-5: 空闲/异步转发模式下 USB TRANSFER_ABORT 必须交给 TryTakeCommand()
+ *        或由 Step() 无毒消费；ExecuteExternal() 必须前后隔离外部 TRANSFER_ABORT /
+ *        In idle/async-forwarder mode USB TRANSFER_ABORT must reach TryTakeCommand()
+ *        instead of being dropped, and ExecuteExternal() must isolate TRANSFER_ABORT
+ */
+void TestV2TransferAbortAsyncForwarderAndExternalIsolation()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  // Part A: Idle / async forwarder via TryTakeCommand() + Step() queued fallback
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+
+    HostOut(b.dev, b.hw.ep2_out, {TRANSFER_ABORT});
+    Bytes padded_abort(64U, 0U);
+    padded_abort[0] = TRANSFER_ABORT;
+    HostOut(b.dev, b.hw.ep2_out, padded_abort);
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+
+    uint8_t cmd_buf[64] = {};
+    uint16_t cmd_len = 0U;
+    uint32_t epoch = 0U;
+    TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+    TEST_ASSERT(cmd_len == 1U && cmd_buf[0] == TRANSFER_ABORT);
+    TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+    TEST_ASSERT(cmd_len == 64U && cmd_buf[0] == TRANSFER_ABORT);
+    TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+    TEST_ASSERT(cmd_len == 2U && cmd_buf[0] == INFO);
+
+    b.DrainIn();
+    b.hw.ep1_in.transfers.clear();
+
+    // If a queued USB TRANSFER_ABORT is handled by Step(), it drops cleanly with 0-byte
+    // response and clears DAP_EXEC_ABORT_BIT so the next Step() TRANSFER succeeds.
+    HostOut(b.dev, b.hw.ep2_out, {TRANSFER_ABORT});
+    HostOut(b.dev, b.hw.ep2_out, {CONNECT, SWD});
+    HostOut(b.dev, b.hw.ep2_out, {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW});
+    Run(b.dap);
+    b.DrainIn();
+    const auto resps = Responses(b.hw.ep1_in);
+    TEST_ASSERT(resps.size() == 2U);
+    TEST_ASSERT(resps[1][0] == TRANSFER && resps[1][1] == 1U &&
+                resps[1][2] == DDef::DAP_TRANSFER_OK);
+  }
+
+  // Part B: ExecuteExternal(TRANSFER_ABORT) followed by ExecuteExternal(TRANSFER)
+  {
+    V2Bench b;
+    uint8_t resp[64] = {};
+    uint16_t out_len = 0U;
+    const uint8_t conn[] = {CONNECT, SWD};
+    const uint8_t abort_cmd[] = {TRANSFER_ABORT};
+    const uint8_t dp_read[] = {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW};
+
+    TEST_ASSERT(b.dap.ExecuteExternal(conn, sizeof(conn), resp, sizeof(resp), out_len) ==
+                ErrorCode::OK);
+    TEST_ASSERT(b.dap.ExecuteExternal(abort_cmd, sizeof(abort_cmd), resp, sizeof(resp),
+                                      out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 0U);
+    TEST_ASSERT(b.dap.ExecuteExternal(dp_read, sizeof(dp_read), resp, sizeof(resp),
+                                      out_len) == ErrorCode::OK);
+    TEST_ASSERT(resp[0] == TRANSFER && resp[1] == 1U && resp[2] == DDef::DAP_TRANSFER_OK);
+  }
+}
+
+/**
+ * @brief R7 P1-4: 所有暂存异步响应排空（staged_outstanding_ == 0）后，即使不调用
+ *        SubmitAsyncResponse / CancelAsyncResponseWait / Step，WaitForWork(0, true) 与
+ *        WaitForWork(0, false) 也必须恢复看待取 USB 命令 /
+ *        Once all staged async responses drain (staged_outstanding_ == 0), WaitForWork
+ *        with consume_wake=true/false must auto-clear backpressure and expose queued
+ *        commands without calling SubmitAsyncResponse, CancelAsyncResponseWait, or Step
+ */
+void TestV2AbandonedAsyncBackpressureClearsOnDrainIn()
+{
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);
+
+  for (int i = 0; i < 4; ++i)
+  {
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+  }
+  uint8_t cmd_buf[64] = {};
+  uint16_t cmd_len = 0U;
+  uint32_t epoch = 0U;
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+
+  for (uint8_t i = 0U; i < 6U; ++i)
+  {
+    const uint8_t r[] = {INFO, 1U, i};
+    TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, r, sizeof(r)));
+  }
+  const uint8_t blocked[] = {INFO, 1U, 0xEEU};
+  TEST_ASSERT(!b.dap.SubmitAsyncResponse(epoch, blocked, sizeof(blocked)));
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::TIMEOUT);
+
+  // Drain all staged IN packets without calling Step()/Run() -> staged_outstanding_ == 0
+  // auto-clears waiting flag
+  while (b.hw.ep1_in.inflight)
+  {
+    InDone(b.dev, b.hw.ep1_in);
+  }
+  TEST_ASSERT(b.dap.WaitForWork(0U, false) == ErrorCode::OK);
+  TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::OK);
+  Run(b.dap);
+  b.DrainIn();
+  TEST_ASSERT(Responses(b.hw.ep1_in).size() == 9U);  // 6 async + 3 remaining INFO
+}
+
+/**
+ * @brief R7 P1-6: SWD WRITE_ABORT 在配置大 wait_retry 时遇到 WAIT 并收到 USB
+ *        TRANSFER_ABORT 后必须立即中止，不得空转完 1000 次重试 /
+ *        SWD WRITE_ABORT configured with high wait_retry must abort promptly on
+ *        TRANSFER_ABORT instead of spinning all 1000 WAIT retries
+ */
+void TestV2SwdWriteAbortWaitRetryPromptAbort()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct HookSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    std::function<void(const LibXR::Debug::SwdProtocol::Request&,
+                       LibXR::Debug::SwdProtocol::Response&, unsigned)>
+        handler;
+
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (handler)
+      {
+        handler(req, resp, transfer_calls);
+        return ErrorCode::OK;
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  Hw hw;
+  HookSwd swd;
+  DapLinkV2Class<HookSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+  FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+  Enumerate(dev, hw);
+  Run(dap);
+
+  HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+  HostOut(
+      dev, hw.ep2_out,
+      {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 0xE8U, 0x03U, 0U, 0U});
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+  hw.ep1_in.transfers.clear();
+
+  swd.transfer_calls = 0U;
+  swd.handler = [&](const LibXR::Debug::SwdProtocol::Request&,
+                    LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+  {
+    if (n == 1U)
+    {
+      HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+    }
+    r.ack = LibXR::Debug::SwdProtocol::Ack::WAIT;
+    r.parity_ok = true;
+  };
+
+  const uint8_t write_abort[] = {
+      static_cast<uint8_t>(CommandId::WRITE_ABORT), 0U, 0x1EU, 0U, 0U, 0U};
+  HostOut(dev, hw.ep2_out, Bytes(write_abort, write_abort + sizeof(write_abort)));
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+
+  TEST_ASSERT(swd.transfer_calls == 1U);
+  const auto resps = Responses(hw.ep1_in);
+  TEST_ASSERT(resps.size() == 1U);
+  TEST_ASSERT(resps[0].size() == 2U &&
+              resps[0][0] == static_cast<uint8_t>(CommandId::WRITE_ABORT) &&
+              resps[0][1] == static_cast<uint8_t>(DDef::Status::ERROR));
+}
+
+/**
+ * @brief R7 P1-7 & P2-2: JTAG Stage-2 RDBUFF WAIT 期间收到 USB TRANSFER_ABORT 须立即
+ *        中止；JTAG DP0 回退必须过滤 0xFFFFFFFF 无效 IDCODE /
+ *        JTAG Stage-2 RDBUFF WAIT must abort promptly on USB TRANSFER_ABORT, and
+ *        JTAG DP0 fallback must reject invalid 0xFFFFFFFF IDCODE values
+ */
+void TestV2JtagStage2RdbuffWaitAbortAndDp0Filter()
+{
+  namespace JSim = LibXR::Debug::Sim;
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct RdbuffControlJtag : LibXR::Debug::Jtag
+  {
+    explicit RdbuffControlJtag(LibXR::Debug::Jtag& inner) : inner_(inner) {}
+    ErrorCode SetClockHz(uint32_t hz) override { return inner_.SetClockHz(hz); }
+    void Close() override { inner_.Close(); }
+    ErrorCode ResetTap() override
+    {
+      current_ir = 0U;
+      return inner_.ResetTap();
+    }
+    ErrorCode GotoState(LibXR::Debug::TapState t) override { return inner_.GotoState(t); }
+    ErrorCode ShiftIR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+    {
+      if (in_lsb != nullptr && bits >= 4U)
+      {
+        current_ir = static_cast<uint32_t>(in_lsb[0] & 0x0FU);
+      }
+      return inner_.ShiftIR(bits, in_lsb, out_lsb);
+    }
+    ErrorCode ShiftDR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+    {
+      if (bits == 35U && in_lsb != nullptr && out_lsb != nullptr &&
+          current_ir == LibXR::Debug::JtagProtocol::JTAG_IR_DPACC &&
+          (in_lsb[0] & 0x07U) == 0x07U)
+      {
+        if (force_zero_rdbuff)
+        {
+          std::memset(out_lsb, 0, 5U);
+          out_lsb[0] = 0x02U;  // JTAG Ack::OK + rdata == 0
+          return ErrorCode::OK;
+        }
+        if (rdbuff_wait)
+        {
+          ++rdbuff_wait_calls;
+          if (on_rdbuff_wait)
+          {
+            on_rdbuff_wait(rdbuff_wait_calls);
+          }
+          std::memset(out_lsb, 0, 5U);
+          out_lsb[0] = 0x01U;  // raw JTAG Ack::WAIT
+          return ErrorCode::OK;
+        }
+      }
+      if (force_all_ones_idcode && bits == 32U && out_lsb != nullptr &&
+          current_ir == LibXR::Debug::JtagProtocol::JTAG_IR_IDCODE)
+      {
+        std::memset(out_lsb, 0xFF, 4U);
+        return ErrorCode::OK;
+      }
+      return inner_.ShiftDR(bits, in_lsb, out_lsb);
+    }
+    ErrorCode Sequence(uint32_t c, bool tms, const uint8_t* tdi, uint8_t* tdo) override
+    {
+      return inner_.Sequence(c, tms, tdi, tdo);
+    }
+    void IdleClocks(uint32_t c) override { inner_.IdleClocks(c); }
+
+    LibXR::Debug::Jtag& inner_;
+    uint32_t current_ir = 0U;
+    bool rdbuff_wait = false;
+    bool force_zero_rdbuff = false;
+    bool force_all_ones_idcode = false;
+    unsigned rdbuff_wait_calls = 0U;
+    std::function<void(unsigned)> on_rdbuff_wait;
+  };
+
+  JSim::JtagTarget target({
+      JSim::JtagTapSpec{4U, JSim::JtagDebugPort::JTAG_DP_IDCODE,
+                        LibXR::Debug::JtagProtocol::JTAG_IR_IDCODE, true},
+  });
+  JSim::SimTckPin tck(target.wire);
+  JSim::SimTmsPin tms(target.wire);
+  JSim::SimTdiPin tdi(target.wire);
+  JSim::SimTdoPin tdo(target.wire);
+  LibXR::Debug::JtagGeneralGPIO<JSim::SimTckPin, JSim::SimTmsPin, JSim::SimTdiPin,
+                                JSim::SimTdoPin>
+      base_jtag(tck, tms, tdi, tdo, 0U);
+  RdbuffControlJtag jtag(base_jtag);
+
+  Hw hw;
+  FakeSwd swd;
+  DapLinkV2Class<FakeSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+  dap.SetJtag(&jtag);
+  FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+  Enumerate(dev, hw);
+  Run(dap);
+
+  HostOut(dev, hw.ep2_out, {CONNECT, static_cast<uint8_t>(Port::JTAG)});
+  HostOut(dev, hw.ep2_out, {static_cast<uint8_t>(CommandId::JTAG_CONFIGURE), 1U, 4U});
+  HostOut(
+      dev, hw.ep2_out,
+      {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 0xE8U, 0x03U, 0U, 0U});
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+  hw.ep1_in.transfers.clear();
+
+  // Part A: USB TRANSFER_ABORT stops JTAG Stage-2 RDBUFF retry after 1 attempt
+  jtag.rdbuff_wait = true;
+  jtag.rdbuff_wait_calls = 0U;
+  jtag.on_rdbuff_wait = [&](unsigned n)
+  {
+    if (n == 1U)
+    {
+      HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+    }
+  };
+  HostOut(dev, hw.ep2_out,
+          {TRANSFER, 0U, 1U,
+           static_cast<uint8_t>(DDef::DAP_TRANSFER_RNW | DDef::DAP_TRANSFER_A2)});
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+  TEST_ASSERT(jtag.rdbuff_wait_calls == 1U);
+  const auto resps = Responses(hw.ep1_in);
+  TEST_ASSERT(resps.size() == 1U);
+  TEST_ASSERT(resps[0][0] == TRANSFER && resps[0][1] == 0U &&
+              resps[0][2] == DDef::DAP_TRANSFER_OK);
+
+  // Part B: DP0 RDBUFF == 0 with stuck-high ReadIdCode() == 0xFFFFFFFF is filtered out
+  jtag.rdbuff_wait = false;
+  jtag.force_zero_rdbuff = true;
+  jtag.force_all_ones_idcode = true;
+  uint8_t ext_resp[64] = {};
+  uint16_t ext_len = 0U;
+  const uint8_t dp0_read[] = {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW};
+  TEST_ASSERT(dap.ExecuteExternal(dp0_read, sizeof(dp0_read), ext_resp, sizeof(ext_resp),
+                                  ext_len) == ErrorCode::OK);
+  TEST_ASSERT(ext_len == 7U && ext_resp[1] == 1U && ext_resp[2] == DDef::DAP_TRANSFER_OK);
+  const uint32_t filtered_dp0 = static_cast<uint32_t>(ext_resp[3]) |
+                                (static_cast<uint32_t>(ext_resp[4]) << 8U) |
+                                (static_cast<uint32_t>(ext_resp[5]) << 16U) |
+                                (static_cast<uint32_t>(ext_resp[6]) << 24U);
+  TEST_ASSERT(filtered_dp0 == 0U);
+
+  // Valid IDCODE fallback still recovers target IDCODE
+  jtag.force_all_ones_idcode = false;
+  TEST_ASSERT(dap.ExecuteExternal(dp0_read, sizeof(dp0_read), ext_resp, sizeof(ext_resp),
+                                  ext_len) == ErrorCode::OK);
+  TEST_ASSERT(ext_len == 7U && ext_resp[1] == 1U && ext_resp[2] == DDef::DAP_TRANSFER_OK);
+  const uint32_t valid_dp0 = static_cast<uint32_t>(ext_resp[3]) |
+                             (static_cast<uint32_t>(ext_resp[4]) << 8U) |
+                             (static_cast<uint32_t>(ext_resp[5]) << 16U) |
+                             (static_cast<uint32_t>(ext_resp[6]) << 24U);
+  TEST_ASSERT(valid_dp0 == JSim::JtagDebugPort::JTAG_DP_IDCODE);
+}
+
+/**
+ * @brief R8 P1-1: 空闲时到达并因 cmd_pool_ 满而暂存于 held_[] 的 TRANSFER_ABORT，
+ *        在后续 Step() 执行期间被 DrainHeldPackets() 排空时不得误中止正在执行的命令 /
+ *        A TRANSFER_ABORT received while idle and buffered in held_[] when cmd_pool_
+ *        is full must remember abort_decided_idle and never abort a later active Step()
+ *        command when drained mid-execution
+ */
+void TestV2IdleTransferAbortHeldDoesNotAbortLaterCommand()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct HookSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    std::function<void(const LibXR::Debug::SwdProtocol::Request&,
+                       LibXR::Debug::SwdProtocol::Response&, unsigned)>
+        handler;
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (handler)
+      {
+        handler(req, resp, transfer_calls);
+        return ErrorCode::OK;
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  struct CustomDap : public DapLinkV2Class<HookSwd>
+  {
+    using DapLinkV2Class<HookSwd>::DapLinkV2Class;
+    bool block_service = false;
+    void TriggerService() { OnService(false); }
+
+   protected:
+    void OnService(bool in_isr) override
+    {
+      if (!block_service)
+      {
+        DapLinkV2Class<HookSwd>::OnService(in_isr);
+      }
+    }
+  };
+
+  Hw hw;
+  HookSwd swd;
+  CustomDap dap(EPNumber::EP1, EPNumber::EP2, swd);
+  FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+  Enumerate(dev, hw);
+  Run(dap);
+
+  HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+  HostOut(dev, hw.ep2_out,
+          {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 2U, 0U, 0U, 0U});
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+  hw.ep1_in.transfers.clear();
+
+  // Part A: Two consecutive idle TRANSFER_ABORT packets buffered in held_[] while
+  // cmd_pool_ is full must both preserve arrival_exec == IDLE and never abort a later
+  // active Step() TRANSFER when DrainHeldPackets() runs mid-execution.
+  {
+    dap.block_service = true;
+    for (int i = 0; i < 3; ++i)
+    {
+      HostOut(dev, hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    }
+    HostOut(dev, hw.ep2_out, {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW});
+    HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+    HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+
+    uint8_t cmd_buf[64] = {};
+    uint16_t cmd_len = 0U;
+    uint32_t epoch = 0U;
+    for (int i = 0; i < 3; ++i)
+    {
+      TEST_ASSERT(dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+    }
+
+    swd.transfer_calls = 0U;
+    swd.handler = [&](const LibXR::Debug::SwdProtocol::Request&,
+                      LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+    {
+      if (n == 1U)
+      {
+        dap.block_service = false;
+        dap.TriggerService();
+      }
+      r.ack = (n <= 2U) ? LibXR::Debug::SwdProtocol::Ack::WAIT
+                        : LibXR::Debug::SwdProtocol::Ack::OK;
+      r.parity_ok = true;
+      r.rdata = 0x11223344U;
+    };
+    TEST_ASSERT(dap.Step(0U) == ErrorCode::OK);
+    TEST_ASSERT(swd.transfer_calls == 3U);
+
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+    }
+    const auto resps = Responses(hw.ep1_in);
+    TEST_ASSERT(resps.size() == 1U);
+    TEST_ASSERT(resps[0][0] == TRANSFER && resps[0][1] == 1U &&
+                resps[0][2] == DDef::DAP_TRANSFER_OK);
+    TEST_ASSERT(dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+    TEST_ASSERT(cmd_len == 1U && cmd_buf[0] == TRANSFER_ABORT);
+    TEST_ASSERT(dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+    TEST_ASSERT(cmd_len == 1U && cmd_buf[0] == TRANSFER_ABORT);
+    hw.ep1_in.transfers.clear();
+  }
+
+  // Part B: A TRANSFER_ABORT arriving while held_n_ > 0 during active seq S captures
+  // arrival_exec == (seq S | ACTIVE) and must be dropped as ALREADY_ENDED (without
+  // aborting seq S+2 or forwarding to TryTakeCommand) when drained during seq S+2.
+  {
+    dap.block_service = true;
+    HostOut(dev, hw.ep2_out, {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW});
+    HostOut(dev, hw.ep2_out, {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW});
+    HostOut(dev, hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    HostOut(dev, hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    // cmd_pool_ now full (4 slots); next packet stays in held_[0] so held_n_ == 1.
+    HostOut(dev, hw.ep2_out, {INFO, PACKET_COUNT_ID});
+
+    // Execute TRANSFER #1; during attempt 1, TRANSFER_ABORT arrives while held_n_ == 1.
+    swd.transfer_calls = 0U;
+    swd.handler = [&](const LibXR::Debug::SwdProtocol::Request&,
+                      LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+    {
+      if (n == 1U)
+      {
+        HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+      }
+      r.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+      r.parity_ok = true;
+      r.rdata = 0x22334455U;
+    };
+    TEST_ASSERT(dap.Step(0U) == ErrorCode::OK);
+    TEST_ASSERT(swd.transfer_calls == 1U);
+
+    // Execute TRANSFER #2; on attempt 1, unblocking service drains held_[0..1] while
+    // seq S+2 is active. held_[1] (TRANSFER_ABORT from seq S) must be dropped cleanly.
+    swd.transfer_calls = 0U;
+    swd.handler = [&](const LibXR::Debug::SwdProtocol::Request&,
+                      LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+    {
+      if (n == 1U)
+      {
+        dap.block_service = false;
+        dap.TriggerService();
+      }
+      r.ack = (n <= 2U) ? LibXR::Debug::SwdProtocol::Ack::WAIT
+                        : LibXR::Debug::SwdProtocol::Ack::OK;
+      r.parity_ok = true;
+      r.rdata = 0x55667788U;
+    };
+    TEST_ASSERT(dap.Step(0U) == ErrorCode::OK);
+    TEST_ASSERT(swd.transfer_calls == 3U);
+
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+    }
+    const auto resps = Responses(hw.ep1_in);
+    TEST_ASSERT(resps.size() == 2U);
+    TEST_ASSERT(resps[0][0] == TRANSFER && resps[0][2] == DDef::DAP_TRANSFER_OK);
+    TEST_ASSERT(resps[1][0] == TRANSFER && resps[1][2] == DDef::DAP_TRANSFER_OK);
+
+    // Remaining queued commands must only be the 3 INFO packets (no stale
+    // TRANSFER_ABORT).
+    uint8_t cmd_buf[64] = {};
+    uint16_t cmd_len = 0U;
+    uint32_t epoch = 0U;
+    for (int i = 0; i < 3; ++i)
+    {
+      TEST_ASSERT(dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+      TEST_ASSERT(cmd_buf[0] == INFO);
+    }
+    TEST_ASSERT(!dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  }
+}
+
+/**
+ * @brief R8 P1-2: 空命令队列（cmd_queued_ == 0）异步背压期间排空所有暂存响应后，
+ *        consume_wake == false/true 的阻塞 WaitForWork 均不得丢唤醒死锁，且消费后不空转 /
+ *        With an empty command queue (cmd_queued_ == 0), draining all staged responses
+ *        must wake WaitForWork(consume_wake=false/true) without deadlock and stop
+ *        spinning once consumed
+ */
+void TestV2EmptyQueueAsyncDrainRecovery()
+{
+  // Part A: blocking WaitForWork(2000, false) -> WaitForWork(0, true) -> WaitForWork(0,
+  // true) == TIMEOUT
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    uint8_t cmd_buf[64] = {};
+    uint16_t cmd_len = 0U;
+    uint32_t epoch = 0U;
+    TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);  // cmd_queued_ == 0
+
+    for (uint8_t i = 0U; i < 6U; ++i)
+    {
+      const uint8_t r[] = {INFO, 1U, i};
+      TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, r, sizeof(r)));
+    }
+    const uint8_t blocked[] = {INFO, 1U, 0xEEU};
+    TEST_ASSERT(!b.dap.SubmitAsyncResponse(epoch, blocked, sizeof(blocked)));
+
+    std::atomic<uint32_t> wait_res{99U};
+    std::thread waiter(
+        [&]
+        {
+          const ErrorCode ec = b.dap.WaitForWork(2000U, false);
+          wait_res.store(static_cast<uint32_t>(ec), std::memory_order_release);
+        });
+    TEST_ASSERT(WaitUntil([&] { return b.dap.WaitArmed(); }));
+    while (b.hw.ep1_in.inflight)
+    {
+      InDone(b.dev, b.hw.ep1_in);
+    }
+    waiter.join();
+    TEST_ASSERT(wait_res.load(std::memory_order_acquire) ==
+                static_cast<uint32_t>(ErrorCode::OK));
+
+    // Consumer WaitForWork(0, true) still sees drained wakeup and clears waiting flag
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::OK);
+    // Queue is empty and waiting flag cleared -> must sleep/TIMEOUT cleanly (no spin)
+    TEST_ASSERT(b.dap.WaitForWork(0U, true) == ErrorCode::TIMEOUT);
+  }
+
+  // Part B: blocking WaitForWork(2000, true) wakes directly on empty queue drain
+  {
+    V2Bench b;
+    Enumerate(b.dev, b.hw);
+    Run(b.dap);
+
+    HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+    uint8_t cmd_buf[64] = {};
+    uint16_t cmd_len = 0U;
+    uint32_t epoch = 0U;
+    TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+
+    for (uint8_t i = 0U; i < 6U; ++i)
+    {
+      const uint8_t r[] = {INFO, 1U, i};
+      TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, r, sizeof(r)));
+    }
+    const uint8_t blocked[] = {INFO, 1U, 0xEEU};
+    TEST_ASSERT(!b.dap.SubmitAsyncResponse(epoch, blocked, sizeof(blocked)));
+
+    std::atomic<uint32_t> wait_res{99U};
+    std::thread waiter(
+        [&]
+        {
+          const ErrorCode ec = b.dap.WaitForWork(2000U, true);
+          wait_res.store(static_cast<uint32_t>(ec), std::memory_order_release);
+        });
+    TEST_ASSERT(WaitUntil([&] { return b.dap.WaitArmed(); }));
+    while (b.hw.ep1_in.inflight)
+    {
+      InDone(b.dev, b.hw.ep1_in);
+    }
+    waiter.join();
+    TEST_ASSERT(wait_res.load(std::memory_order_acquire) ==
+                static_cast<uint32_t>(ErrorCode::OK));
+    // If waiter woke mid-drain (before staged_outstanding_ reached 0), consume at most
+    // one final drained wakeup; the queue is empty so no further spin is allowed.
+    ErrorCode post = b.dap.WaitForWork(0U, true);
+    if (post == ErrorCode::OK)
+    {
+      post = b.dap.WaitForWork(0U, true);
+    }
+    TEST_ASSERT(post == ErrorCode::TIMEOUT);
+  }
+}
+
+/**
+ * @brief R8 P1-3: 尾部 posted AP 写检查返回真实 FAULT 时即使同步触发了
+ *        TRANSFER_ABORT，SWD/JTAG 的 TRANSFER 与 TRANSFER_BLOCK 均须保留 FAULT /
+ *        Real FAULT returned by tail posted-AP write checks must be preserved across SWD
+ *        and JTAG TRANSFER/TRANSFER_BLOCK even when TRANSFER_ABORT arrives during the
+ *        tail RDBUFF / CTRL_STAT check
+ */
+void TestV2TailAbortPreservesObservedRealFault()
+{
+  namespace JSim = LibXR::Debug::Sim;
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct HookSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    std::function<void(const LibXR::Debug::SwdProtocol::Request&,
+                       LibXR::Debug::SwdProtocol::Response&, unsigned)>
+        handler;
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (handler)
+      {
+        handler(req, resp, transfer_calls);
+        return ErrorCode::OK;
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  // Case A & B: SWD TRANSFER(AP write) and TRANSFER_BLOCK(AP write) tail FAULT
+  {
+    Hw hw;
+    HookSwd swd;
+    DapLinkV2Class<HookSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+    HostOut(dev, hw.ep2_out,
+            {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 3U, 0U, 0U, 0U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+    hw.ep1_in.transfers.clear();
+
+    auto arm_tail_fault = [&]()
+    {
+      swd.transfer_calls = 0U;
+      swd.handler = [&](const LibXR::Debug::SwdProtocol::Request& req,
+                        LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+      {
+        if (n == 1U && req.port == LibXR::Debug::SwdProtocol::Port::AP && !req.rnw)
+        {
+          r.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+          r.parity_ok = true;
+          return;
+        }
+        // Tail RDBUFF check observes real FAULT while TRANSFER_ABORT also arrives
+        HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+        r.ack = LibXR::Debug::SwdProtocol::Ack::FAULT;
+        r.parity_ok = true;
+      };
+    };
+
+    arm_tail_fault();
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER, 0U, 1U, static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP), 0x01U,
+             0x02U, 0x03U, 0x04U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    arm_tail_fault();
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER_BLOCK, 0U, 1U, 0U, static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP),
+             0x05U, 0x06U, 0x07U, 0x08U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    const auto resps = Responses(hw.ep1_in);
+    TEST_ASSERT(resps.size() == 2U);
+    TEST_ASSERT(resps[0][0] == TRANSFER && resps[0][1] == 1U &&
+                resps[0][2] == DDef::DAP_TRANSFER_FAULT);
+    TEST_ASSERT(resps[1][0] == TRANSFER_BLOCK && resps[1][1] == 1U &&
+                resps[1][3] == DDef::DAP_TRANSFER_FAULT);
+  }
+
+  // Case C & D: JTAG TRANSFER(AP write) and TRANSFER_BLOCK(AP write) tail FAULT
+  {
+    struct TailFaultJtag : LibXR::Debug::Jtag
+    {
+      explicit TailFaultJtag(LibXR::Debug::Jtag& inner) : inner_(inner) {}
+      ErrorCode SetClockHz(uint32_t hz) override { return inner_.SetClockHz(hz); }
+      void Close() override { inner_.Close(); }
+      ErrorCode ResetTap() override
+      {
+        current_ir = 0U;
+        return inner_.ResetTap();
+      }
+      ErrorCode GotoState(LibXR::Debug::TapState t) override
+      {
+        return inner_.GotoState(t);
+      }
+      ErrorCode ShiftIR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+      {
+        if (in_lsb != nullptr && bits >= 4U)
+        {
+          current_ir = static_cast<uint32_t>(in_lsb[0] & 0x0FU);
+        }
+        return inner_.ShiftIR(bits, in_lsb, out_lsb);
+      }
+      ErrorCode ShiftDR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+      {
+        if (bits == 35U && in_lsb != nullptr && out_lsb != nullptr &&
+            current_ir == LibXR::Debug::JtagProtocol::JTAG_IR_DPACC &&
+            (in_lsb[0] & 0x07U) == 0x07U && inject_rdbuff_ack != 0xFFU)
+        {
+          if (on_tail_rdbuff)
+          {
+            on_tail_rdbuff();
+          }
+          std::memset(out_lsb, 0, 5U);
+          // MapJtagAck: 0x04 -> Ack::FAULT (DAP_TRANSFER_FAULT=4); 0x00 -> Ack::NO_ACK
+          // (7).
+          out_lsb[0] = inject_rdbuff_ack;
+          return ErrorCode::OK;
+        }
+        return inner_.ShiftDR(bits, in_lsb, out_lsb);
+      }
+      ErrorCode Sequence(uint32_t c, bool tms, const uint8_t* tdi, uint8_t* tdo) override
+      {
+        return inner_.Sequence(c, tms, tdi, tdo);
+      }
+      void IdleClocks(uint32_t c) override { inner_.IdleClocks(c); }
+
+      LibXR::Debug::Jtag& inner_;
+      uint32_t current_ir = 0U;
+      uint8_t inject_rdbuff_ack = 0xFFU;
+      std::function<void()> on_tail_rdbuff;
+    };
+
+    JSim::JtagTarget target({
+        JSim::JtagTapSpec{4U, JSim::JtagDebugPort::JTAG_DP_IDCODE,
+                          LibXR::Debug::JtagProtocol::JTAG_IR_IDCODE, true},
+    });
+    JSim::SimTckPin tck(target.wire);
+    JSim::SimTmsPin tms(target.wire);
+    JSim::SimTdiPin tdi(target.wire);
+    JSim::SimTdoPin tdo(target.wire);
+    LibXR::Debug::JtagGeneralGPIO<JSim::SimTckPin, JSim::SimTmsPin, JSim::SimTdiPin,
+                                  JSim::SimTdoPin>
+        base_jtag(tck, tms, tdi, tdo, 0U);
+    TailFaultJtag jtag(base_jtag);
+
+    Hw hw;
+    FakeSwd swd;
+    DapLinkV2Class<FakeSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    dap.SetJtag(&jtag);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    HostOut(dev, hw.ep2_out, {CONNECT, static_cast<uint8_t>(Port::JTAG)});
+    HostOut(dev, hw.ep2_out, {static_cast<uint8_t>(CommandId::JTAG_CONFIGURE), 1U, 4U});
+    HostOut(dev, hw.ep2_out,
+            {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 3U, 0U, 0U, 0U});
+    // Power up DP so posted AP write completes stage-1 cleanly
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_A2, 0x00U, 0x00U, 0x00U, 0x50U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+    hw.ep1_in.transfers.clear();
+
+    jtag.on_tail_rdbuff = [&]() { HostOut(dev, hw.ep2_out, {TRANSFER_ABORT}); };
+
+    // Case C: raw JTAG ACK 0x04 -> Ack::FAULT -> exact DAP_TRANSFER_FAULT
+    jtag.inject_rdbuff_ack = 0x04U;
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER, 0U, 1U, static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP), 0x11U,
+             0x22U, 0x33U, 0x44U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER_BLOCK, 0U, 1U, 0U, static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP),
+             0x55U, 0x66U, 0x77U, 0x88U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    // Case D: raw JTAG ACK 0x00 -> Ack::NO_ACK -> exact 7U
+    jtag.inject_rdbuff_ack = 0x00U;
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER, 0U, 1U, static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP), 0x99U,
+             0xAAU, 0xBBU, 0xCCU});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER_BLOCK, 0U, 1U, 0U, static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP),
+             0xDDU, 0xEEU, 0xFFU, 0x00U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    const auto resps = Responses(hw.ep1_in);
+    TEST_ASSERT(resps.size() == 4U);
+    TEST_ASSERT(resps[0][0] == TRANSFER && resps[0][1] == 1U &&
+                resps[0][2] == DDef::DAP_TRANSFER_FAULT);
+    TEST_ASSERT(resps[1][0] == TRANSFER_BLOCK && resps[1][1] == 1U &&
+                resps[1][3] == DDef::DAP_TRANSFER_FAULT);
+    TEST_ASSERT(resps[2][0] == TRANSFER && resps[2][1] == 1U && resps[2][2] == 7U);
+    TEST_ASSERT(resps[3][0] == TRANSFER_BLOCK && resps[3][1] == 1U && resps[3][3] == 7U);
+  }
+}
+
+/**
+ * @brief R8 P1-4 & P2-2: SubmitAsyncResponse 不得向 USB 发送 TRANSFER_ABORT 响应；
+ *        Swd::TransferWithRetry 必须保持原两参数成员函数指针签名 /
+ *        SubmitAsyncResponse must silently drop TRANSFER_ABORT responses so wireless
+ *        failures cannot desync USB framing, and Swd::TransferWithRetry must keep its
+ *        original 2-argument member-function-pointer signature
+ */
+void TestV2SubmitAsyncDropsAbortAndSwdSignatureCompat()
+{
+  ErrorCode (LibXR::Debug::Swd::* const legacy_ptr)(
+      const LibXR::Debug::SwdProtocol::Request&, LibXR::Debug::SwdProtocol::Response&) =
+      &LibXR::Debug::Swd::TransferWithRetry;
+  TEST_ASSERT(legacy_ptr != nullptr);
+
+  V2Bench b;
+  Enumerate(b.dev, b.hw);
+  Run(b.dap);
+
+  HostOut(b.dev, b.hw.ep2_out, {TRANSFER_ABORT});
+  HostOut(b.dev, b.hw.ep2_out, {INFO, PACKET_COUNT_ID});
+  uint8_t cmd_buf[64] = {};
+  uint16_t cmd_len = 0U;
+  uint32_t epoch = 0U;
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(cmd_buf[0] == TRANSFER_ABORT);
+
+  // Even if an async forwarder accidentally attempts SubmitAsyncResponse for
+  // TRANSFER_ABORT, DapLinkV2Class drops it cleanly with zero USB IN packet.
+  const uint8_t spurious_abort_err[] = {TRANSFER_ABORT, 0xFFU};
+  TEST_ASSERT(
+      b.dap.SubmitAsyncResponse(epoch, spurious_abort_err, sizeof(spurious_abort_err)));
+  b.DrainIn();
+  TEST_ASSERT(Responses(b.hw.ep1_in).empty());
+
+  // Next queued INFO still gets its exact 1:1 response
+  TEST_ASSERT(b.dap.TryTakeCommand(cmd_buf, sizeof(cmd_buf), cmd_len, epoch));
+  TEST_ASSERT(cmd_buf[0] == INFO);
+  const uint8_t info_ok[] = {INFO, 1U, 4U};
+  TEST_ASSERT(b.dap.SubmitAsyncResponse(epoch, info_ok, sizeof(info_ok)));
+  b.DrainIn();
+  const auto resps = Responses(b.hw.ep1_in);
+  TEST_ASSERT(resps.size() == 1U && resps[0].size() == 3U && resps[0][0] == INFO &&
+              resps[0][2] == 4U);
+}
+
+/**
+ * @brief R9 P1-2 & P1-3: SWD 块读写尾部 RDBUFF 遇 WAIT+ABORT 返回 OK，且
+ *        SWD/JTAG 在块写、MatchValue 及连续 AP 读失败时均保留已观测的真实 FAULT /
+ *        SWD block write/read tail RDBUFF WAIT+ABORT returns DAP_TRANSFER_OK, and
+ *        concurrent TRANSFER_ABORT never masks observed real FAULT in block writes,
+ *        SWD/JTAG MATCH_VALUE, or 2nd AP read paths
+ */
+void TestV2AbortOutcomeAndFaultPreservation()
+{
+  namespace JSim = LibXR::Debug::Sim;
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct HookSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    std::function<void(const LibXR::Debug::SwdProtocol::Request&,
+                       LibXR::Debug::SwdProtocol::Response&, unsigned)>
+        handler;
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (handler)
+      {
+        handler(req, resp, transfer_calls);
+        return ErrorCode::OK;
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  // SWD scenarios: R9 P1-2 (tail RDBUFF WAIT+ABORT) & R9 P1-3 (preserve real FAULT)
+  {
+    Hw hw;
+    HookSwd swd;
+    DapLinkV2Class<HookSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+    HostOut(dev, hw.ep2_out,
+            {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 2U, 0U, 2U, 0U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+    hw.ep1_in.transfers.clear();
+
+    // 1. SWD TRANSFER_BLOCK AP write tail RDBUFF WAIT + TRANSFER_ABORT -> DAP_TRANSFER_OK
+    swd.transfer_calls = 0U;
+    swd.handler = [&](const LibXR::Debug::SwdProtocol::Request& req,
+                      LibXR::Debug::SwdProtocol::Response& r, unsigned)
+    {
+      if (req.port == LibXR::Debug::SwdProtocol::Port::AP)
+      {
+        r.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+        r.parity_ok = true;
+        return;
+      }
+      HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+      r.ack = LibXR::Debug::SwdProtocol::Ack::WAIT;
+      r.parity_ok = true;
+    };
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER_BLOCK, 0U, 1U, 0U, static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP),
+             0x01U, 0x02U, 0x03U, 0x04U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    // 2. SWD TRANSFER_BLOCK AP read (count=2) tail RDBUFF WAIT + TRANSFER_ABORT ->
+    // DAP_TRANSFER_OK, done == 1
+    swd.transfer_calls = 0U;
+    swd.handler = [&](const LibXR::Debug::SwdProtocol::Request& req,
+                      LibXR::Debug::SwdProtocol::Response& r, unsigned)
+    {
+      if (req.port == LibXR::Debug::SwdProtocol::Port::AP)
+      {
+        r.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+        r.parity_ok = true;
+        r.rdata = 0xCAFEBABEU;
+        return;
+      }
+      HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+      r.ack = LibXR::Debug::SwdProtocol::Ack::WAIT;
+      r.parity_ok = true;
+    };
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER_BLOCK, 0U, 2U, 0U,
+             static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW)});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    // 3. SWD TRANSFER_BLOCK AP write item 1 FAULT + concurrent TRANSFER_ABORT -> FAULT
+    swd.transfer_calls = 0U;
+    swd.handler = [&](const LibXR::Debug::SwdProtocol::Request&,
+                      LibXR::Debug::SwdProtocol::Response& r, unsigned)
+    {
+      HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+      r.ack = LibXR::Debug::SwdProtocol::Ack::FAULT;
+      r.parity_ok = true;
+    };
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER_BLOCK, 0U, 1U, 0U, static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP),
+             0x11U, 0x22U, 0x33U, 0x44U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    // 4. SWD TRANSFER MATCH_VALUE (AP & DP) FAULT + concurrent TRANSFER_ABORT -> FAULT
+    swd.transfer_calls = 0U;
+    swd.handler = [&](const LibXR::Debug::SwdProtocol::Request& req,
+                      LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+    {
+      if (n == 1U && req.port == LibXR::Debug::SwdProtocol::Port::AP)
+      {
+        r.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+        r.parity_ok = true;
+        return;
+      }
+      HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+      r.ack = LibXR::Debug::SwdProtocol::Ack::FAULT;
+      r.parity_ok = true;
+    };
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER, 0U, 1U,
+             static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
+                                  DDef::DAP_TRANSFER_MATCH_VALUE),
+             0x01U, 0x02U, 0x03U, 0x04U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    swd.transfer_calls = 0U;
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER, 0U, 1U,
+             static_cast<uint8_t>(DDef::DAP_TRANSFER_RNW |
+                                  DDef::DAP_TRANSFER_MATCH_VALUE | DDef::DAP_TRANSFER_A2),
+             0x01U, 0x02U, 0x03U, 0x04U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    // 5. SWD TRANSFER 2nd AP read FAULT + TRANSFER_ABORT -> FAULT
+    // 6. SWD TRANSFER_BLOCK AP read (count=2) 2nd read FAULT + TRANSFER_ABORT -> FAULT
+    auto arm_2nd_ap_fault = [&]()
+    {
+      swd.transfer_calls = 0U;
+      swd.handler = [&](const LibXR::Debug::SwdProtocol::Request&,
+                        LibXR::Debug::SwdProtocol::Response& r, unsigned n)
+      {
+        if (n == 1U)
+        {
+          r.ack = LibXR::Debug::SwdProtocol::Ack::OK;
+          r.parity_ok = true;
+          r.rdata = 0x11112222U;
+          return;
+        }
+        HostOut(dev, hw.ep2_out, {TRANSFER_ABORT});
+        r.ack = LibXR::Debug::SwdProtocol::Ack::FAULT;
+        r.parity_ok = true;
+      };
+    };
+
+    arm_2nd_ap_fault();
+    const uint8_t ap_rd_rq =
+        static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW);
+    HostOut(dev, hw.ep2_out, {TRANSFER, 0U, 2U, ap_rd_rq, ap_rd_rq});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    arm_2nd_ap_fault();
+    HostOut(dev, hw.ep2_out, {TRANSFER_BLOCK, 0U, 2U, 0U, ap_rd_rq});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+
+    const auto resps = Responses(hw.ep1_in);
+    TEST_ASSERT(resps.size() == 7U);
+    TEST_ASSERT(resps[0][0] == TRANSFER_BLOCK && resps[0][1] == 1U &&
+                resps[0][3] == DDef::DAP_TRANSFER_OK);
+    TEST_ASSERT(resps[1][0] == TRANSFER_BLOCK && resps[1][1] == 1U &&
+                resps[1][3] == DDef::DAP_TRANSFER_OK);
+    TEST_ASSERT(resps[2][0] == TRANSFER_BLOCK && resps[2][1] == 0U &&
+                resps[2][3] == DDef::DAP_TRANSFER_FAULT);
+    TEST_ASSERT(resps[3][0] == TRANSFER && resps[3][2] == DDef::DAP_TRANSFER_FAULT);
+    TEST_ASSERT(resps[4][0] == TRANSFER && resps[4][2] == DDef::DAP_TRANSFER_FAULT);
+    TEST_ASSERT(resps[5][0] == TRANSFER && resps[5][2] == DDef::DAP_TRANSFER_FAULT);
+    TEST_ASSERT(resps[6][0] == TRANSFER_BLOCK && resps[6][3] == DDef::DAP_TRANSFER_FAULT);
+  }
+
+  // JTAG TRANSFER MATCH_VALUE FAULT + concurrent TRANSFER_ABORT -> FAULT
+  {
+    struct MatchFaultJtag : LibXR::Debug::Jtag
+    {
+      explicit MatchFaultJtag(LibXR::Debug::Jtag& inner) : inner_(inner) {}
+      ErrorCode SetClockHz(uint32_t hz) override { return inner_.SetClockHz(hz); }
+      void Close() override { inner_.Close(); }
+      ErrorCode ResetTap() override
+      {
+        current_ir = 0U;
+        return inner_.ResetTap();
+      }
+      ErrorCode GotoState(LibXR::Debug::TapState t) override
+      {
+        return inner_.GotoState(t);
+      }
+      ErrorCode ShiftIR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+      {
+        if (in_lsb != nullptr && bits >= 4U)
+        {
+          current_ir = static_cast<uint32_t>(in_lsb[0] & 0x0FU);
+        }
+        return inner_.ShiftIR(bits, in_lsb, out_lsb);
+      }
+      ErrorCode ShiftDR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+      {
+        if (bits == 35U && in_lsb != nullptr && out_lsb != nullptr &&
+            current_ir == LibXR::Debug::JtagProtocol::JTAG_IR_DPACC &&
+            (in_lsb[0] & 0x07U) == 0x07U && inject_rdbuff_fault)
+        {
+          if (on_rdbuff)
+          {
+            on_rdbuff();
+          }
+          std::memset(out_lsb, 0, 5U);
+          out_lsb[0] = 0x04U;  // JTAG Ack::FAULT
+          return ErrorCode::OK;
+        }
+        return inner_.ShiftDR(bits, in_lsb, out_lsb);
+      }
+      ErrorCode Sequence(uint32_t c, bool tms, const uint8_t* tdi, uint8_t* tdo) override
+      {
+        return inner_.Sequence(c, tms, tdi, tdo);
+      }
+      void IdleClocks(uint32_t c) override { inner_.IdleClocks(c); }
+
+      LibXR::Debug::Jtag& inner_;
+      uint32_t current_ir = 0U;
+      bool inject_rdbuff_fault = false;
+      std::function<void()> on_rdbuff;
+    };
+
+    JSim::JtagTarget target({
+        JSim::JtagTapSpec{4U, JSim::JtagDebugPort::JTAG_DP_IDCODE,
+                          LibXR::Debug::JtagProtocol::JTAG_IR_IDCODE, true},
+    });
+    JSim::SimTckPin tck(target.wire);
+    JSim::SimTmsPin tms(target.wire);
+    JSim::SimTdiPin tdi(target.wire);
+    JSim::SimTdoPin tdo(target.wire);
+    LibXR::Debug::JtagGeneralGPIO<JSim::SimTckPin, JSim::SimTmsPin, JSim::SimTdiPin,
+                                  JSim::SimTdoPin>
+        base_jtag(tck, tms, tdi, tdo, 0U);
+    MatchFaultJtag jtag(base_jtag);
+
+    Hw hw;
+    FakeSwd swd;
+    DapLinkV2Class<FakeSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    dap.SetJtag(&jtag);
+    FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+    Enumerate(dev, hw);
+    Run(dap);
+
+    HostOut(dev, hw.ep2_out, {CONNECT, static_cast<uint8_t>(Port::JTAG)});
+    HostOut(dev, hw.ep2_out, {static_cast<uint8_t>(CommandId::JTAG_CONFIGURE), 1U, 4U});
+    HostOut(dev, hw.ep2_out,
+            {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 2U, 0U, 2U, 0U});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+    hw.ep1_in.transfers.clear();
+
+    jtag.inject_rdbuff_fault = true;
+    jtag.on_rdbuff = [&]() { HostOut(dev, hw.ep2_out, {TRANSFER_ABORT}); };
+
+    HostOut(dev, hw.ep2_out,
+            {TRANSFER, 0U, 1U,
+             static_cast<uint8_t>(DDef::DAP_TRANSFER_RNW |
+                                  DDef::DAP_TRANSFER_MATCH_VALUE | DDef::DAP_TRANSFER_A2),
+             0xAAU, 0xBBU, 0xCCU, 0xDDU});
+    Run(dap);
+    while (hw.ep1_in.inflight)
+    {
+      InDone(dev, hw.ep1_in);
+      Run(dap);
+    }
+    const auto resps = Responses(hw.ep1_in);
+    TEST_ASSERT(resps.size() == 1U && resps[0][0] == TRANSFER &&
+                resps[0][2] == DDef::DAP_TRANSFER_FAULT);
+  }
+}
+
+/**
+ * @brief RequestExternalAbort() 契约测试：空闲调用不污染后续 ExecuteExternal()，在途
+ *        ExecuteExternal() 可被跨上下文即时中止且后续恢复正常，Active Step() 期间调用不
+ *        得打断 USB 传输 / RequestExternalAbort() contract: idle call does not poison a
+ *        later ExecuteExternal(), in-flight ExecuteExternal() aborts promptly and leaves
+ *        next call clean, and calls during active Step() do not abort the USB transfer
+ */
+void TestV2RequestExternalAbort()
+{
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+  using Ack = LibXR::Debug::SwdProtocol::Ack;
+
+  struct HookSwd : FakeSwd
+  {
+    unsigned transfer_calls = 0U;
+    bool return_wait = false;
+    std::function<void(unsigned)> on_transfer;
+
+    ErrorCode Transfer(const LibXR::Debug::SwdProtocol::Request& req,
+                       LibXR::Debug::SwdProtocol::Response& resp) override
+    {
+      ++transfer_calls;
+      if (on_transfer)
+      {
+        on_transfer(transfer_calls);
+      }
+      if (return_wait)
+      {
+        resp.rdata = 0U;
+        resp.ack = Ack::WAIT;
+        resp.parity_ok = true;
+        return ErrorCode::OK;
+      }
+      return FakeSwd::Transfer(req, resp);
+    }
+  };
+
+  Hw hw;
+  HookSwd swd;
+  LibXR::USB::DapLinkV2Class<HookSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+  FakeUsb dev(hw, {{&dap}}, Speed::FULL, USBSpec::USB_2_0);
+  Enumerate(dev, hw);
+  Run(dap);
+
+  uint8_t resp[64] = {};
+  uint16_t out_len = 0U;
+  const uint8_t conn[] = {CONNECT, SWD};
+  const uint8_t xfer_cfg[] = {
+      static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 4U, 0U, 0U, 0U};
+  const uint8_t dp_read[] = {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW};
+
+  TEST_ASSERT(dap.ExecuteExternal(conn, sizeof(conn), resp, sizeof(resp), out_len) ==
+              ErrorCode::OK);
+  TEST_ASSERT(dap.ExecuteExternal(xfer_cfg, sizeof(xfer_cfg), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+
+  // 1. 空闲时调用 RequestExternalAbort()，后续 ExecuteExternal() 入口自动清除且不被中止
+  //    Idle RequestExternalAbort() is cleared on next ExecuteExternal() entry
+  dap.RequestExternalAbort();
+  TEST_ASSERT(dap.ExecuteExternal(dp_read, sizeof(dp_read), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(out_len == 7U && resp[0] == TRANSFER && resp[1] == 1U &&
+              resp[2] == DDef::DAP_TRANSFER_OK);
+
+  // 2. 在途 ExecuteExternal() 重试 WAIT 时跨上下文调用 RequestExternalAbort()，立即中止
+  //    In-flight ExecuteExternal() WAIT retry aborts cleanly on RequestExternalAbort()
+  swd.transfer_calls = 0U;
+  swd.return_wait = true;
+  swd.on_transfer = [&](unsigned n)
+  {
+    if (n == 1U)
+    {
+      dap.RequestExternalAbort();
+    }
+  };
+  TEST_ASSERT(dap.ExecuteExternal(dp_read, sizeof(dp_read), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(swd.transfer_calls == 1U);
+  TEST_ASSERT(out_len == 3U && resp[0] == TRANSFER && resp[1] == 0U &&
+              resp[2] == DDef::DAP_TRANSFER_OK);
+
+  swd.on_transfer = nullptr;
+  swd.return_wait = false;
+  TEST_ASSERT(dap.ExecuteExternal(dp_read, sizeof(dp_read), resp, sizeof(resp),
+                                  out_len) == ErrorCode::OK);
+  TEST_ASSERT(out_len == 7U && resp[0] == TRANSFER && resp[1] == 1U &&
+              resp[2] == DDef::DAP_TRANSFER_OK);
+
+  // 3. USB Step() 正在执行期间（DAP_EXEC_ACTIVE_BIT == 1）调用 RequestExternalAbort()，
+  //    必须被忽略、不得打断 USB 传输 / Guarded while USB Step() is active
+  hw.ep1_in.transfers.clear();
+  HostOut(dev, hw.ep2_out, {CONNECT, SWD});
+  HostOut(dev, hw.ep2_out,
+          {static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 4U, 0U, 0U, 0U});
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+  hw.ep1_in.transfers.clear();
+
+  swd.transfer_calls = 0U;
+  swd.return_wait = true;
+  swd.on_transfer = [&](unsigned n)
+  {
+    if (n == 1U)
+    {
+      dap.RequestExternalAbort();
+    }
+    if (n == 3U)
+    {
+      swd.return_wait = false;
+    }
+  };
+  HostOut(dev, hw.ep2_out, {TRANSFER, 0U, 1U, DDef::DAP_TRANSFER_RNW});
+  Run(dap);
+  while (hw.ep1_in.inflight)
+  {
+    InDone(dev, hw.ep1_in);
+    Run(dap);
+  }
+  const auto resps = Responses(hw.ep1_in);
+  TEST_ASSERT(swd.transfer_calls == 3U);
+  TEST_ASSERT(resps.size() == 1U && resps[0].size() == 7U && resps[0][0] == TRANSFER &&
+              resps[0][1] == 1U && resps[0][2] == DDef::DAP_TRANSFER_OK);
+}
+
 }  // namespace
 
 void test_usb_dap()
@@ -2349,4 +6446,39 @@ void test_usb_dap()
   TestV2SlotCounts();
   TestV1Jtag();
   TestV2Jtag();
+  TestV2CommandLengthHook();
+  TestV2SessionResetGate();
+  TestV2WaitForWorkAndWakeStep();
+  TestV2AsyncForwardPipeline();
+  TestV2AsyncRespBackpressureNoSpin();
+  TestV2OwnerStepInterleaving();
+  TestV2Phase2ResetChannelsUnbind();
+  TestV2AsyncRespBackpressureNoSpinConsumeFalse();
+  TestV2TryTakeEmptyEpochSync();
+  TestV2ExternalTransferNotAbortedByUnbind();
+  TestV2JtagConfigureValidation();
+  TestV2SwdBlockApReadParityAndFastRetryIdle();
+  TestV2SwdAndJtagAbortInBlockAndMatch();
+  TestV2JtagFullSpeed64AndBatchedQueue();
+  TestV2SyncSessionResetsMaskPolicyAndNreset();
+  TestV2InfoStringClampAndSmallBlockCap();
+  TestV2JtagStage2WaitRetryAndAbort();
+  TestV2ExecuteCommandsUnbindAndAbortBeforeBlock();
+  TestV2SwdNormalTransferParityAndWaitAbort();
+  TestV2TransferAbortFastPathAndExternalIsolation();
+  TestV2CancelAsyncWaitAndStepClearsBackpressure();
+  TestV2FsPacketSizeLimitAndExecuteOneByteTail();
+  TestV2TransferApReadThenWriteUnbindAbort();
+  TestV2ExecuteCommandsAbortAcrossTransferAndConnectBlock();
+  TestV2TransferAbortFastPathZeroPaddedFsFraming();
+  TestV2TransferAbortAsyncForwarderAndExternalIsolation();
+  TestV2AbandonedAsyncBackpressureClearsOnDrainIn();
+  TestV2SwdWriteAbortWaitRetryPromptAbort();
+  TestV2JtagStage2RdbuffWaitAbortAndDp0Filter();
+  TestV2IdleTransferAbortHeldDoesNotAbortLaterCommand();
+  TestV2EmptyQueueAsyncDrainRecovery();
+  TestV2TailAbortPreservesObservedRealFault();
+  TestV2SubmitAsyncDropsAbortAndSwdSignatureCompat();
+  TestV2AbortOutcomeAndFaultPreservation();
+  TestV2RequestExternalAbort();
 }
