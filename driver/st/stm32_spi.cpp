@@ -70,14 +70,99 @@ stm32_spi_id_t STM32_SPI_GetID(SPI_TypeDef* addr)
   }
 }
 
+namespace
+{
+constexpr bool IsCacheAlignedSpan(RawData buf)
+{
+  return buf.size_ == 0U ||
+         (buf.addr_ != nullptr &&
+          (reinterpret_cast<uintptr_t>(buf.addr_) % HW_CACHE_LINE_SIZE) == 0U &&
+          (buf.size_ % HW_CACHE_LINE_SIZE) == 0U);
+}
+
+SPI::Prescaler MapHalPrescaler(uint32_t hal_presc)
+{
+  switch (hal_presc)
+  {
+#ifdef SPI_BAUDRATEPRESCALER_1
+    case SPI_BAUDRATEPRESCALER_1:
+      return SPI::Prescaler::DIV_1;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_2
+    case SPI_BAUDRATEPRESCALER_2:
+      return SPI::Prescaler::DIV_2;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_4
+    case SPI_BAUDRATEPRESCALER_4:
+      return SPI::Prescaler::DIV_4;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_8
+    case SPI_BAUDRATEPRESCALER_8:
+      return SPI::Prescaler::DIV_8;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_16
+    case SPI_BAUDRATEPRESCALER_16:
+      return SPI::Prescaler::DIV_16;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_32
+    case SPI_BAUDRATEPRESCALER_32:
+      return SPI::Prescaler::DIV_32;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_64
+    case SPI_BAUDRATEPRESCALER_64:
+      return SPI::Prescaler::DIV_64;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_128
+    case SPI_BAUDRATEPRESCALER_128:
+      return SPI::Prescaler::DIV_128;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_256
+    case SPI_BAUDRATEPRESCALER_256:
+      return SPI::Prescaler::DIV_256;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_512
+    case SPI_BAUDRATEPRESCALER_512:
+      return SPI::Prescaler::DIV_512;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_1024
+    case SPI_BAUDRATEPRESCALER_1024:
+      return SPI::Prescaler::DIV_1024;
+#endif
+    default:
+      return SPI::Prescaler::UNKNOWN;
+  }
+}
+}  // namespace
+
 STM32SPI::STM32SPI(SPI_HandleTypeDef* spi_handle, RawData rx, RawData tx,
                    uint32_t dma_enable_min_size)
     : SPI(rx, tx),
       spi_handle_(spi_handle),
-      id_(STM32_SPI_GetID(spi_handle_->Instance)),
+      id_(spi_handle == nullptr ? STM32_SPI_ID_ERROR
+                                : STM32_SPI_GetID(spi_handle->Instance)),
       dma_enable_min_size_(dma_enable_min_size)
 {
+  ASSERT(spi_handle_ != nullptr);
   ASSERT(id_ != STM32_SPI_ID_ERROR);
+  ASSERT(spi_handle_->Init.DataSize == SPI_DATASIZE_8BIT);
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+  if (spi_handle_->hdmarx != nullptr)
+  {
+    ASSERT(IsCacheAlignedSpan(rx));
+  }
+  if (spi_handle_->hdmatx != nullptr)
+  {
+    ASSERT(IsCacheAlignedSpan(tx));
+  }
+#endif
+
+  GetConfig().clock_polarity = (spi_handle_->Init.CLKPolarity == SPI_POLARITY_HIGH)
+                                   ? SPI::ClockPolarity::HIGH
+                                   : SPI::ClockPolarity::LOW;
+  GetConfig().clock_phase = (spi_handle_->Init.CLKPhase == SPI_PHASE_2EDGE)
+                                ? SPI::ClockPhase::EDGE_2
+                                : SPI::ClockPhase::EDGE_1;
+  GetConfig().prescaler = MapHalPrescaler(spi_handle_->Init.BaudRatePrescaler);
 
   map[id_] = this;
 }
@@ -111,6 +196,21 @@ ErrorCode STM32SPI::SetConfig(SPI::Configuration config)
   {
     return ec;
   }
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+  if (config.double_buffer)
+  {
+    const size_t rx_total =
+        IsDoubleBuffer() ? (GetRxBuffer(false).size_ * 2U) : GetRxBuffer(false).size_;
+    const size_t tx_total =
+        IsDoubleBuffer() ? (GetTxBuffer(false).size_ * 2U) : GetTxBuffer(false).size_;
+    if ((spi_handle_->hdmarx != nullptr &&
+         ((rx_total / 2U) % HW_CACHE_LINE_SIZE) != 0U) ||
+        (spi_handle_->hdmatx != nullptr && ((tx_total / 2U) % HW_CACHE_LINE_SIZE) != 0U))
+    {
+      return ErrorCode::SIZE_ERR;
+    }
+  }
+#endif
 
   uint32_t clk_polarity = SPI_POLARITY_LOW;
   switch (config.clock_polarity)
@@ -307,22 +407,35 @@ uint32_t STM32SPI::GetMaxBusSpeed() const
   if (inst == SPI6) return HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SPI6);
 #endif
 #endif
+#if defined(RCC_PERIPHCLK_SPI2_I2S)
+#ifdef SPI2
+  if (inst == SPI2) return HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SPI2_I2S);
+#endif
+#endif
+#if defined(RCC_PERIPHCLK_SPI3_I2S)
+#ifdef SPI3
+  if (inst == SPI3) return HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SPI3_I2S);
+#endif
+#endif
 #endif  // HAL_RCC_MODULE_ENABLED
 
-  // 2) 回退到所在 APB 的 PCLK。
-  // 2) Fallback to APB PCLK if no dedicated kernel clock is available.
+  // 2) 回退到所在 APB 的 PCLK（HAL_RCC_GetPCLK*Freq 为函数而非宏，不可用 #ifdef）。
+  // 2) Fallback to APB PCLK (HAL_RCC_GetPCLK*Freq are functions, not preprocessor
+  //    macros).
 #if defined(STM32H7) && defined(SPI6)
   if (inst == SPI6)
   {
-#if defined(HAL_RCC_GetPCLK4Freq)
-    return HAL_RCC_GetPCLK4Freq();
-#else
-    return HAL_RCC_GetHCLKFreq();
-#endif
+    return HAL_RCCEx_GetD3PCLK1Freq();
   }
 #endif
 
-  // 大多数系列：SPI1/4/5/6/7/8 → APB2； / SPI2/3 → APB1
+#if defined(STM32C0) || defined(STM32F0) || defined(STM32G0) || defined(STM32U0)
+  return HAL_RCC_GetPCLK1Freq();
+#elif defined(STM32WB0) || defined(STM32WL3)
+  // WB0/WL3 SPI instances without an independent kernel clock selector run from 16 MHz.
+  return 16000000U;
+#else
+  // 大多数双 APB 系列：SPI1/4/5/6/7/8 → APB2；SPI2/3 → APB1。
   if (
 #ifdef SPI1
       inst == SPI1 ||
@@ -344,24 +457,21 @@ uint32_t STM32SPI::GetMaxBusSpeed() const
 #endif
       false)
   {
-#if defined(HAL_RCC_GetPCLK2Freq)
     return HAL_RCC_GetPCLK2Freq();
-#elif defined(HAL_RCC_GetPCLK1Freq)
-    return HAL_RCC_GetPCLK1Freq();  // 低端/单APB系列兜底
-#else
-    return HAL_RCC_GetHCLKFreq();
-#endif
   }
-  else
-  {
-#if defined(HAL_RCC_GetPCLK1Freq)
-    return HAL_RCC_GetPCLK1Freq();
-#elif defined(HAL_RCC_GetPCLK2Freq)
-    return HAL_RCC_GetPCLK2Freq();
-#else
-    return HAL_RCC_GetHCLKFreq();
+  return HAL_RCC_GetPCLK1Freq();
 #endif
-  }
+}
+
+STM32SPI::Prescaler STM32SPI::GetMinPrescaler() const
+{
+#if defined(SPI_BAUDRATEPRESCALER_1)
+  return Prescaler::DIV_1;
+#elif defined(SPI_BAUDRATEPRESCALER_2)
+  return Prescaler::DIV_2;
+#else
+  return Prescaler::UNKNOWN;
+#endif
 }
 
 STM32SPI::Prescaler STM32SPI::GetMaxPrescaler() const
@@ -402,6 +512,10 @@ ErrorCode STM32SPI::StartTransfer(RawData read_data, ConstRawData write_data, bo
                                   bool second, size_t size, Callback callback,
                                   bool in_isr)
 {
+  if (spi_handle_->Init.DataSize != SPI_DATASIZE_8BIT)
+  {
+    return ErrorCode::NOT_SUPPORT;
+  }
   if (spi_handle_->State != HAL_SPI_STATE_READY || transfer_active_)
   {
     return ErrorCode::BUSY;
@@ -508,7 +622,9 @@ ErrorCode STM32SPI::StartTransfer(RawData read_data, ConstRawData write_data, bo
   {
     status = HAL_SPI_Receive(spi_handle_, rx_ptr, size, 20);
   }
-  FinishTransfer(in_isr, status == HAL_OK ? ErrorCode::OK : ErrorCode::FAILED);
+  FinishTransfer(in_isr, status == HAL_OK ? ErrorCode::OK
+                                          : (status == HAL_TIMEOUT ? ErrorCode::TIMEOUT
+                                                                   : ErrorCode::FAILED));
   return ErrorCode::OK;
 }
 

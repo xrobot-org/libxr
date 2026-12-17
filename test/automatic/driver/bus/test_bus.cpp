@@ -968,6 +968,30 @@ void TestSameNodePendingAndConcurrentRegister()
   }
 }
 
+struct MinDiv2SPI : FakeSPI
+{
+  Prescaler GetMinPrescaler() const override { return Prescaler::DIV_2; }
+};
+
+void TestSpiCalcPrescalerMinBound()
+{
+  FakeSPI div1_bus;
+  TEST_ASSERT(div1_bus.GetMinPrescaler() == SPI::Prescaler::DIV_1);
+  TEST_ASSERT(div1_bus.CalcPrescaler(100000000U, 50000000U, true) ==
+              SPI::Prescaler::DIV_1);
+  TEST_ASSERT(div1_bus.CalcPrescaler(64000000U, 0U, true) == SPI::Prescaler::DIV_1);
+
+  MinDiv2SPI div2_bus;  // 64 MHz source -> max attainable bus clock is 32 MHz (DIV_2)
+  TEST_ASSERT(div2_bus.CalcPrescaler(100000000U, 50000000U, true) ==
+              SPI::Prescaler::DIV_2);
+  TEST_ASSERT(div2_bus.CalcPrescaler(100000000U, 50000000U, false) ==
+              SPI::Prescaler::DIV_2);
+  TEST_ASSERT(div2_bus.CalcPrescaler(64000000U, 0U, true) == SPI::Prescaler::DIV_2);
+  TEST_ASSERT(div2_bus.CalcPrescaler(64000000U, 0U, false) == SPI::Prescaler::DIV_256);
+  TEST_ASSERT(div2_bus.CalcPrescaler(1000000U, 0U, true) == SPI::Prescaler::DIV_64);
+  TEST_ASSERT(div2_bus.CalcPrescaler(100000U, 0U, true) == SPI::Prescaler::DIV_256);
+}
+
 }  // namespace
 
 void test_bus()
@@ -989,4 +1013,5 @@ void test_bus()
   TestOperationModeValidationAndNone();
   TestDoubleBufferConfigValidation();
   TestSameNodePendingAndConcurrentRegister();
+  TestSpiCalcPrescalerMinBound();
 }
