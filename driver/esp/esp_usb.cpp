@@ -1,14 +1,21 @@
 #include "esp_usb.hpp"
 
-#if SOC_USB_OTG_SUPPORTED && defined(CONFIG_IDF_TARGET_ESP32S3) && \
-    CONFIG_IDF_TARGET_ESP32S3
+#if SOC_USB_OTG_SUPPORTED &&                                              \
+    ((defined(CONFIG_IDF_TARGET_ESP32S2) && CONFIG_IDF_TARGET_ESP32S2) || \
+     (defined(CONFIG_IDF_TARGET_ESP32S3) && CONFIG_IDF_TARGET_ESP32S3))
 
 #include <atomic>
 #include <cstring>
 
+#if defined(CONFIG_IDF_TARGET_ESP32S2) && CONFIG_IDF_TARGET_ESP32S2
+#include "esp32s2/rom/usb/cdc_acm.h"
+#include "esp32s2/rom/usb/usb_dc.h"
+#include "esp32s2/rom/usb/usb_device.h"
+#else
 #include "esp32s3/rom/usb/cdc_acm.h"
 #include "esp32s3/rom/usb/usb_dc.h"
 #include "esp32s3/rom/usb/usb_device.h"
+#endif
 #include "esp_memory_utils.h"
 #include "esp_private/usb_phy.h"
 #include "esp_rom_sys.h"
@@ -302,12 +309,13 @@ ESP32USBController::ESP32USBController(const std::initializer_list<EPConfig>& ep
       REQUIRE(put_result == ErrorCode::OK);
     }
   }
-  // ROM 留下的 USB 栈先拆掉，再接管 core；内部 PHY 打开后 core 才有时钟。
-  // Tear down the ROM's USB stack before taking over the core; the core has a clock
-  // only once the internal PHY is open.
-  usb_dev_deinit();
-  usb_dw_ctrl_deinit();
-  uart_acm_dev = nullptr;
+  // 先打开内部 PHY（打开 USB 外设总线时钟并解除复位），再清理 ROM 留下的 USB 栈：
+  // ESP-IDF 启动时在 ESP32-S2 上关闭 USB_CLK_EN 并保持 USB_RST 置位，未开时钟前访问
+  // DWC2 寄存器（含 ROM deinit 与后续读 GHWCFG3）会总线卡死直至看门狗复位。
+  // Open the internal PHY first (enabling the USB peripheral bus clock and releasing
+  // reset) before tearing down the ROM USB stack: ESP-IDF startup leaves USB_CLK_EN
+  // cleared and USB_RST asserted on ESP32-S2, where any DWC2 register access (in ROM
+  // deinit or reading GHWCFG3 below) hangs until the watchdog resets the chip.
   usb_phy_config_t phy_config = {
       .controller = USB_PHY_CTRL_OTG,
       .target = USB_PHY_TARGET_INT,
@@ -319,6 +327,10 @@ ESP32USBController::ESP32USBController(const std::initializer_list<EPConfig>& ep
   usb_phy_handle_t phy = nullptr;
   const esp_err_t phy_result = usb_new_phy(&phy_config, &phy);
   REQUIRE(phy_result == ESP_OK);
+
+  usb_dev_deinit();
+  usb_dw_ctrl_deinit();
+  uart_acm_dev = nullptr;
 
   // 可用的 FIFO RAM 取 GHWCFG3.DFIFODEPTH：ESP32-S3 上读出 200 字，而不是 ESP-IDF
   // OTG_DFIFO_DEPTH 的 256。顶上 56 字是 core 的 EP info 区（GDFIFOCFG.EPInfoBaseAddr =
