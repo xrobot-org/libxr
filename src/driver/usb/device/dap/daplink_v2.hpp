@@ -234,6 +234,11 @@ class DapLinkV2Class : public DeviceClass
                             uint16_t resp_cap, uint16_t& out_len)
   {
     out_len = 0u;
+    if (req != nullptr && req_len >= 1u &&
+        req[0] != Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT))
+    {
+      transfer_abort_.store(0U, std::memory_order_release);
+    }
     return ProcessOneCommand(req, req_len, resp, resp_cap, out_len);
   }
 
@@ -258,6 +263,7 @@ class DapLinkV2Class : public DeviceClass
    */
   ErrorCode Step(uint32_t timeout_ms = UINT32_MAX)
   {
+    async_resp_waiting_ = false;
     const uint32_t start_ms = Detail::DapLinkV2Wake::StartTimestampMs(timeout_ms);
     CommandPollCtx cmd_ctx{this, false};
     const ErrorCode cmd_wait = wake_.WaitUntil(
@@ -451,6 +457,10 @@ class DapLinkV2Class : public DeviceClass
     RequestService(false);
     return true;
   }
+
+  /// @brief 取消异步响应池满等待标记（须在 Step 线程调用） / Cancel async response
+  ///        backpressure waiting state so queued commands are visible again (Step thread)
+  void CancelAsyncResponseWait() { async_resp_waiting_ = false; }
 
   /// @brief 查询等待唤醒标志是否挂好（供白盒测试同步） / Return whether the Step wake
   ///        wait flag is currently armed (for white-box test synchronization)
@@ -768,6 +778,18 @@ class DapLinkV2Class : public DeviceClass
       return;
     }
     const uint16_t size = static_cast<uint16_t>(completion.actual);
+    const uint8_t* pkt = static_cast<const uint8_t*>(completion.slot.data.addr_);
+    if (held_n_ == 0u && rx_off_ == 0u && pad_skip_ == 0u && size >= 1u &&
+        pkt[0] == Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT))
+    {
+      if (usb_exec_active_.load(std::memory_order_acquire) != 0u)
+      {
+        transfer_abort_.store(1U, std::memory_order_release);
+      }
+      (void)data_out_->ReleaseSlot(completion.slot);
+      TopUpReceives(in_isr);
+      return;
+    }
     if (held_n_ > 0u || !ConsumePacket(completion.slot, size, in_isr))
     {
       ASSERT_FROM_CALLBACK(held_n_ < HELD_RING_SIZE, in_isr);
@@ -960,10 +982,6 @@ class DapLinkV2Class : public DeviceClass
         done = true;
         padded_candidate = true;
       }
-      else if (scan == Detail::DapCommandScan::COMPLETE)
-      {
-        known_total_ = std::min<uint16_t>(length, packet);
-      }
       else if (scan == Detail::DapCommandScan::NEED_MORE)
       {
         known_total_ = 0u;
@@ -984,7 +1002,10 @@ class DapLinkV2Class : public DeviceClass
     }
     else if (command.data[0] == Detail::DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT))
     {
-      transfer_abort_.store(1U, std::memory_order_release);
+      if (usb_exec_active_.load(std::memory_order_acquire) != 0u)
+      {
+        transfer_abort_.store(1U, std::memory_order_release);
+      }
       cmd_pool_.Release(rx_slot_);
     }
     else
@@ -1067,17 +1088,18 @@ class DapLinkV2Class : public DeviceClass
   {
     CommandSlot& command = cmd_pool_.At(cur_cmd_);
     uint8_t* resp = nullptr;
-    uint16_t cap = RESP_SLOT_SIZE;
+    uint16_t cap = std::min<uint16_t>(RESP_SLOT_SIZE, GetDapPacketSize());
     if (cur_in_.Valid())
     {
       resp = static_cast<uint8_t*>(cur_in_.data.addr_);
-      cap = static_cast<uint16_t>(std::min<size_t>(cur_in_.data.size_, RESP_SLOT_SIZE));
+      cap = static_cast<uint16_t>(std::min<size_t>(cur_in_.data.size_, cap));
     }
     else
     {
       resp = resp_pool_.At(cur_resp_).payload;
     }
     uint16_t size = 0;
+    transfer_abort_.store(0U, std::memory_order_release);
     usb_exec_active_.store(1u, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!StepStillBound())
@@ -1134,8 +1156,8 @@ class DapLinkV2Class : public DeviceClass
     swj_clock_hz_ = 1'000'000u;
     (void)swd_.Link().SetClockHz(swj_clock_hz_);
     Debug::Swd::TransferPolicy pol = swd_.Link().GetTransferPolicy();
-    pol.idle_cycles = 0u;
-    pol.wait_retry = 0u;
+    pol.idle_cycles = dap_state_.transfer_cfg.idle_cycles;
+    pol.wait_retry = dap_state_.transfer_cfg.retry_count;
     swd_.Link().SetTransferPolicy(pol);
     if constexpr (JTAG_ENABLED)
     {
@@ -1585,6 +1607,17 @@ class DapLinkV2Class : public DeviceClass
     uint16_t resp_off = 2u;
     for (uint32_t i = 0u; i < count; ++i)
     {
+      if (usb_exec_active_.load(std::memory_order_acquire) != 0u && !StepStillBound())
+      {
+        return false;
+      }
+      if (transfer_abort_.load(std::memory_order_acquire) != 0U)
+      {
+        transfer_abort_.store(0U, std::memory_order_release);
+        resp[1] = static_cast<uint8_t>(i);
+        out_len = resp_off;
+        return true;
+      }
       if (req_off >= cmds_len)
       {
         return false;
@@ -1596,7 +1629,7 @@ class DapLinkV2Class : public DeviceClass
       {
         return false;
       }
-      if (resp_off >= resp_cap || static_cast<uint16_t>(resp_cap - resp_off) < 2u)
+      if (resp_off >= resp_cap)
       {
         return false;
       }

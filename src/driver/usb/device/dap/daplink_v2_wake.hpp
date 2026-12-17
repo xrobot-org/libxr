@@ -15,12 +15,12 @@ namespace LibXR::USB::Detail
  *
  * 仅维护 3 个 32 位原子（step_wait_、wake_pending_、resp_seq_）和 1 个二值信号量；
  * 策略与状态机由调用方通过 PollFun 提供，不内置具体 DAP/异步转发策略。由于 Notify() 的
- * step_wait_.exchange(0) 与 cmd_sem_.PostFromCallback() 分两步非阻塞执行，极窄窗口下可
- * 能有最多 1 个滞后信号量令牌落在 DisarmWait() 之后，下一次 WaitUntil() 入睡前会先排空。
+ * step_wait_.exchange(0) 与 cmd_sem_.PostFromCallback() 分两步非阻塞执行，可能在
+ * DisarmWait() 之后才投递滞后信号量令牌，下一次 WaitUntil() 挂起前会排空全部积压令牌。
  * Maintains only three 32-bit atomics (step_wait_, wake_pending_, resp_seq_) plus one
  * semaphore; callers supply readiness policy via PollFun with no embedded DAP policy.
- * Because Notify() splits step_wait_.exchange(0) and PostFromCallback(), at most one
- * deferred token can arrive after DisarmWait(); WaitUntil() drains it before arming.
+ * Because Notify() splits step_wait_.exchange(0) and PostFromCallback(), deferred tokens
+ * may arrive after DisarmWait(); WaitUntil() drains all accumulated tokens before arming.
  */
 class DapLinkV2Wake
 {

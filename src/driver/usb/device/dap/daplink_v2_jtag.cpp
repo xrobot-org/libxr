@@ -51,21 +51,72 @@ struct JtagTxnEnv
     }
   }
 
-  ErrorCode DpReadRetry(uint8_t addr2b, uint32_t& val,
-                        LibXR::Debug::JtagProtocol::Ack& ack) const
+  ErrorCode ReadWithStage2Retry(const LibXR::Debug::JtagProtocol::Request& stage1_req,
+                                bool is_dp0, uint32_t& val,
+                                LibXR::Debug::JtagProtocol::Ack& ack) const
   {
+    LibXR::Debug::JtagProtocol::Response resp{};
+    ErrorCode ec = ErrorCode::OK;
     uint32_t retry = cfg.retry_count;
     while (true)
     {
-      const ErrorCode ec = dp.DpReadTxn(addr2b, val, ack);
+      ec = dp.Transfer(stage1_req, resp);
+      ack = resp.ack;
       IdleAfterAttempt();
-      if (ack != LibXR::Debug::JtagProtocol::Ack::WAIT || retry == 0u ||
-          abort_flag.load(std::memory_order_acquire) != 0U)
+      if (ec != ErrorCode::OK || ack != LibXR::Debug::JtagProtocol::Ack::WAIT ||
+          retry == 0u || abort_flag.load(std::memory_order_acquire) != 0U)
       {
-        return ec;
+        break;
       }
       --retry;
     }
+    if (ec != ErrorCode::OK || ack != LibXR::Debug::JtagProtocol::Ack::OK)
+    {
+      return ec;
+    }
+    if (abort_flag.load(std::memory_order_acquire) != 0U)
+    {
+      ack = LibXR::Debug::JtagProtocol::Ack::WAIT;
+      return ErrorCode::OK;
+    }
+
+    const auto rdbuff_req = LibXR::Debug::JtagProtocol::MakeDpRequest(true, 3u, 0u);
+    retry = cfg.retry_count;
+    while (true)
+    {
+      ec = dp.Transfer(rdbuff_req, resp);
+      ack = resp.ack;
+      IdleAfterAttempt();
+      if (ec != ErrorCode::OK || ack != LibXR::Debug::JtagProtocol::Ack::WAIT ||
+          retry == 0u || abort_flag.load(std::memory_order_acquire) != 0U)
+      {
+        break;
+      }
+      --retry;
+    }
+    if (ec != ErrorCode::OK)
+    {
+      return ec;
+    }
+
+    val = resp.rdata;
+    if (is_dp0 && ack == LibXR::Debug::JtagProtocol::Ack::OK && val == 0u)
+    {
+      uint32_t idcode = 0u;
+      if (dp.ReadIdCode(idcode) == ErrorCode::OK)
+      {
+        val = idcode;
+      }
+    }
+    return ErrorCode::OK;
+  }
+
+  ErrorCode DpReadRetry(uint8_t addr2b, uint32_t& val,
+                        LibXR::Debug::JtagProtocol::Ack& ack) const
+  {
+    return ReadWithStage2Retry(
+        LibXR::Debug::JtagProtocol::MakeDpRequest(true, addr2b, 0u),
+        (addr2b & 0x03u) == 0u, val, ack);
   }
 
   ErrorCode DpWriteRetry(uint8_t addr2b, uint32_t val,
@@ -88,18 +139,8 @@ struct JtagTxnEnv
   ErrorCode ApReadRetry(uint8_t addr2b, uint32_t& val,
                         LibXR::Debug::JtagProtocol::Ack& ack) const
   {
-    uint32_t retry = cfg.retry_count;
-    while (true)
-    {
-      const ErrorCode ec = dp.ApReadTxn(addr2b, val, ack);
-      IdleAfterAttempt();
-      if (ack != LibXR::Debug::JtagProtocol::Ack::WAIT || retry == 0u ||
-          abort_flag.load(std::memory_order_acquire) != 0U)
-      {
-        return ec;
-      }
-      --retry;
-    }
+    return ReadWithStage2Retry(
+        LibXR::Debug::JtagProtocol::MakeApRequest(true, addr2b, 0u), false, val, ack);
   }
 
   ErrorCode ApWriteRetry(uint8_t addr2b, uint32_t val,
@@ -682,8 +723,6 @@ ErrorCode DapLinkV2Jtag::HandleTransfer(const DapLinkV2Def::TransferConfig& tran
     return ErrorCode::OK;
   }
 
-  transfer_abort.store(0U, std::memory_order_release);
-
   const uint8_t TAP_INDEX = req[1];
   if (TAP_INDEX >= jtag_chain_.count)
   {
@@ -701,8 +740,15 @@ ErrorCode DapLinkV2Jtag::HandleTransfer(const DapLinkV2Def::TransferConfig& tran
   const uint8_t COUNT = req[2];
   uint16_t req_off = 3u;
 
+  bool aborted = false;
   for (uint32_t i = 0; i < COUNT; ++i)
   {
+    if (ConsumeTransferAbort(transfer_abort))
+    {
+      ctx.response_value = DapLinkV2Def::DAP_TRANSFER_OK;
+      aborted = true;
+      break;
+    }
     if (req_off >= req_len)
     {
       ctx.response_value = DapLinkV2Def::DAP_TRANSFER_ERROR;
@@ -739,20 +785,27 @@ ErrorCode DapLinkV2Jtag::HandleTransfer(const DapLinkV2Def::TransferConfig& tran
     }
     if (!ok)
     {
+      if (ConsumeTransferAbort(transfer_abort))
+      {
+        ctx.response_value = DapLinkV2Def::DAP_TRANSFER_OK;
+        aborted = true;
+      }
       break;
     }
 
-    if (transfer_abort.load(std::memory_order_acquire) != 0U)
+    if (ConsumeTransferAbort(transfer_abort))
     {
-      transfer_abort.store(0U, std::memory_order_release);
+      ctx.response_value = DapLinkV2Def::DAP_TRANSFER_OK;
+      aborted = true;
       break;
     }
   }
 
   const bool check_tail =
-      ctx.response_value == DapLinkV2Def::DAP_TRANSFER_OK ||
-      ctx.response_value == static_cast<uint8_t>(DapLinkV2Def::DAP_TRANSFER_OK |
-                                                 DapLinkV2Def::DAP_TRANSFER_MISMATCH);
+      !aborted &&
+      (ctx.response_value == DapLinkV2Def::DAP_TRANSFER_OK ||
+       ctx.response_value == static_cast<uint8_t>(DapLinkV2Def::DAP_TRANSFER_OK |
+                                                  DapLinkV2Def::DAP_TRANSFER_MISMATCH));
   if (ctx.pending_ap_write && check_tail)
   {
     const uint8_t PRIOR_RESPONSE = ctx.response_value;
@@ -790,8 +843,6 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
     resp[3] = DapLinkV2Def::DAP_TRANSFER_ERROR;
     return ErrorCode::OK;
   }
-
-  transfer_abort.store(0U, std::memory_order_release);
 
   const uint8_t TAP_INDEX = req[1];
   if (TAP_INDEX >= jtag_chain_.count)
@@ -863,6 +914,11 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
       }
       if (ack != Debug::JtagProtocol::Ack::OK)
       {
+        if (ConsumeTransferAbort(transfer_abort))
+        {
+          xresp = DapLinkV2Def::DAP_TRANSFER_OK;
+          aborted = true;
+        }
         break;
       }
       if (ec != ErrorCode::OK)
@@ -922,6 +978,10 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
     }
     if (ack != Debug::JtagProtocol::Ack::OK)
     {
+      if (ConsumeTransferAbort(transfer_abort))
+      {
+        xresp = DapLinkV2Def::DAP_TRANSFER_OK;
+      }
       break;
     }
     if (ec != ErrorCode::OK)
@@ -933,6 +993,7 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
     resp_off = static_cast<uint16_t>(resp_off + 4u);
     done = static_cast<uint16_t>(i + 1u);
   }
+  (void)ConsumeTransferAbort(transfer_abort);
 
   StoreU16Le(&resp[1], done);
   resp[3] = xresp;
