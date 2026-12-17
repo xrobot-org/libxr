@@ -58,12 +58,12 @@ class STM32SPI : public SPI
    * @brief 构造 SPI 对象 / Construct SPI object
    * @param spi_handle HAL SPI 句柄（仅支持 8-bit 数据帧） / HAL SPI handle (8-bit frame
    *                   only).
-   * @param dma_buff_rx 接收 DMA 缓冲区（带 D-Cache 芯片须缓存行对齐且长度为整数倍）/
-   *                    RX DMA buffer (cache-line aligned address and size multiple on
-   *                    D-Cache MCUs).
-   * @param dma_buff_tx 发送 DMA 缓冲区（带 D-Cache 芯片须缓存行对齐且长度为整数倍）/
-   *                    TX DMA buffer (cache-line aligned address and size multiple on
-   *                    D-Cache MCUs).
+   * @param dma_buff_rx 接收 DMA 缓冲区（带 D-Cache 芯片且启用接收 DMA 时须缓存行对齐且
+   *                    长度为整数倍） / RX DMA buffer (cache-line aligned address and
+   *                    size multiple when RX DMA is enabled on D-Cache MCUs).
+   * @param dma_buff_tx 发送 DMA 缓冲区（带 D-Cache 芯片且启用发送 DMA 时须缓存行对齐且
+   *                    长度为整数倍） / TX DMA buffer (cache-line aligned address and
+   *                    size multiple when TX DMA is enabled on D-Cache MCUs).
    * @param dma_enable_min_size 触发 DMA/IT 的最小字节阈值（低速 SCK 下如需始终异步，
    *                            设为 0；轮询超时还要求 SysTick 优先级高于调用方 ISR）/
    *                            Min transfer bytes for DMA/IT (set to 0 on low-SCK buses

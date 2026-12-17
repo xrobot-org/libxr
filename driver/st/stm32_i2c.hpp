@@ -61,11 +61,13 @@ class STM32I2C : public I2C
    * @param buff 内部暂存缓冲区（用于 DMA 与两段写拼包；带 D-Cache 且启用 DMA 时须按缓存行
    *             地址与长度对齐） / Internal staging buffer (used for DMA and two-part
    * writes; cache-line aligned address and size multiple on D-Cache MCUs with DMA)
-   * @note 构造前需启用对应 I2C 事件/全局 NVIC 中断（以及所配置 DMA 通道/流中断）、
-   *       注册 `DriverAsyncCondition` 节拍源，并链接 `driver/st` 的
+   * @note 构造前需启用对应 I2C 事件/全局 NVIC 中断（以及所配置 DMA 通道/流中断，且 DMA
+   *       中断与对应 I2C 事件/错误中断须配置相同的 NVIC 抢占优先级）、注册
+   *       `DriverAsyncCondition` 节拍源，并链接 `driver/st` 的
    *       `HAL_I2C_EV/ER_IRQHandler` `--wrap` 选项。
    *       Requires the I2C event/combined NVIC IRQ enabled (plus any configured DMA
-   *       stream/channel IRQ so `HAL_DMA_Abort_IT` completes asynchronously), a
+   *       stream/channel IRQ sharing the same NVIC preemption priority as the I2C
+   *       event/error IRQs so DMA, EV, and ER cannot preempt each other), a
    *       registered `DriverAsyncCondition` tick source, and `driver/st` linker wraps
    *       on `HAL_I2C_EV/ER_IRQHandler`.
    */
@@ -193,14 +195,23 @@ class STM32I2C : public I2C
    * @brief 完成并结算当前 I2C 传输 / Finish and settle the active I2C transfer.
    * @param in_isr 是否处于中断上下文 / Whether running in ISR context.
    * @param result 传输结果状态 / Transfer completion result.
+   * @param expected_gen 可选的预期传输代号（非 0 时仅当匹配当前在途代号才结算） /
+   *                     Optional expected transfer generation (when non-zero, retires
+   *                     only if matching the active generation).
    */
-  void FinishTransfer(bool in_isr, ErrorCode result);
+  void FinishTransfer(bool in_isr, ErrorCode result, uint32_t expected_gen = 0U);
 
   /**
    * @brief 处理主机发送完成回调（含 WriteRead 阶段衔接）/ Handle master TX completion
    *        and advance sequential WriteRead phase if active.
    */
   void HandleMasterTxComplete();
+
+  /**
+   * @brief 校验当前中断与所属 I2C EV/ER 中断抢占优先级一致 / Verify that the active
+   *        IRQ shares the same NVIC preemption priority as the I2C EV/ER IRQs.
+   */
+  void VerifyDmaIrqPriority() const;
 
   /**
    * @brief 转发并仲裁包装后的 HAL I2C EV/ER 中断 / Dispatch wrapped HAL I2C EV/ER IRQ
@@ -225,14 +236,16 @@ class STM32I2C : public I2C
                         void (*real_handler)(I2C_HandleTypeDef*));
 
   DriverAsyncCondition watchdog_;
-  IRQn_Type ev_irqn_ = NonMaskableInt_IRQn;
   uint32_t clock_speed_hz_ = 100000U;
   uint32_t gen_counter_ = 0U;
   uint32_t active_gen_ = 0U;
   uint32_t watchdog_armed_gen_ = 0U;
   uint32_t watchdog_timeout_gen_ = 0U;
   uint32_t watchdog_budget_ms_ = 20U;
+  uint32_t watchdog_start_ms_ = 0U;
+  IRQn_Type ev_irqn_ = NonMaskableInt_IRQn;
   uint8_t irq_nesting_ = 0U;
+  bool transfer_started_ = false;
 };
 }  // namespace LibXR
 

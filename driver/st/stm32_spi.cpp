@@ -146,8 +146,14 @@ STM32SPI::STM32SPI(SPI_HandleTypeDef* spi_handle, RawData rx, RawData tx,
   ASSERT(id_ != STM32_SPI_ID_ERROR);
   ASSERT(spi_handle_->Init.DataSize == SPI_DATASIZE_8BIT);
 #if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
-  ASSERT(IsCacheAlignedSpan(rx));
-  ASSERT(IsCacheAlignedSpan(tx));
+  if (spi_handle_->hdmarx != nullptr)
+  {
+    ASSERT(IsCacheAlignedSpan(rx));
+  }
+  if (spi_handle_->hdmatx != nullptr)
+  {
+    ASSERT(IsCacheAlignedSpan(tx));
+  }
 #endif
 
   GetConfig().clock_polarity = (spi_handle_->Init.CLKPolarity == SPI_POLARITY_HIGH)
@@ -197,8 +203,9 @@ ErrorCode STM32SPI::SetConfig(SPI::Configuration config)
         IsDoubleBuffer() ? (GetRxBuffer(false).size_ * 2U) : GetRxBuffer(false).size_;
     const size_t tx_total =
         IsDoubleBuffer() ? (GetTxBuffer(false).size_ * 2U) : GetTxBuffer(false).size_;
-    if (((rx_total / 2U) % HW_CACHE_LINE_SIZE) != 0U ||
-        ((tx_total / 2U) % HW_CACHE_LINE_SIZE) != 0U)
+    if ((spi_handle_->hdmarx != nullptr &&
+         ((rx_total / 2U) % HW_CACHE_LINE_SIZE) != 0U) ||
+        (spi_handle_->hdmatx != nullptr && ((tx_total / 2U) % HW_CACHE_LINE_SIZE) != 0U))
     {
       return ErrorCode::SIZE_ERR;
     }
@@ -400,6 +407,16 @@ uint32_t STM32SPI::GetMaxBusSpeed() const
   if (inst == SPI6) return HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SPI6);
 #endif
 #endif
+#if defined(RCC_PERIPHCLK_SPI2_I2S)
+#ifdef SPI2
+  if (inst == SPI2) return HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SPI2_I2S);
+#endif
+#endif
+#if defined(RCC_PERIPHCLK_SPI3_I2S)
+#ifdef SPI3
+  if (inst == SPI3) return HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SPI3_I2S);
+#endif
+#endif
 #endif  // HAL_RCC_MODULE_ENABLED
 
   // 2) 回退到所在 APB 的 PCLK（HAL_RCC_GetPCLK*Freq 为函数而非宏，不可用 #ifdef）。
@@ -415,7 +432,8 @@ uint32_t STM32SPI::GetMaxBusSpeed() const
 #if defined(STM32C0) || defined(STM32F0) || defined(STM32G0) || defined(STM32U0)
   return HAL_RCC_GetPCLK1Freq();
 #elif defined(STM32WB0) || defined(STM32WL3)
-  return HAL_RCC_GetSysClockFreq();
+  // WB0/WL3 SPI instances without an independent kernel clock selector run from 16 MHz.
+  return 16000000U;
 #else
   // 大多数双 APB 系列：SPI1/4/5/6/7/8 → APB2；SPI2/3 → APB1。
   if (

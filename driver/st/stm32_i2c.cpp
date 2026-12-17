@@ -1,5 +1,7 @@
 #include "stm32_i2c.hpp"
 
+#include <algorithm>
+
 #include "libxr_mem.hpp"
 #include "stm32_dcache.hpp"
 #include "stm32_i2c_timing.hpp"
@@ -111,17 +113,9 @@ static inline uint16_t EncodeHalDevAddress(const I2C_HandleTypeDef* hi2c,
   return static_cast<uint16_t>((slave_addr & 0x007FU) << 1);
 }
 
-template <typename HandlePtr>
-static uint32_t ReadHandleClockSpeed(HandlePtr handle)
+static inline uint32_t ReadNowMs()
 {
-  if constexpr (STM32I2C::HasClockSpeed<HandlePtr>::value)
-  {
-    return handle->Init.ClockSpeed;
-  }
-  else
-  {
-    return 0U;
-  }
+  return static_cast<uint32_t>(Timebase::GetMilliseconds());
 }
 
 constexpr uint32_t MIN_ASYNC_TIMEOUT_MS = 20U;
@@ -129,8 +123,10 @@ constexpr uint32_t MIN_ASYNC_TIMEOUT_MS = 20U;
 static inline uint32_t ComputeAsyncTimeoutMs(size_t wire_bytes, uint32_t scl_hz)
 {
   const uint64_t rate = (scl_hz == 0U) ? 100000ULL : static_cast<uint64_t>(scl_hz);
+  // Allow 10 SCL cycles per byte (9 data+ACK clocks plus START/RESTART/STOP overhead
+  // and minor v1 CCR divider rounding).
   const uint64_t transfer_ms =
-      (9000ULL * static_cast<uint64_t>(wire_bytes) + rate - 1ULL) / rate;
+      (10000ULL * static_cast<uint64_t>(wire_bytes) + rate - 1ULL) / rate;
   const uint64_t total_ms = transfer_ms + static_cast<uint64_t>(MIN_ASYNC_TIMEOUT_MS);
   return static_cast<uint32_t>(
       total_ms > static_cast<uint64_t>(DriverAsyncCondition::MAX_WAIT_MS)
@@ -146,18 +142,23 @@ static inline bool IsCacheAlignedSpan(RawData buf)
           (buf.size_ % HW_CACHE_LINE_SIZE) == 0U);
 }
 
-static IRQn_Type ResolveI2CEvIrqn(const I2C_TypeDef* instance)
+static void ResolveI2CIrqns(const I2C_TypeDef* instance, IRQn_Type& ev_irqn,
+                            IRQn_Type& er_irqn)
 {
+  ev_irqn = NonMaskableInt_IRQn;
+  er_irqn = NonMaskableInt_IRQn;
   if (instance == nullptr)
   {
-    return NonMaskableInt_IRQn;
+    return;
   }
 #if defined(STM32F0) || defined(STM32G0) || defined(STM32C0) || defined(STM32L0) || \
     defined(STM32U0) || defined(STM32WB0) || defined(STM32WL3)
 #ifdef I2C1
   if (instance == I2C1)
   {
-    return I2C1_IRQn;
+    ev_irqn = I2C1_IRQn;
+    er_irqn = I2C1_IRQn;
+    return;
   }
 #endif
 #ifdef I2C2
@@ -165,87 +166,136 @@ static IRQn_Type ResolveI2CEvIrqn(const I2C_TypeDef* instance)
   {
 #if defined(STM32G0) && \
     (defined(STM32G0B0xx) || defined(STM32G0B1xx) || defined(STM32G0C1xx))
-    return I2C2_3_IRQn;
+    ev_irqn = I2C2_3_IRQn;
 #elif defined(STM32U0)
-    return I2C2_3_4_IRQn;
+    ev_irqn = I2C2_3_4_IRQn;
 #else
-    return I2C2_IRQn;
+    ev_irqn = I2C2_IRQn;
 #endif
+    er_irqn = ev_irqn;
+    return;
   }
 #endif
 #ifdef I2C3
   if (instance == I2C3)
   {
 #if defined(STM32G0)
-    return I2C2_3_IRQn;
+    ev_irqn = I2C2_3_IRQn;
 #elif defined(STM32U0)
-    return I2C2_3_4_IRQn;
+    ev_irqn = I2C2_3_4_IRQn;
 #else
-    return I2C3_IRQn;
+    ev_irqn = I2C3_IRQn;
 #endif
+    er_irqn = ev_irqn;
+    return;
   }
 #endif
 #ifdef I2C4
   if (instance == I2C4)
   {
 #if defined(STM32U0)
-    return I2C2_3_4_IRQn;
+    ev_irqn = I2C2_3_4_IRQn;
 #else
-    return I2C4_IRQn;
+    ev_irqn = I2C4_IRQn;
 #endif
+    er_irqn = ev_irqn;
+    return;
   }
 #endif
 #else
 #ifdef I2C1
   if (instance == I2C1)
   {
-    return I2C1_EV_IRQn;
+    ev_irqn = I2C1_EV_IRQn;
+    er_irqn = I2C1_ER_IRQn;
+    return;
   }
 #endif
 #ifdef I2C2
   if (instance == I2C2)
   {
-    return I2C2_EV_IRQn;
+    ev_irqn = I2C2_EV_IRQn;
+    er_irqn = I2C2_ER_IRQn;
+    return;
   }
 #endif
 #ifdef I2C3
   if (instance == I2C3)
   {
-    return I2C3_EV_IRQn;
+    ev_irqn = I2C3_EV_IRQn;
+    er_irqn = I2C3_ER_IRQn;
+    return;
   }
 #endif
 #ifdef I2C4
   if (instance == I2C4)
   {
-    return I2C4_EV_IRQn;
+    ev_irqn = I2C4_EV_IRQn;
+    er_irqn = I2C4_ER_IRQn;
+    return;
   }
 #endif
 #ifdef I2C5
   if (instance == I2C5)
   {
-    return I2C5_EV_IRQn;
+    ev_irqn = I2C5_EV_IRQn;
+    er_irqn = I2C5_ER_IRQn;
+    return;
   }
 #endif
 #ifdef I2C6
   if (instance == I2C6)
   {
-    return I2C6_EV_IRQn;
+    ev_irqn = I2C6_EV_IRQn;
+    er_irqn = I2C6_ER_IRQn;
+    return;
   }
 #endif
 #ifdef I2C7
   if (instance == I2C7)
   {
-    return I2C7_EV_IRQn;
+    ev_irqn = I2C7_EV_IRQn;
+    er_irqn = I2C7_ER_IRQn;
+    return;
   }
 #endif
 #ifdef I2C8
   if (instance == I2C8)
   {
-    return I2C8_EV_IRQn;
+    ev_irqn = I2C8_EV_IRQn;
+    er_irqn = I2C8_ER_IRQn;
+    return;
   }
 #endif
 #endif
-  return NonMaskableInt_IRQn;
+}
+
+static IRQn_Type ResolveI2CEvIrqn(const I2C_TypeDef* instance)
+{
+  IRQn_Type ev_irqn = NonMaskableInt_IRQn;
+  IRQn_Type er_irqn = NonMaskableInt_IRQn;
+  ResolveI2CIrqns(instance, ev_irqn, er_irqn);
+  return ev_irqn;
+}
+
+static IRQn_Type ResolveI2CErIrqn(const I2C_TypeDef* instance)
+{
+  IRQn_Type ev_irqn = NonMaskableInt_IRQn;
+  IRQn_Type er_irqn = NonMaskableInt_IRQn;
+  ResolveI2CIrqns(instance, ev_irqn, er_irqn);
+  return er_irqn;
+}
+
+static inline uint32_t ReadNvicPreemptPriority(IRQn_Type irqn)
+{
+#if defined(SCB_AIRCR_PRIGROUP_Msk)
+  uint32_t preempt = 0U;
+  uint32_t sub = 0U;
+  NVIC_DecodePriority(NVIC_GetPriority(irqn), NVIC_GetPriorityGrouping(), &preempt, &sub);
+  return preempt;
+#else
+  return NVIC_GetPriority(irqn);
+#endif
 }
 
 static inline ErrorCode MapHalStartFailure(const I2C_HandleTypeDef* hi2c,
@@ -334,6 +384,92 @@ static void ClearDmaCallbacks(DMA_HandleTypeDef* hdma)
   hdma->XferAbortCallback = nullptr;
 }
 
+template <typename StateT>
+static bool IsDmaAborting(StateT state)
+{
+  if constexpr (requires { StateT::HAL_DMA_STATE_ABORT; })
+  {
+    return state == StateT::HAL_DMA_STATE_ABORT;
+  }
+  UNUSED(state);
+  return false;
+}
+
+static bool IsDmaHardwareEnabled(const DMA_HandleTypeDef* hdma)
+{
+  if (hdma == nullptr || hdma->Instance == nullptr)
+  {
+    return false;
+  }
+#if defined(DMA_SxCR_EN)
+#if defined(IS_DMA_STREAM_INSTANCE)
+  if (IS_DMA_STREAM_INSTANCE(hdma->Instance) == 0U)
+  {
+    return false;
+  }
+#endif
+  return (static_cast<const DMA_Stream_TypeDef*>(hdma->Instance)->CR & DMA_SxCR_EN) != 0U;
+#elif defined(DMA_CCR_EN)
+#if defined(IS_GPDMA_INSTANCE)
+  if (IS_GPDMA_INSTANCE(hdma->Instance) == 0U)
+  {
+    return false;
+  }
+#endif
+  return (static_cast<const DMA_Channel_TypeDef*>(hdma->Instance)->CCR & DMA_CCR_EN) !=
+         0U;
+#else
+  UNUSED(hdma);
+  return false;
+#endif
+}
+
+static void SettleStoppedDmaHandle(DMA_HandleTypeDef* hdma)
+{
+  if (hdma == nullptr || hdma->Instance == nullptr)
+  {
+    return;
+  }
+#if defined(DMA_SxCR_EN)
+#if defined(IS_DMA_STREAM_INSTANCE)
+  if (IS_DMA_STREAM_INSTANCE(hdma->Instance) != 0U)
+#endif
+  {
+    auto* stream = static_cast<DMA_Stream_TypeDef*>(hdma->Instance);
+    stream->CR &= ~(DMA_IT_TC | DMA_IT_TE | DMA_IT_DME | DMA_IT_HT);
+    stream->FCR &= ~(DMA_IT_FE);
+    struct DmaBaseRegs
+    {
+      __IO uint32_t ISR;
+      __IO uint32_t Reserved0;
+      __IO uint32_t IFCR;
+    };
+    auto* regs =
+        reinterpret_cast<DmaBaseRegs*>(static_cast<uintptr_t>(hdma->StreamBaseAddress));
+    regs->IFCR = 0x3FUL << (hdma->StreamIndex & 0x1FU);
+  }
+#elif defined(DMA_CCR_EN) && defined(IS_GPDMA_INSTANCE)
+  if (IS_GPDMA_INSTANCE(hdma->Instance) != 0U)
+  {
+#if defined(DMA_IT_TC) && defined(DMA_IT_HT) && defined(DMA_IT_DTE) &&    \
+    defined(DMA_IT_ULE) && defined(DMA_IT_USE) && defined(DMA_IT_SUSP) && \
+    defined(DMA_IT_TO)
+    __HAL_DMA_DISABLE_IT(hdma, DMA_IT_TC | DMA_IT_HT | DMA_IT_DTE | DMA_IT_ULE |
+                                   DMA_IT_USE | DMA_IT_SUSP | DMA_IT_TO);
+#endif
+#if defined(DMA_FLAG_TC) && defined(DMA_FLAG_HT) && defined(DMA_FLAG_DTE) &&    \
+    defined(DMA_FLAG_ULE) && defined(DMA_FLAG_USE) && defined(DMA_FLAG_SUSP) && \
+    defined(DMA_FLAG_TO)
+    __HAL_DMA_CLEAR_FLAG(hdma, DMA_FLAG_TC | DMA_FLAG_HT | DMA_FLAG_DTE | DMA_FLAG_ULE |
+                                   DMA_FLAG_USE | DMA_FLAG_SUSP | DMA_FLAG_TO);
+#endif
+  }
+#endif
+  hdma->ErrorCode = HAL_DMA_ERROR_NONE;
+  hdma->State = HAL_DMA_STATE_READY;
+  __HAL_UNLOCK(hdma);
+}
+
 static void AbortDmaTransfer(DMA_HandleTypeDef* hdma, bool in_isr)
 {
   if (hdma == nullptr)
@@ -343,6 +479,25 @@ static void AbortDmaTransfer(DMA_HandleTypeDef* hdma, bool in_isr)
   if (in_isr)
   {
     (void)HAL_DMA_Abort_IT(hdma);
+    if (IsDmaAborting(hdma->State))
+    {
+      // ResetI2CPeripheral already cut I2C DRQ; poll briefly for hardware EN == 0 so
+      // Stream/GPDMA handles settle synchronously without calling HAL_GetTick() in ISR.
+      constexpr uint32_t MAX_DMA_DISABLE_POLLS = 128U;
+      bool stopped = !IsDmaHardwareEnabled(hdma);
+      for (uint32_t i = 0U; !stopped && i < MAX_DMA_DISABLE_POLLS; ++i)
+      {
+        stopped = !IsDmaHardwareEnabled(hdma);
+      }
+      if (stopped)
+      {
+        HAL_DMA_IRQHandler(hdma);
+        if (IsDmaAborting(hdma->State))
+        {
+          SettleStoppedDmaHandle(hdma);
+        }
+      }
+    }
   }
   else
   {
@@ -373,6 +528,9 @@ static void RecoverPhysicalTransfer(STM32I2C* i2c, bool in_isr)
   AbortDmaTransfer(hi2c->hdmarx, in_isr);
   AbortDmaTransfer(hi2c->hdmatx, in_isr);
 
+  // HAL_I2C_Init only unlocks when State == HAL_I2C_STATE_RESET; reset Lock explicitly
+  // because ResetI2CPeripheral bypasses HAL_I2C_DeInit.
+  hi2c->Lock = HAL_UNLOCKED;
   if (HAL_I2C_Init(hi2c) == HAL_OK)
   {
     RestoreI2CFilterState(hi2c, filter_state);
@@ -802,6 +960,90 @@ static I2CFilterState CaptureI2CFilterState(const I2C_HandleTypeDef* handle)
   return state;
 }
 
+template <typename HandlePtr>
+static uint32_t ReadHandleClockSpeed(HandlePtr handle)
+{
+  if (handle == nullptr)
+  {
+    return 0U;
+  }
+  if constexpr (STM32I2C::HasClockSpeed<HandlePtr>::value)
+  {
+#if defined(I2C_CCR_CCR) && defined(HAL_RCC_MODULE_ENABLED)
+    const uint32_t pclk1 = HAL_RCC_GetPCLK1Freq();
+    if (pclk1 != 0U && handle->Instance != nullptr)
+    {
+      const uint32_t ccr_reg = handle->Instance->CCR;
+      uint32_t ccr = ccr_reg & I2C_CCR_CCR;
+      uint32_t factor = 2U;
+      if (ccr != 0U)
+      {
+#if defined(I2C_CCR_FS) && defined(I2C_CCR_DUTY)
+        if ((ccr_reg & I2C_CCR_FS) != 0U)
+        {
+          factor = ((ccr_reg & I2C_CCR_DUTY) != 0U) ? 25U : 3U;
+        }
+#endif
+      }
+      else if (handle->Init.ClockSpeed != 0U)
+      {
+        const uint32_t target = handle->Init.ClockSpeed;
+#if defined(I2C_DUTYCYCLE_16_9)
+        factor = (target <= 100000U)
+                     ? 2U
+                     : (handle->Init.DutyCycle == I2C_DUTYCYCLE_16_9 ? 25U : 3U);
+#else
+        factor = (target <= 100000U) ? 2U : 3U;
+#endif
+        ccr = ((pclk1 - 1U) / (target * factor)) + 1U;
+        if (target <= 100000U && ccr < 4U)
+        {
+          ccr = 4U;
+        }
+        ccr &= I2C_CCR_CCR;
+      }
+      if (ccr != 0U)
+      {
+        const uint32_t actual = pclk1 / (factor * ccr);
+        return (actual > 0U) ? actual : 1U;
+      }
+    }
+#endif
+    return handle->Init.ClockSpeed;
+  }
+  else if constexpr (STM32I2C::HasTiming<HandlePtr>::value)
+  {
+    const uint32_t timing = handle->Init.Timing;
+    const uint32_t i2c_clk =
+        (handle->Instance != nullptr) ? GetI2CClock(handle->Instance) : 0U;
+    if (timing != 0U && i2c_clk != 0U)
+    {
+      const I2CFilterState filter = CaptureI2CFilterState(handle);
+      const uint64_t presc = ((timing >> 28U) & 0xFU) + 1ULL;
+      const uint64_t scll = (timing & 0xFFU) + 1ULL;
+      const uint64_t sclh = ((timing >> 8U) & 0xFFU) + 1ULL;
+      const uint64_t cycles =
+          presc * (scll + sclh) + 2ULL * (2ULL + filter.digital_filter);
+      const uint64_t raw_hz = static_cast<uint64_t>(i2c_clk) / cycles;
+      // Include worst-case analog filter (2 * 260 ns) and I2C mode rise+fall edge budget
+      // (1300 ns Sm, 600 ns Fm, 240 ns Fm+) matching stm32_i2c_timing.hpp.
+      const uint64_t cycles_ns =
+          (cycles * 1000000000ULL + static_cast<uint64_t>(i2c_clk) - 1ULL) /
+          static_cast<uint64_t>(i2c_clk);
+      const uint64_t af_ns = filter.analog_filter ? 520ULL : 0ULL;
+      const uint64_t edge_ns =
+          (raw_hz <= 120000ULL) ? 1300ULL : ((raw_hz <= 500000ULL) ? 600ULL : 240ULL);
+      const uint64_t period_ns = cycles_ns + af_ns + edge_ns;
+      return static_cast<uint32_t>(std::max<uint64_t>(1ULL, 1000000000ULL / period_ns));
+    }
+    return 0U;
+  }
+  else
+  {
+    return 0U;
+  }
+}
+
 static void RestoreI2CFilterState(I2C_HandleTypeDef* handle, I2CFilterState state)
 {
   UNUSED(state);
@@ -871,30 +1113,52 @@ bool STM32I2C::OnTimeoutCheck(void* arg)
 {
   auto* self = static_cast<STM32I2C*>(arg);
   STM32PrimaskGuard guard;
-  return self->active_gen_ == 0U || self->active_gen_ != self->watchdog_armed_gen_;
+  return !self->transfer_started_ || self->active_gen_ == 0U ||
+         self->active_gen_ != self->watchdog_armed_gen_;
 }
 
 void STM32I2C::OnTimeoutDone(void* arg, ErrorCode ec)
 {
   auto* self = static_cast<STM32I2C*>(arg);
-  STM32PrimaskGuard guard;
-  if (self->active_gen_ == 0U)
+  if (self == nullptr)
   {
-    self->watchdog_armed_gen_ = 0U;
     return;
   }
-  if (ec == ErrorCode::TIMEOUT && self->active_gen_ == self->watchdog_armed_gen_)
+
+  bool pend_irq = false;
+  IRQn_Type ev_irqn = NonMaskableInt_IRQn;
   {
-    self->watchdog_timeout_gen_ = self->active_gen_;
+    STM32PrimaskGuard guard;
+    ev_irqn = self->ev_irqn_;
+    const uint32_t finished_gen = self->watchdog_armed_gen_;
     self->watchdog_armed_gen_ = 0U;
-    NVIC_SetPendingIRQ(self->ev_irqn_);
-    return;
+
+    if (ec == ErrorCode::TIMEOUT && finished_gen != 0U && self->transfer_started_ &&
+        self->active_gen_ == finished_gen)
+    {
+      self->watchdog_timeout_gen_ = finished_gen;
+      pend_irq = true;
+    }
+    else if (self->transfer_started_ && self->active_gen_ != 0U)
+    {
+      const uint32_t elapsed_ms = ReadNowMs() - self->watchdog_start_ms_;
+      if (elapsed_ms >= self->watchdog_budget_ms_)
+      {
+        self->watchdog_timeout_gen_ = self->active_gen_;
+        pend_irq = true;
+      }
+      else if (self->watchdog_.Start(0U, self->watchdog_budget_ms_ - elapsed_ms) ==
+               ErrorCode::OK)
+      {
+        self->watchdog_armed_gen_ = self->active_gen_;
+      }
+    }
   }
-  self->watchdog_armed_gen_ = 0U;
-  if (self->active_gen_ != 0U &&
-      self->watchdog_.Start(0U, self->watchdog_budget_ms_) == ErrorCode::OK)
+
+  if (pend_irq)
   {
-    self->watchdog_armed_gen_ = self->active_gen_;
+    __DMB();
+    NVIC_SetPendingIRQ(ev_irqn);
   }
 }
 
@@ -902,15 +1166,17 @@ uint32_t STM32I2C::PrepareTransfer(size_t wire_bytes, SeqPhase phase, uint16_t s
                                    bool dma_read, RawData read_buff, Callback callback)
 {
   STM32PrimaskGuard guard;
-  ++gen_counter_;
-  if (gen_counter_ == 0U)
+  do
   {
-    gen_counter_ = 1U;
-  }
+    ++gen_counter_;
+  } while (gen_counter_ == 0U || gen_counter_ == watchdog_armed_gen_ ||
+           gen_counter_ == watchdog_timeout_gen_);
   const uint32_t gen = gen_counter_;
   active_gen_ = gen;
+  transfer_started_ = false;
   watchdog_timeout_gen_ = 0U;
   watchdog_budget_ms_ = ComputeAsyncTimeoutMs(wire_bytes, clock_speed_hz_);
+  watchdog_start_ms_ = ReadNowMs();
   seq_phase_ = phase;
   seq_addr_ = seq_addr;
   dma_read_ = dma_read;
@@ -926,9 +1192,15 @@ ErrorCode STM32I2C::CompleteTransferStart(uint32_t gen, HAL_StatusTypeDef status
   if (status == HAL_OK)
   {
     STM32PrimaskGuard guard;
-    if (active_gen_ == gen && watchdog_.Start(0U, watchdog_budget_ms_) == ErrorCode::OK)
+    if (active_gen_ == gen)
     {
-      watchdog_armed_gen_ = gen;
+      transfer_started_ = true;
+      watchdog_start_ms_ = ReadNowMs();
+      if (watchdog_armed_gen_ == 0U &&
+          watchdog_.Start(0U, watchdog_budget_ms_) == ErrorCode::OK)
+      {
+        watchdog_armed_gen_ = gen;
+      }
     }
     return ErrorCode::OK;
   }
@@ -943,7 +1215,7 @@ ErrorCode STM32I2C::CompleteTransferStart(uint32_t gen, HAL_StatusTypeDef status
       return error;
     }
     active_gen_ = 0U;
-    watchdog_armed_gen_ = 0U;
+    transfer_started_ = false;
     watchdog_timeout_gen_ = 0U;
     seq_phase_ = SeqPhase::NONE;
     seq_addr_ = 0U;
@@ -968,38 +1240,65 @@ ErrorCode STM32I2C::CompleteTransferStart(uint32_t gen, HAL_StatusTypeDef status
 void STM32I2C::HandleWrappedIrq(I2C_HandleTypeDef* hi2c,
                                 void (*real_handler)(I2C_HandleTypeDef*))
 {
-  bool retire_before = false;
+  uint32_t retire_gen = 0U;
   {
     STM32PrimaskGuard guard;
     if (irq_nesting_ == 0U && watchdog_timeout_gen_ != 0U &&
         watchdog_timeout_gen_ == active_gen_)
     {
-      retire_before = true;
+      retire_gen = active_gen_;
     }
     else
     {
       ++irq_nesting_;
     }
   }
-  if (retire_before)
+  if (retire_gen != 0U)
   {
     // Retire timed-out transfers in peripheral IRQ context outside PRIMASK guard.
-    FinishTransfer(true, ErrorCode::TIMEOUT);
+    FinishTransfer(true, ErrorCode::TIMEOUT, retire_gen);
     return;
   }
 
   real_handler(hi2c);
 
-  bool retire_timeout = false;
+  uint32_t retire_timeout_gen = 0U;
   {
     STM32PrimaskGuard guard;
     --irq_nesting_;
-    retire_timeout = (irq_nesting_ == 0U && watchdog_timeout_gen_ != 0U &&
-                      watchdog_timeout_gen_ == active_gen_);
+    if (irq_nesting_ == 0U && watchdog_timeout_gen_ != 0U &&
+        watchdog_timeout_gen_ == active_gen_)
+    {
+      retire_timeout_gen = active_gen_;
+    }
   }
-  if (retire_timeout)
+  if (retire_timeout_gen != 0U)
   {
-    FinishTransfer(true, ErrorCode::TIMEOUT);
+    FinishTransfer(true, ErrorCode::TIMEOUT, retire_timeout_gen);
+  }
+}
+
+void STM32I2C::VerifyDmaIrqPriority() const
+{
+  const uint32_t ipsr = __get_IPSR();
+  if (ipsr < 16U || i2c_handle_ == nullptr || i2c_handle_->Instance == nullptr)
+  {
+    return;
+  }
+  const auto active_irq = static_cast<IRQn_Type>(static_cast<int32_t>(ipsr) - 16);
+  const IRQn_Type er_irqn = ResolveI2CErIrqn(i2c_handle_->Instance);
+  const uint32_t active_preempt = ReadNvicPreemptPriority(active_irq);
+  const bool has_dma = (i2c_handle_->hdmarx != nullptr || i2c_handle_->hdmatx != nullptr);
+  // Enforce equal NVIC preemption priority across DMA, I2C EV, and enabled I2C ER
+  // IRQs so none can preempt an in-flight HAL completion or error-abort recovery path.
+  if (active_irq != ev_irqn_ && (has_dma || active_irq != er_irqn))
+  {
+    REQUIRE_FROM_CALLBACK(active_preempt == ReadNvicPreemptPriority(ev_irqn_), true);
+  }
+  if (has_dma && active_irq != er_irqn && er_irqn != NonMaskableInt_IRQn &&
+      er_irqn != ev_irqn_ && NVIC_GetEnableIRQ(er_irqn) != 0U)
+  {
+    REQUIRE_FROM_CALLBACK(active_preempt == ReadNvicPreemptPriority(er_irqn), true);
   }
 }
 
@@ -1013,17 +1312,6 @@ void STM32I2C::DispatchWrappedIrq(I2C_HandleTypeDef* hi2c,
     return;
   }
   real_handler(hi2c);
-}
-
-template <typename StateT>
-static bool IsDmaAborting(StateT state)
-{
-  if constexpr (requires { StateT::HAL_DMA_STATE_ABORT; })
-  {
-    return state == StateT::HAL_DMA_STATE_ABORT;
-  }
-  UNUSED(state);
-  return false;
 }
 
 bool STM32I2C::IsControllerBusy() const
@@ -1231,6 +1519,7 @@ void STM32I2C::HandleMasterTxComplete()
 {
   bool retire = false;
   ErrorCode retire_err = ErrorCode::OK;
+  uint32_t expected_gen = 0U;
   bool rx_dma = false;
   uint16_t seq_addr = 0U;
   RawData rx_target{};
@@ -1240,6 +1529,7 @@ void STM32I2C::HandleMasterTxComplete()
     {
       return;
     }
+    expected_gen = active_gen_;
     if (watchdog_timeout_gen_ == active_gen_)
     {
       retire = true;
@@ -1277,7 +1567,7 @@ void STM32I2C::HandleMasterTxComplete()
 
   if (retire)
   {
-    FinishTransfer(true, retire_err);
+    FinishTransfer(true, retire_err, expected_gen);
     return;
   }
 
@@ -1296,18 +1586,19 @@ void STM32I2C::HandleMasterTxComplete()
                                              I2C_LAST_FRAME);
   if (status != HAL_OK)
   {
-    FinishTransfer(true, MapHalStartFailure(i2c_handle_, status));
+    FinishTransfer(true, MapHalStartFailure(i2c_handle_, status), expected_gen);
   }
 }
 
-void STM32I2C::FinishTransfer(bool in_isr, ErrorCode result)
+void STM32I2C::FinishTransfer(bool in_isr, ErrorCode result, uint32_t expected_gen)
 {
   Callback callback;
   RawData read_buff{};
   bool dma_read = false;
   {
     STM32PrimaskGuard guard;
-    if (recovering_ || !transfer_active_ || active_gen_ == 0U)
+    if (recovering_ || !transfer_active_ || active_gen_ == 0U ||
+        (expected_gen != 0U && active_gen_ != expected_gen))
     {
       return;
     }
@@ -1316,7 +1607,7 @@ void STM32I2C::FinishTransfer(bool in_isr, ErrorCode result)
       result = ErrorCode::TIMEOUT;
     }
     active_gen_ = 0U;
-    watchdog_armed_gen_ = 0U;
+    transfer_started_ = false;
     watchdog_timeout_gen_ = 0U;
     seq_phase_ = SeqPhase::NONE;
     seq_addr_ = 0U;
@@ -1424,7 +1715,8 @@ ErrorCode STM32I2C::SetConfig(Configuration config)
     return ErrorCode::INIT_ERR;
   }
   RestoreI2CFilterState(i2c_handle_, old_filter_state);
-  clock_speed_hz_ = config.clock_speed;
+  const uint32_t effective_speed = ReadHandleClockSpeed(i2c_handle_);
+  clock_speed_hz_ = (effective_speed > 0U) ? effective_speed : config.clock_speed;
   return ErrorCode::OK;
 }
 
@@ -1433,6 +1725,7 @@ extern "C" void HAL_I2C_MasterRxCpltCallback(I2C_HandleTypeDef* hi2c)
   auto* i2c = FindI2C(hi2c);
   if (i2c)
   {
+    i2c->VerifyDmaIrqPriority();
     i2c->FinishTransfer(true, MapHalCallbackStatus(hi2c));
   }
 }
@@ -1442,6 +1735,7 @@ extern "C" void HAL_I2C_MasterTxCpltCallback(I2C_HandleTypeDef* hi2c)
   auto* i2c = FindI2C(hi2c);
   if (i2c)
   {
+    i2c->VerifyDmaIrqPriority();
     i2c->HandleMasterTxComplete();
   }
 }
@@ -1459,6 +1753,7 @@ extern "C" void HAL_I2C_ErrorCallback(I2C_HandleTypeDef* hi2c)
   auto* i2c = FindI2C(hi2c);
   if (i2c)
   {
+    i2c->VerifyDmaIrqPriority();
     const uint32_t err = HAL_I2C_GetError(hi2c);
     i2c->FinishTransfer(true, MapHalErrorCode(err));
   }
