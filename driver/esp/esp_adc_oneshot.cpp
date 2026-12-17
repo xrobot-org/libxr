@@ -18,6 +18,13 @@ namespace LibXR
 
 bool ESP32ADC::InitOneshot()
 {
+#if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED && (SOC_ADC_PERIPH_NUM > 1)
+  if (!EnsureSharedOneshotMutex())
+  {
+    return false;
+  }
+#endif
+
   DEV_ASSERT(oneshot_hal_ == nullptr);
   if (oneshot_hal_ != nullptr)
   {

@@ -47,6 +47,13 @@ class ESP32ADC
      */
     Channel(ESP32ADC* parent, uint8_t idx, uint8_t channel_num);
 
+    /**
+     * @brief 读取当前通道电压值 / Read the voltage of this channel.
+     * @return 换算后的电压值（V） / Converted voltage in volts.
+     * @note 当底层处于 ONESHOT 模式时，仅可从任务/线程上下文调用，禁止在 ISR 中调用。 /
+     *       When the underlying backend is in ONESHOT mode, call from task/thread
+     *       context only (never from an ISR).
+     */
     float Read() override;
 
     /**
@@ -101,6 +108,15 @@ class ESP32ADC
    * @brief 读取指定索引通道的电压值 / Read voltage of the channel at the given index.
    * @param idx 通道索引 / Channel index.
    * @return 换算后的电压值（V） / Converted voltage in volts.
+   * @note 当处于 ONESHOT 模式时，仅可从任务/线程上下文调用，禁止在 ISR 中调用；在
+   *       ESP32-C3 上，ADC1 连续 DMA 会持续持有 `ADC_UNIT_1` 硬件锁，因此 ADC2
+   *       ONESHOT 与活跃的 ADC1 连续 DMA 互斥（并发时返回 `0.0f`），且受 ESP-IDF
+   *       C3 ADC2 硬件勘误限制。 /
+   *       In ONESHOT mode, call from task/thread context only (never from an ISR).
+   *       On ESP32-C3, active ADC1 continuous DMA holds the `ADC_UNIT_1` hardware
+   *       lock, so ADC2 ONESHOT is mutually exclusive with active ADC1 continuous
+   *       DMA (returning `0.0f` while ADC1 DMA runs) and remains subject to
+   *       ESP-IDF C3 ADC2 hardware errata.
    */
   float ReadChannel(uint8_t idx);
 
@@ -120,6 +136,9 @@ class ESP32ADC
   void ConfigureAnalogPad(adc_channel_t channel) const;
   bool InitCalibration();
   bool InitOneshot();
+#if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED && (SOC_ADC_PERIPH_NUM > 1)
+  static bool EnsureSharedOneshotMutex();
+#endif
   ContinuousInitResult InitContinuous(uint32_t freq, size_t dma_buf_size);
   float RawToVoltage(uint8_t idx, uint16_t raw) const;
 

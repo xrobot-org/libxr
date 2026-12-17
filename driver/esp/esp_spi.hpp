@@ -31,13 +31,19 @@ class ESP32SPI : public SPI
    * @param miso_pin MISO 引脚号 / MISO pin number.
    * @param mosi_pin MOSI 引脚号 / MOSI pin number.
    * @param dma_rx RX DMA 缓冲区（必须位于支持 DMA 的内部存储器，且按 4 B 与芯片
-   *               D-Cache 行大小对齐且长度为整数倍）/
+   *               D-Cache 行大小对齐且长度为整数倍；若启用 `double_buffer`，
+   *               每半区 `size / 2` 也必须非零且满足对齐与倍数要求）/
    *               RX DMA buffer (must reside in DMA-capable internal RAM, with 4 B and
-   *               chip cache-line aligned address and size multiple).
+   *               chip cache-line aligned address and size multiple; when
+   *               `double_buffer` is enabled, each half-buffer (`size / 2`) must also
+   *               be non-zero and satisfy the alignment and size-multiple requirement).
    * @param dma_tx TX DMA 缓冲区（必须位于支持 DMA 的内部存储器，且按 4 B 与芯片
-   *               D-Cache 行大小对齐且长度为整数倍）/
+   *               D-Cache 行大小对齐且长度为整数倍；若启用 `double_buffer`，
+   *               每半区 `size / 2` 也必须非零且满足对齐与倍数要求）/
    *               TX DMA buffer (must reside in DMA-capable internal RAM, with 4 B and
-   *               chip cache-line aligned address and size multiple).
+   *               chip cache-line aligned address and size multiple; when
+   *               `double_buffer` is enabled, each half-buffer (`size / 2`) must also
+   *               be non-zero and satisfy the alignment and size-multiple requirement).
    * @param config 初始 SPI 总线配置 / Initial SPI bus configuration.
    * @param dma_enable_min_size 触发 DMA/IT 的最小字节阈值（仅按字节数阈值分流；低速 SCK
    *                            下如需避免短传输轮询，可设为 `0`）/ Min transfer bytes for
@@ -80,7 +86,7 @@ class ESP32SPI : public SPI
 
   ErrorCode InitializeHardware();
 
-  void ResetAndReapplyConfig();
+  bool ResetAndReapplyConfig();
 
   ErrorCode ConfigurePins();
 
@@ -108,10 +114,10 @@ class ESP32SPI : public SPI
                                bool enable_rx, RawData read_back, Callback callback,
                                bool& started);
 
-  void StartItTransfer(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx,
-                       RawData read_back, Callback callback);
+  ErrorCode StartItTransfer(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx,
+                            RawData read_back, Callback callback);
 
-  void StartNextItChunk();
+  bool StartNextItChunk();
 
   void ConfigureTransferRegisters(size_t size);
 

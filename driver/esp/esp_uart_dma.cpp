@@ -6,6 +6,10 @@
 #include <array>
 
 #include "esp_attr.h"
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE || SOC_PSRAM_DMA_CAPABLE
+#include "esp_cache.h"
+#include "esp_private/esp_cache_private.h"
+#endif
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_memory_utils.h"
@@ -74,19 +78,20 @@ uintptr_t CacheAddrToNonCache(uintptr_t addr)
 // Recover the first link item from a GDMA list head address.
 GdmaLinkItem* LinkItemFromHeadAddr(uintptr_t head_addr)
 {
+  if (head_addr == 0U)
+  {
+    return nullptr;
+  }
   return reinterpret_cast<GdmaLinkItem*>(CacheAddrToNonCache(head_addr));
 }
 
+GdmaLinkItem* NextLinkItem(const GdmaLinkItem* item)
+{
+  return (item != nullptr) ? LinkItemFromHeadAddr(reinterpret_cast<uintptr_t>(item->next))
+                           : nullptr;
+}
+
 #if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE || SOC_PSRAM_DMA_CAPABLE
-extern "C" esp_err_t esp_cache_msync(void* addr, size_t size, int flags);
-#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
-extern "C" esp_err_t esp_cache_get_alignment(uint32_t heap_caps, size_t* out_alignment);
-#endif
-
-constexpr int CACHE_SYNC_FLAG_UNALIGNED = (1 << 1);
-constexpr int CACHE_SYNC_FLAG_DIR_C2M = (1 << 2);
-constexpr int CACHE_SYNC_FLAG_DIR_M2C = (1 << 3);
-
 // 当当前内存区域可缓存时，同步一个 DMA 窗口。
 // Synchronize one DMA window when the active memory region is cacheable.
 bool CacheSyncDmaBuffer(const void* addr, size_t size, bool cache_to_mem)
@@ -106,8 +111,9 @@ bool CacheSyncDmaBuffer(const void* addr, size_t size, bool cache_to_mem)
   // M2C 不接受 UNALIGNED；RX 调用方传入完整且按 cache line 对齐的 descriptor。
   // M2C does not accept UNALIGNED; RX callers pass a complete cache-line-aligned
   // descriptor.
-  int flags = cache_to_mem ? (CACHE_SYNC_FLAG_DIR_C2M | CACHE_SYNC_FLAG_UNALIGNED)
-                           : CACHE_SYNC_FLAG_DIR_M2C;
+  const int flags = cache_to_mem
+                        ? (ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED)
+                        : ESP_CACHE_MSYNC_FLAG_DIR_M2C;
 
   const esp_err_t ret = esp_cache_msync(const_cast<void*>(addr), size, flags);
   // Non-cacheable regions can return ESP_ERR_INVALID_ARG; treat as no-op success.
@@ -356,15 +362,16 @@ ErrorCode ESP32UART::InitDmaBackend()
       {
         return fail(ErrorCode::NO_MEM);
       }
-      auto* item = LinkItemFromHeadAddr(tx_dma_head_addr_[i]);
+      uintptr_t dma_addr = tx_dma_head_addr_[i];
       for (size_t k = 0U; k < tx_dma_item_count_; ++k)
       {
+        auto* item = LinkItemFromHeadAddr(dma_addr);
         if (item == nullptr)
         {
           return fail(ErrorCode::INIT_ERR);
         }
-        tx_dma_node_addrs_[i][k] = reinterpret_cast<uintptr_t>(item);
-        item = item->next;
+        tx_dma_node_addrs_[i][k] = dma_addr;
+        dma_addr = reinterpret_cast<uintptr_t>(item->next);
       }
     }
   }
@@ -493,12 +500,24 @@ ErrorCode ESP32UART::InitDmaBackend()
     return fail(ErrorCode::INIT_ERR);
   }
 
-  rx_dma_node_index_ = 0;
-  if (gdma_start(rx_dma_channel_, gdma_link_get_head_addr(rx_dma_link_)) != ESP_OK)
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+  if (esp_cache_msync(rx_dma_storage_, rx_storage_bytes,
+                      ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE) !=
+      ESP_OK)
   {
     return fail(ErrorCode::INIT_ERR);
   }
+#endif
+
+  rx_dma_node_index_ = 0;
   dma_backend_enabled_ = true;
+  std::atomic_thread_fence(std::memory_order_release);
+  if (gdma_start(rx_dma_channel_, gdma_link_get_head_addr(rx_dma_link_)) != ESP_OK)
+  {
+    (void)gdma_stop(rx_dma_channel_);
+    (void)gdma_reset(rx_dma_channel_);
+    return fail(ErrorCode::INIT_ERR);
+  }
   return ErrorCode::OK;
 }
 
@@ -540,12 +559,10 @@ bool IRAM_ATTR ESP32UART::StartDmaTx()
     return false;
   }
 
-  GdmaLinkItem* const head_item = LinkItemFromHeadAddr(tx_dma_head_addr_[link_index]);
-  auto node_at = [&](size_t idx) -> GdmaLinkItem*
+  auto dma_addr_at = [&](size_t idx) -> uintptr_t
   {
-    return (tx_dma_item_count_ == 1U)
-               ? ((idx == 0U) ? head_item : nullptr)
-               : reinterpret_cast<GdmaLinkItem*>(tx_dma_node_addrs_[link_index][idx]);
+    return (tx_dma_item_count_ == 1U) ? ((idx == 0U) ? tx_dma_head_addr_[link_index] : 0U)
+                                      : tx_dma_node_addrs_[link_index][idx];
   };
 
   // 描述符链保持预挂载，只就地更新各节点本次传输长度与链表尾部截止。
@@ -553,7 +570,7 @@ bool IRAM_ATTR ESP32UART::StartDmaTx()
   size_t offset = 0U;
   for (size_t k = 0U; k < needed_items; ++k)
   {
-    auto* desc = node_at(k);
+    auto* desc = LinkItemFromHeadAddr(dma_addr_at(k));
     if (desc == nullptr)
     {
       return false;
@@ -566,7 +583,7 @@ bool IRAM_ATTR ESP32UART::StartDmaTx()
     desc->dw0.err_eof = 0U;
     desc->dw0.suc_eof = is_last ? 1U : 0U;
     desc->dw0.owner = GDMA_OWNER_DMA;
-    desc->next = is_last ? nullptr : node_at(k + 1U);
+    desc->next = is_last ? nullptr : reinterpret_cast<GdmaLinkItem*>(dma_addr_at(k + 1U));
     offset += chunk;
   }
   std::atomic_thread_fence(std::memory_order_release);
@@ -600,7 +617,7 @@ void IRAM_ATTR ESP32UART::HandleDmaRxDone(gdma_event_data_t* event_data, bool in
   for (uint32_t i = 0U; i < rx_dma_node_index_; ++i)
   {
     DEV_ASSERT_FROM_CALLBACK(item != nullptr, in_isr);
-    item = item->next;
+    item = NextLinkItem(item);
   }
 
   auto queue = _read_port.GetReadQueue(in_isr);
@@ -630,7 +647,7 @@ void IRAM_ATTR ESP32UART::HandleDmaRxDone(gdma_event_data_t* event_data, bool in
     std::atomic_thread_fence(std::memory_order_release);
     item->dw0.owner = GDMA_OWNER_DMA;
     rx_dma_node_index_ = (rx_dma_node_index_ + 1U) % DMA_RX_NODE_COUNT;
-    item = item->next;
+    item = NextLinkItem(item);
   }
   queue.Publish();
 }
@@ -658,7 +675,7 @@ void IRAM_ATTR ESP32UART::ResetDmaRxDescriptors(bool in_isr)
     item->dw0.suc_eof = 0U;
     std::atomic_thread_fence(std::memory_order_release);
     item->dw0.owner = GDMA_OWNER_DMA;
-    item = item->next;
+    item = NextLinkItem(item);
   }
 
   rx_dma_node_index_ = 0;

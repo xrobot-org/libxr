@@ -1,7 +1,5 @@
 #include "esp_adc.hpp"
 
-#include <atomic>
-
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_clk_tree.h"
 #include "esp_private/adc_private.h"
@@ -11,6 +9,10 @@
 #include "esp_private/sar_periph_ctrl.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
+#if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED && (SOC_ADC_PERIPH_NUM > 1)
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#endif
 #include "hal/adc_hal_common.h"
 #include "hal/adc_ll.h"
 #if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3
@@ -43,8 +45,9 @@ namespace
 
 constexpr uint32_t DEFAULT_LINE_FITTING_VREF_MV = 1100U;
 constexpr int64_t ONESHOT_CONVERT_TIMEOUT_US = 2000LL;
-#if CONFIG_IDF_TARGET_ESP32C3
-std::atomic<uint32_t> g_c3_oneshot_busy{0U};
+#if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED && (SOC_ADC_PERIPH_NUM > 1)
+StaticSemaphore_t g_shared_oneshot_mutex_buf;
+SemaphoreHandle_t g_shared_oneshot_mutex = nullptr;
 #endif
 
 bool ConvertOneshotBounded(adc_oneshot_hal_ctx_t* hal, int& out_raw)
@@ -56,6 +59,8 @@ bool ConvertOneshotBounded(adc_oneshot_hal_ctx_t* hal, int& out_raw)
   adc_oneshot_ll_clear_event(event);
   adc_oneshot_ll_disable_all_unit();
   adc_oneshot_ll_enable(hal->unit);
+
+  const int64_t start_us = esp_timer_get_time();
 
 #if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED
   const uint32_t adc_ctrl_clk =
@@ -75,11 +80,33 @@ bool ConvertOneshotBounded(adc_oneshot_hal_ctx_t* hal, int& out_raw)
         ((1000U * 1000U) / sar_clk + 1U) * ADC_LL_DELAY_CYCLE_AFTER_DONE_SIGNAL;
   }
 #endif
+#elif CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3
+  if (hal->unit == ADC_UNIT_1)
+  {
+    while (HAL_FORCE_READ_U32_REG_FIELD(SENS.sar_slave_addr1, meas_status) != 0)
+    {
+      if ((esp_timer_get_time() - start_us) >= ONESHOT_CONVERT_TIMEOUT_US)
+      {
+        adc_oneshot_ll_disable_all_unit();
+        return false;
+      }
+    }
+#if CONFIG_IDF_TARGET_ESP32
+    SENS.sar_meas_start1.meas1_start_sar = 0;
+    SENS.sar_meas_start1.meas1_start_sar = 1;
+#else
+    SENS.sar_meas1_ctrl2.meas1_start_sar = 0;
+    SENS.sar_meas1_ctrl2.meas1_start_sar = 1;
+#endif
+  }
+  else
+  {
+    adc_oneshot_ll_start(hal->unit);
+  }
 #else
   adc_oneshot_ll_start(hal->unit);
 #endif
 
-  const int64_t start_us = esp_timer_get_time();
   while (!adc_oneshot_ll_get_event(event))
   {
     if ((esp_timer_get_time() - start_us) >= ONESHOT_CONVERT_TIMEOUT_US)
@@ -245,18 +272,30 @@ float ESP32ADC::ReadChannel(uint8_t idx)
     return 0.f;
   }
 
+#if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED && (SOC_ADC_PERIPH_NUM > 1)
+  if ((g_shared_oneshot_mutex == nullptr) ||
+      (xSemaphoreTake(g_shared_oneshot_mutex, portMAX_DELAY) != pdTRUE))
+  {
+    return 0.f;
+  }
+  // Acquire both IDF unit locks in fixed order so native IDF adc_oneshot_read()
+  // on either unit cannot touch shared APB_SARADC registers mid-conversion.
+  if (adc_lock_try_acquire(ADC_UNIT_1) != ESP_OK)
+  {
+    (void)xSemaphoreGive(g_shared_oneshot_mutex);
+    return 0.f;
+  }
+  if (adc_lock_try_acquire(ADC_UNIT_2) != ESP_OK)
+  {
+    (void)adc_lock_release(ADC_UNIT_1);
+    (void)xSemaphoreGive(g_shared_oneshot_mutex);
+    return 0.f;
+  }
+#else
   const esp_err_t lock_err = adc_lock_try_acquire(unit_);
 
   if (lock_err != ESP_OK)
   {
-    return 0.f;
-  }
-
-#if CONFIG_IDF_TARGET_ESP32C3
-  // ESP32-C3 ADC1 and ADC2 share APB_SARADC.onetime_sample; guard cross-unit oneshot.
-  if (g_c3_oneshot_busy.exchange(1U, std::memory_order_acq_rel) != 0U)
-  {
-    (void)adc_lock_release(unit_);
     return 0.f;
   }
 #endif
@@ -315,10 +354,15 @@ float ESP32ADC::ReadChannel(uint8_t idx)
   }
 #endif
 
-#if CONFIG_IDF_TARGET_ESP32C3
-  g_c3_oneshot_busy.store(0U, std::memory_order_release);
-#endif
+#if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED && (SOC_ADC_PERIPH_NUM > 1)
+  const esp_err_t unlock_err_2 = adc_lock_release(ADC_UNIT_2);
+  const esp_err_t unlock_err_1 = adc_lock_release(ADC_UNIT_1);
+  const esp_err_t unlock_err =
+      ((unlock_err_1 == ESP_OK) && (unlock_err_2 == ESP_OK)) ? ESP_OK : ESP_FAIL;
+  (void)xSemaphoreGive(g_shared_oneshot_mutex);
+#else
   const esp_err_t unlock_err = adc_lock_release(unit_);
+#endif
 
   if ((unlock_err != ESP_OK) || !converted)
   {
@@ -327,6 +371,20 @@ float ESP32ADC::ReadChannel(uint8_t idx)
 
   return RawToVoltage(idx, static_cast<uint16_t>(raw));
 }
+
+#if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED && (SOC_ADC_PERIPH_NUM > 1)
+bool ESP32ADC::EnsureSharedOneshotMutex()
+{
+  portENTER_CRITICAL(&rtc_spinlock);
+  if (g_shared_oneshot_mutex == nullptr)
+  {
+    g_shared_oneshot_mutex = xSemaphoreCreateMutexStatic(&g_shared_oneshot_mutex_buf);
+  }
+  const bool ok = (g_shared_oneshot_mutex != nullptr);
+  portEXIT_CRITICAL(&rtc_spinlock);
+  return ok;
+}
+#endif
 
 adc_bitwidth_t ESP32ADC::ResolveBitwidth(adc_bitwidth_t bitwidth)
 {
