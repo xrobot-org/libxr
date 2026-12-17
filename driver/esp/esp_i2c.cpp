@@ -117,8 +117,8 @@ ErrorCode ESP32I2C::ApplyConfig()
     return ErrorCode::ARG_ERR;
   }
 
-  uint32_t source_clock_hz = 0U;
-  if (ResolveClockSource(source_clock_hz) != ErrorCode::OK)
+  uint32_t source_clock_hz = source_clock_hz_;
+  if (source_clock_hz == 0U && ResolveClockSource(source_clock_hz) != ErrorCode::OK)
   {
     return ErrorCode::INIT_ERR;
   }
@@ -302,7 +302,6 @@ ErrorCode ESP32I2C::StartAsyncTransaction(uint16_t slave_addr,
   async_pending_read_chunk_ = 0U;
   async_write_phase_done_ = !((write_prefix_size > 0U) || (write_size > 0U));
   async_write_addr_sent_ = false;
-  async_write_stop_sent_ = false;
   async_read_addr_sent_ = false;
 
   const ErrorCode kick = KickAsyncTransaction();
@@ -318,22 +317,7 @@ ErrorCode ESP32I2C::StartAsyncTransaction(uint16_t slave_addr,
 
   i2c_ll_disable_intr_mask(hal_.dev, I2C_LL_MASTER_EVENT_INTR);
   i2c_ll_clear_intr_mask(hal_.dev, I2C_LL_INTR_MASK);
-  async_callback_ = {};
-  async_running_ = false;
-  async_write_prefix_payload_ = nullptr;
-  async_write_prefix_size_ = 0U;
-  async_write_prefix_offset_ = 0U;
-  async_write_payload_ = nullptr;
-  async_write_size_ = 0U;
-  async_write_offset_ = 0U;
-  async_read_payload_ = nullptr;
-  async_read_size_ = 0U;
-  async_read_offset_ = 0U;
-  async_pending_read_chunk_ = 0U;
-  async_write_phase_done_ = true;
-  async_write_addr_sent_ = false;
-  async_write_stop_sent_ = false;
-  async_read_addr_sent_ = false;
+  ResetAsyncState();
   Release();
   return kick;
 }
@@ -406,17 +390,13 @@ ErrorCode ESP32I2C::KickAsyncTransaction()
       }
       else if (async_read_size_ == 0U)
       {
-        if (!async_write_stop_sent_)
-        {
-          WriteCommand(hal_.dev, cmd_idx++, I2C_LL_CMD_STOP, ACK_VALUE, ACK_VALUE,
-                       NO_CHECK_ACK, 0U);
+        WriteCommand(hal_.dev, cmd_idx++, I2C_LL_CMD_STOP, ACK_VALUE, ACK_VALUE,
+                     NO_CHECK_ACK, 0U);
 #if SOC_I2C_STOP_INDEPENDENT
-          WriteCommand(hal_.dev, cmd_idx++, I2C_LL_CMD_END, ACK_VALUE, ACK_VALUE,
-                       NO_CHECK_ACK, 0U);
+        WriteCommand(hal_.dev, cmd_idx++, I2C_LL_CMD_END, ACK_VALUE, ACK_VALUE,
+                     NO_CHECK_ACK, 0U);
 #endif
-          async_write_stop_sent_ = true;
-        }
-        async_write_phase_done_ = async_write_stop_sent_;
+        async_write_phase_done_ = true;
       }
       else
       {
@@ -497,20 +477,8 @@ ErrorCode ESP32I2C::KickAsyncTransaction()
   }
 }
 
-void ESP32I2C::FinishAsync(bool in_isr, ErrorCode ec)
+void ESP32I2C::ResetAsyncState()
 {
-  if (!async_running_)
-  {
-    return;
-  }
-
-  if (hal_.dev != nullptr)
-  {
-    i2c_ll_disable_intr_mask(hal_.dev, I2C_LL_MASTER_EVENT_INTR);
-    i2c_ll_clear_intr_mask(hal_.dev, I2C_LL_INTR_MASK);
-  }
-
-  auto callback = async_callback_;
   async_callback_ = {};
   async_running_ = false;
   async_write_prefix_payload_ = nullptr;
@@ -525,9 +493,24 @@ void ESP32I2C::FinishAsync(bool in_isr, ErrorCode ec)
   async_pending_read_chunk_ = 0U;
   async_write_phase_done_ = true;
   async_write_addr_sent_ = false;
-  async_write_stop_sent_ = false;
   async_read_addr_sent_ = false;
+}
 
+void ESP32I2C::FinishAsync(bool in_isr, ErrorCode ec)
+{
+  if (!async_running_)
+  {
+    return;
+  }
+
+  if (hal_.dev != nullptr)
+  {
+    i2c_ll_disable_intr_mask(hal_.dev, I2C_LL_MASTER_EVENT_INTR);
+    i2c_ll_clear_intr_mask(hal_.dev, I2C_LL_INTR_MASK);
+  }
+
+  auto callback = async_callback_;
+  ResetAsyncState();
   Release();
 
   callback.Run(in_isr, ec);
@@ -588,25 +571,33 @@ void ESP32I2C::HandleInterrupt()
   i2c_ll_disable_intr_mask(hal_.dev, I2C_LL_MASTER_EVENT_INTR);
   i2c_ll_clear_intr_mask(hal_.dev, I2C_LL_INTR_MASK);
 
-  if ((intr & I2C_LL_INTR_NACK) != 0U)
+  auto handle_bus_error = [&](ErrorCode ec)
   {
     i2c_hal_master_fsm_rst(&hal_);
     i2c_ll_update(hal_.dev);
-    FinishAsync(true, ErrorCode::NO_RESPONSE);
+#if CONFIG_IDF_TARGET_ESP32
+    // Classic ESP32 lacks FSM_RST; reset the controller and re-apply config on error.
+    ResetBusRegisterAtomic(port_num_);
+    i2c_hal_init(&hal_, port_num_);
+    i2c_hal_master_init(&hal_);
+    (void)ApplyConfig();
+#endif
+    FinishAsync(true, ec);
+  };
+
+  if ((intr & I2C_LL_INTR_NACK) != 0U)
+  {
+    handle_bus_error(ErrorCode::NO_RESPONSE);
     return;
   }
   if ((intr & I2C_LL_INTR_TIMEOUT) != 0U)
   {
-    i2c_hal_master_fsm_rst(&hal_);
-    i2c_ll_update(hal_.dev);
-    FinishAsync(true, ErrorCode::TIMEOUT);
+    handle_bus_error(ErrorCode::TIMEOUT);
     return;
   }
   if ((intr & I2C_LL_INTR_ARBITRATION) != 0U)
   {
-    i2c_hal_master_fsm_rst(&hal_);
-    i2c_ll_update(hal_.dev);
-    FinishAsync(true, ErrorCode::FAILED);
+    handle_bus_error(ErrorCode::FAILED);
     return;
   }
 

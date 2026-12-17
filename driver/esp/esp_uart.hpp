@@ -390,6 +390,10 @@ class ESP32UART : public UART
   gdma_channel_handle_t tx_dma_channel_ = nullptr;  ///< 发送 GDMA 通道 / TX GDMA channel.
   gdma_channel_handle_t rx_dma_channel_ = nullptr;  ///< 接收 GDMA 通道 / RX GDMA channel.
   uintptr_t tx_dma_head_addr_[2] = {0U, 0U};  ///< 两个发送链表头地址 / Two TX list heads.
+  uintptr_t* tx_dma_node_addrs_[2] = {nullptr,
+                                      nullptr};  ///< 发送链节点数组 / TX chain items.
+  size_t tx_dma_item_count_ = 0U;  ///< 每半区发送节点数 / TX items per half.
+  size_t tx_dma_item_cap_ = 0U;    ///< 单节点最大负载字节 / Max bytes per item.
   gdma_link_list_handle_t rx_dma_link_ = nullptr;  ///< 接收描述符环 / RX descriptor ring.
   uint8_t* rx_dma_storage_ = nullptr;              ///< 接收 DMA 存储 / RX DMA storage.
   size_t rx_dma_chunk_size_ = 0;                   ///< 单个接收节点大小 / RX node size.

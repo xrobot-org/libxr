@@ -30,14 +30,25 @@ class ESP32SPI : public SPI
    * @param sclk_pin SCLK 引脚号 / SCLK pin number.
    * @param miso_pin MISO 引脚号 / MISO pin number.
    * @param mosi_pin MOSI 引脚号 / MOSI pin number.
-   * @param dma_rx RX DMA 缓冲区 / RX DMA buffer.
-   * @param dma_tx TX DMA 缓冲区 / TX DMA buffer.
+   * @param dma_rx RX DMA 缓冲区（必须位于支持 DMA 的内部存储器，且按 4 B 与芯片
+   *               D-Cache 行大小对齐且长度为整数倍；若启用 `double_buffer`，
+   *               每半区 `size / 2` 也必须非零且满足对齐与倍数要求）/
+   *               RX DMA buffer (must reside in DMA-capable internal RAM, with 4 B and
+   *               chip cache-line aligned address and size multiple; when
+   *               `double_buffer` is enabled, each half-buffer (`size / 2`) must also
+   *               be non-zero and satisfy the alignment and size-multiple requirement).
+   * @param dma_tx TX DMA 缓冲区（必须位于支持 DMA 的内部存储器，且按 4 B 与芯片
+   *               D-Cache 行大小对齐且长度为整数倍；若启用 `double_buffer`，
+   *               每半区 `size / 2` 也必须非零且满足对齐与倍数要求）/
+   *               TX DMA buffer (must reside in DMA-capable internal RAM, with 4 B and
+   *               chip cache-line aligned address and size multiple; when
+   *               `double_buffer` is enabled, each half-buffer (`size / 2`) must also
+   *               be non-zero and satisfy the alignment and size-multiple requirement).
    * @param config 初始 SPI 总线配置 / Initial SPI bus configuration.
-   * @param dma_enable_min_size 轮询路径传输上限字节数（`size > dma_enable_min_size`
-   *        时允许启用 DMA；非中断短传输在单次 FIFO 且线长 <= 50 us 时
-   *        优先走轮询）/ Polling upper bound in bytes (`size > dma_enable_min_size`
-   *        permits DMA; task-context transfers within one hardware FIFO and <= 50 us
-   *        wire time prefer polling).
+   * @param dma_enable_min_size 触发 DMA/IT 的最小字节阈值（仅按字节数阈值分流；低速 SCK
+   *                            下如需避免短传输轮询，可设为 `0`）/ Min transfer bytes for
+   *                            DMA/IT (byte-count threshold only; set to `0` on low-SCK
+   *                            buses to avoid polling transfers).
    * @param enable_dma 是否允许使用 DMA / Whether DMA mode is enabled.
    */
   ESP32SPI(spi_host_device_t host, int sclk_pin, int miso_pin, int mosi_pin,
@@ -69,11 +80,13 @@ class ESP32SPI : public SPI
 
   bool Acquire();
 
-  IRAM_ATTR void Release();
+  void Release();
+
+  void ConfigureMasterRegisters();
 
   ErrorCode InitializeHardware();
 
-  void RecoverTransfer();
+  bool ResetAndReapplyConfig();
 
   ErrorCode ConfigurePins();
 
@@ -91,7 +104,7 @@ class ESP32SPI : public SPI
 
   bool CanUseDma(size_t size) const;
 
-  ErrorCode EnsureReadyAndAcquire(bool in_isr);
+  ErrorCode EnsureReadyAndAcquire();
 
   static ErrorCode FinalizeSyncResult(Callback callback, bool in_isr, ErrorCode ec);
 
@@ -101,10 +114,10 @@ class ESP32SPI : public SPI
                                bool enable_rx, RawData read_back, Callback callback,
                                bool& started);
 
-  void StartItTransfer(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx,
-                       RawData read_back, Callback callback);
+  ErrorCode StartItTransfer(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx,
+                            RawData read_back, Callback callback);
 
-  void StartNextItChunk();
+  bool StartNextItChunk();
 
   void ConfigureTransferRegisters(size_t size);
 
@@ -142,7 +155,7 @@ class ESP32SPI : public SPI
 
   AtomicFlag busy_{};
   bool initialized_ = false;
-  bool needs_recovery_ = false;
+  uint32_t applied_clock_hz_ = 0U;
   uint32_t dma_enable_min_size_ = 3U;
   bool dma_requested_ = true;
   intr_handle_t intr_handle_ = nullptr;
@@ -150,7 +163,8 @@ class ESP32SPI : public SPI
   bool dma_enabled_ = false;
   void* dma_ctx_ = nullptr;
   size_t dma_max_transfer_bytes_ = 0;
-  bool async_running_ = false;
+  size_t dma_cache_align_ = 4U;
+  AtomicFlag async_running_{};
   bool it_active_ = false;
   const uint8_t* it_tx_ptr_ = nullptr;
   uint8_t* it_rx_ptr_ = nullptr;

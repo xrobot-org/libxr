@@ -75,6 +75,7 @@ class ESP32I2C : public I2C
                                   size_t write_size, uint8_t* read_payload,
                                   size_t read_size, Callback callback, bool in_isr);
   ErrorCode KickAsyncTransaction();
+  void ResetAsyncState();
   void FinishAsync(bool in_isr, ErrorCode ec);
   static bool IsValid7BitAddr(uint16_t addr);
   ErrorCode InstallInterrupt();
@@ -108,7 +109,6 @@ class ESP32I2C : public I2C
   size_t async_pending_read_chunk_ = 0U;
   bool async_write_phase_done_ = true;
   bool async_write_addr_sent_ = false;
-  bool async_write_stop_sent_ = false;
   bool async_read_addr_sent_ = false;
 };
 
