@@ -14,9 +14,13 @@ namespace LibXR::USB::Detail
  *        wakeup and bounded wait primitive for DapLinkV2Class
  *
  * 仅维护 3 个 32 位原子（step_wait_、wake_pending_、resp_seq_）和 1 个二值信号量；
- * 策略与状态机由调用方通过 PollFun 提供，不内置具体 DAP/异步转发策略。
+ * 策略与状态机由调用方通过 PollFun 提供，不内置具体 DAP/异步转发策略。由于 Notify() 的
+ * step_wait_.exchange(0) 与 cmd_sem_.PostFromCallback() 分两步非阻塞执行，极窄窗口下可
+ * 能有最多 1 个滞后信号量令牌落在 DisarmWait() 之后，下一次 WaitUntil() 入睡前会先排空。
  * Maintains only three 32-bit atomics (step_wait_, wake_pending_, resp_seq_) plus one
  * semaphore; callers supply readiness policy via PollFun with no embedded DAP policy.
+ * Because Notify() splits step_wait_.exchange(0) and PostFromCallback(), at most one
+ * deferred token can arrive after DisarmWait(); WaitUntil() drains it before arming.
  */
 class DapLinkV2Wake
 {

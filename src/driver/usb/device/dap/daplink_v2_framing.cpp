@@ -1,5 +1,6 @@
 #include "daplink_v2_framing.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 #include "libxr_mem.hpp"
@@ -28,6 +29,9 @@ bool DapLinkV2Framing::IsScannableCommand(uint8_t id) const
     case DapToU8(DapLinkV2Def::CommandId::SWJ_PINS):
     case DapToU8(DapLinkV2Def::CommandId::SWJ_CLOCK):
     case DapToU8(DapLinkV2Def::CommandId::SWD_CONFIGURE):
+    case DapToU8(DapLinkV2Def::CommandId::JTAG_SEQUENCE):
+    case DapToU8(DapLinkV2Def::CommandId::JTAG_CONFIGURE):
+    case DapToU8(DapLinkV2Def::CommandId::JTAG_IDCODE):
     case DapToU8(DapLinkV2Def::CommandId::SWJ_SEQUENCE):
     case DapToU8(DapLinkV2Def::CommandId::SWD_SEQUENCE):
     case DapToU8(DapLinkV2Def::CommandId::TRANSFER):
@@ -53,6 +57,7 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
     case DapToU8(DapLinkV2Def::CommandId::INFO):
     case DapToU8(DapLinkV2Def::CommandId::CONNECT):
     case DapToU8(DapLinkV2Def::CommandId::SWD_CONFIGURE):
+    case DapToU8(DapLinkV2Def::CommandId::JTAG_IDCODE):
       cmd_len = 2u;
       return avail >= cmd_len;
     case DapToU8(DapLinkV2Def::CommandId::HOST_STATUS):
@@ -120,6 +125,50 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
           }
           off += BYTES;
         }
+      }
+      cmd_len = static_cast<uint16_t>(off);
+      return true;
+    }
+    case DapToU8(DapLinkV2Def::CommandId::JTAG_CONFIGURE):
+    {
+      if (avail < 2u)
+      {
+        return false;
+      }
+      const uint32_t NEED = 2u + static_cast<uint32_t>(req[1]);
+      if (NEED > avail)
+      {
+        return false;
+      }
+      cmd_len = static_cast<uint16_t>(NEED);
+      return true;
+    }
+    case DapToU8(DapLinkV2Def::CommandId::JTAG_SEQUENCE):
+    {
+      if (avail < 2u)
+      {
+        return false;
+      }
+      const uint8_t SEQ_CNT = req[1];
+      uint32_t off = 2u;
+      for (uint32_t i = 0u; i < SEQ_CNT; ++i)
+      {
+        if (off >= avail)
+        {
+          return false;
+        }
+        const uint8_t INFO = req[off++];
+        uint32_t cycles = static_cast<uint32_t>(INFO & 0x3Fu);
+        if (cycles == 0u)
+        {
+          cycles = 64u;
+        }
+        const uint32_t BYTES = (cycles + 7u) / 8u;
+        if (off + BYTES > avail)
+        {
+          return false;
+        }
+        off += BYTES;
       }
       cmd_len = static_cast<uint16_t>(off);
       return true;
@@ -349,7 +398,7 @@ ErrorCode DapLinkV2Framing::BuildInfoStringResponse(uint8_t cmd, const char* str
     return ErrorCode::OK;
   }
   const size_t N_WITH_NUL = std::strlen(str) + 1u;
-  const size_t MAX_PAYLOAD = resp_cap - 2u;
+  const size_t MAX_PAYLOAD = std::min<size_t>(resp_cap - 2u, 255u);
   if (MAX_PAYLOAD == 0u)
   {
     out_len = 2u;
@@ -466,7 +515,6 @@ ErrorCode DapLinkV2Framing::HandleSWDConfigure(DapLinkV2Def::SwdConfig& swd_cfg,
 
 void DapLinkV2Framing::ResetSwjShadow(DapSwjPinState& pins)
 {
-  pins.last_nreset_high = true;
   pins.shadow = static_cast<uint8_t>(DapLinkV2Def::DAP_SWJ_SWDIO_TMS |
                                      DapLinkV2Def::DAP_SWJ_NRESET);
 }
@@ -495,7 +543,6 @@ void DapLinkV2Framing::UpdateSwjShadowAfterSeq(DapSwjPinState& pins, uint32_t bi
 
 void DapLinkV2Framing::DriveReset(DapSwjPinState& pins, bool release)
 {
-  pins.last_nreset_high = release;
   if (release)
   {
     pins.shadow |= DapLinkV2Def::DAP_SWJ_NRESET;

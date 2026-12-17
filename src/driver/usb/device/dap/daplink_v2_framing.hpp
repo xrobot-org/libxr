@@ -130,7 +130,6 @@ struct DapSwjPinState
   /// @brief SWJ 影子寄存器 / SWJ pin shadow bits
   uint8_t shadow = static_cast<uint8_t>(DapLinkV2Def::DAP_SWJ_SWDIO_TMS |
                                         DapLinkV2Def::DAP_SWJ_NRESET);
-  bool last_nreset_high = true;  ///< 最近一次 nRESET 目标电平 / Last driven nRESET level
 };
 
 /**

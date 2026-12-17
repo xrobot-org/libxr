@@ -9,6 +9,16 @@ namespace LibXR::USB::Detail
 namespace
 {
 
+bool ConsumeTransferAbort(std::atomic<uint32_t>& transfer_abort)
+{
+  if (transfer_abort.load(std::memory_order_acquire) != 0U)
+  {
+    transfer_abort.store(0U, std::memory_order_release);
+    return true;
+  }
+  return false;
+}
+
 constexpr uint8_t MapJtagAckToDapResp(LibXR::Debug::JtagProtocol::Ack ack)
 {
   switch (ack)
@@ -242,6 +252,11 @@ struct JtagTransferCtx
     bool matched = false;
     while (true)
     {
+      if (ConsumeTransferAbort(env.abort_flag))
+      {
+        response_value = DapLinkV2Def::DAP_TRANSFER_OK;
+        return false;
+      }
       LibXR::Debug::JtagProtocol::Ack ack = LibXR::Debug::JtagProtocol::Ack::PROTOCOL;
       uint32_t rdata = 0u;
       const ErrorCode ec =
@@ -260,6 +275,11 @@ struct JtagTransferCtx
       {
         matched = true;
         break;
+      }
+      if (ConsumeTransferAbort(env.abort_flag))
+      {
+        response_value = DapLinkV2Def::DAP_TRANSFER_OK;
+        return false;
       }
       if (retry == 0u)
       {
@@ -502,6 +522,23 @@ ErrorCode DapLinkV2Jtag::HandleConfigure(const uint8_t* req, uint16_t req_len,
   {
     resp[1] = DAP_ERROR_STATUS;
     return ErrorCode::ARG_ERR;
+  }
+
+  uint32_t total_ir_bits = 0u;
+  for (uint32_t i = 0; i < count; ++i)
+  {
+    const uint8_t ir_len = req[static_cast<uint16_t>(2u + i)];
+    if (ir_len < 1u || ir_len > 32u)
+    {
+      resp[1] = DAP_ERROR_STATUS;
+      return ErrorCode::OK;
+    }
+    total_ir_bits += ir_len;
+  }
+  if (total_ir_bits > Debug::JtagDp::MAX_BITS)
+  {
+    resp[1] = DAP_ERROR_STATUS;
+    return ErrorCode::OK;
   }
 
   Memory::FastSet(jtag_ir_len_, 0, sizeof(jtag_ir_len_));
@@ -798,8 +835,15 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
 
   if (!RNW)
   {
+    bool aborted = false;
     for (uint32_t i = 0; i < count; ++i)
     {
+      if (ConsumeTransferAbort(transfer_abort))
+      {
+        xresp = DapLinkV2Def::DAP_TRANSFER_OK;
+        aborted = true;
+        break;
+      }
       if (req_off + 4u > req_len)
       {
         xresp |= DapLinkV2Def::DAP_TRANSFER_ERROR;
@@ -829,7 +873,11 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
       done = static_cast<uint16_t>(i + 1u);
     }
 
-    if (AP && xresp == DapLinkV2Def::DAP_TRANSFER_OK && done > 0u)
+    if (!aborted && ConsumeTransferAbort(transfer_abort))
+    {
+      aborted = true;
+    }
+    if (!aborted && AP && xresp == DapLinkV2Def::DAP_TRANSFER_OK && done > 0u)
     {
       Debug::JtagProtocol::Ack ack = Debug::JtagProtocol::Ack::PROTOCOL;
       const ErrorCode ec = env.CheckPostedApWrite(ack);
@@ -852,6 +900,11 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
 
   for (uint32_t i = 0; i < count; ++i)
   {
+    if (ConsumeTransferAbort(transfer_abort))
+    {
+      xresp = DapLinkV2Def::DAP_TRANSFER_OK;
+      break;
+    }
     if (resp_off + 4u > resp_cap)
     {
       xresp |= DapLinkV2Def::DAP_TRANSFER_ERROR;

@@ -309,20 +309,26 @@ class DapLinkV2Class : public DeviceClass
    *
    * @param timeout_ms 最长等待时间（毫秒）；0 为非阻塞检查，UINT32_MAX 为永久等待 /
    *                   Timeout in milliseconds (0 polls, UINT32_MAX waits forever)
-   * @param consume_wake 为 true 时消费 WakeStep() 外部唤醒并在异步响应等暂存槽期间忽略
-   *                     未取命令，避免忙等 / When true, consumes WakeStep() external
-   *                     wakes and suppresses queued-command spins while async responses
-   *                     wait for a staging slot
+   * @param consume_wake 为 true 时在 WaitForWork() 内消费 WakeStep() 外部唤醒；
+   *                     为 false 时保留 timeout_ms == 0 的外部唤醒令牌，并在 timeout_ms >
+   * 0 唤醒时返回 TIMEOUT。无论该值为 true 或 false，只要 SubmitAsyncResponse()
+   * 正在等待暂存槽，WaitForWork() 均会抑制未取 命令造成的忙等，并在释槽后立即返回 OK /
+   *                     When true, consumes WakeStep() external wakes in WaitForWork();
+   *                     when false, preserves tokens on timeout_ms == 0 and wakes with
+   *                     TIMEOUT when timeout_ms > 0. Regardless of consume_wake, while
+   *                     SubmitAsyncResponse() awaits a staging slot, WaitForWork()
+   *                     suppresses queued-command spins and wakes on slot release.
    * @return ErrorCode::OK 表示有可推进工作；ErrorCode::TIMEOUT 表示超时或仅有被抑制的
    *         外部唤醒 / ErrorCode::OK when work is actionable; ErrorCode::TIMEOUT
    * otherwise
    *
-   * @note 仅由 Step 线程调用，不可与 Step() 并发。当 consume_wake 为 false 时，
-   *       timeout_ms == 0 不会偷走外部唤醒令牌；timeout_ms > 0 遇外部唤醒时返回
-   *       TIMEOUT 并消费该令牌（SendStagedResponses 释槽后通过 resp_seq 唤醒）。
-   *       Call from the Step thread only, never concurrently with Step(). With
-   *       consume_wake == false, timeout_ms == 0 preserves external wake tokens and
-   *       timeout_ms > 0 wakes with TIMEOUT while consuming the token.
+   * @note 仅由 Step 线程调用，不可与 Step() 并发。无论 consume_wake 取何值，在响应暂存
+   *       池满等待期间，SendStagedResponses 释槽后均会通过 resp_seq 唤醒 WaitForWork()；
+   *       当 consume_wake == false 时，timeout_ms == 0 不会偷走外部唤醒令牌。
+   *       Call from the Step thread only, never concurrently with Step(). For either
+   *       consume_wake setting, SendStagedResponses slot release wakes WaitForWork()
+   *       via resp_seq during staging backpressure; with consume_wake == false,
+   *       timeout_ms == 0 preserves external wake tokens.
    */
   ErrorCode WaitForWork(uint32_t timeout_ms, bool consume_wake = false)
   {
@@ -360,6 +366,11 @@ class DapLinkV2Class : public DeviceClass
     size_t slot = SLOT_NONE;
     if (cmd_pool_.Take(slot) != ErrorCode::OK)
     {
+      const uint32_t cur_epoch = epoch_.load(std::memory_order_acquire);
+      if (cur_epoch != session_epoch_)
+      {
+        SyncSession(cur_epoch);
+      }
       return false;
     }
     cmd_queued_.fetch_sub(1u, std::memory_order_acq_rel);
@@ -522,9 +533,12 @@ class DapLinkV2Class : public DeviceClass
   void UnbindEndpoints(EndpointPool& pool, bool in_isr) override
   {
     in_ep_ref_.store(nullptr, std::memory_order_release);
-    transfer_abort_.store(1U, std::memory_order_release);
     ResetChannels();
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (usb_exec_active_.load(std::memory_order_acquire) != 0u)
+    {
+      transfer_abort_.store(1U, std::memory_order_release);
+    }
     wake_.Notify(in_isr);
     UnbindEndpoint(pool, data_in_, in_isr);
     UnbindEndpoint(pool, data_out_, in_isr);
@@ -692,7 +706,7 @@ class DapLinkV2Class : public DeviceClass
     {
       return Detail::DapLinkV2Wake::PollResult::READY_OK;
     }
-    if (ctx->consume_wake && self->async_resp_waiting_)
+    if (self->async_resp_waiting_)
     {
       const uint32_t seq = self->wake_.ReadRespSeq();
       if (seq != self->async_resp_seq_)
@@ -702,11 +716,12 @@ class DapLinkV2Class : public DeviceClass
       }
       if (allow_ext && self->wake_.ConsumeExternalWake())
       {
-        return Detail::DapLinkV2Wake::PollResult::READY_OK;
+        return ctx->consume_wake ? Detail::DapLinkV2Wake::PollResult::READY_OK
+                                 : Detail::DapLinkV2Wake::PollResult::READY_TIMEOUT;
       }
       return Detail::DapLinkV2Wake::PollResult::SLEEP;
     }
-    if (self->cmd_queued_.load(std::memory_order_acquire) != 0u)
+    if (static_cast<int32_t>(self->cmd_queued_.load(std::memory_order_acquire)) > 0)
     {
       return Detail::DapLinkV2Wake::PollResult::READY_OK;
     }
@@ -976,8 +991,8 @@ class DapLinkV2Class : public DeviceClass
     {
       command.len = rx_off_;
       command.epoch = epoch_.load(std::memory_order_relaxed);
-      cmd_queued_.fetch_add(1u, std::memory_order_release);
       cmd_pool_.Publish(rx_slot_);
+      cmd_queued_.fetch_add(1u, std::memory_order_acq_rel);
       std::atomic_thread_fence(std::memory_order_seq_cst);
       wake_.Notify(in_isr);
     }
@@ -1063,7 +1078,17 @@ class DapLinkV2Class : public DeviceClass
       resp = resp_pool_.At(cur_resp_).payload;
     }
     uint16_t size = 0;
+    usb_exec_active_.store(1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!StepStillBound())
+    {
+      usb_exec_active_.store(0u, std::memory_order_release);
+      AbandonCurrent();
+      SyncSession(epoch_.load(std::memory_order_acquire));
+      return;
+    }
     const auto result = ProcessOneCommand(command.data, command.len, resp, cap, size);
+    usb_exec_active_.store(0u, std::memory_order_release);
     UNUSED(result);
     if (size == 0u)
     {
@@ -1103,15 +1128,24 @@ class DapLinkV2Class : public DeviceClass
 
     dap_state_ = {};
     dap_state_.debug_port = DapLinkV2Def::DebugPort::DISABLED;
+    match_mask_ = 0xFFFFFFFFu;
     transfer_abort_.store(0U, std::memory_order_release);
 
     swj_clock_hz_ = 1'000'000u;
     (void)swd_.Link().SetClockHz(swj_clock_hz_);
+    Debug::Swd::TransferPolicy pol = swd_.Link().GetTransferPolicy();
+    pol.idle_cycles = 0u;
+    pol.wait_retry = 0u;
+    swd_.Link().SetTransferPolicy(pol);
     if constexpr (JTAG_ENABLED)
     {
       jtag_.SetClockHz(swj_clock_hz_);
     }
 
+    if ((swj_pins_.shadow & DapLinkV2Def::DAP_SWJ_NRESET) == 0u)
+    {
+      Detail::DapLinkV2Framing::DriveReset(swj_pins_, true);
+    }
     Detail::DapLinkV2Framing::ResetSwjShadow(swj_pins_);
     if constexpr (JTAG_ENABLED)
     {
@@ -1431,10 +1465,10 @@ class DapLinkV2Class : public DeviceClass
   ErrorCode HandleTransferBlock(const uint8_t* req, uint16_t req_len, uint8_t* resp,
                                 uint16_t resp_cap, uint16_t& out_len)
   {
-    if (!resp || resp_cap < 4u)
+    if (!req || !resp || resp_cap < 4u)
     {
       out_len = 0u;
-      return ErrorCode::NOT_FOUND;
+      return ErrorCode::ARG_ERR;
     }
     if constexpr (JTAG_ENABLED)
     {
@@ -1664,6 +1698,7 @@ class DapLinkV2Class : public DeviceClass
   std::atomic<uint32_t> dap_packet_size_{MAX_DAP_PACKET_SIZE};
   std::atomic<Endpoint*> in_ep_ref_{nullptr};
   std::atomic<uint32_t> transfer_abort_{0U};
+  std::atomic<uint32_t> usb_exec_active_{0U};
   /// @}
 
   /// @name 仅 owner / Owner only

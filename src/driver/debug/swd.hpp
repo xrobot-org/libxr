@@ -416,6 +416,7 @@ class Swd
     return EC;
   }
 
+ public:
   /**
    * @brief 失效 SELECT 缓存 / Invalidate SELECT cache.
    */
@@ -425,7 +426,6 @@ class Swd
     select_cache_ = 0u;
   }
 
- public:
   /**
    * @brief 构造函数 / Constructor.
    */

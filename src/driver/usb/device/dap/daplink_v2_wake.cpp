@@ -75,6 +75,11 @@ ErrorCode DapLinkV2Wake::WaitUntil(uint32_t start_ms, uint32_t timeout_ms,
     {
       return ErrorCode::TIMEOUT;
     }
+    // 挂起前在 step_wait_ == 0 下排空滞后令牌，避免 Notify 分两步导致的残留积累
+    // Drain any deferred token from a prior split Notify() while step_wait_ == 0
+    while (cmd_sem_.Wait(0U) == ErrorCode::OK)
+    {
+    }
     step_wait_.store(1u, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const PollResult st2 = poll(ctx, true);

@@ -207,8 +207,8 @@ class DapLinkV2Swd
       }
       else if (MATCH_VALUE)
       {
-        ok = ProcessMatchValue(ctx, transfer_cfg, match_mask, req, req_len, req_off, AP,
-                               ADDR2B);
+        ok = ProcessMatchValue(ctx, transfer_cfg, transfer_abort, match_mask, req,
+                               req_len, req_off, AP, ADDR2B);
       }
       else
       {
@@ -219,9 +219,8 @@ class DapLinkV2Swd
         break;
       }
 
-      if (transfer_abort.load(std::memory_order_acquire) != 0U)
+      if (ConsumeTransferAbort(transfer_abort))
       {
-        transfer_abort.store(0U, std::memory_order_release);
         break;
       }
     }
@@ -252,10 +251,10 @@ class DapLinkV2Swd
                                 uint16_t req_len, uint8_t* resp, uint16_t resp_cap,
                                 uint16_t& out_len)
   {
-    if (!resp || resp_cap < 4u)
+    if (!req || !resp || resp_cap < 4u)
     {
       out_len = 0u;
-      return ErrorCode::NOT_FOUND;
+      return ErrorCode::ARG_ERR;
     }
 
     resp[0] = DapToU8(DapLinkV2Def::CommandId::TRANSFER_BLOCK);
@@ -264,7 +263,7 @@ class DapLinkV2Swd
     resp[3] = 0u;
     out_len = 4u;
 
-    if (!req || req_len < 5u)
+    if (req_len < 5u)
     {
       resp[3] = DapLinkV2Def::DAP_TRANSFER_ERROR;
       return ErrorCode::ARG_ERR;
@@ -296,13 +295,14 @@ class DapLinkV2Swd
 
     if (!RNW)
     {
-      return ExecuteBlockWrite(req, req_len, count, AP, ADDR2B, resp, out_len);
+      return ExecuteBlockWrite(transfer_abort, req, req_len, count, AP, ADDR2B, resp,
+                               out_len);
     }
     if (!AP)
     {
-      return ExecuteBlockDpRead(count, ADDR2B, resp, resp_cap, out_len);
+      return ExecuteBlockDpRead(transfer_abort, count, ADDR2B, resp, resp_cap, out_len);
     }
-    return ExecuteBlockApRead(count, ADDR2B, resp, resp_cap, out_len);
+    return ExecuteBlockApRead(transfer_abort, count, ADDR2B, resp, resp_cap, out_len);
   }
 
  private:
@@ -345,31 +345,57 @@ class DapLinkV2Swd
     }
   };
 
+  static bool ConsumeTransferAbort(std::atomic<uint32_t>& transfer_abort)
+  {
+    if (transfer_abort.load(std::memory_order_acquire) != 0U)
+    {
+      transfer_abort.store(0U, std::memory_order_release);
+      return true;
+    }
+    return false;
+  }
+
   ErrorCode TransferTxnFast(const LibXR::Debug::SwdProtocol::Request& req,
                             LibXR::Debug::SwdProtocol::Response& resp)
   {
-    const ErrorCode EC0 = swd_.Transfer(req, resp);
-    if (EC0 != ErrorCode::OK)
+    const auto POL = swd_.GetTransferPolicy();
+    for (uint32_t attempt = 0u;; ++attempt)
     {
-      return EC0;
-    }
-    if (resp.ack == LibXR::Debug::SwdProtocol::Ack::WAIT)
-    {
-      return swd_.TransferWithRetry(req, resp);
-    }
-    if (resp.ack == LibXR::Debug::SwdProtocol::Ack::FAULT)
-    {
-      const auto POL = swd_.GetTransferPolicy();
-      if (POL.clear_sticky_on_fault)
+      resp = {};
+      resp.ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
+      resp.parity_ok = true;
+      const ErrorCode EC = swd_.Transfer(req, resp);
+      if (EC != ErrorCode::OK)
       {
-        LibXR::Debug::SwdProtocol::Ack abort_ack =
-            LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
-        (void)swd_.WriteAbort(LibXR::Debug::SwdProtocol::DP_ABORT_STKCMPCLR |
-                                  LibXR::Debug::SwdProtocol::DP_ABORT_STKERRCLR |
-                                  LibXR::Debug::SwdProtocol::DP_ABORT_WDERRCLR |
-                                  LibXR::Debug::SwdProtocol::DP_ABORT_ORUNERRCLR,
-                              abort_ack);
+        resp.ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
+        swd_.InvalidateSelectCache();
+        return EC;
       }
+
+      if (POL.idle_cycles != 0u)
+      {
+        swd_.IdleClocks(POL.idle_cycles);
+      }
+
+      if (resp.ack != LibXR::Debug::SwdProtocol::Ack::WAIT || attempt >= POL.wait_retry)
+      {
+        break;
+      }
+    }
+
+    if (resp.ack != LibXR::Debug::SwdProtocol::Ack::OK)
+    {
+      swd_.InvalidateSelectCache();
+    }
+
+    if (resp.ack == LibXR::Debug::SwdProtocol::Ack::FAULT && POL.clear_sticky_on_fault)
+    {
+      LibXR::Debug::SwdProtocol::Ack abort_ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
+      (void)swd_.WriteAbort(LibXR::Debug::SwdProtocol::DP_ABORT_STKCMPCLR |
+                                LibXR::Debug::SwdProtocol::DP_ABORT_STKERRCLR |
+                                LibXR::Debug::SwdProtocol::DP_ABORT_WDERRCLR |
+                                LibXR::Debug::SwdProtocol::DP_ABORT_ORUNERRCLR,
+                            abort_ack);
     }
     return ErrorCode::OK;
   }
@@ -534,8 +560,9 @@ class DapLinkV2Swd
   }
 
   bool ProcessMatchValue(TransferCtx& ctx, const DapLinkV2Def::TransferConfig& cfg,
-                         uint32_t match_mask, const uint8_t* req, uint16_t req_len,
-                         uint16_t& req_off, bool ap, uint8_t addr2b)
+                         std::atomic<uint32_t>& transfer_abort, uint32_t match_mask,
+                         const uint8_t* req, uint16_t req_len, uint16_t& req_off, bool ap,
+                         uint8_t addr2b)
   {
     if (!ClosePostedState(ctx))
     {
@@ -553,6 +580,11 @@ class DapLinkV2Swd
     bool matched = false;
     while (true)
     {
+      if (ConsumeTransferAbort(transfer_abort))
+      {
+        ctx.response_value = DapLinkV2Def::DAP_TRANSFER_OK;
+        return false;
+      }
       LibXR::Debug::SwdProtocol::Ack ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
       uint32_t rdata = 0u;
       const ErrorCode ec =
@@ -573,6 +605,11 @@ class DapLinkV2Swd
       {
         matched = true;
         break;
+      }
+      if (ConsumeTransferAbort(transfer_abort))
+      {
+        ctx.response_value = DapLinkV2Def::DAP_TRANSFER_OK;
+        return false;
       }
       if (retry == 0u)
       {
@@ -688,8 +725,9 @@ class DapLinkV2Swd
     return true;
   }
 
-  ErrorCode ExecuteBlockWrite(const uint8_t* req, uint16_t req_len, uint16_t count,
-                              bool ap, uint8_t addr2b, uint8_t* resp, uint16_t& out_len)
+  ErrorCode ExecuteBlockWrite(std::atomic<uint32_t>& transfer_abort, const uint8_t* req,
+                              uint16_t req_len, uint16_t count, bool ap, uint8_t addr2b,
+                              uint8_t* resp, uint16_t& out_len)
   {
     uint16_t done = 0u;
     uint8_t xresp = 0u;
@@ -708,8 +746,15 @@ class DapLinkV2Swd
     {
       auto swd_req = LibXR::Debug::SwdProtocol::MakeApWriteRequest(addr2b, 0u);
       LibXR::Debug::SwdProtocol::Response swd_resp = {};
+      bool aborted = false;
       for (uint32_t i = 0; i < count; ++i)
       {
+        if (ConsumeTransferAbort(transfer_abort))
+        {
+          xresp = DapLinkV2Def::DAP_TRANSFER_OK;
+          aborted = true;
+          break;
+        }
         swd_req.wdata = LoadU32Le(&req[req_off]);
         req_off = static_cast<uint16_t>(req_off + 4u);
         const ErrorCode ec = TransferTxnFast(swd_req, swd_resp);
@@ -725,7 +770,11 @@ class DapLinkV2Swd
         }
         done = static_cast<uint16_t>(i + 1u);
       }
-      if (xresp == DapLinkV2Def::DAP_TRANSFER_OK && done != 0u)
+      if (!aborted && ConsumeTransferAbort(transfer_abort))
+      {
+        aborted = true;
+      }
+      if (!aborted && xresp == DapLinkV2Def::DAP_TRANSFER_OK && done != 0u)
       {
         LibXR::Debug::SwdProtocol::Ack check_ack =
             LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
@@ -741,6 +790,11 @@ class DapLinkV2Swd
     {
       for (uint32_t i = 0; i < count; ++i)
       {
+        if (ConsumeTransferAbort(transfer_abort))
+        {
+          xresp = DapLinkV2Def::DAP_TRANSFER_OK;
+          break;
+        }
         LibXR::Debug::SwdProtocol::Ack ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
         const uint32_t wdata = LoadU32Le(&req[req_off]);
         req_off = static_cast<uint16_t>(req_off + 4u);
@@ -766,8 +820,9 @@ class DapLinkV2Swd
     return ErrorCode::OK;
   }
 
-  ErrorCode ExecuteBlockDpRead(uint16_t count, uint8_t addr2b, uint8_t* resp,
-                               uint16_t resp_cap, uint16_t& out_len)
+  ErrorCode ExecuteBlockDpRead(std::atomic<uint32_t>& transfer_abort, uint16_t count,
+                               uint8_t addr2b, uint8_t* resp, uint16_t resp_cap,
+                               uint16_t& out_len)
   {
     uint16_t done = 0u;
     uint8_t xresp = 0u;
@@ -784,6 +839,11 @@ class DapLinkV2Swd
 
     for (uint32_t i = 0; i < count; ++i)
     {
+      if (ConsumeTransferAbort(transfer_abort))
+      {
+        xresp = DapLinkV2Def::DAP_TRANSFER_OK;
+        break;
+      }
       LibXR::Debug::SwdProtocol::Ack ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
       uint32_t rdata = 0u;
       const ErrorCode ec = swd_.DpReadTxn(
@@ -809,8 +869,9 @@ class DapLinkV2Swd
     return ErrorCode::OK;
   }
 
-  ErrorCode ExecuteBlockApRead(uint16_t count, uint8_t addr2b, uint8_t* resp,
-                               uint16_t resp_cap, uint16_t& out_len)
+  ErrorCode ExecuteBlockApRead(std::atomic<uint32_t>& transfer_abort, uint16_t count,
+                               uint8_t addr2b, uint8_t* resp, uint16_t resp_cap,
+                               uint16_t& out_len)
   {
     uint16_t done = 0u;
     uint8_t xresp = 0u;
@@ -821,6 +882,14 @@ class DapLinkV2Swd
     {
       StoreU16Le(&resp[1], done);
       resp[3] = DapLinkV2Def::DAP_TRANSFER_ERROR;
+      out_len = resp_off;
+      return ErrorCode::OK;
+    }
+
+    if (ConsumeTransferAbort(transfer_abort))
+    {
+      StoreU16Le(&resp[1], done);
+      resp[3] = DapLinkV2Def::DAP_TRANSFER_OK;
       out_len = resp_off;
       return ErrorCode::OK;
     }
@@ -844,10 +913,26 @@ class DapLinkV2Swd
 
     for (uint32_t i = 1; i < count; ++i)
     {
+      if (ConsumeTransferAbort(transfer_abort))
+      {
+        StoreU16Le(&resp[1], done);
+        resp[3] = DapLinkV2Def::DAP_TRANSFER_OK;
+        out_len = resp_off;
+        return ErrorCode::OK;
+      }
       ec = TransferTxnFast(ap_read_req, ap_read_resp);
       const uint8_t CUR = MapSwdAck(ap_read_resp.ack);
-      if (ap_read_resp.ack != LibXR::Debug::SwdProtocol::Ack::OK || ec != ErrorCode::OK ||
+      if (ap_read_resp.ack == LibXR::Debug::SwdProtocol::Ack::OK && ec == ErrorCode::OK &&
           !ap_read_resp.parity_ok)
+      {
+        xresp = static_cast<uint8_t>(CUR | DapLinkV2Def::DAP_TRANSFER_ERROR);
+        done = static_cast<uint16_t>(i - 1u);
+        StoreU16Le(&resp[1], done);
+        resp[3] = xresp;
+        out_len = resp_off;
+        return ErrorCode::OK;
+      }
+      if (ap_read_resp.ack != LibXR::Debug::SwdProtocol::Ack::OK || ec != ErrorCode::OK)
       {
         uint32_t rdbuff_data = 0u;
         LibXR::Debug::SwdProtocol::Ack rdbuff_ack =
@@ -883,6 +968,14 @@ class DapLinkV2Swd
       resp_off = static_cast<uint16_t>(resp_off + 4u);
       done = static_cast<uint16_t>(i);
       xresp = CUR;
+    }
+
+    if (ConsumeTransferAbort(transfer_abort))
+    {
+      StoreU16Le(&resp[1], done);
+      resp[3] = DapLinkV2Def::DAP_TRANSFER_OK;
+      out_len = resp_off;
+      return ErrorCode::OK;
     }
 
     uint32_t rdbuff_data = 0u;
