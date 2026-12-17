@@ -12,11 +12,15 @@ namespace LibXR
 /**
  * @brief MSPM0 SPI 控制器 / MSPM0 SPI controller.
  *
- * @note 构造时开启 DMA 收发完成中断，并按 `irq_priority`（默认 1，低于 SysTick 时基 0）
- *       设置 SPI 中断优先级；SysConfig 中该实例的中断和优先级设置会被覆盖。
- *       The constructor enables the DMA RX/TX done interrupts and sets the SPI interrupt
- *       to `irq_priority` (default 1, below SysTick timebase priority 0), replacing the
- *       interrupt and priority settings SysConfig made for the instance.
+ * @note 构造时禁用 SPI 中断、设置 RX 与 TX FIFO 触发阈值均为 1 帧，并按
+ *       `irq_priority`（默认 1，低于 SysTick 时基 0）设置 SPI 中断优先级；异步传输
+ *       按需开启 `DMA_DONE_RX`/FIFO 及错误中断；SysConfig 中该实例的中断、FIFO 阈值和
+ *       优先级设置会被覆盖。
+ *       The constructor disables SPI interrupts, sets both the RX and TX FIFO
+ *       thresholds to 1 frame, and configures NVIC `irq_priority` (default 1, below
+ *       SysTick timebase priority 0), while async transfers enable `DMA_DONE_RX`/FIFO
+ *       and error interrupts on demand; SysConfig interrupt, FIFO threshold, and
+ *       priority settings for the instance are overridden.
  */
 class MSPM0SPI : public SPI
 {
@@ -49,8 +53,10 @@ class MSPM0SPI : public SPI
    * without DMA).
    * @param dma_tx_buffer TX DMA 缓冲区（无 DMA 时可传空） / TX DMA buffer (may be empty
    * without DMA).
-   * @param dma_enable_min_size 启用 DMA/中断异步的最小传输字节数（不大于该值时轮询） /
-   *                            Minimum transfer size for DMA/IRQ async transfers.
+   * @param dma_enable_min_size 启用 DMA/中断异步的最小传输字节数（不大于该值时轮询；
+   *                            低速 SCK 下如需避免短传输轮询，可设为 `0`） /
+   *                            Minimum transfer size for DMA/IRQ async transfers (set to
+   *                            `0` on low-SCK buses to avoid polling transfers).
    * @param config 初始 SPI 总线配置 / Initial SPI bus configuration.
    * @param irq_priority SPI 中断优先级（默认 `1U`；必须 `>= 1U` 且
    *                     `< (1U << __NVIC_PRIO_BITS)`，低于时基优先级 `0`） /
@@ -69,6 +75,8 @@ class MSPM0SPI : public SPI
   ErrorCode SetConfig(SPI::Configuration config) override;
 
   uint32_t GetMaxBusSpeed() const override;
+
+  Prescaler GetMinPrescaler() const override;
 
   Prescaler GetMaxPrescaler() const override;
 

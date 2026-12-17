@@ -1,18 +1,51 @@
 #include "ch32_watchdog.hpp"
 
+#include "timebase.hpp"
+
 using namespace LibXR;
 
 namespace
 {
+constexpr uint32_t LSI_READY_TIMEOUT_US = 20000U;
+constexpr uint32_t IWDG_SYNC_TIMEOUT_US = 50000U;
+constexpr uint32_t FALLBACK_MAX_SPINS = 500000U;
+
+bool WaitWithTimeout(bool (*ready)(), uint32_t timeout_us)
+{
+  if (ready())
+  {
+    return true;
+  }
+  if (Timebase::IsReady())
+  {
+    const auto begin = Timebase::GetMicroseconds();
+    while ((Timebase::GetMicroseconds() - begin).ToMicrosecond() < timeout_us)
+    {
+      if (ready())
+      {
+        return true;
+      }
+    }
+    return ready();
+  }
+  for (uint32_t spins = 0U; spins < FALLBACK_MAX_SPINS; ++spins)
+  {
+    if (ready())
+    {
+      return true;
+    }
+  }
+  return ready();
+}
+
 // IWDG 的计数时钟是 LSI，寄存器更新也在 LSI 时钟下完成；先确保它在运行。
 // The IWDG counts on the LSI, and its register updates complete on that clock too; make
 // sure it runs first.
-void StartLsi()
+bool StartLsi()
 {
   RCC_LSICmd(ENABLE);
-  while (RCC_GetFlagStatus(RCC_FLAG_LSIRDY) == RESET)
-  {
-  }
+  return WaitWithTimeout([]() { return RCC_GetFlagStatus(RCC_FLAG_LSIRDY) != RESET; },
+                         LSI_READY_TIMEOUT_US);
 }
 }  // namespace
 
@@ -21,8 +54,12 @@ CH32Watchdog::CH32Watchdog(uint32_t timeout_ms, uint32_t feed_ms, uint32_t lsi_h
 {
   ASSERT(lsi_hz > 0);
   const ErrorCode config_result = SetConfig({timeout_ms, feed_ms});
-  ASSERT(config_result == ErrorCode::OK);
-  Start();
+  REQUIRE(config_result == ErrorCode::OK);
+  if (config_result == ErrorCode::OK)
+  {
+    const ErrorCode start_result = Start();
+    REQUIRE(start_result == ErrorCode::OK);
+  }
 }
 
 ErrorCode CH32Watchdog::SetConfig(const Configuration& config)
@@ -39,6 +76,8 @@ ErrorCode CH32Watchdog::SetConfig(const Configuration& config)
   // resolution. The timeout rounds up: the real one is not shorter than requested, so
   // the feed interval cannot exceed it.
   bool found = false;
+  uint8_t next_prescaler = 0U;
+  uint16_t next_reload = 0U;
   for (uint8_t code = 0; code <= 6; ++code)
   {
     const uint64_t divisor = 1000U * static_cast<uint64_t>(4U << code);
@@ -50,8 +89,8 @@ ErrorCode CH32Watchdog::SetConfig(const Configuration& config)
     }
     if (reload <= 0xFFF)
     {
-      prescaler_ = code;
-      reload_ = static_cast<uint16_t>(reload);
+      next_prescaler = code;
+      next_reload = static_cast<uint16_t>(reload);
       found = true;
       break;
     }
@@ -61,29 +100,41 @@ ErrorCode CH32Watchdog::SetConfig(const Configuration& config)
     return ErrorCode::NOT_SUPPORT;
   }
 
-  timeout_ms_ = config.timeout_ms;
-  auto_feed_interval_ms = config.feed_ms;
-
-  StartLsi();
+  if (!StartLsi())
+  {
+    return ErrorCode::TIMEOUT;
+  }
   // PSCR/RLDR 只能在上一次更新完成（PVU/RVU 为 0）后写。
   // PSCR/RLDR may be written only after the previous update has completed (PVU/RVU
   // clear).
-  while (IWDG_GetFlagStatus(IWDG_FLAG_PVU | IWDG_FLAG_RVU) != RESET)
+  if (!WaitWithTimeout(
+          []() { return IWDG_GetFlagStatus(IWDG_FLAG_PVU | IWDG_FLAG_RVU) == RESET; },
+          IWDG_SYNC_TIMEOUT_US))
   {
+    return ErrorCode::TIMEOUT;
   }
   IWDG_WriteAccessCmd(IWDG_WriteAccess_Enable);
-  IWDG_SetPrescaler(prescaler_);
-  IWDG_SetReload(reload_);
+  IWDG_SetPrescaler(next_prescaler);
+  IWDG_SetReload(next_reload);
   IWDG_WriteAccessCmd(IWDG_WriteAccess_Disable);
+  if (auto_feed_interval_ms == 0U || config.feed_ms < auto_feed_interval_ms)
+  {
+    auto_feed_interval_ms = config.feed_ms;
+  }
   // 计数器还是旧配置留下的值，新超时要到下一次喂狗才生效；等更新完成后喂一次，让它
   // 立即生效，否则旧的剩余时间可能比新的喂狗周期短。
   // The counter still holds what the old configuration left, and the new timeout applies
   // from the next feed; feed once the update has completed so that it applies at once.
   // Otherwise the time left could be shorter than the new feed interval.
-  while (IWDG_GetFlagStatus(IWDG_FLAG_PVU | IWDG_FLAG_RVU) != RESET)
+  if (!WaitWithTimeout(
+          []() { return IWDG_GetFlagStatus(IWDG_FLAG_PVU | IWDG_FLAG_RVU) == RESET; },
+          IWDG_SYNC_TIMEOUT_US))
   {
+    return ErrorCode::TIMEOUT;
   }
   IWDG_ReloadCounter();
+  timeout_ms_ = config.timeout_ms;
+  auto_feed_interval_ms = config.feed_ms;
   return ErrorCode::OK;
 }
 
@@ -95,7 +146,10 @@ ErrorCode CH32Watchdog::Feed()
 
 ErrorCode CH32Watchdog::Start()
 {
-  StartLsi();
+  if (!StartLsi())
+  {
+    return ErrorCode::TIMEOUT;
+  }
   IWDG_ReloadCounter();
   IWDG_Enable();
   auto_feed_ = true;

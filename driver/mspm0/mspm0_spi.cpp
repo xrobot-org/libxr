@@ -132,6 +132,8 @@ ErrorCode MSPM0SPI::SetConfig(SPI::Configuration config)
     DL_SPI_disable(res_.instance);
     DL_SPI_setFrameFormat(res_.instance, frame_format);
     DL_SPI_setBitRateSerialClockDivider(res_.instance, SCR);
+    DL_SPI_setFIFOThreshold(res_.instance, DL_SPI_RX_FIFO_LEVEL_ONE_FRAME,
+                            DL_SPI_TX_FIFO_LEVEL_ONE_FRAME);
     DL_SPI_enable(res_.instance);
 
     GetConfig() = config;
@@ -140,6 +142,8 @@ ErrorCode MSPM0SPI::SetConfig(SPI::Configuration config)
 }
 
 uint32_t MSPM0SPI::GetMaxBusSpeed() const { return res_.clock_freq; }
+
+SPI::Prescaler MSPM0SPI::GetMinPrescaler() const { return SPI::Prescaler::DIV_2; }
 
 SPI::Prescaler MSPM0SPI::GetMaxPrescaler() const { return SPI::Prescaler::DIV_512; }
 
@@ -525,6 +529,9 @@ void MSPM0SPI::FinishTransfer(bool in_isr, ErrorCode result)
 {
   Callback callback;
   bool active = false;
+  bool do_copy = false;
+  RawData rx_copy{};
+  RawData read_buff_copy{};
   {
     PrimaskGuard guard;
     if (!busy_)
@@ -550,7 +557,9 @@ void MSPM0SPI::FinishTransfer(bool in_isr, ErrorCode result)
       const auto rx = GetRxBuffer(transfer_second_);
       if (read_buff_.addr_ != rx.addr_)
       {
-        Memory::FastCopy(read_buff_.addr_, rx.addr_, read_buff_.size_);
+        rx_copy = rx;
+        read_buff_copy = read_buff_;
+        do_copy = true;
       }
     }
     callback = completion_;
@@ -566,8 +575,17 @@ void MSPM0SPI::FinishTransfer(bool in_isr, ErrorCode result)
     it_total_ = 0U;
     it_active_ = false;
     dma_wait_idle_ = false;
-    busy_ = false;
     active = true;
+  }
+
+  if (do_copy)
+  {
+    Memory::FastCopy(read_buff_copy.addr_, rx_copy.addr_, read_buff_copy.size_);
+  }
+
+  {
+    PrimaskGuard guard;
+    busy_ = false;
   }
   if (active)
   {

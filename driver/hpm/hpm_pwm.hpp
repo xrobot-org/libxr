@@ -84,6 +84,8 @@ class HPMPWM : public PWM
   Polarity polarity_;
   uint32_t reload_;
   bool configured_;
+  bool gptmr_constant_level_ = true;
+  bool gptmr_init_high_ = false;
 };
 
 }  // namespace LibXR

@@ -39,8 +39,10 @@ class CH32SPI : public SPI
    * @param master_mode 是否为主机模式 / Master mode flag.
    * @param firstbit_msb 是否高位先行 / MSB first flag.
    * @param prescaler 波特率分频 / Baud rate prescaler.
-   * @param dma_enable_min_size 启用 DMA/中断异步传输的最小传输长度（不大于该值时轮询） /
-   *                            Minimum size to enable DMA/IRQ async transfer.
+   * @param dma_enable_min_size 启用 DMA/中断异步传输的最小传输长度（不大于该值时轮询；
+   *                            低速 SCK 下如需避免短传输轮询，可设为 `0`） /
+   *                            Minimum size to enable DMA/IRQ async transfer (set to `0`
+   *                            on low-SCK buses to avoid polling transfers).
    * @param config 初始 SPI 配置 / Initial SPI configuration.
    * @param irq_priority 可选 PFIC 原始 `IPRIOR` 编码字节（非逻辑等级；有效位主要在
    *                     `[7:5]`，抢占/子优先级划分取决于芯片与嵌套配置），用于所启用的
@@ -67,6 +69,7 @@ class CH32SPI : public SPI
 
   ErrorCode Transfer(bool second, size_t size, Callback callback, bool in_isr) override;
   uint32_t GetMaxBusSpeed() const override;
+  SPI::Prescaler GetMinPrescaler() const override;
   SPI::Prescaler GetMaxPrescaler() const override;
 
   /// DMA 接收中断回调 / DMA RX interrupt callback
