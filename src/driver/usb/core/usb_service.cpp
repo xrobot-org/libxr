@@ -112,7 +112,7 @@ void DeviceService::Serve(uint32_t events, bool in_isr)
   if ((events & (HARDWARE_EVENT | POLL_EVENT)) != 0U)
   {
     ServiceHardware(in_isr);
-    if ((events & HARDWARE_EVENT) != 0U)
+    if ((events & HARDWARE_EVENT) != 0U && ShouldUnmaskAfterHardware())
     {
       UnmaskInterrupt();
     }

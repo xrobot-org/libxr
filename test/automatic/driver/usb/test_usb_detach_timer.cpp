@@ -168,6 +168,20 @@ void TestStartDuringDetach()
   TEST_ASSERT(service.pends == 0U);
   Ticks(1);
   TEST_ASSERT(service.pends == 1U && timer.TakeAttach());
+
+  // BeginAttach / EndAttach 在接上完成之前阻塞 WantAttach / BeginAttach..EndAttach
+  // blocks WantAttach while the attach handshake is in progress
+  {
+    FakeService srv(true);
+    DetachTimer dt(srv, DETACH_MS);
+    TEST_ASSERT(dt.OnHalted(true) == HaltResult::COUNTING);
+    Ticks(static_cast<int>(DETACH_MS) + 1);
+    TEST_ASSERT(dt.AttachDue() && dt.BeginAttach());
+    TEST_ASSERT(dt.Detached() && !dt.AttachDue() && !dt.WantAttach() &&
+                !dt.BeginAttach());
+    dt.EndAttach();
+    TEST_ASSERT(!dt.Detached() && dt.WantAttach());
+  }
 }
 
 /// 断开期间 Stop：撤销"要接上"，到点后不接上
@@ -387,6 +401,54 @@ void TestMissingTickCheck()
       }));
 }
 
+/// BeginAttach..EndAttach 覆盖实际接通期间，并发或随后的 StartController 不得重复
+/// Connect() 并清掉已到达事件（R13 P1-1）/ Concurrent StartController during
+/// BeginAttach..EndAttach or after EndAttach must not run Connect() a second time
+void TestBeginEndAttachBlocksDuplicateStart()
+{
+  FakeService service(true);
+  DetachTimer timer(service, DETACH_MS);
+  bool hw_connected = false;
+  unsigned connect_calls = 0U;
+  unsigned pending_hw_events = 0U;
+  auto start_controller = [&]()
+  {
+    if (timer.WantAttach())
+    {
+      const bool connected = hw_connected;
+      if (!connected)
+      {
+        ++connect_calls;
+        pending_hw_events = 0U;
+        hw_connected = true;
+      }
+    }
+  };
+
+  TEST_ASSERT(timer.OnHalted(true) == HaltResult::COUNTING);
+  Ticks(static_cast<int>(DETACH_MS) + 1);
+  TEST_ASSERT(timer.AttachDue() && timer.BeginAttach());
+
+  // 接通尚未完成时并发 StartController：WantAttach 必须返回 false，不重复 Connect() /
+  // Concurrent StartController before Connect() finishes must observe WantAttach() ==
+  // false
+  start_controller();
+  TEST_ASSERT(connect_calls == 0U && !hw_connected);
+
+  // owner 完成 Connect() 后设 connected 并挂起未处理的事件，然后 EndAttach() /
+  // Owner connects, receives an unhandled hardware event, and completes EndAttach()
+  ++connect_calls;
+  hw_connected = true;
+  pending_hw_events = 1U;
+  timer.EndAttach();
+
+  // EndAttach 之后重复 StartController 见到 hw_connected == true，不得清掉事件 /
+  // Repeated StartController after EndAttach sees hw_connected == true and preserves
+  // event
+  start_controller();
+  TEST_ASSERT(connect_calls == 1U && pending_hw_events == 1U);
+}
+
 /// OnTick 计数 / OnTick counts
 void TestTickCount()
 {
@@ -409,6 +471,7 @@ void test_usb_detach_timer()
   TestNoBusy();
   TestDeferWithoutPend();
   TestDetachDuringRetry();
+  TestBeginEndAttachBlocksDuplicateStart();
 }
 
 void test_usb_detach_timer_fatal()

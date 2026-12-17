@@ -169,9 +169,10 @@ void CH32USBOtgFS::ServiceHardware(bool in_isr)
   // 断开时间已到、要接上：先接上，再照常处理这一轮。
   // The detach time has passed and an attach is wanted: attach first, then handle the
   // pass as usual.
-  if (detach_.TakeAttach())
+  if (detach_.BeginAttach())
   {
     SetUpController();
+    detach_.EndAttach();
   }
   while (true)
   {
@@ -437,7 +438,7 @@ void CH32USBOtgFS::SetUpController()
   USBFSD->UDEV_CTRL = USBFS_UD_PD_DIS | USBFS_UD_PORT_EN;
 }
 
-void CH32USBOtgFS::StartController(bool in_isr)
+void CH32USBOtgFS::StartController(bool in_isr, bool in_owner)
 {
   UNUSED(in_isr);
   // 与 FSDEV 共用 48 MHz 时钟选择规则。 / Same 48 MHz clock rule as FSDEV.
@@ -454,20 +455,26 @@ void CH32USBOtgFS::StartController(bool in_isr)
 #endif
   // 先屏蔽并登记对象，再做控制器初始化（若到点立即接上），最后开启中断线。
   // Mask IRQ and register self before initializing hardware, then enable IRQ.
-  NVIC_DisableIRQ(USBFS_IRQn);
+  if (!in_owner)
+  {
+    NVIC_DisableIRQ(USBFS_IRQn);
+  }
   self_ = this;
   // 断开时间未到时只记下"要接上"，到点后 owner 接上；中断线照样使能。
   // While the detach time has not passed only "attach wanted" is recorded and the owner
   // attaches once it has; the line is enabled all the same.
-  if (detach_.WantAttach())
+  if (detach_.WantAttach() && (USBFSD->BASE_CTRL & USBFS_UC_DEV_PU_EN) == 0U)
   {
     SetUpController();
   }
-  if (irq_priority_.has_value())
+  if (!in_owner)
   {
-    NVIC_SetPriority(USBFS_IRQn, *irq_priority_);
+    if (irq_priority_.has_value())
+    {
+      NVIC_SetPriority(USBFS_IRQn, *irq_priority_);
+    }
+    NVIC_EnableIRQ(USBFS_IRQn);
   }
-  NVIC_EnableIRQ(USBFS_IRQn);
 }
 
 void CH32USBOtgFS::HaltController()

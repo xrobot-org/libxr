@@ -75,13 +75,15 @@ class CH32USBOtgFS : public USB::DeviceService,
   /**
    * @brief 开时钟、复位 SIE、使能中断和上拉，最后使能 USBFS 中断线 / Enable the clock,
    *        reset the SIE, enable interrupts and the pull-up, then enable the USBFS line
-   * @note 调用者：应用，控制器中断之外。 / Caller: the application, outside the
-   *       controller interrupt.
+   * @note 调用者：应用（in_owner = false）或 SettleStopBusy 在 owner 内补调
+   *       （in_owner = true），见 DeviceCore::StartController。 / Caller: the
+   *       application (in_owner = false), or SettleStopBusy inside the owner
+   *       (in_owner = true); see DeviceCore::StartController.
    * @note 不等待：断开时间未到时只记下"要接上"并使能中断线，见 detach_。
    *       Never waits: while the detach time has not passed it only records "attach
    *       wanted" and enables the line, see detach_.
    */
-  void StartController(bool in_isr) override;
+  void StartController(bool in_isr, bool in_owner) override;
 
   /**
    * @brief 断开总线并让控制器静止 / Detach from the bus and make the controller
@@ -139,16 +141,16 @@ class CH32USBOtgFS : public USB::DeviceService,
    * @brief 最短断开时间（5 ms）/ Minimum detach time (5 ms)
    * @note HaltController 之后调用 OnHalted：ResetController 传 true，StopController 传
    *       false，都立即返回。StartController 用 WantAttach：true 时就地 SetUpController
-   *       并接上拉，false 时只使能中断线。ServiceHardware 开头 TakeAttach 为 true 时做
-   *       后半段：SetUpController、接上拉。断开期间（Detached()）不报告挂起。时间按节拍
-   *       计数（5 个 1 ms 节拍）。
+   *       并接上拉，false 时只使能中断线。ServiceHardware 开头 BeginAttach 为 true 时做
+   *       后半段（SetUpController、接上拉、EndAttach）。断开期间（Detached()）不报告挂
+   *       起。时间按节拍计数（5 个 1 ms 节拍）。
    *       OnHalted after HaltController: true from ResetController, false from
    *       StopController; both return at once. StartController uses WantAttach: on true
    *       it runs SetUpController and connects the pull-up in place, on false it only
-   *       enables the interrupt line. At the start of ServiceHardware, when TakeAttach is
-   *       true, the second half runs: SetUpController and the pull-up. While detached
-   *       (Detached()) no suspend is reported. The time is a tick count (5 ticks of
-   *       1 ms).
+   *       enables the interrupt line. At the start of ServiceHardware, when BeginAttach
+   *       returns true, the second half runs (SetUpController, pull-up, EndAttach). While
+   *       detached (Detached()) no suspend is reported. The time is a tick count (5 ticks
+   *       of 1 ms).
    */
   USB::DetachTimer detach_{*this, 5U};
   /// 已向设备核心报告挂起（之后还没有报告恢复或复位）；仅 owner / A suspend was
@@ -221,13 +223,15 @@ class CH32USBOtgHS : public USB::DeviceService,
    * @brief 开时钟、复位 SIE、以高速使能 DMA、中断和上拉，最后使能 USBHS 中断线
    *        Enable the clock, reset the SIE, enable DMA, interrupts and the pull-up at
    *        high speed, then enable the USBHS line
-   * @note 调用者：应用，控制器中断之外。 / Caller: the application, outside the
-   *       controller interrupt.
+   * @note 调用者：应用（in_owner = false）或 SettleStopBusy 在 owner 内补调
+   *       （in_owner = true），见 DeviceCore::StartController。 / Caller: the
+   *       application (in_owner = false), or SettleStopBusy inside the owner
+   *       (in_owner = true); see DeviceCore::StartController.
    * @note 不等待：断开时间未到时只记下"要接上"并使能中断线，见 detach_。
    *       Never waits: while the detach time has not passed it only records "attach
    *       wanted" and enables the line, see detach_.
    */
-  void StartController(bool in_isr) override;
+  void StartController(bool in_isr, bool in_owner) override;
 
   /**
    * @brief 断开总线并让控制器静止 / Detach from the bus and make the controller
@@ -285,16 +289,16 @@ class CH32USBOtgHS : public USB::DeviceService,
    * @brief 最短断开时间（5 ms）/ Minimum detach time (5 ms)
    * @note HaltController 之后调用 OnHalted：ResetController 传 true，StopController 传
    *       false，都立即返回。StartController 用 WantAttach：true 时就地 SetUpController
-   *       并接上拉，false 时只使能中断线。ServiceHardware 开头 TakeAttach 为 true 时做
-   *       后半段：SetUpController、接上拉。断开期间（Detached()）不报告挂起。时间按节拍
-   *       计数（5 个 1 ms 节拍）。
+   *       并接上拉，false 时只使能中断线。ServiceHardware 开头 BeginAttach 为 true 时做
+   *       后半段（SetUpController、接上拉、EndAttach）。断开期间（Detached()）不报告挂
+   *       起。时间按节拍计数（5 个 1 ms 节拍）。
    *       OnHalted after HaltController: true from ResetController, false from
    *       StopController; both return at once. StartController uses WantAttach: on true
    *       it runs SetUpController and connects the pull-up in place, on false it only
-   *       enables the interrupt line. At the start of ServiceHardware, when TakeAttach is
-   *       true, the second half runs: SetUpController and the pull-up. While detached
-   *       (Detached()) no suspend is reported. The time is a tick count (5 ticks of
-   *       1 ms).
+   *       enables the interrupt line. At the start of ServiceHardware, when BeginAttach
+   *       returns true, the second half runs (SetUpController, pull-up, EndAttach). While
+   *       detached (Detached()) no suspend is reported. The time is a tick count (5 ticks
+   *       of 1 ms).
    */
   USB::DetachTimer detach_{*this, 5U};
   /// 控制器寄存器初始化，Start 和 ResetController 共用 / Controller register set-up

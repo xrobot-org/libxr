@@ -852,8 +852,9 @@ class Endpoint
    *          单独报告），或 TIMEOUT（见停稳的证据，只报一次）。别的端点的事件和 SETUP
    *          照常报告。报告之后才出现的、属于这些请求的完成标志，在下一次
    *          StartHardware 之前清掉。
-   *       3. 报告 TIMEOUT 之后不再报告这个请求。控制器复位结束所有尚未报告的停止；
-   *          复位之后再调用本函数，立即返回 ABORTED。
+   *       3. 报告 TIMEOUT 之后不再报告这个请求。控制器成功复位结束所有尚未报告的
+   *          停止，之后再调用本函数立即返回 ABORTED（若复位停机失败，未停稳的直驱 DMA
+   *          槽继续钉住并返回 PENDING 至硬复位）。
    *       4. 总线复位和断开时，后端在向设备核心报告该事件之前结束每个未结束的停止并
    *          报告，不等之后的硬件事件。挂起期间停止照常结束。
    *       5. 控制端点：SETUP 取代正在进行的阶段。向设备核心报告 SETUP 之前，这个控制
@@ -878,8 +879,10 @@ class Endpoint
    *          flag of these requests that shows up after the report is cleared before
    *          the next StartHardware.
    *       3. After reporting TIMEOUT nothing more is reported for the request. A
-   *          controller reset ends every stop not reported yet; called again after the
-   *          reset, this function returns ABORTED at once.
+   *          successful controller reset ends every stop not reported yet; called again
+   *          after that reset, this function returns ABORTED at once (while if the reset
+   *          halt fails, the failed direct-DMA slot stays pinned and PENDING until a
+   *          hardware reset).
    *       4. On a bus reset or a disconnect the backend ends and reports every pending
    *          stop before it reports that event to the device core, without waiting for
    *          a later hardware event. While suspended, stops end as usual.
@@ -1037,7 +1040,9 @@ class Endpoint
   {
     FLUSH,  ///< Flush：没有硬件操作 / Flush: no hardware step
     CLOSE,  ///< Close：停用记账，CloseHardware / Close: disable, CloseHardware
-    STALL   ///< Stall：StallHardware
+    CLOSE_AFTER_RESET,  ///< CloseAfterReset：未停稳保持 FAILED 钉槽 / Keep FAILED & pin
+                        ///< slot if unsettled
+    STALL               ///< Stall：StallHardware
   };
 
   /// 在途请求的停止 / Stop of the in-flight request

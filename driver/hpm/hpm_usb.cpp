@@ -296,20 +296,27 @@ void HPMUSBDevice::Dispatch(USB_Type* regs)
   device->OnControllerInterrupt();
 }
 
-void HPMUSBDevice::StartController(bool in_isr)
+void HPMUSBDevice::StartController(bool in_isr, bool in_owner)
 {
   UNUSED(in_isr);
-  // 断开时间未到时只记下"要接上"并使能中断线，到点后 owner 接上。
-  // While the detach time has not passed only "attach wanted" is recorded and the line
-  // enabled; the owner attaches once the time has passed.
-  if (detach_.WantAttach())
+  if (!in_owner)
   {
     MaskInterrupt();
+  }
+  // 断开时间未到时只记下"要接上"并使能中断线，到点后 owner 接上；已接上且 RS=1 时不重复
+  // 覆盖 USBINTR/USBSTS 与软件标志。
+  // While the detach time has not passed only "attach wanted" is recorded and the line
+  // enabled; skip Attach() when already connected (RS=1) so USBSTS/flags are preserved.
+  if (detach_.WantAttach() && (regs_->USBCMD & USB_USBCMD_RS_MASK) == 0U)
+  {
     reset_pending_ = false;
     suspended_ = false;
     Attach();
   }
-  UnmaskInterrupt();
+  if (!in_owner)
+  {
+    UnmaskInterrupt();
+  }
 }
 
 void HPMUSBDevice::Attach()
@@ -390,9 +397,12 @@ void HPMUSBDevice::ServiceHardware(bool in_isr)
   // 断开时间已到、要接上：先接上，再读这一轮的快照。
   // The detach time has passed and an attach is wanted: attach first, then take this
   // pass's snapshot.
-  if (detach_.TakeAttach())
+  if (detach_.BeginAttach())
   {
+    reset_pending_ = false;
+    suspended_ = false;
     Attach();
+    detach_.EndAttach();
   }
   // 一次快照。先清读到的 USBSTS 位，再读 ENDPTCOMPLETE 和 ENDPTSETUPSTAT：之后才到的
   // 完成会再置 UI，不会丢。顺序：总线复位、复位结束、端点完成（同号先 IN 后 OUT）、

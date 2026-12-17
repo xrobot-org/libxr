@@ -52,14 +52,23 @@ class DeviceService
   static constexpr uint32_t DEVICE_EVENTS = (1U << 26U) - 1U;
   /**
    * @brief 某个端点的停止失败 / An endpoint stop failed
-   * @note 后端把某个未结束的停止报告为 TIMEOUT：它在自己的上限内没有确认停稳。设备核心
-   *       收到后复位控制器（主机重新枚举），再调用 CloseAllEndpoints，被卡住的槽在那里
-   *       变空闲。停止的正常结束平时不通知设备核心，见 STOPS_ENDED_EVENT。
-   *       The backend reported a pending stop as TIMEOUT: it could not confirm
-   *       quiescence within its own bound. The device core then resets the controller
-   *       (the host enumerates again) and calls CloseAllEndpoints, where the stuck slot
-   *       becomes free. The normal end of a stop is not signalled to the device core,
-   *       except through STOPS_ENDED_EVENT.
+   * @note 后端把某个未结束的停止报告为 TIMEOUT（或在自发停止失败时调用
+   *       NotifyStopFailed()）：它在自己的上限内没有确认停稳。若无停止请求且控制器的
+   *       HaltController() 成功，设备核心复位控制器（主机重新枚举）并调用
+   *       CloseAllEndpoints() 释放槽；若控制器停机失败，则锁存
+   *       halt_failed_/controller_fault_ 并将未停稳的直驱 DMA 槽保留至硬件复位
+   *       （StopHardware() 返回 PENDING）；若已有停止请求或处于停止意图，则改走
+   *       FinishDetach() 断开并保持断开。停止的正常结束平时不通知设备核心，见
+   *       STOPS_ENDED_EVENT。
+   *       The backend reported a pending stop as TIMEOUT (or called NotifyStopFailed()
+   *       on a backend-issued stop failure): it could not confirm quiescence within its
+   *       bound. When no stop is requested and HaltController() succeeds, the device core
+   *       resets the controller (re-enumeration) and calls CloseAllEndpoints() to free
+   *       slots; if halting fails, halt_failed_/controller_fault_ is latched and
+   *       stalled direct-DMA slots remain pinned (StopHardware() returns PENDING) until
+   *       hardware reset; when Stop() is queued or stopped intent is active,
+   *       FinishDetach() detaches and stays detached. Normal stop completion is not
+   *       signalled except through STOPS_ENDED_EVENT.
    */
   static constexpr uint32_t STOP_FAILED_EVENT = 1U << 28U;
   /**
@@ -169,14 +178,13 @@ class DeviceService
    * @brief 控制器复位后关闭所有已登记端点 / Close every registered endpoint after a
    *        controller reset
    * @note 调用者：设备核心，仅 owner，收到 STOP_FAILED_EVENT 并 ResetController 之后。
-   *       每个端点：未结束或失败的停止经 StopHardware（复位后立即返回）结束，被停的槽
-   *       变空闲，不回调；然后 Close，CloseHardware 当场调用。包括已被设备类交回端点池
-   *       的端点和 EP0。
-   *       Caller: the device core, owner only, after STOP_FAILED_EVENT and
-   *       ResetController. For each endpoint a pending or failed stop ends through
-   *       StopHardware (which returns at once after the reset) and the stopped slot
-   *       becomes free without a callback; then Close, with CloseHardware in place.
-   *       Endpoints a device class has handed back to the pool, and EP0, are included.
+   *       每个端点：未结束或失败的停止经 StopHardware 结束，停稳后返回 ABORTED 并释放槽；
+   *       若硬件停机失败，仍返回 PENDING 的直驱 DMA 槽保留至硬复位；然后
+   * Close。包括已交回 端点池的端点和 EP0。 Caller: the device core, owner only, after
+   * STOP_FAILED_EVENT and ResetController. For each endpoint a pending or failed stop is
+   * queried via StopHardware; once halted it returns ABORTED and frees the slot, whereas
+   * a failed halt keeps direct-DMA slots pinned (PENDING) until hardware reset. Then
+   *       Close is called. Endpoints handed back to the pool and EP0 are included.
    */
   void CloseAllEndpoints(bool in_isr);
 
@@ -205,15 +213,29 @@ class DeviceService
    * @note 只在 owner 中调用，原因是控制器中断（HARDWARE_EVENT）或 RequestPoll
    *       （POLL_EVENT）。读状态、搬数据，并向核心报告完成和停止的结束
    *       （OnHardwareComplete）以及 SETUP；推进挂起的停止（查一次是否停稳、按节拍数判
-   *       超时）。处理完返回；只有控制器中断引起时核心随后开中断线。不等总线。
+   *       超时）。处理完返回；只有控制器中断引起且 ShouldUnmaskAfterHardware() 返回 true
+   *       时核心随后开中断线。不等总线。
    *       Called in the owner only, because of the controller interrupt
    *       (HARDWARE_EVENT) or RequestPoll (POLL_EVENT). Reads status, moves data and
    *       reports completions and the ends of stops (OnHardwareComplete) and SETUP to
    *       the core; advances pending stops (checks quiescence once, times them out by
    *       counted ticks). Returns when done; the core unmasks the line afterwards only
-   *       when the controller interrupt caused the call. Never waits for the bus.
+   *       when the controller interrupt caused the call and ShouldUnmaskAfterHardware()
+   *       returns true. Never waits for the bus.
    */
   virtual void ServiceHardware(bool in_isr) = 0;
+
+  /**
+   * @brief 本轮 HARDWARE_EVENT 之后是否解除中断线屏蔽 / Whether to unmask after
+   *        this HARDWARE_EVENT pass
+   * @return true：Serve() 在 ServiceHardware() 后解除屏蔽（默认）；false：硬件处理因外部
+   *         活跃条件（如 FSDev pre-owner / hold）被推迟，保留 OnControllerInterrupt() 的
+   *         屏蔽直到推迟方退出后再补服务并解除屏蔽。
+   *         true: Serve() unmasks after ServiceHardware() (default); false: hardware
+   *         servicing was deferred for an active pre-owner/hold frame, so keep the
+   *         mask until the active frame drains or re-pends.
+   */
+  virtual bool ShouldUnmaskAfterHardware() const { return true; }
 
   /**
    * @brief 节拍请求一轮 ServiceHardware（发布事件、挂起中断）/ The tick asks for one
@@ -259,10 +281,11 @@ class DeviceService
   /**
    * @brief 在中断控制器屏蔽本控制器的中断线 / Mask this controller's line at the
    *        interrupt controller
-   * @note 只在 OnControllerInterrupt 开头调用。返回时屏蔽对任何核都已生效。不得改控制
-   *       器自己的中断使能寄存器。
-   *       Called only at the start of OnControllerInterrupt. Effective for every core
-   *       on return. Must not touch the controller's own interrupt-enable registers.
+   * @note 由 OnControllerInterrupt 开头或在 owner 外的 StartController(in_isr, false)
+   *       期间调用。返回时屏蔽对任何核都已生效。不得改控制器自己的中断使能寄存器。
+   *       Called at the start of OnControllerInterrupt or during StartController(in_isr,
+   *       false) outside the owner. Effective for every core on return. Must not touch
+   *       the controller's own interrupt-enable registers.
    * @note 例外（FSDEV）：D+ 被拉住、控制器时钟关着时，FSDev 后端在 Dispatch 里屏蔽自己
    *       的中断线，断开时间到点时由节拍（DetachTimer 的结果函数，FSDevDevice::WakeHeld）
    *       打开并挂起。原因：时钟关着时控制器的中断请求停在关时钟那一刻，可能一直有效；
@@ -281,9 +304,13 @@ class DeviceService
 
   /**
    * @brief 解除屏蔽 / Unmask
-   * @note 只在 owner 处理完硬件事件后调用；FSDEV 拉住 D+ 期间的例外见 MaskInterrupt。
-   *       Called only by the owner after handling the hardware events; for the FSDEV
-   *       exception while D+ is held see MaskInterrupt.
+   * @note 由 owner 处理完 HARDWARE_EVENT（Serve() 且 ShouldUnmaskAfterHardware() 为
+   *       true）后或 owner 外的 StartController(in_isr, false) 结束时调用；FSDEV 的推迟
+   *       与拉住 D+ 期间例外见 MaskInterrupt 及 TryCompleteHold。
+   *       Called by the owner after handling HARDWARE_EVENT (Serve() when
+   *       ShouldUnmaskAfterHardware() is true) or at the end of
+   *       StartController(in_isr, false) outside the owner; for FSDEV deferred/hold
+   *       exceptions see MaskInterrupt and TryCompleteHold.
    */
   virtual void UnmaskInterrupt() = 0;
 
@@ -373,6 +400,11 @@ class DeviceService
    */
   void StopFailed() { service_.Publish(STOP_FAILED_EVENT); }
 
+ protected:
+  /// 后端端点的停止失败上报 / Stop-failed report from a backend endpoint
+  void NotifyStopFailed() { StopFailed(); }
+
+ private:
   /// 端点的停止正常结束；仅 owner / An endpoint's stop ended normally; owner only
   void StopEnded()
   {

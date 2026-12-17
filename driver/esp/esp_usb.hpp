@@ -207,12 +207,15 @@ class ESP32USBController : public USB::EndpointPool
   /// 停止未结束的 IN 端点数；非 0 时 DIEPMSK.INEPNE 打开 / IN endpoints whose stop is
   /// pending; DIEPMSK.INEPNE is enabled while non-zero
   uint8_t in_stops_ = 0U;
-  /**
-   * @brief 停止未结束的 OUT 端点数 / OUT endpoints whose stop is pending
-   * @note 非 0 时全局 OUT NAK 保持、GOUTNAKEFF 中断打开。
-   *       While non-zero the global OUT NAK is held and the GOUTNAKEFF interrupt enabled.
-   */
+  /// 停止未结束的 OUT 端点数 / OUT endpoints whose stop is pending
+  /// @note 非 0 时全局 OUT NAK 保持、GOUTNAKEFF 中断打开。
+  ///       While non-zero the global OUT NAK is held and the GOUTNAKEFF interrupt
+  ///       enabled.
   uint8_t out_stops_ = 0U;
+  /// HaltController() 重置 core 失败后的锁存故障（硬件复位前拒绝重连并保持停稳查询返回
+  /// PENDING）/ Latched when HaltController() ResetCore() fails; blocks reconnect and
+  /// keeps StopHardware() returning PENDING until hardware reset
+  bool halt_failed_ = false;
   /// @}
 };
 
@@ -265,13 +268,15 @@ class ESP32USBDevice : public ESP32USBController,
 
   /**
    * @brief 打开中断并接上总线 / Enable interrupts and attach to the bus
-   * @note 调用者：应用，任务中。在 owner 之外写 GINTSTS、GINTMSK、GAHBCFG、DCTL，期间
-   *       屏蔽本中断线；不与另一个核上持有 owner 的线程或中断互斥。
-   *       Caller: the application, in a task. Writes GINTSTS, GINTMSK, GAHBCFG and
-   *       DCTL outside the owner with this line masked; not exclusive against a thread
-   *       or an interrupt that owns on the other core.
+   * @note 调用者：应用（in_owner = false）或在与 Stop 重叠时由 SettleStopBusy 在 owner
+   *       内补调（in_owner = true）。写 GINTSTS、GINTMSK、GAHBCFG、DCTL；in_owner =
+   *       true 时仅首次使能未开启的中断线（见 DeviceCore::StartController）。
+   *       Caller: the application (in_owner = false), or SettleStopBusy inside the owner
+   *       when overlapping an in-flight Stop (in_owner = true). Writes GINTSTS, GINTMSK,
+   *       GAHBCFG and DCTL; when in_owner = true only enables the CPU line on first
+   *       enable (see DeviceCore::StartController).
    */
-  void StartController(bool in_isr) override;
+  void StartController(bool in_isr, bool in_owner) override;
 
   /**
    * @brief 断开总线并让控制器静止 / Detach from the bus and make the controller
@@ -306,15 +311,18 @@ class ESP32USBDevice : public ESP32USBController,
   /**
    * @brief 断开、复位 core、重建基线，再接上总线 / Detach, reset the core, rebuild the
    *        baseline and attach again
-   * @note 返回后所有端点寄存器的 EPENA 和 XFRC 为 0，未结束的停止作废、不再报告，
+   * @note 停机成功时所有端点寄存器的 EPENA 和 XFRC 为 0，未结束的停止作废、不再报告，
    *       之后每个 StopHardware 立即返回 ABORTED。只做前半段，不等待；断开保持
-   *       RESET_DETACH_MS，到点后由任务接上，见 detach_。core 复位失败时保持断开
-   *       （调用 OnHalted(false)，不是 OnHalted(true)）。
-   *       Afterwards EPENA and XFRC of every endpoint register are 0, pending stops are
-   *       void and reported no more, and every later StopHardware returns ABORTED at
-   *       once. First half only, no wait; the detach lasts RESET_DETACH_MS and a task
-   *       attaches once it has passed, see detach_. If the core reset fails the device
-   *       stays detached (OnHalted(false) instead of OnHalted(true)).
+   *       RESET_DETACH_MS，到点后由任务接上，见 detach_。core 复位失败时锁存
+   *       halt_failed_、保留仍在硬件上的端点记录与直驱 DMA 槽（StopHardware 返回 PENDING
+   *       直至硬复位），并保持断开与全局中断屏蔽（调用 OnHalted(false)）。
+   *       When halting succeeds, EPENA and XFRC of every endpoint register are 0, pending
+   *       stops are void and reported no more, and every later StopHardware returns
+   * ABORTED at once. First half only, no wait; the detach lasts RESET_DETACH_MS and a
+   * task attaches once it has passed, see detach_. If core reset fails, halt_failed_ is
+   *       latched, active endpoint records stay pinned (StopHardware returns PENDING
+   * until hardware reset), and the device stays detached with global interrupts masked
+   *       (OnHalted(false)).
    */
   void ResetController(bool in_isr) override;
   /// @}
@@ -325,30 +333,31 @@ class ESP32USBDevice : public ESP32USBController,
   /**
    * @brief 最短断开时间 / Minimum detach time
    * @note 用法同其他后端：HaltController 之后 OnHalted，StartController 用 WantAttach，
-   *       ServiceHardware 开头 TakeAttach。
+   *       ServiceHardware 开头 BeginAttach / EndAttach。
    *       Used as in the other backends: OnHalted after HaltController, WantAttach in
-   *       StartController, TakeAttach at the start of ServiceHardware.
+   *       StartController, BeginAttach / EndAttach at the start of ServiceHardware.
    * @note 本后端没有 PendInterrupt，断开期间控制器也没有中断。节拍是 IDF 的 tick 钩子，
    *       在 CPU 0 的节拍中断里运行，所以不能在那里就地成为 owner（类的回调会进中断）。
    *       到点时 DetachTimer 调用 DeferAttach（defer）：xTimerPendFunctionCallFromISR
    *       把 AttachInTask 交给 FreeRTOS 的定时器服务任务；AttachInTask 在该任务里
-   *       RequestPoll(false)，就地成为 owner，这一轮开头 TakeAttach 后接上。owner 因此
-   *       不进中断。新规则（只 ESP）：结果函数调用了一个 RTOS 的 FromISR 接口；IDF 的
-   *       tick 中断在 1 级，低于系统调用上限，合法。定时器队列满时 defer 返回 false，
-   *       1 ms 后再试。接上可能晚于定时器任务（configTIMER_TASK_PRIORITY）被更高优先级
-   *       任务占住的时间，只会变长。
+   *       RequestPoll(false)，就地成为 owner，这一轮开头 BeginAttach 后接上再
+   *       EndAttach。owner 因此不进中断。新规则（只 ESP）：结果函数调用了一个 RTOS 的
+   *       FromISR 接口；IDF 的 tick 中断在 1 级，低于系统调用上限，合法。定时器队列
+   *       满时 defer 返回 false，1 ms 后再试。接上可能晚于定时器任务
+   *       （configTIMER_TASK_PRIORITY）被更高优先级任务占住的时间，只会变长。
    *       This backend has no PendInterrupt, and a detached controller raises no
    *       interrupt. The tick is IDF's tick hook, running in CPU 0's tick interrupt, so
    *       it must not own in place there (class callbacks would run in the interrupt).
    *       When the time has passed DetachTimer calls DeferAttach (defer):
    *       xTimerPendFunctionCallFromISR hands AttachInTask to FreeRTOS's timer service
    *       task; there AttachInTask calls RequestPoll(false) and owns in place, and the
-   *       pass attaches after TakeAttach at its start. The owner thus stays out of the
-   *       interrupt. New rule (ESP only): the result function calls an RTOS FromISR
-   *       function; IDF's tick interrupt is at level 1, below the system call ceiling,
-   *       so this is legal. With the timer queue full defer returns false and it is tried
-   *       again 1 ms later. The attach can be later by as long as higher-priority tasks
-   *       hold the timer task (configTIMER_TASK_PRIORITY); longer only.
+   *       pass attaches between BeginAttach and EndAttach at its start. The owner thus
+   *       stays out of the interrupt. New rule (ESP only): the result function calls an
+   *       RTOS FromISR function; IDF's tick interrupt is at level 1, below the system
+   *       call ceiling, so this is legal. With the timer queue full defer returns false
+   *       and it is tried again 1 ms later. The attach can be later by as long as
+   *       higher-priority tasks hold the timer task (configTIMER_TASK_PRIORITY); longer
+   *       only.
    */
   USB::DetachTimer detach_{*this, RESET_DETACH_MS, DeferAttach, this};
   /// 节拍上下文：xTimerPendFunctionCallFromISR(AttachInTask) / Tick context:
@@ -364,10 +373,12 @@ class ESP32USBDevice : public ESP32USBController,
   static void IsrEntry(void* arg);
 
   /**
-   * @brief 断开总线、作废未结束的停止并复位 core / Detach, void the pending stops and
-   *        reset the core
-   * @note StopController 和 ResetController 共用。返回 ResetCore 的结果。
-   *       Shared by StopController and ResetController. Returns what ResetCore returned.
+   * @brief 断开总线并复位 core；成功时清除软件在途请求，失败时锁存 halt_failed_ 保留钉槽
+   *        Detach and reset the core; clear active request state on success or latch
+   *        halt_failed_ leaving stalled slots pinned on failure
+   * @note StopController 和 ResetController 共用。返回 ResetCore() 的结果。
+   *       Shared by StopController and ResetController. Returns what ResetCore()
+   * returned.
    */
   bool HaltController();
   void OnUsbReset(bool in_isr);
@@ -400,6 +411,8 @@ class ESP32USBDevice : public ESP32USBController,
   int intr_cpu_ = 0;  ///< 中断所在的核；构造时写 / Core of the interrupt, constructor
   /// 分配到的 CPU 中断号；构造时写 / Allocated CPU interrupt number, constructor
   uint32_t intr_number_ = 0U;
+  /// 是否已完成首次 CPU 中断接回 / Whether the CPU interrupt line has been enabled once
+  bool intr_enabled_ = false;
   /**
    * @brief 总线复位之后、ENUMDONE 之前 / Between a bus reset and its ENUMDONE
    * @note 写：OnUsbReset 置位，ENUMDONE、假挂起恢复和 ResetController 清零；读：

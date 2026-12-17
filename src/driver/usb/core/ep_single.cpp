@@ -147,9 +147,9 @@ void SingleEndpoint::FinishInflight(bool in_isr, ErrorCode result, size_t actual
 
 void SingleEndpoint::EndRequests(bool in_isr, Ending ending)
 {
-  const uint8_t dropped =
-      (ending == Ending::CLOSE) ? slot_states_.Disable() : slot_states_.DropQueued();
-  if (ending == Ending::CLOSE)
+  const bool closing = (ending == Ending::CLOSE || ending == Ending::CLOSE_AFTER_RESET);
+  const uint8_t dropped = closing ? slot_states_.Disable() : slot_states_.DropQueued();
+  if (closing)
   {
     deferred_ &= static_cast<uint8_t>(~DEFER_CLEAR_STALL);
   }
@@ -178,7 +178,7 @@ void SingleEndpoint::EndRequests(bool in_isr, Ending ending)
   }
   if (pending)
   {
-    stop_ = Stop::PENDING;
+    stop_ = (ending == Ending::CLOSE_AFTER_RESET) ? Stop::FAILED : Stop::PENDING;
     if (!HardwareLimits(config_.direction, config_.type).direct_memory)
     {
       // 硬件不直接访问槽：后端从此不再读写它们，当场放回。
@@ -191,7 +191,7 @@ void SingleEndpoint::EndRequests(bool in_isr, Ending ending)
   }
   if (stop_ == Stop::NONE)
   {
-    if (ending == Ending::CLOSE)
+    if (closing)
     {
       CloseHardware(in_isr);
     }
@@ -236,8 +236,28 @@ void SingleEndpoint::CloseAfterReset(bool in_isr)
   if (stop_ != Stop::NONE)
   {
     const StopOutcome outcome = StopHardware(in_isr);
-    ASSERT_FROM_CALLBACK(outcome.result == ErrorCode::ABORTED, in_isr);
-    UNUSED(outcome);
+    ASSERT_FROM_CALLBACK(
+        outcome.result == ErrorCode::ABORTED || outcome.result == ErrorCode::PENDING,
+        in_isr);
+    if (outcome.result == ErrorCode::PENDING)
+    {
+      // 控制器复位未能停稳此端点：维持 Stop::FAILED 并继续钉住直达 DMA 槽，禁止重绑。
+      // The reset did not quiesce this endpoint: keep Stop::FAILED and pin its direct
+      // DMA slot until a later reset returns ABORTED.
+      stop_ = Stop::FAILED;
+      closing_ = Closing::NONE;
+      deferred_ &= static_cast<uint8_t>(~DEFER_CLEAR_STALL);
+      if (GetState() != State::DISABLED)
+      {
+        SetState(State::DISABLED);
+        const uint8_t dropped = slot_states_.Disable();
+        for (uint8_t i = 0U; i < dropped; ++i)
+        {
+          Deliver(in_isr, ErrorCode::ABORTED, 0U, Slot{});
+        }
+      }
+      return;
+    }
     if (inflight_ != NO_REQUEST)
     {
       const uint8_t index = inflight_;
@@ -253,7 +273,12 @@ void SingleEndpoint::CloseAfterReset(bool in_isr)
       return;
     }
   }
-  Close(in_isr);
+  if (GetState() == State::DISABLED)
+  {
+    return;
+  }
+  SetState(State::DISABLED);
+  EndRequests(in_isr, Ending::CLOSE_AFTER_RESET);
 }
 
 }  // namespace LibXR::USB

@@ -280,9 +280,9 @@ void PipelinedEndpoint::EndRequests(bool in_isr, Ending ending)
   // The endpoint's own work (dequeue, stop, hardware step or recording it as deferred)
   // comes first and the callbacks last: a callback may call this endpoint's lifecycle
   // functions and always sees the finished state.
-  const uint8_t dropped =
-      (ending == Ending::CLOSE) ? slot_states_.Disable() : slot_states_.DropQueued();
-  if (ending == Ending::CLOSE)
+  const bool closing = (ending == Ending::CLOSE || ending == Ending::CLOSE_AFTER_RESET);
+  const uint8_t dropped = closing ? slot_states_.Disable() : slot_states_.DropQueued();
+  if (closing)
   {
     deferred_ &= static_cast<uint8_t>(~DEFER_CLEAR_STALL);
   }
@@ -347,7 +347,7 @@ void PipelinedEndpoint::EndRequests(bool in_isr, Ending ending)
   }
   if (pending)
   {
-    stop_ = Stop::PENDING;
+    stop_ = (ending == Ending::CLOSE_AFTER_RESET) ? Stop::FAILED : Stop::PENDING;
     // 后端为硬件上的每个请求报告一次；没能进硬件的那个不算。
     // The backend reports once for each request on the hardware; the one that did not
     // reach it does not count.
@@ -367,7 +367,7 @@ void PipelinedEndpoint::EndRequests(bool in_isr, Ending ending)
   }
   if (stop_ == Stop::NONE)
   {
-    if (ending == Ending::CLOSE)
+    if (closing)
     {
       CloseHardware(in_isr);
     }
@@ -432,12 +432,29 @@ void PipelinedEndpoint::CloseAfterReset(bool in_isr)
 {
   if (stop_ != Stop::NONE)
   {
-    // 复位之后这次停止立即返回；被停的请求早已回调过。
-    // After the reset this stop returns at once; the stopped request was called back
-    // long ago.
+    // 复位之后这次停止通常立即返回；若仍未停稳，维持 FAILED 并钉住直达 DMA 槽。
+    // After the reset this stop normally returns at once; if still pending, keep
+    // Stop::FAILED and pin direct DMA slots until a later reset returns ABORTED.
     const StopOutcome outcome = StopHardware(in_isr);
-    ASSERT_FROM_CALLBACK(outcome.result == ErrorCode::ABORTED, in_isr);
-    UNUSED(outcome);
+    ASSERT_FROM_CALLBACK(
+        outcome.result == ErrorCode::ABORTED || outcome.result == ErrorCode::PENDING,
+        in_isr);
+    if (outcome.result == ErrorCode::PENDING)
+    {
+      stop_ = Stop::FAILED;
+      closing_ = Closing::NONE;
+      deferred_ &= static_cast<uint8_t>(~DEFER_CLEAR_STALL);
+      if (GetState() != State::DISABLED)
+      {
+        SetState(State::DISABLED);
+        const uint8_t dropped = slot_states_.Disable();
+        for (uint8_t i = 0U; i < dropped; ++i)
+        {
+          Deliver(in_isr, ErrorCode::ABORTED, 0U, Slot{});
+        }
+      }
+      return;
+    }
     if (inflight_ != NO_REQUEST)
     {
       const uint8_t index = inflight_;
@@ -455,7 +472,12 @@ void PipelinedEndpoint::CloseAfterReset(bool in_isr)
       return;
     }
   }
-  Close(in_isr);
+  if (GetState() == State::DISABLED)
+  {
+    return;
+  }
+  SetState(State::DISABLED);
+  EndRequests(in_isr, Ending::CLOSE_AFTER_RESET);
 }
 
 }  // namespace LibXR::USB
