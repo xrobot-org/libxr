@@ -50,4 +50,9 @@ if(XR_TEST_PYTHON3_EXECUTABLE)
                    "${USB_SIM_DIR}/../check_usb_lifecycle_model.py"
   )
   set_tests_properties(usb_lifecycle_model PROPERTIES TIMEOUT 30)
+  add_test(NAME usb_hpm_append_model
+           COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B
+                   "${USB_SIM_DIR}/../check_usb_hpm_append_model.py"
+  )
+  set_tests_properties(usb_hpm_append_model PROPERTIES TIMEOUT 30)
 endif()

@@ -235,6 +235,13 @@ ErrorCode CH32EndpointOtgFs::StartHardware(const HwRequest& request, bool in_isr
   const EPNumber ep = GetNumber();
   const bool is_ep0 = ep == EPNumber::EP0;
   const bool iso = GetConfig().type == Type::ISOCHRONOUS;
+  const bool shared = !single_direction_ && !is_ep0;
+  const size_t mps = GetConfig().max_packet_size;
+
+  if (!shared && request.length > mps && (mps & 3U) != 0U)
+  {
+    return ErrorCode::NOT_SUPPORT;
+  }
 
   transfer_requested_ = request.length;
   transfer_accumulated_ = 0U;
@@ -249,7 +256,6 @@ ErrorCode CH32EndpointOtgFs::StartHardware(const HwRequest& request, bool in_isr
   // moving it would transmit from +128 and receive OUT into the IN area. A shared
   // endpoint's data is copied by the CPU, packet by packet, between the slot and that
   // buffer.
-  const bool shared = !single_direction_ && !is_ep0;
   if (!shared)
   {
     SetDma(ep, request.data);
@@ -257,7 +263,6 @@ ErrorCode CH32EndpointOtgFs::StartHardware(const HwRequest& request, bool in_isr
 
   if (GetDirection() == Direction::IN)
   {
-    const size_t mps = GetConfig().max_packet_size;
     const size_t chunk = request.length > mps ? mps : request.length;
     if (shared && chunk != 0U)
     {

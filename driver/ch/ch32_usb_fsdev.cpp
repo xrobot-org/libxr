@@ -83,6 +83,28 @@ CH32USBDeviceFS::CH32USBDeviceFS(
 
 void CH32USBDeviceFS::InitPlatform(std::optional<uint8_t> irq_priority)
 {
+#if defined(RCC_APB2Periph_GPIOA) && defined(GPIOA) && defined(GPIO_Pin_11) && \
+    defined(GPIO_Pin_12)
+  // 手册 p.321 21.2.2 1)：使能 USBD 之前若允许驱动 D+，先将 PA11/PA12 输出低再改为浮空
+  // 输入由内部收发器接管，免得主机提前看到设备；LIBXR_CH32_USBD_DP_DETACH == 0
+  // 时不驱动引脚， 仅配置为浮空输入。 Manual p.321 21.2.2 1): before enabling USBD, drive
+  // PA11/PA12 low first when DP detach driving is enabled so the host sees no early
+  // attach, then switch to floating inputs for the transceiver. With
+  // LIBXR_CH32_USBD_DP_DETACH == 0, leave the pins undriven and configure floating inputs
+  // directly.
+  RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+  GPIO_InitTypeDef gpio{};
+  gpio.GPIO_Pin = GPIO_Pin_11 | GPIO_Pin_12;
+  gpio.GPIO_Speed = GPIO_Speed_50MHz;
+#if LIBXR_CH32_USBD_DP_DETACH
+  GPIO_ResetBits(GPIOA, GPIO_Pin_11 | GPIO_Pin_12);
+  gpio.GPIO_Mode = GPIO_Mode_Out_PP;
+  GPIO_Init(GPIOA, &gpio);
+#endif
+  gpio.GPIO_Mode = GPIO_Mode_IN_FLOATING;
+  GPIO_Init(GPIOA, &gpio);
+#endif
+
   // 手册 p.321 21.2.2 2)：先保证 USB 时钟是 48 MHz，再打开 USBD 的接口时钟。48 MHz 取自
   // USBHS 的 PHY 时，USBHS 的时钟也要开着。
   // Manual p.321 21.2.2 2): make the USB clock 48 MHz first, then enable the interface
@@ -92,25 +114,6 @@ void CH32USBDeviceFS::InitPlatform(std::optional<uint8_t> irq_priority)
   RCC_AHBPeriphClockCmd(RCC_AHBPeriph_USBHS, ENABLE);
 #endif
   RCC_APB1PeriphClockCmd(RCC_APB1Periph_USB, ENABLE);
-
-#if defined(RCC_APB2Periph_GPIOA) && defined(GPIOA) && defined(GPIO_Pin_11) &&        \
-    defined(GPIO_Pin_12) && defined(GPIO_Mode_Out_PP) && defined(GPIO_Speed_50MHz) && \
-    defined(GPIO_Mode_IN_FLOATING)
-  // 手册 p.321 21.2.2 1)：使能 USBD 之前引脚输出低，免得主机提前看到设备；之后改为浮空
-  // 输入，由内部收发器接管。
-  // Manual p.321 21.2.2 1): the pins drive low before USBD is enabled so that the host
-  // sees no device early; they become floating inputs afterwards and the internal
-  // transceiver takes over.
-  RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
-  GPIO_InitTypeDef gpio{};
-  gpio.GPIO_Pin = GPIO_Pin_11 | GPIO_Pin_12;
-  gpio.GPIO_Speed = GPIO_Speed_50MHz;
-  gpio.GPIO_Mode = GPIO_Mode_Out_PP;
-  GPIO_Init(GPIOA, &gpio);
-  GPIO_ResetBits(GPIOA, GPIO_Pin_11 | GPIO_Pin_12);
-  gpio.GPIO_Mode = GPIO_Mode_IN_FLOATING;
-  GPIO_Init(GPIOA, &gpio);
-#endif
 
   // 全速：上拉接在 D+。 / Full speed: the pull-up is on D+.
   EXTEN->EXTEN_CTR &= ~EXTEN_USBD_LS;
@@ -146,6 +149,7 @@ void CH32USBDeviceFS::InitPlatform(std::optional<uint8_t> irq_priority)
   // 先登记入口再开线。中断源此时全关，到 Start 才打开。两条线同一优先级。
   // Register the entries before the lines are enabled. Every interrupt source is still
   // off and comes on at Start. Both lines get the same priority.
+  SetSharedIrq(CH32UsbCanShared::K_USB_CAN_IRQ_SHARE);
   CH32UsbCanShared::register_usb_lp_irq(&OnLowPriorityInterrupt);
   CH32UsbCanShared::register_usb_hp_irq(&OnHighPriorityInterrupt);
   if (irq_priority.has_value())
@@ -170,6 +174,13 @@ bool CH32USBDeviceFS::HoldDetached()
   WriteCntr(static_cast<uint16_t>(USB::FSDEV_CNTR_FRES | USB::FSDEV_CNTR_PDWN));
   WriteRegister(USB::FSDEV_REG_ISTR, 0U);
   (void)ReadIstr();
+#if defined(__riscv)
+  __asm volatile("fence iorw, iorw" ::: "memory");
+#elif defined(__ARM_ARCH)
+  __asm volatile("dsb sy" ::: "memory");
+#else
+  __sync_synchronize();
+#endif
   RCC_APB1PeriphClockCmd(RCC_APB1Periph_USB, DISABLE);
   // PA12 是 CFGHR 的 [19:16]（MODE、CNF）。先把输出锁存写 0，再切成推挽输出。
   // PA12 is CFGHR[19:16] (MODE, CNF). The output latch is written 0 before the switch to

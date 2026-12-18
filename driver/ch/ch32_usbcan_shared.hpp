@@ -23,7 +23,6 @@ using IrqFn = IrqTable::Handler;
 inline constexpr uint32_t USB_IRQ_SLOT = 0U;
 inline constexpr uint32_t CAN1_IRQ_SLOT = 1U;
 
-inline std::atomic<uint32_t> usb_inited{0U};
 inline std::atomic<uint32_t> can1_inited{0U};
 inline std::atomic<uint32_t> can2_inited{0U};
 // 端点对象在 Stop/Start 后仍保留 PMA 地址；分配后不能再增加 CAN 占用。
@@ -54,7 +53,6 @@ inline constexpr bool K_HAS_CAN2 = true;
 inline constexpr bool K_HAS_CAN2 = false;
 #endif
 
-inline constexpr bool K_SINGLE_CAN1 = K_HAS_CAN1 && !K_HAS_CAN2;
 // CAN1 在双 CAN 器件上仍使用 USB 命名的共享中断向量。
 // CAN1 uses the USB-named IRQ vectors even on dual-CAN devices.
 inline constexpr bool K_USB_CAN_IRQ_SHARE = K_HAS_USB_DEV_FS && K_HAS_CAN1;
@@ -94,22 +92,4 @@ void register_usb_lp_irq(IrqFn fn);
 void register_usb_hp_irq(IrqFn fn);
 void register_can1_rx0(IrqFn fn);
 void register_can1_tx(IrqFn fn);
-
-/**
- * @brief 查询 CAN1 在共享中断模式下是否已激活 / Return whether CAN1 is active in
- *        shared-IRQ mode.
- *
- * 以 `can1_inited` 标志为准，该标志在 `CH32CAN::Init()` 完成 RX0 与 TX
- * 共享中断回调注册后置位。
- * Reflects `can1_inited`, which is published after `CH32CAN::Init()` registers both
- * RX0 and TX shared-IRQ callbacks.
- */
-inline bool can1_active()
-{
-  if constexpr (!K_USB_CAN_IRQ_SHARE)
-  {
-    return false;
-  }
-  return can1_inited.load(std::memory_order_acquire) != 0U;
-}
 }  // namespace LibXR::CH32UsbCanShared

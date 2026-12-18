@@ -1,5 +1,7 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-type-cstyle-cast,performance-no-int-to-ptr)
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 
 #include "ch32_usb_endpoint.hpp"
 #include "timebase.hpp"
@@ -29,6 +31,9 @@ constexpr uint8_t OUT_IDX = static_cast<uint8_t>(Endpoint::Direction::OUT);
  *       they can only end by time.
  */
 constexpr uint32_t STOP_AGE_US = 1000U;
+/// 等时 IN 无 NAK 机制：等待主机取包结束停止的上界（µs），超时后报 TIMEOUT /
+/// Isochronous IN cannot be NAKed; bound waiting for host take (µs) before TIMEOUT
+constexpr uint32_t ISO_STOP_TIMEOUT_US = 20000U;
 
 static_assert(static_cast<uint32_t>(USBHS_UEP15_T_EN) ==
                   (static_cast<uint32_t>(USBHS_UEP0_T_EN) << 15U),
@@ -120,6 +125,9 @@ CH32EndpointOtgHs::CH32EndpointOtgHs(EPNumber ep_num, Direction dir, RawData buf
 void CH32EndpointOtgHs::InitHardware()
 {
   USBHSD->BUF_MODE = 0U;
+  ep0_active_buf_ = 0U;
+  ep0_setup_corrupted_ = false;
+  ep0_switched_ = false;
   for (uint8_t i = 0U; i < EP_OTG_HS_MAX_SIZE; ++i)
   {
     const auto ep_num = static_cast<EPNumber>(i);
@@ -130,15 +138,18 @@ void CH32EndpointOtgHs::InitHardware()
       {
         continue;
       }
+      const void* const dma_buf = (ep_num == EPNumber::EP0)
+                                      ? static_cast<const void*>(ep0_dma_[0])
+                                      : ep->dma_base_;
       if (static_cast<Direction>(d) == Direction::IN)
       {
-        SetDma(TxDma(ep_num), ep->dma_base_);
+        SetDma(TxDma(ep_num), dma_buf);
         SetTxLen(ep_num, 0U);
         *TxCtrl(ep_num) = USBHS_UEP_T_RES_NAK;
       }
       else
       {
-        SetDma(RxDma(ep_num), ep->dma_base_);
+        SetDma(RxDma(ep_num), dma_buf);
         *RxCtrl(ep_num) = USBHS_UEP_R_RES_NAK;
       }
     }
@@ -163,6 +174,10 @@ void CH32EndpointOtgHs::ConfigureHardware(const Config& cfg)
 {
   const EPNumber ep = GetNumber();
   const uint8_t n = EPNumberToInt8(ep);
+  if (ep == EPNumber::EP0)
+  {
+    ASSERT(cfg.max_packet_size <= sizeof(ep0_dma_[0]));
+  }
   const bool iso = cfg.type == Type::ISOCHRONOUS;
   const bool auto_tog = !iso && ep != EPNumber::EP0;
 
@@ -189,7 +204,9 @@ void CH32EndpointOtgHs::ConfigureHardware(const Config& cfg)
     {
       Enable(ep, USBHS_UEP0_R_EN, false);
     }
-    SetDma(TxDma(ep), SlotMemory().addr_);
+    SetDma(TxDma(ep), ep == EPNumber::EP0
+                          ? static_cast<const void*>(ep0_dma_[ep0_active_buf_])
+                          : SlotMemory().addr_);
   }
   else
   {
@@ -207,10 +224,13 @@ void CH32EndpointOtgHs::ConfigureHardware(const Config& cfg)
     {
       Enable(ep, USBHS_UEP0_T_EN, false);
     }
-    SetDma(RxDma(ep), SlotMemory().addr_);
+    SetDma(RxDma(ep), ep == EPNumber::EP0
+                          ? static_cast<const void*>(ep0_dma_[ep0_active_buf_])
+                          : SlotMemory().addr_);
   }
 
   transfer_active_ = false;
+  stop_failed_ = false;
   transfer_armed_ = 0U;
   transfer_requested_ = 0U;
   transfer_accumulated_ = 0U;
@@ -236,6 +256,7 @@ void CH32EndpointOtgHs::CloseHardware(bool in_isr)
     Enable(GetNumber(), USBHS_UEP0_R_EN, false);
   }
   transfer_active_ = false;
+  stop_failed_ = false;
   transfer_armed_ = 0U;
 }
 
@@ -246,6 +267,24 @@ ErrorCode CH32EndpointOtgHs::StartHardware(const HwRequest& request, bool in_isr
   const bool is_in = GetDirection() == Direction::IN;
   const bool is_ep0 = ep == EPNumber::EP0;
   const bool iso = GetConfig().type == Type::ISOCHRONOUS;
+  const size_t mps = GetConfig().max_packet_size;
+
+  if (request.length > mps && (mps & 3U) != 0U)
+  {
+    return ErrorCode::NOT_SUPPORT;
+  }
+  if (is_ep0 && !is_in && request.length > mps)
+  {
+    return ErrorCode::NOT_SUPPORT;
+  }
+  if (is_ep0 && !setup_held_ && (USBHSD->INT_FG & USBHS_UIF_SETUP_ACT) != 0U)
+  {
+    return ErrorCode::FAILED;
+  }
+  if (stop_failed_)
+  {
+    return ErrorCode::FAILED;
+  }
 
   // UEPn_TX_LEN、TX_CTRL、RX_CTRL 在同一个 32 位字里。挂 OUT 接收、写 RX_CTRL 时 IN 恰好
   // 完成一个包，控制器对 IN toggle 的自动推进会丢，下一个 IN 用旧相位发出，主机当作重复包
@@ -304,12 +343,26 @@ ErrorCode CH32EndpointOtgHs::StartHardware(const HwRequest& request, bool in_isr
 
   if (is_in)
   {
-    // 槽就是 DMA 缓冲；超过一个包的请求按包长分包，余下由完成路径续发。
-    // The slot is the DMA buffer; a request longer than one packet is split at the
-    // packet size and the completion path sends the rest.
-    SetDma(TxDma(ep), request.data);
-    const size_t mps = GetConfig().max_packet_size;
+    // 槽就是 DMA 缓冲；非 EP0 超过一个包的请求按包长分包，余下由完成路径续发；EP0 使用
+    // 双缓冲 ep0_dma_[2]（仅向非当前缓冲拷入载荷，切 UEP0_DMA 前后再核查 SETUP），避免
+    // 新 SETUP 与 EP0 IN 数据踩踏。
+    // Non-EP0 slots use direct DMA; EP0 stages through ping-pong ep0_dma_[2] (memcpy to
+    // the inactive buffer, checking SETUP before and after switching UEP0_DMA).
     const size_t chunk = request.length > mps ? mps : request.length;
+    if (!is_ep0)
+    {
+      SetDma(TxDma(ep), request.data);
+    }
+    else if (chunk != 0U)
+    {
+      if (!StageEp0InChunk(request.data, chunk))
+      {
+        transfer_active_ = false;
+        transfer_armed_ = 0U;
+        transfer_remaining_ = 0U;
+        return ErrorCode::FAILED;
+      }
+    }
     transfer_armed_ = static_cast<uint16_t>(chunk);
     transfer_remaining_ = request.length - chunk;
     transfer_cursor_ += chunk;
@@ -328,11 +381,30 @@ ErrorCode CH32EndpointOtgHs::StartHardware(const HwRequest& request, bool in_isr
                                (*ctrl & ~(USBHS_UEP_T_RES_MASK | USBHS_UEP_T_TOG_MDATA)) |
                                (tog0_ ? USBHS_UEP_T_TOG_DATA1 : 0U));
       tog0_ = !tog0_;
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      if (!setup_held_ && (USBHSD->INT_FG & USBHS_UIF_SETUP_ACT) != 0U)
+      {
+        *ctrl =
+            static_cast<uint8_t>((*ctrl & ~USBHS_UEP_T_RES_MASK) | USBHS_UEP_T_RES_NAK);
+        SetTxLen(ep, 0U);
+        tog0_ = !tog0_;
+        transfer_active_ = false;
+        transfer_armed_ = 0U;
+        transfer_remaining_ = 0U;
+        if (chunk != 0U)
+        {
+          ep0_setup_corrupted_ = true;
+        }
+        return ErrorCode::FAILED;
+      }
     }
   }
   else
   {
-    SetDma(RxDma(ep), request.data);
+    if (!is_ep0)
+    {
+      SetDma(RxDma(ep), request.data);
+    }
     volatile uint8_t* ctrl = RxCtrl(ep);
     if (iso)
     {
@@ -356,6 +428,17 @@ ErrorCode CH32EndpointOtgHs::StartHardware(const HwRequest& request, bool in_isr
       // Otherwise only ACK is reopened: the completion path advances the EP0 data
       // toggle per packet, and software flips the bulk and interrupt toggle.
       *ctrl = static_cast<uint8_t>((*ctrl & ~USBHS_UEP_R_RES_MASK) | USBHS_UEP_R_RES_ACK);
+    }
+    if (is_ep0)
+    {
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      if (!setup_held_ && (USBHSD->INT_FG & USBHS_UIF_SETUP_ACT) != 0U)
+      {
+        *ctrl =
+            static_cast<uint8_t>((*ctrl & ~USBHS_UEP_R_RES_MASK) | USBHS_UEP_R_RES_NAK);
+        transfer_active_ = false;
+        return ErrorCode::FAILED;
+      }
     }
   }
 
@@ -389,6 +472,107 @@ void CH32EndpointOtgHs::RepairLostToggle()
   }
 }
 
+void CH32EndpointOtgHs::SnapshotEp0Head(uint8_t buf)
+{
+  const volatile uint8_t* p = ep0_dma_[buf];
+  for (size_t i = 0U; i < sizeof(ep0_prev_head_); ++i)
+  {
+    ep0_prev_head_[i] = p[i];
+  }
+}
+
+bool CH32EndpointOtgHs::Ep0HeadChanged(uint8_t buf)
+{
+  const volatile uint8_t* p = ep0_dma_[buf];
+  for (size_t i = 0U; i < sizeof(ep0_prev_head_); ++i)
+  {
+    if (p[i] != ep0_prev_head_[i])
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool CH32EndpointOtgHs::StageEp0InChunk(const void* data, size_t chunk)
+{
+  if (chunk == 0U)
+  {
+    return setup_held_ || (USBHSD->INT_FG & USBHS_UIF_SETUP_ACT) == 0U;
+  }
+  const uint8_t prev_buf = ep0_active_buf_;
+  const uint8_t next_buf = static_cast<uint8_t>(prev_buf ^ 1U);
+  // 若上一拍曾切走 UEP0_DMA，覆写 next_buf 前先核查它是否被 pre-EOP SETUP
+  // 写入，再清标记， 防止后续在切换前中止时让 ServiceHardware 误比对已覆写的缓冲。 Before
+  // overwriting next_buf, check whether a prior switch suffered a pre-EOP SETUP write
+  // into next_buf, then clear ep0_switched_ before mutating ep0_dma_[next_buf].
+  if (ep0_switched_ && Ep0HeadChanged(next_buf))
+  {
+    ep0_setup_corrupted_ = true;
+    ep0_switched_ = false;
+    return false;
+  }
+  ep0_switched_ = false;
+  // 切换 UEP0_DMA 前先对原激活缓冲前 8 字节拍快照，再用未激活缓冲装载 IN 数据；
+  // 若切换前后 UIF_SETUP_ACT 未置位但 pre-EOP SETUP DMA 已改写原缓冲，下轮 SETUP
+  // 将捕获该差异。 Snapshot the active buffer's first 8 bytes before staging into the
+  // inactive buffer so any SETUP DMA writing into prev_buf during the switch/pre-EOP
+  // window is detected.
+  SnapshotEp0Head(prev_buf);
+  std::memcpy(ep0_dma_[next_buf], data, chunk);
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  if ((!setup_held_ && (USBHSD->INT_FG & USBHS_UIF_SETUP_ACT) != 0U) ||
+      Ep0HeadChanged(prev_buf))
+  {
+    // UEP0_DMA 仍在 prev_buf，新 SETUP 仍完整位于 ep0_active_buf_ 中。
+    return false;
+  }
+  USBHSD->UEP0_DMA = Address(ep0_dma_[next_buf]);
+  ep0_active_buf_ = next_buf;
+  ep0_switched_ = true;
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  if ((!setup_held_ && (USBHSD->INT_FG & USBHS_UIF_SETUP_ACT) != 0U) ||
+      Ep0HeadChanged(prev_buf))
+  {
+    ep0_setup_corrupted_ = true;
+    ep0_switched_ = false;
+    return false;
+  }
+  return true;
+}
+
+ErrorCode CH32EndpointOtgHs::CopyEp0OutPayload(bool rx_len_suspect, uint16_t& rx_len)
+{
+  if (transfer_requested_ == 0U)
+  {
+    if (rx_len == 0U || rx_len_suspect || (USBHSD->INT_FG & USBHS_UIF_SETUP_ACT) != 0U)
+    {
+      rx_len = 0U;
+      return ErrorCode::OK;
+    }
+    return ErrorCode::OUT_OF_RANGE;
+  }
+  if (rx_len_suspect || (USBHSD->INT_FG & USBHS_UIF_SETUP_ACT) != 0U)
+  {
+    return ErrorCode::FAILED;
+  }
+  if (rx_len > transfer_requested_ || rx_len > SlotMemory().size_ ||
+      rx_len > sizeof(ep0_dma_[0]))
+  {
+    return ErrorCode::OUT_OF_RANGE;
+  }
+  if (rx_len > 0U)
+  {
+    std::memcpy(SlotMemory().addr_, ep0_dma_[ep0_active_buf_], rx_len);
+  }
+  std::atomic_signal_fence(std::memory_order_seq_cst);
+  if ((USBHSD->INT_FG & USBHS_UIF_SETUP_ACT) != 0U)
+  {
+    return ErrorCode::FAILED;
+  }
+  return ErrorCode::OK;
+}
+
 Endpoint::StopOutcome CH32EndpointOtgHs::StopHardware(bool in_isr)
 {
   UNUSED(in_isr);
@@ -404,17 +588,42 @@ Endpoint::StopOutcome CH32EndpointOtgHs::StopHardware(bool in_isr)
 
   if (iso_in_)
   {
-    // 等时 IN：包还没装上硬件就当场结束；装上了而线上有事务时不等（可能正是它）。
-    // Isochronous IN: a packet not on the hardware yet ends at once; with one loaded and
-    // a transaction on the wire (which may be this one) there is no wait.
-    if (iso_loaded_ && !SieQuiet())
+    // 等时 IN：已超时锁定则等待控制器复位；包未装上硬件直接结束；已发出报 OK；
+    // SIE 空闲时先清长度为 0 并二次确认仍空闲且未发出再撤回，否则转入 PENDING。
+    // Isochronous IN: stay pending if timed out until reset; unloaded requests abort at
+    // once; sent packets report OK; when SIE appears free, zero TX_LEN and re-check
+    // quiescence before retracting, otherwise pend.
+    if (stop_failed_)
     {
-      BeginPending();
       return {ErrorCode::PENDING, 0U};
     }
-    const StopOutcome outcome = SettleStop({}, false);
-    transfer_active_ = false;
-    return outcome;
+    if (!iso_loaded_)
+    {
+      transfer_active_ = false;
+      return {ErrorCode::ABORTED, 0U};
+    }
+    if (IsoInSent())
+    {
+      IdleIsoIn();
+      transfer_active_ = false;
+      return {ErrorCode::OK, transfer_requested_};
+    }
+    if (SieQuiet())
+    {
+      SetTxLen(ep, 0U);
+      // 清零 TX_LEN 后原包不再位于硬件发送缓冲：后续即使发出 ZLP 翻 toggle
+      // 也不得判为原包已发。 Clear iso_loaded_ as soon as TX_LEN is zeroed so a trailing
+      // ZLP toggle cannot be mistaken for the original payload completing.
+      iso_loaded_ = false;
+      if (SieQuiet() && !IsoInSent())
+      {
+        IdleIsoIn();
+        transfer_active_ = false;
+        return {ErrorCode::ABORTED, 0U};
+      }
+    }
+    BeginPending();
+    return {ErrorCode::PENDING, 0U};
   }
 
   // 1) NAK 从下一个事务起生效；写入时已在线上的事务照常完成，可能把一个包写进槽。
@@ -465,16 +674,40 @@ Endpoint::StopOutcome CH32EndpointOtgHs::StopHardware(bool in_isr)
   // 3) Collect a latched completion of this endpoint; another endpoint's stays for the
   //    event loop, and the line is set pending so that it gets serviced.
   bool mine = false;
+  bool setup_in_fg = false;
+  bool rx_len_suspect = false;
   uint8_t int_st = 0U;
   uint16_t rx_len = 0U;
   if (!at_setup && !transfer_held_ && (USBHSD->INT_FG & USBHS_UIF_TRANSFER) != 0U)
   {
-    int_st = USBHSD->INT_ST;
+    const uint16_t fgst = *reinterpret_cast<volatile uint16_t*>(
+        reinterpret_cast<uintptr_t>(&USBHSD->INT_FG));
+    const uint8_t fg_before = static_cast<uint8_t>(fgst & 0x00FFU);
+    int_st = static_cast<uint8_t>(fgst >> 8U);
     const uint8_t token = is_in ? USBHS_UIS_TOKEN_IN : USBHS_UIS_TOKEN_OUT;
     if ((int_st & USBHS_UIS_ENDP_MASK) == n && (int_st & USBHS_UIS_TOKEN_MASK) == token)
     {
       mine = true;
       rx_len = USBHSD->RX_LEN;
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      setup_in_fg = (fg_before & USBHS_UIF_SETUP_ACT) != 0U;
+      rx_len_suspect = ((fg_before | USBHSD->INT_FG) & USBHS_UIF_SETUP_ACT) != 0U;
+      const bool iso_type = GetConfig().type == Type::ISOCHRONOUS;
+      const bool is_dup = !setup_in_fg && !iso_type &&
+                          (int_st & (USBHS_UIS_TOG_OK | USBHS_UIS_IS_NAK)) == 0U;
+      if (ep != EPNumber::EP0 && !is_in && rx_len_suspect)
+      {
+        // 非 EP0 OUT 收尾与 SETUP 相撞时全局 RX_LEN 可能已被改写：先排除重传包（无需
+        // 翻 toggle），正常新包则保留 toggle 推进且不交付未证实长度。
+        // Concurrent SETUP may have overwritten shared RX_LEN: preserve toggle on a
+        // confirmed duplicate OUT resend, otherwise advance toggle and drop unverified
+        // RX_LEN.
+        if (!iso_type && !is_dup)
+        {
+          *RxCtrl(ep) = static_cast<uint8_t>(*RxCtrl(ep) ^ USBHS_UEP_R_TOG_DATA1);
+        }
+        mine = false;
+      }
       USBHSD->INT_FG = USBHS_UIF_TRANSFER;
     }
     else
@@ -482,15 +715,31 @@ Endpoint::StopOutcome CH32EndpointOtgHs::StopHardware(bool in_isr)
       NVIC_SetPendingIRQ(USBHS_IRQn);
     }
   }
-  // 带 IS_NAK 的 OUT 包，以及 SETUP 已锁存时的 OUT 包，按 toggle 正确处理，见
-  // ServiceHardware。
-  // An OUT packet with IS_NAK, and one with a SETUP latched, is taken as in step, see
-  // ServiceHardware.
-  const bool setup_latched = (USBHSD->INT_FG & USBHS_UIF_SETUP_ACT) != 0U;
-  const StopOutcome outcome = SettleStop(
-      {mine, (int_st & USBHS_UIS_IS_NAK) == 0U,
-       setup_latched || (int_st & (USBHS_UIS_TOG_OK | USBHS_UIS_IS_NAK)) != 0U, rx_len},
-      true);
+  bool ep0_out_of_range = false;
+  if (ep == EPNumber::EP0 && !is_in && mine)
+  {
+    const ErrorCode copy_ec = CopyEp0OutPayload(rx_len_suspect, rx_len);
+    if (copy_ec == ErrorCode::OUT_OF_RANGE)
+    {
+      mine = false;
+      ep0_out_of_range = true;
+    }
+    else if (copy_ec != ErrorCode::OK)
+    {
+      mine = false;
+    }
+  }
+  // 保持首次 fgst 快照的重复包判定，后续迟到 SETUP 只否定 RX_LEN 而不把已知重传翻为新包。
+  // Keep duplicate-resend classification from the initial fgst snapshot so a late SETUP
+  // only invalidates RX_LEN rather than flipping a confirmed resend into a new packet.
+  const StopOutcome outcome =
+      ep0_out_of_range
+          ? StopOutcome{ErrorCode::OUT_OF_RANGE, 0U}
+          : SettleStop(
+                {mine, (int_st & USBHS_UIS_IS_NAK) == 0U,
+                 setup_in_fg || (int_st & (USBHS_UIS_TOG_OK | USBHS_UIS_IS_NAK)) != 0U,
+                 rx_len},
+                true);
   EndPending();
   transfer_active_ = false;
   return outcome;
@@ -514,11 +763,7 @@ Endpoint::StopOutcome CH32EndpointOtgHs::SettleStop(const StopEvent& event, bool
     // retracted and the no-packet state loaded; this write is not at "a packet has just
     // gone out", and the caller has made sure the SIE is free.
     const bool sent = iso_loaded_ && IsoInSent();
-    if (iso_loaded_ && !sent)
-    {
-      IdleIsoIn();
-    }
-    iso_loaded_ = false;
+    IdleIsoIn();
     return {sent ? ErrorCode::OK : ErrorCode::ABORTED, sent ? transfer_requested_ : 0U};
   }
   if (GetDirection() == Direction::IN)
@@ -620,6 +865,23 @@ void CH32EndpointOtgHs::FinishQuietStops(bool in_isr, bool force, bool only_ep0)
     {
       if (ep != nullptr && ep->stopping_)
       {
+        if (!force && ep->iso_in_)
+        {
+          if (ep->IsoInSent())
+          {
+            ep->OnIsoInSent(in_isr);
+            continue;
+          }
+          if (ep->iso_loaded_)
+          {
+            SetTxLen(ep->GetNumber(), 0U);
+            ep->iso_loaded_ = false;
+            if (!SieQuiet() || ep->IsoInSent())
+            {
+              continue;
+            }
+          }
+        }
         ep->FinishStop(in_isr, ep->SettleStop({}, false));
       }
     }
@@ -637,8 +899,33 @@ void CH32EndpointOtgHs::AgeStops(bool in_isr)
   {
     for (CH32EndpointOtgHs* ep : pair)
     {
-      if (ep != nullptr && ep->stopping_ &&
-          static_cast<uint32_t>(now - ep->stop_us_) >= STOP_AGE_US)
+      if (ep == nullptr || !ep->stopping_)
+      {
+        continue;
+      }
+      const uint32_t timeout_us = ep->iso_in_ ? ISO_STOP_TIMEOUT_US : STOP_AGE_US;
+      if (static_cast<uint32_t>(now - ep->stop_us_) < timeout_us)
+      {
+        continue;
+      }
+      if (ep->iso_in_)
+      {
+        if (ep->IsoInSent())
+        {
+          ep->OnIsoInSent(in_isr);
+        }
+        else
+        {
+          // 未能确认停稳：置 stop_failed_ 并保持 transfer_active_ / iso_loaded_ 钉住
+          // 槽位，待 TIMEOUT 触发控制器复位后再释放。
+          // Cannot verify quiescence: latch stop_failed_ and keep transfer_active_ and
+          // iso_loaded_ pinning the DMA slot until controller reset.
+          ep->stop_failed_ = true;
+          ep->EndPending();
+          ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+        }
+      }
+      else
       {
         ep->FinishStop(in_isr, ep->SettleStop({}, false));
       }
@@ -840,7 +1127,7 @@ void CH32EndpointOtgHs::ServiceIsoIn(bool in_isr)
   for (uint8_t i = 1U; i < EP_OTG_HS_MAX_SIZE; ++i)
   {
     CH32EndpointOtgHs* ep_in = map_[i][IN_IDX];
-    if (ep_in != nullptr && ep_in->iso_in_ && ep_in->IsoInSent())
+    if (ep_in != nullptr && ep_in->iso_in_ && !ep_in->stop_failed_ && ep_in->IsoInSent())
     {
       ep_in->OnIsoInSent(in_isr);
     }
@@ -869,6 +1156,29 @@ void CH32EndpointOtgHs::CompleteAckedInPackets(bool in_isr)
       ep_in->TransferComplete(in_isr, 0U, true);
     }
   }
+}
+
+void CH32EndpointOtgHs::FailOutOnSetupRace(bool in_isr)
+{
+  // 并发 SETUP 可能已改写全局 RX_LEN：硬件已 ACK 该非 EP0 OUT 包，同步翻软件 toggle，并按
+  // 中止/失败结束在途请求（不得以猜测的长度作为短包成功交付）。
+  // A concurrent SETUP may have overwritten shared RX_LEN: keep software toggle aligned
+  // with the ACKed packet and fail/abort instead of committing an unverified length.
+  if (GetConfig().type != Type::ISOCHRONOUS)
+  {
+    const EPNumber ep = GetNumber();
+    *RxCtrl(ep) = static_cast<uint8_t>(*RxCtrl(ep) ^ USBHS_UEP_R_TOG_DATA1);
+  }
+  if (!transfer_active_)
+  {
+    return;
+  }
+  SetResponse(USBHS_UEP_R_RES_NAK);
+  const bool stopping = stopping_;
+  EndPending();
+  transfer_active_ = false;
+  OnHardwareComplete(in_isr, transfer_accumulated_,
+                     stopping ? ErrorCode::ABORTED : ErrorCode::FAILED);
 }
 
 void CH32EndpointOtgHs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
@@ -911,7 +1221,22 @@ void CH32EndpointOtgHs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
     if (transfer_remaining_ > 0U)
     {
       const size_t chunk = transfer_remaining_ > mps ? mps : transfer_remaining_;
-      SetDma(TxDma(ep), transfer_cursor_);
+      if (is_ep0)
+      {
+        if (!StageEp0InChunk(transfer_cursor_, chunk))
+        {
+          SetResponse(USBHS_UEP_T_RES_NAK);
+          SetTxLen(ep, 0U);
+          transfer_active_ = false;
+          transfer_armed_ = 0U;
+          OnHardwareComplete(in_isr, 0U, ErrorCode::FAILED);
+          return;
+        }
+      }
+      else
+      {
+        SetDma(TxDma(ep), transfer_cursor_);
+      }
       SetTxLen(ep, chunk);
       transfer_armed_ = static_cast<uint16_t>(chunk);
       transfer_cursor_ += chunk;
