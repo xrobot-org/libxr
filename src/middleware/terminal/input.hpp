@@ -73,7 +73,7 @@ void HandleAnsiCharacter(char data)
         if (offset_ < 0)
         {
           offset_++;
-          write_stream_ << ConstRawData(KEY_RIGHT, sizeof(KEY_RIGHT) - 1);
+          WriteOutput(ConstRawData(KEY_RIGHT, sizeof(KEY_RIGHT) - 1));
         }
 
         break;
@@ -86,7 +86,7 @@ void HandleAnsiCharacter(char data)
         if (offset_ + static_cast<int>(input_len_) > 0)
         {
           offset_--;
-          write_stream_ << ConstRawData(KEY_LEFT, sizeof(KEY_LEFT) - 1);
+          WriteOutput(ConstRawData(KEY_LEFT, sizeof(KEY_LEFT) - 1));
         }
         break;
       default:
@@ -109,12 +109,6 @@ void HandleAnsiCharacter(char data)
  */
 void HandleControlCharacter(char data)
 {
-  if (data != '\r' && data != '\n')
-  {
-    linefeed_flag_ = false;
-    linefeed_char_ = '\0';
-  }
-
   switch (data)
   {
     case '\n':
@@ -169,6 +163,12 @@ void HandleControlCharacter(char data)
  */
 void HandleCharacter(char data)
 {
+  if (data != '\r' && data != '\n')
+  {
+    linefeed_flag_ = false;
+    linefeed_char_ = '\0';
+  }
+
   if (flag_ansi_)
   {
     HandleAnsiCharacter(data);

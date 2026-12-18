@@ -16,6 +16,8 @@
  * @note 该过程会原地把空格改成 `\0`，并把每个参数起始位置填进 `arg_tab_`。
  *       This process overwrites spaces in-place with `\0` and stores each
  *       argument start pointer into `arg_tab_`.
+ *       参数过多时清空计数并拒绝整条命令，命令名也占一个参数槽。
+ *       Reject the entire command on overflow. The command name occupies one slot.
  */
 void GetArgs()
 {
@@ -29,6 +31,9 @@ void GetArgs()
     {
       if (arg_number_ >= MAX_ARG_NUMBER)
       {
+        arg_number_ = 0;
+        WriteOutput("Too many arguments.");
+        LineFeed();
         return;
       }
       arg_tab_[arg_number_++] = &input_line_[i];
@@ -154,7 +159,7 @@ void ExecuteCommand()
 
   GetArgs();
 
-  if (arg_number_ < 1 || arg_number_ > MAX_ARG_NUMBER)
+  if (arg_number_ == 0)
   {
     return;
   }
@@ -177,26 +182,26 @@ void ExecuteCommand()
       switch (item.GetNodeType())
       {
         case RamFS::FsNodeType::DIR:
-          write_stream_ << ConstRawData("d ");
+          WriteOutput("d ");
           break;
         case RamFS::FsNodeType::FILE:
           if (static_cast<RamFS::File&>(item).IsExecutable())
           {
-            write_stream_ << ConstRawData("x ");
+            WriteOutput("x ");
           }
           else
           {
-            write_stream_ << ConstRawData("f ");
+            WriteOutput("f ");
           }
           break;
         case RamFS::FsNodeType::CUSTOM:
-          write_stream_ << ConstRawData("? ");
+          WriteOutput("? ");
           break;
         default:
-          write_stream_ << ConstRawData("? ");
+          WriteOutput("? ");
           break;
       }
-      write_stream_ << ConstRawData(item.GetName());
+      WriteOutput(item.GetName());
       this->LineFeed();
       return ErrorCode::OK;
     };
@@ -209,14 +214,14 @@ void ExecuteCommand()
 
   if (ans == nullptr)
   {
-    write_stream_ << ConstRawData("Command not found.");
+    WriteOutput("Command not found.");
     LineFeed();
     return;
   }
 
   if (!ans->IsExecutable())
   {
-    write_stream_ << ConstRawData("Not an executable file.");
+    WriteOutput("Not an executable file.");
     LineFeed();
     return;
   }
@@ -322,11 +327,11 @@ void AutoComplete()
         {
           this->LineFeed();
           const char* const first_name = first_match->GetName();
-          write_stream_ << ConstRawData(first_name, shared_prefix_len);
+          WriteOutput(ConstRawData(first_name, shared_prefix_len));
           this->LineFeed();
         }
 
-        write_stream_ << ConstRawData(name, name_len);
+        WriteOutput(ConstRawData(name, name_len));
         this->LineFeed();
 
         const char* const ref_name = first_match->GetName();
@@ -357,7 +362,7 @@ void AutoComplete()
   }
 
   ShowHeader();
-  write_stream_ << ConstRawData(input_line_.data(), input_len_);
+  WriteOutput(ConstRawData(input_line_.data(), input_len_));
 
   const char* const ref_name = first_match->GetName();
   for (size_t i = prefix_len; i < shared_prefix_len; ++i)
