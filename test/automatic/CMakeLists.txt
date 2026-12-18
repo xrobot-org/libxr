@@ -176,6 +176,92 @@ target_link_libraries(test_none_semaphore PRIVATE Threads::Threads)
 add_test(NAME test_none_semaphore COMMAND test_none_semaphore)
 set_tests_properties(test_none_semaphore PROPERTIES TIMEOUT 10)
 
+# 用真实裸机后端验证 RTT UART 和空闲定时驱动的 BLOCK 读取，不链接 Linux xr 库。
+# Test RTT UART and idle-timer BLOCK reads with the real bare-metal backend, without xr.
+add_executable(
+  test_none_rtt
+  driver/debug/segger_rtt/test_none_rtt.cpp
+  ../../src/driver/debug/segger_rtt.cpp
+  ../../src/driver/debug/rtt_uart.cpp
+  ../../src/core/libxr_mem_o3.cpp
+  ../../src/core/libxr_mem_cmp.cpp
+  ../../src/core/print/writer_runtime.cpp
+  ../../src/core/rw/operation.cpp
+  ../../src/core/rw/read_port.cpp
+  ../../src/core/rw/write_port.cpp
+  ../../src/core/rw/write_stream.cpp
+  ../../src/core/rw/stdio.cpp
+  ../../src/structure/queue/spsc_queue_base.cpp
+  ../../src/structure/lockfree_list.cpp
+  ../../src/system/timer.cpp
+  ../../system/none/libxr_system.cpp
+  ../../system/none/mutex.cpp
+  ../../system/none/semaphore.cpp
+  ../../system/none/thread.cpp
+)
+target_include_directories(
+  test_none_rtt PRIVATE . .. ../../system/none
+                        $<TARGET_PROPERTY:xr,INTERFACE_INCLUDE_DIRECTORIES>
+)
+get_target_property(_xr_none_rtt_test_definitions xr INTERFACE_COMPILE_DEFINITIONS)
+list(FILTER _xr_none_rtt_test_definitions EXCLUDE REGEX
+     "^LIBXR_SYSTEM_|^LIBXR_SINGLE_CORE="
+)
+target_compile_definitions(
+  test_none_rtt PRIVATE ${_xr_none_rtt_test_definitions} LIBXR_NOT_SUPPORT_MUTI_THREAD=1
+                        LIBXR_SINGLE_CORE=1
+)
+target_compile_features(test_none_rtt PRIVATE cxx_std_20)
+target_compile_options(test_none_rtt PRIVATE -Wall -Wextra -Werror)
+add_test(NAME test_none_rtt COMMAND test_none_rtt)
+set_tests_properties(test_none_rtt PROPERTIES TIMEOUT 10)
+
+# 每个 RTT 配置独立编译生产源文件，避免与 xr 的 RTT 宏产生 ODR 冲突。
+# Compile production sources separately for each RTT configuration to avoid ODR conflicts.
+get_target_property(_xr_rtt_matrix_definitions xr INTERFACE_COMPILE_DEFINITIONS)
+list(FILTER _xr_rtt_matrix_definitions EXCLUDE REGEX "^LIBXR_RTT_")
+foreach(_xr_rtt_case IN ITEMS up0_down0_cache1 up0_down0_cache0 cache0)
+  set(_xr_rtt_target "test_rtt_config_matrix_${_xr_rtt_case}")
+  add_executable(
+    ${_xr_rtt_target}
+    driver/debug/segger_rtt/test_rtt_config_matrix.cpp
+    ../../src/driver/debug/segger_rtt.cpp
+    ../../src/driver/debug/rtt_uart.cpp
+    ../../src/core/libxr_mem_o3.cpp
+    ../../src/core/libxr_mem_cmp.cpp
+    ../../src/core/rw/operation.cpp
+    ../../src/core/rw/read_port.cpp
+    ../../src/core/rw/write_port.cpp
+    ../../src/structure/queue/spsc_queue_base.cpp
+    ../../system/linux/semaphore.cpp
+  )
+  target_include_directories(
+    ${_xr_rtt_target} PRIVATE . .. $<TARGET_PROPERTY:xr,INTERFACE_INCLUDE_DIRECTORIES>
+  )
+  target_compile_definitions(${_xr_rtt_target} PRIVATE ${_xr_rtt_matrix_definitions})
+  if(_xr_rtt_case STREQUAL "cache0")
+    target_compile_definitions(
+      ${_xr_rtt_target}
+      PRIVATE LIBXR_RTT_UP0_BUFFER_SIZE=64 LIBXR_RTT_DOWN0_BUFFER_SIZE=16
+              LIBXR_RTT_ENABLE_CACHE_OPS=0
+    )
+  else()
+    if(_xr_rtt_case STREQUAL "up0_down0_cache1")
+      set(_xr_rtt_cache_ops 1)
+    else()
+      set(_xr_rtt_cache_ops 0)
+    endif()
+    target_compile_definitions(
+      ${_xr_rtt_target} PRIVATE LIBXR_RTT_UP0_BUFFER_SIZE=0 LIBXR_RTT_DOWN0_BUFFER_SIZE=0
+                                LIBXR_RTT_ENABLE_CACHE_OPS=${_xr_rtt_cache_ops}
+    )
+  endif()
+  target_compile_features(${_xr_rtt_target} PRIVATE cxx_std_20)
+  target_compile_options(${_xr_rtt_target} PRIVATE -Wall -Wextra -Werror)
+  add_test(NAME ${_xr_rtt_target} COMMAND ${_xr_rtt_target})
+  set_tests_properties(${_xr_rtt_target} PROPERTIES TIMEOUT 10)
+endforeach()
+
 # 可控时钟 DFU 运行时防 ABA 与弱内存序验证；不链接 Linux xr 库。
 # Controlled-clock DFU runtime ABA prevention and weak-memory test; standalone link.
 add_executable(
@@ -312,6 +398,7 @@ add_executable(
   driver/bus/test_bus.cpp
   driver/debug/jtag_general_gpio/test_jtag_general_gpio.cpp
   driver/debug/jtag_protocol/test_jtag_protocol.cpp
+  driver/debug/segger_rtt/test_segger_rtt.cpp
   driver/debug/swd_general_gpio/test_swd_general_gpio.cpp
   driver/debug/swd_protocol/test_swd_protocol.cpp
   driver/driver_async_condition/test_driver_async_condition.cpp
@@ -472,6 +559,13 @@ add_test(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/config_options.cmake"
 )
 set_tests_properties(config_options PROPERTIES TIMEOUT 120)
+
+add_test(
+  NAME rtt_try_lock_model
+  COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/driver/debug/segger_rtt/check_try_lock.py"
+)
+set_tests_properties(rtt_try_lock_model PROPERTIES TIMEOUT 10)
 
 add_test(
   NAME shared_resource_model

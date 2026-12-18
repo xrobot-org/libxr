@@ -25,6 +25,7 @@ jobs:
           - build_type: Debug
             dev_assert: "ON"
             generator: Ninja
+            rtt_options: -DLIBXR_RTT_MAX_NUM_UP_BUFFERS=1 -DLIBXR_RTT_MAX_NUM_DOWN_BUFFERS=1
 
     runs-on: ubuntu-latest
     container:
@@ -33,7 +34,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - name: configure
-      run: cmake -S . -B build -G "${{ matrix.generator }}" -DLIBXR_TEST_BUILD=ON -DLIBXR_DEV_ASSERT_BUILD=${{ matrix.dev_assert }} -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+      run: cmake -S . -B build -G "${{ matrix.generator }}" -DLIBXR_TEST_BUILD=ON -DLIBXR_DEV_ASSERT_BUILD=${{ matrix.dev_assert }} -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} ${{ matrix.rtt_options }}
     - name: build
       run: cd build && cmake --build . -j"$(nproc)"
     - name: automatic tests
