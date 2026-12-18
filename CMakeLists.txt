@@ -7,6 +7,50 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(LIBXR_DEV_ASSERT_BUILD "Enable LibXR maintainer-only development assertions" OFF)
 
+if(NOT DEFINED LIBXR_RTT_ENABLE)
+  option(LIBXR_RTT_ENABLE "Enable SEGGER RTT driver" ON)
+endif()
+
+if(NOT DEFINED LIBXR_RTT_ENABLE_CACHE_OPS)
+  option(LIBXR_RTT_ENABLE_CACHE_OPS
+         "Enable runtime CacheOps callback support in SeggerRtt" ON)
+endif()
+
+if(NOT DEFINED LIBXR_RTT_MAX_NUM_UP_BUFFERS)
+  set(LIBXR_RTT_MAX_NUM_UP_BUFFERS "3" CACHE STRING
+      "Maximum number of RTT up-buffer channels")
+endif()
+
+if(NOT DEFINED LIBXR_RTT_MAX_NUM_DOWN_BUFFERS)
+  set(LIBXR_RTT_MAX_NUM_DOWN_BUFFERS "3" CACHE STRING
+      "Maximum number of RTT down-buffer channels")
+endif()
+
+if(NOT DEFINED LIBXR_RTT_UP0_BUFFER_SIZE)
+  set(LIBXR_RTT_UP0_BUFFER_SIZE "1024" CACHE STRING
+      "Default RTT up-channel 0 storage bytes (0 disables storage)")
+endif()
+
+if(NOT DEFINED LIBXR_RTT_DOWN0_BUFFER_SIZE)
+  set(LIBXR_RTT_DOWN0_BUFFER_SIZE "16" CACHE STRING
+      "Default RTT down-channel 0 storage bytes (0 disables storage)")
+endif()
+
+if(NOT DEFINED LIBXR_RTT_CACHE_LINE_SIZE)
+  set(LIBXR_RTT_CACHE_LINE_SIZE "32" CACHE STRING
+      "RTT control block and default ring alignment in bytes")
+endif()
+
+if(NOT DEFINED LIBXR_RTT_SECTION)
+  set(LIBXR_RTT_SECTION "" CACHE STRING
+      "Optional SEGGER RTT control-block section name")
+endif()
+
+if(NOT DEFINED LIBXR_RTT_BUFFER_SECTION)
+  set(LIBXR_RTT_BUFFER_SECTION "" CACHE STRING
+      "Optional SEGGER RTT default channel-0 buffer section name")
+endif()
+
 # LIBXR_DEBUG_BUILD 默认跟随构建类型：用户未显式设置时，单配置生成器按当前 CMAKE_BUILD_TYPE
 # 重新计算（Debug 开启、其余关闭），多配置生成器通过生成器表达式跟随 $<CONFIG:Debug>，均不写入
 # 缓存；用 -DLIBXR_DEBUG_BUILD=ON/OFF 显式设置后该值进入缓存，此后始终按用户的值。它与维护者专用
@@ -79,6 +123,38 @@ target_compile_definitions(
   ${PROJECT_NAME} PUBLIC LIBXR_SINGLE_CORE=$<BOOL:${LIBXR_SINGLE_CORE}>
 )
 
+# 即使禁用 RTT 源码，公开头文件也须使用相同配置，避免内联与 ABI 的 ODR 不一致。
+# Export header configuration even with RTT sources disabled to keep inline/ABI
+# definitions consistent for consumers, including the existing CacheOps switch.
+target_compile_definitions(
+  ${PROJECT_NAME}
+  PUBLIC LIBXR_RTT_MAX_NUM_UP_BUFFERS=${LIBXR_RTT_MAX_NUM_UP_BUFFERS}
+         LIBXR_RTT_MAX_NUM_DOWN_BUFFERS=${LIBXR_RTT_MAX_NUM_DOWN_BUFFERS}
+         LIBXR_RTT_UP0_BUFFER_SIZE=${LIBXR_RTT_UP0_BUFFER_SIZE}
+         LIBXR_RTT_DOWN0_BUFFER_SIZE=${LIBXR_RTT_DOWN0_BUFFER_SIZE}
+         LIBXR_RTT_CACHE_LINE_SIZE=${LIBXR_RTT_CACHE_LINE_SIZE}
+         LIBXR_RTT_ENABLE_CACHE_OPS=$<BOOL:${LIBXR_RTT_ENABLE_CACHE_OPS}>
+)
+
+# CMake 使用 -DLIBXR_RTT_SECTION=.rtt 与 -DLIBXR_RTT_BUFFER_SECTION=.rtt_buf；也接受带双引号
+# 的值，统一导出为 C 字符串。空值不定义宏，使用编译器默认段。直接传给编译器的宏值则必须是
+# C 字符串字面量。
+# Pass -DLIBXR_RTT_SECTION=.rtt and -DLIBXR_RTT_BUFFER_SECTION=.rtt_buf to CMake.
+# Surrounding double quotes are accepted and stripped before exporting C string literals.
+# Empty leaves the corresponding section macro undefined; direct compiler definitions
+# must already contain C string literals.
+string(REGEX REPLACE "^\"+|\"+$" "" _xr_rtt_section "${LIBXR_RTT_SECTION}")
+if(NOT "${_xr_rtt_section}" STREQUAL "")
+  target_compile_definitions(${PROJECT_NAME} PUBLIC LIBXR_RTT_SECTION="${_xr_rtt_section}")
+endif()
+
+string(REGEX REPLACE "^\"+|\"+$" "" _xr_rtt_buffer_section "${LIBXR_RTT_BUFFER_SECTION}")
+if(NOT "${_xr_rtt_buffer_section}" STREQUAL "")
+  target_compile_definitions(
+    ${PROJECT_NAME} PUBLIC LIBXR_RTT_BUFFER_SECTION="${_xr_rtt_buffer_section}"
+  )
+endif()
+
 set(${PROJECT_NAME}_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/core/libxr_mem_cmp.cpp"
                                  "${CMAKE_CURRENT_SOURCE_DIR}/src/core/libxr_mem_o3.cpp"
 )
@@ -94,6 +170,14 @@ set(${PROJECT_NAME}_DRIVER_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/power.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/spi.cpp"
 )
+
+set(${PROJECT_NAME}_DRIVER_DEBUG_SOURCES)
+if(LIBXR_RTT_ENABLE)
+  list(APPEND ${PROJECT_NAME}_DRIVER_DEBUG_SOURCES
+       "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/debug/rtt_uart.cpp"
+       "${CMAKE_CURRENT_SOURCE_DIR}/src/driver/debug/segger_rtt.cpp"
+  )
+endif()
 
 set(${PROJECT_NAME}_UTILS_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/utils/crc_o3.cpp")
 
@@ -129,6 +213,7 @@ target_sources(
   PRIVATE ${${PROJECT_NAME}_CORE_SOURCES}
   PRIVATE ${${PROJECT_NAME}_SYSTEM_SOURCES}
   PRIVATE ${${PROJECT_NAME}_DRIVER_SOURCES}
+  PRIVATE ${${PROJECT_NAME}_DRIVER_DEBUG_SOURCES}
   PRIVATE ${${PROJECT_NAME}_SYSTEM_EXT_SOURCES}
   PRIVATE ${${PROJECT_NAME}_UTILS_SOURCES}
   PRIVATE ${${PROJECT_NAME}_STRUCTURE_SOURCES}
@@ -251,6 +336,10 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/XRobot.cmake)
 _xr_ensure_no_lto_deferred()
 
 if(LIBXR_TEST_BUILD)
+  if(NOT LIBXR_RTT_ENABLE)
+    message(FATAL_ERROR "LIBXR_TEST_BUILD requires LIBXR_RTT_ENABLE=ON.")
+  endif()
+
   if(NOT LIBXR_SHARED_BUILD AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_property(
       SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/core/assert/fatal_error.cpp"
