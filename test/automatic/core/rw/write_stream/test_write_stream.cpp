@@ -18,6 +18,68 @@ enum class StreamSubmitMode : uint8_t
   DESTRUCT
 };
 
+void VerifyStreamDeferredAcquire()
+{
+  using namespace LibXR;
+  using PollingStatus = WriteOperation::OperationPollingStatus;
+
+  WritePort w(2, 16);
+  w = PendingWriteFun;
+  static const uint8_t DIRECT_TX[] = {0x31, 0x32};
+  static const uint8_t STREAM_TX[] = {0x41, 0x42, 0x43};
+  uint8_t sink[16] = {};
+  std::atomic<PollingStatus> status{PollingStatus::READY};
+  WriteOperation stream_op(status);
+  WriteOperation direct_op;
+  WritePort::Stream ws(&w, stream_op, false);
+
+  // 延迟构造和未使用的 Commit 都不占用写端口或发送完成通知。
+  // Deferred construction and an unused Commit leave the port and status untouched.
+  TEST_ASSERT(ws.EmptySize() == 0U);
+  TEST_ASSERT(w.Size() == 0U);
+  TEST_ASSERT(w(ConstRawData{DIRECT_TX, sizeof(DIRECT_TX)}, direct_op) == ErrorCode::OK);
+  {
+    auto queue = w.GetWriteQueue(false);
+    TEST_ASSERT(queue.AvailableSize() == sizeof(DIRECT_TX));
+    queue.PopAll(sink);
+    TEST_ASSERT(std::memcmp(sink, DIRECT_TX, sizeof(DIRECT_TX)) == 0);
+  }
+  TEST_ASSERT(w.Size() == 0U);
+  TEST_ASSERT(ws.Commit() == ErrorCode::OK);
+  TEST_ASSERT(ws.EmptySize() == 0U);
+  TEST_ASSERT(w.Size() == 0U);
+  TEST_ASSERT(status.load(std::memory_order_acquire) == PollingStatus::READY);
+
+  // 首次写入才取得写入权；提交后由队列析构结算完成通知。
+  // The first Write acquires ownership; queue destruction settles the committed batch.
+  TEST_ASSERT(ws.Write(ConstRawData{STREAM_TX, sizeof(STREAM_TX)}) == ErrorCode::OK);
+  TEST_ASSERT(w.Size() == sizeof(STREAM_TX));
+  TEST_ASSERT(ws.EmptySize() == w.Capacity() - sizeof(STREAM_TX));
+  TEST_ASSERT(w(ConstRawData{DIRECT_TX, sizeof(DIRECT_TX)}, direct_op) ==
+              ErrorCode::BUSY);
+  TEST_ASSERT(w.Size() == sizeof(STREAM_TX));
+  TEST_ASSERT(ws.Commit() == ErrorCode::OK);
+  TEST_ASSERT(ws.EmptySize() == 0U);
+  TEST_ASSERT(status.load(std::memory_order_acquire) == PollingStatus::RUNNING);
+  {
+    auto queue = w.GetWriteQueue(false);
+    TEST_ASSERT(queue.AvailableSize() == sizeof(STREAM_TX));
+    queue.PopAll(sink);
+    TEST_ASSERT(std::memcmp(sink, STREAM_TX, sizeof(STREAM_TX)) == 0);
+    TEST_ASSERT(w.Size() == 0U);
+    TEST_ASSERT(status.load(std::memory_order_acquire) == PollingStatus::RUNNING);
+  }
+  TEST_ASSERT(status.load(std::memory_order_acquire) == PollingStatus::DONE);
+  TEST_ASSERT(w(ConstRawData{DIRECT_TX, sizeof(DIRECT_TX)}, direct_op) == ErrorCode::OK);
+  {
+    auto queue = w.GetWriteQueue(false);
+    TEST_ASSERT(queue.AvailableSize() == sizeof(DIRECT_TX));
+    queue.PopAll(sink);
+    TEST_ASSERT(std::memcmp(sink, DIRECT_TX, sizeof(DIRECT_TX)) == 0);
+  }
+  TEST_ASSERT(w.Size() == 0U);
+}
+
 void VerifyStreamBlockPendingCompletion(LibXR::ErrorCode finish_result,
                                         LibXR::ErrorCode expected_result,
                                         StreamSubmitMode submit_mode)
@@ -175,6 +237,7 @@ void VerifyStreamZeroShiftWithoutOwnership(TestMode mode)
 
 void test_write_stream()
 {
+  VerifyStreamDeferredAcquire();
   VerifyStreamBlockPendingCompletion(LibXR::ErrorCode::FAILED, LibXR::ErrorCode::FAILED,
                                      StreamSubmitMode::COMMIT);
   VerifyStreamBlockTimeout();
