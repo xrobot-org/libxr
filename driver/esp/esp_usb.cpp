@@ -507,19 +507,40 @@ void ESP32USBDevice::IsrEntry(void* arg)
   static_cast<ESP32USBDevice*>(arg)->OnControllerInterrupt();
 }
 
-void ESP32USBDevice::StartController(bool in_isr)
+void ESP32USBDevice::StartController(bool in_isr, bool in_owner)
 {
   UNUSED(in_isr);
-  // 断开时间未到时只记下"要接上"，到点后定时器服务任务做接上的一轮；不论是否延时接
-  // 上都要打开 CPU 中断线。
-  // While detach time remains, record attach wanted and enable the CPU interrupt line
-  // regardless so delayed attach still handles USB interrupts.
-  MaskInterrupt();
+  // 断开时间未到时只记下"要接上"，到点后定时器服务任务做接上的一轮；首次或从外部
+  // 调用时打开 CPU 中断线，owner 内重复补调不再提前开线。
+  // While detach time remains, record attach wanted; enable the CPU interrupt line on
+  // first attach or outside the owner, without unmasking prematurely inside the owner.
+  if (!in_owner)
+  {
+    MaskInterrupt();
+  }
+  if (halt_failed_)
+  {
+    if (!in_owner && intr_enabled_)
+    {
+      UnmaskInterrupt();
+    }
+    return;
+  }
   if (detach_.WantAttach())
   {
-    Connect();
+    auto* dev = Dwc();
+    const bool connected =
+        dev->gahbcfg_reg.glbllntrmsk != 0U && (dev->dctl_reg.val & DCTL_SFTDISCON) == 0U;
+    if (!connected)
+    {
+      Connect();
+    }
   }
-  UnmaskInterrupt();
+  if (!in_owner || !intr_enabled_)
+  {
+    intr_enabled_ = true;
+    UnmaskInterrupt();
+  }
 }
 
 // 到点后的接上由定时器服务任务做（xTimerPendFunctionCallFromISR），见 detach_。
@@ -551,10 +572,28 @@ void ESP32USBDevice::AttachInTask(void* arg, uint32_t unused)
 bool ESP32USBDevice::HaltController()
 {
   WriteDctl(DCTL_SFTDISCON, 0U);
+  if (!ResetCore())
+  {
+    halt_failed_ = true;
+    auto* dev = Dwc();
+    dev->gahbcfg_reg.glbllntrmsk = 0;
+    dev->gintmsk_reg.val = 0U;
+    for (uint8_t i = 0U; i < ENDPOINT_COUNT; ++i)
+    {
+      for (ESP32USBEndpoint* ep : {in_[i], out_[i]})
+      {
+        if (ep != nullptr && ep->active_)
+        {
+          ep->stop_failed_ = true;
+        }
+      }
+    }
+    return false;
+  }
   reset_enum_pending_ = false;
-  // core 复位之后硬件上没有任何请求：未结束的停止作废，不再报告。
-  // After the core reset the hardware holds no request: pending stops are void and
-  // reported no more.
+  // core 复位之后硬件上没有任何请求：仅在 ResetCore() 成功后才清零在途状态。
+  // After a successful core reset the hardware holds no request; clear active state
+  // only once ResetCore() succeeds.
   for (uint8_t i = 0U; i < ENDPOINT_COUNT; ++i)
   {
     for (ESP32USBEndpoint* ep : {in_[i], out_[i]})
@@ -575,7 +614,7 @@ bool ESP32USBDevice::HaltController()
   // ResetCore 之后总线保持断开，全局中断和所有中断源都屏蔽。
   // After ResetCore the bus stays detached and the global interrupt and every source
   // are masked.
-  return ResetCore();
+  return true;
 }
 
 void ESP32USBDevice::StopController(bool in_isr)
@@ -640,12 +679,17 @@ void ESP32USBDevice::ResetController(bool in_isr)
 
 void ESP32USBDevice::ServiceHardware(bool in_isr)
 {
+  if (halt_failed_)
+  {
+    return;
+  }
   // 断开时间已到、要接上：先接上，再读这一轮的快照。
   // The detach time has passed and an attach is wanted: attach first, then take this
   // pass's snapshot.
-  if (detach_.TakeAttach())
+  if (detach_.BeginAttach())
   {
     Connect();
+    detach_.EndAttach();
   }
   // 一次快照，不重读；还有标志时电平中断会再进来。顺序：总线复位（当场报告）、枚举
   // 完成、全局 OUT NAK 生效、IN（完成、NAK 生效）、OUT（数据完成、EP0 IN 完成、
@@ -886,7 +930,14 @@ void ESP32USBDevice::FinishPendingStops(bool in_isr)
         !ep->FinishStop(in_isr, true))
     {
       ep->stop_failed_ = true;
-      ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+      if (ep->self_stop_)
+      {
+        NotifyStopFailed();
+      }
+      else
+      {
+        ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+      }
     }
   }
   if (out_stops_ == 0U)
@@ -908,7 +959,14 @@ void ESP32USBDevice::FinishPendingStops(bool in_isr)
         !(effective && ep->FinishStop(in_isr, true)))
     {
       ep->stop_failed_ = true;
-      ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+      if (ep->self_stop_)
+      {
+        NotifyStopFailed();
+      }
+      else
+      {
+        ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+      }
     }
   }
 }
@@ -928,13 +986,21 @@ void ESP32USBDevice::CountStopTimeouts(bool in_isr)
         ++ep->stop_sofs_;
         continue;
       }
-      // 到上限再查一次；后端自己发起的停止没有核心在等，不报 TIMEOUT，继续等。
-      // One more check at the bound; a backend-issued stop has no core waiting for it,
-      // so no TIMEOUT is reported and it keeps waiting.
-      if (!ep->FinishStop(in_isr, false) && !ep->self_stop_)
+      // 到上限再查一次；后端自己发起的停止没有核心在等，停不稳则通过 NotifyStopFailed
+      // 锁存故障并保留硬件请求。
+      // One more check at the bound; a backend-issued stop has no core waiting for it, so
+      // a stalled stop latches a fault via NotifyStopFailed and keeps the request pinned.
+      if (!ep->FinishStop(in_isr, false))
       {
         ep->stop_failed_ = true;
-        ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+        if (ep->self_stop_)
+        {
+          NotifyStopFailed();
+        }
+        else
+        {
+          ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+        }
       }
     }
   }
@@ -1010,9 +1076,25 @@ void ESP32USBDevice::HandleEp0Out(bool in_isr, uint32_t events)
   // A pending stop on the control endpoint ends before the SETUP is handed over: the
   // core made EP0 IN NAK when the SETUP arrived (RM0468 p.2797), so the disable
   // handshake is bounded by the chip.
-  if (in_[0] != nullptr && in_[0]->stopping_ && !in_[0]->stop_failed_)
+  if (in_[0] != nullptr && in_[0]->stopping_)
   {
-    (void)in_[0]->FinishStop(in_isr, true);
+    if (in_[0]->stop_failed_)
+    {
+      return;
+    }
+    if (!in_[0]->FinishStop(in_isr, true))
+    {
+      in_[0]->stop_failed_ = true;
+      if (in_[0]->self_stop_)
+      {
+        NotifyStopFailed();
+      }
+      else
+      {
+        in_[0]->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+      }
+      return;
+    }
   }
   ArmSetup();
   setup_pending_ = false;
@@ -1342,6 +1424,10 @@ Endpoint::StopOutcome ESP32USBEndpoint::StopHardware(bool in_isr)
   if (!active_)
   {
     return {ErrorCode::ABORTED, 0U};
+  }
+  if (controller_.halt_failed_)
+  {
+    return {ErrorCode::PENDING, 0U};
   }
   // 核心来停的时候，后端自己发起的停止（或已报过 TIMEOUT 的停止）可能还没有结束：从这里
   // 起它算核心的停止。

@@ -534,7 +534,7 @@ class SimDevice : public Controller, public DeviceService, public DeviceCore
   bool PendInterrupt() override;
   void SetAddress(uint8_t address, AddressStage stage) override;
   void ResetController(bool in_isr) override;
-  void StartController(bool in_isr) override;
+  void StartController(bool in_isr, bool in_owner) override;
   void StopController(bool in_isr) override;
   void RaiseLine() override;
 
@@ -1708,12 +1708,15 @@ inline void SimDevice::ResetController(bool in_isr)
   HardwareReset(true);
 }
 
-inline void SimDevice::StartController(bool in_isr)
+inline void SimDevice::StartController(bool in_isr, bool in_owner)
 {
   UNUSED(in_isr);
   SetPullup(true);
   line_enabled_.store(true);
-  TryFire();
+  if (!in_owner)
+  {
+    TryFire();
+  }
 }
 
 inline void SimDevice::StopController(bool in_isr)

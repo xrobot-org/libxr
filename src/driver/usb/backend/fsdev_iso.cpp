@@ -88,7 +88,7 @@ void FSDevIsoEndpoint::ConfigureHardware(const Config& cfg)
   {
     if (hw_.iso_)
     {
-      if (!hw_.device_.detach_held_)
+      if (!hw_.device_.IsHardwareHeld())
       {
         IsoWriteStat(hw_.IsIn() ? FSDEV_STAT_TX_DIS : FSDEV_STAT_RX_DIS);
       }
@@ -99,7 +99,7 @@ void FSDevIsoEndpoint::ConfigureHardware(const Config& cfg)
     hw_.ConfigureHardwareNonIso(cfg);
     return;
   }
-  if (hw_.device_.detach_held_)
+  if (hw_.device_.IsHardwareHeld())
   {
     return;
   }
@@ -144,7 +144,7 @@ void FSDevIsoEndpoint::CloseHardware(bool in_isr)
   {
     return;
   }
-  if (!hw_.device_.detach_held_ && hw_.Num() != 0U)
+  if (!hw_.device_.IsHardwareHeld() && hw_.Num() != 0U)
   {
     IsoWriteStat(hw_.IsIn() ? FSDEV_STAT_TX_DIS : FSDEV_STAT_RX_DIS);
   }
@@ -160,7 +160,7 @@ ErrorCode FSDevIsoEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   {
     return hw_.StartHardwareNonIso(request.data, request.length);
   }
-  if (hw_.device_.detach_held_)
+  if (hw_.device_.IsHardwareHeld())
   {
     return ErrorCode::FAILED;
   }
@@ -188,7 +188,7 @@ Endpoint::StopOutcome FSDevIsoEndpoint::StopHardware(bool in_isr)
     const ErrorCode code = hw_.StopHardwareNonIso(actual);
     return {code, actual};
   }
-  if (hw_.device_.detach_held_)
+  if (hw_.device_.IsHardwareHeld())
   {
     hw_.busy_ = false;
     hw_.stopping_ = false;
@@ -212,7 +212,7 @@ ErrorCode FSDevIsoEndpoint::StallHardware(bool in_isr)
   {
     return hw_.StallHardwareNonIso();
   }
-  if (hw_.device_.detach_held_)
+  if (hw_.device_.IsHardwareHeld())
   {
     return ErrorCode::FAILED;
   }
@@ -229,7 +229,7 @@ ErrorCode FSDevIsoEndpoint::ClearStallHardware(bool in_isr)
   {
     return hw_.ClearStallHardwareNonIso();
   }
-  if (hw_.device_.detach_held_)
+  if (hw_.device_.IsHardwareHeld())
   {
     return ErrorCode::FAILED;
   }

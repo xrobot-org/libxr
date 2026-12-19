@@ -50,6 +50,7 @@ DetachTimer::HaltResult DetachTimer::OnHalted(bool attach_wanted)
     switch (state)
     {
       case State::ATTACHED:
+      case State::ATTACHING:
       {
 #ifdef LIBXR_DEBUG_BUILD
         // 先记下检测用的起点，再进入计时状态；计时对象此时一定空闲（只在这里启动）。
@@ -141,6 +142,7 @@ bool DetachTimer::WantAttach()
         break;
       }
       case State::ATTACH_DUE:
+      case State::ATTACHING:
         return false;
     }
   }
@@ -151,6 +153,53 @@ bool DetachTimer::TakeAttach()
   State expected = State::ATTACH_DUE;
   return state_.compare_exchange_strong(
       expected, State::ATTACHED, std::memory_order_acq_rel, std::memory_order_relaxed);
+}
+
+bool DetachTimer::BeginAttach()
+{
+  State expected = State::ATTACH_DUE;
+  return state_.compare_exchange_strong(
+      expected, State::ATTACHING, std::memory_order_acq_rel, std::memory_order_relaxed);
+}
+
+void DetachTimer::EndAttach()
+{
+  State expected = State::ATTACHING;
+  (void)state_.compare_exchange_strong(
+      expected, State::ATTACHED, std::memory_order_acq_rel, std::memory_order_relaxed);
+}
+
+bool DetachTimer::MarkAttachDue()
+{
+  State state = state_.load(std::memory_order_acquire);
+  while (state == State::ATTACHED || state == State::DETACHED ||
+         state == State::ATTACH_DUE)
+  {
+    if (state == State::ATTACH_DUE ||
+        state_.compare_exchange_weak(state, State::ATTACH_DUE, std::memory_order_acq_rel,
+                                     std::memory_order_acquire))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+void DetachTimer::WakeAttachDue(bool in_isr)
+{
+  if (state_.load(std::memory_order_acquire) != State::ATTACH_DUE)
+  {
+    return;
+  }
+  if (defer_ == nullptr)
+  {
+    service_.RequestPoll(in_isr);
+  }
+  else if (!defer_(defer_arg_))
+  {
+    retry_ = true;
+    (void)condition_.Start(DEFER_RETRY_MS, DEFER_RETRY_MS);
+  }
 }
 
 bool DetachTimer::Detached() const
@@ -216,6 +265,7 @@ void DetachTimer::Done(void* arg, ErrorCode result)
         return;
       case State::ATTACHED:
       case State::DETACHED:
+      case State::ATTACHING:
         return;
     }
   }

@@ -150,21 +150,22 @@ class DeviceCore
 
   /**
    * @brief 启动控制器并接上总线 / Start the controller and attach to the bus
-   * @note 应用调用，在调用者的上下文里执行 StartController。撤销还没有开始处理的
-   *       Stop；已经开始处理的 Stop 要等它断开总线之后才启动（在调用者的上下文里忙等，
-   *       通常一个包或一帧的时间）。所以不要在 owner 里（类的回调里）或能打断 owner 的
-   *       中断里调用。后端在断开之后的最短断开时间内不重新接上；时间未到时这里不等，
-   *       只记下"要接上"并使能中断线，到点后 owner 接上（见 USB::DetachTimer）。所以
-   *       返回时总线可能还没有接上。
-   *       Called by the application; runs StartController in the caller's context. It
-   *       cancels a Stop whose handling has not begun; one that is being handled is
-   *       waited for until it has detached (a busy wait in the caller's context,
-   *       normally a packet or a frame). So do not call it in the owner (in a class
-   *       callback) or from an interrupt that can preempt the owner. A backend does not
-   *       attach again within its minimum detach time after a detach; while that time
-   *       has not passed this does not wait, it records "attach wanted" and enables the
-   *       interrupt line, and the owner attaches once it has passed (see
-   *       USB::DetachTimer). So the bus may not be attached yet on return.
+   * @note 应用调用；当前没有 Stop 在处理时在调用者的上下文里执行 StartController。撤销
+   *       还没有开始处理的 Stop；已经有 Stop 在处理且等待断开时，不阻塞等待，改由
+   *       FinishDetach 在 owner 末尾补调 StartController。后端在断开之后的最短断开时间内
+   *       不重新接上；时间未到时只记下"要接上"并使能中断线（FSDEV 独立中断线在
+   *       DISP_DETACH_HELD 保持拉低 D+ 期间可能暂时屏蔽，至到点 WakeHeld()/AttachAgain()
+   *       再开线），到点后 owner 接上（见 USB::DetachTimer）。所以返回时总线可能还没有接
+   *       上。
+   *       Called by the application; runs StartController in the caller's context when no
+   *       Stop is active. Cancels a Stop whose handling has not begun; when a Stop is
+   *       already unwinding toward detach this returns without waiting, and FinishDetach
+   *       runs StartController in the owner at the end. A backend does not attach again
+   *       within its minimum detach time after a detach; while that time has not passed
+   *       this does not wait, it records "attach wanted" and enables the interrupt line
+   *       (a dedicated FSDEV line under DISP_DETACH_HELD may stay masked while D+ is held
+   *       and re-open in WakeHeld()/AttachAgain()), and the owner attaches once it has
+   *       passed (see USB::DetachTimer). So the bus may not be attached yet on return.
    */
   void Start(bool in_isr);
 
@@ -324,17 +325,21 @@ class DeviceCore
   /**
    * @brief 端点停止失败后复位控制器 / Reset the controller after an endpoint stop
    *        failed
-   * @note 仅 owner，收到 STOP_FAILED_EVENT 时调用。返回时硬件不再为任何端点收发或读写
-   *       内存，所有未结束的停止就此结束且不再报告，之后每个 StopHardware 立即返回
-   *       ABORTED；总线已断开。只做前半段，不等待：最短断开时间由 DetachTimer 计时，
+   * @note 仅 owner，收到 STOP_FAILED_EVENT 时调用。停机成功时硬件不再为任何端点收发或
+   *       读写内存，所有未结束的停止就此结束且不再报告，之后每个 StopHardware 立即返回
+   *       ABORTED；总线已断开（若硬件停机失败，未停稳的直驱 DMA 槽可继续返回 PENDING
+   *       并锁存故障、不再重连直至硬复位）。只做前半段，不等待：最短断开时间由
+   *       DetachTimer 计时，
    *       到点后 owner 在之后的一轮里重新接上，主机重新枚举，复位照常报告。断开期间
    *       （中断线使能）owner 照常处理请求：端点可以打开、关闭，停止立即结束；硬件在
    *       接上时重新初始化，之后的总线复位让核心重新 Initialize。已经断开时（等断开期间
    *       又复位）不重新计时。
-   *       Owner only, called on STOP_FAILED_EVENT. On return the hardware no longer
-   *       moves data or reads or writes memory for any endpoint, every pending stop has
-   *       ended and is not reported any more, and every later StopHardware returns
-   *       ABORTED at once; the bus is detached. Only the first half, no wait: the
+   *       Owner only, called on STOP_FAILED_EVENT. When halting succeeds, the hardware
+   *       no longer moves data or touches memory for any endpoint, pending stops end
+   *       without further reports, and every later StopHardware returns ABORTED at once;
+   *       the bus is detached (on a failed halt, stalled direct-DMA slots stay pinned and
+   *       PENDING while the controller latches the fault and stays detached until
+   *       hardware reset). Only the first half, no wait: the
    *       minimum detach time is counted by DetachTimer, and once it has passed the owner
    *       attaches in a later pass, the host enumerates again and the reset is reported
    *       as usual. While detached (line enabled) the owner serves requests as usual:
@@ -347,34 +352,53 @@ class DeviceCore
 
   /**
    * @brief 启动控制器并接上总线 / Start the controller and attach to the bus
-   * @note 后端实现；由 Start 在应用的上下文里调用，不经 owner。最迟在这里使能控制器
-   *       中断线，之后总线复位才会报告上来。不等待：最短断开时间已过（或从未断开）时
-   *       就地接上；未过时只记下"要接上"（DetachTimer::WantAttach），到点后 owner 接上。
-   *       Implemented by the backend; called by Start in the application's context, not
-   *       through the owner. Enables the controller's interrupt line here at the latest;
-   *       bus resets are reported only afterwards. Never waits: when the minimum detach
-   *       time has passed (or there was no detach) it attaches in place; otherwise it
-   *       only records "attach wanted" (DetachTimer::WantAttach) and the owner attaches
-   *       once the time has passed.
+   * @param in_isr 是否处于中断上下文 / Whether called in an ISR
+   * @param in_owner 是否在持有 DeviceService owner 执行权期间由 SettleStopBusy() 补调
+   *        （位于 device_handler_.Run() 内，Serve() 对 HARDWARE_EVENT
+   * 已开线，但不会有并发 owner 轮次重叠；不得调用 MaskInterrupt()/UnmaskInterrupt() 干扰
+   * owner 的中断 线管理，尚未使能过的中断线仅首次开启例外）/ Whether called by
+   * SettleStopBusy() while holding DeviceService ownership (inside device_handler_.Run(),
+   * where Serve() may already have unmasked HARDWARE_EVENT, yet no concurrent owner pass
+   *        can overlap; must not call MaskInterrupt()/UnmaskInterrupt() except when
+   *        enabling an unenabled line for the first time)
+   * @note 后端实现；由 Start 在应用的上下文里调用（in_owner = false），或当 Start 与进行
+   *       中的 Stop 重叠时由 SettleStopBusy 在 owner 内补调（in_owner = true）。最迟在
+   *       这里使能控制器中断线（FSDEV 独立中断线处于 DISP_DETACH_HELD 等待期间可能保持
+   *       屏蔽，至 WakeHeld()/AttachAgain() 打开），之后总线复位才会报告上来。不等待：最
+   *       短断开时间已过（或从未断开）时就地接上，或通过 MarkAttachDue() /
+   *       WakeAttachDue() 委派至下一轮受屏蔽的 ServiceHardware() 接上（如 FSDev 的
+   *       shared_irq_、活跃 pre-owner 帧或 device_handler_.Run() 中的 in_owner
+   *       路径）；未过时只记下"要接上"（DetachTimer::WantAttach），到点后 owner 接上。
+   *       Implemented by the backend; called by Start in the application's context
+   *       (in_owner = false), or by SettleStopBusy inside the owner when Start overlaps
+   *       an in-flight Stop (in_owner = true). Enables the controller's interrupt line
+   *       here at the latest (a dedicated FSDEV line in DISP_DETACH_HELD may stay masked
+   *       until WakeHeld()/AttachAgain()); bus resets are reported only afterwards. Never
+   *       waits: when the minimum detach time has passed (or there was no detach) it
+   *       either attaches in place or delegates via MarkAttachDue() / WakeAttachDue() to
+   *       the next masked ServiceHardware() pass (e.g., FSDev shared_irq_, active
+   *       pre-owner frames, or in_owner inside device_handler_.Run()); otherwise it only
+   *       records "attach wanted" (DetachTimer::WantAttach) and the owner attaches once
+   *       the time has passed.
    */
-  virtual void StartController(bool in_isr) = 0;
+  virtual void StartController(bool in_isr, bool in_owner) = 0;
 
   /**
    * @brief 断开总线并让控制器静止 / Detach from the bus and make the controller
    *        quiescent
    * @note 仅 owner。平常在 Stop 的收尾里调用，那时所有端点都已关闭、没有停止未结束，
    *       硬件上没有任何请求，这里只需断开总线并关掉控制器自己的中断源，不需要等任何
-   *       握手。停止失败时也会调用（代替 ResetController），那时按 ResetController 的
-   *       要求让硬件静止：不再为任何端点收发或读写内存，未结束的停止就此作废、不再
-   *       报告，之后每个 StopHardware 立即返回 ABORTED。两种情形都不重新接上总线。中断
-   *       线本身保持使能：owner 一轮结束时总会开线，之后的请求也靠它运行。
+   *       握手。停止失败或保持断开时也会调用（代替 ResetController），停机成功时按
+   *       ResetController 的要求让硬件静止（失败时未停稳的直驱 DMA 槽继续钉住至硬复位，
+   *       两者均不再重新接上总线）。中断线本身保持使能：owner 一轮结束时总会开线，
+   *       之后的请求也靠它运行。
    *       Owner only. Normally called at the end of a Stop, when every endpoint is closed
    *       and no stop is pending: nothing is on the hardware, so it only detaches and
    *       switches the controller's own interrupt sources off, with no handshake to wait
-   *       for. It is also called after a failed stop (instead of ResetController), and
-   *       then makes the hardware quiescent as ResetController must: no data moved and
-   *       no memory touched for any endpoint, pending stops void and reported no more,
-   *       every later StopHardware returning ABORTED at once. Neither case attaches
+   *       for. It is also called after a failed stop or while keeping a queued Stop
+   *       detached (instead of ResetController), and when halting succeeds makes the
+   *       hardware quiescent as ResetController must (on halt failure, stalled
+   *       direct-DMA slots stay pinned until hardware reset). Neither case attaches
    *       again. The interrupt line itself stays enabled: an owner pass always unmasks
    *       it at its end, and later requests need it to run.
    * @note 不等待。断开之后开始最短断开时间的计时（DetachTimer::OnHalted(false)）；
@@ -397,8 +421,14 @@ class DeviceCore
   /// Stop 发布：按"要停止"决定是否停止控制器 / Published by Stop: stop the controller
   /// if "stop" is still recorded
   static constexpr uint32_t STOP_EVENT = 1U << 2U;
+  /// StartController 期间推迟的停止失败恢复 / Stop-failed recovery deferred across
+  /// StartController
+  static constexpr uint32_t RESET_RECOVERY_EVENT = 1U << 3U;
   static_assert(DeviceClass::SERVICE_EVENT != ENABLE_EVENT &&
-                    DeviceClass::SERVICE_EVENT != STOP_EVENT,
+                    DeviceClass::SERVICE_EVENT != STOP_EVENT &&
+                    DeviceClass::SERVICE_EVENT != RESET_RECOVERY_EVENT &&
+                    ENABLE_EVENT != RESET_RECOVERY_EVENT &&
+                    STOP_EVENT != RESET_RECOVERY_EVENT,
                 "event bits must differ");
 
   /// 控制传输阶段 / Control transfer phase
@@ -558,16 +588,34 @@ class DeviceCore
    */
   std::atomic<uint32_t> enable_requested_{0U};
   /**
-   * @brief 应用要求停止控制器、还没有处理 / The application asked to stop the
-   *        controller and it is not served yet
-   * @note Stop 置位，Start 清零（任何上下文）；设备事件处理程序在 owner 中取走。
-   *       Set by Stop and cleared by Start (any context); taken by the device event
-   *       handler in the owner.
+   * @brief 在 owner 中结算 stop_busy_；若期间有 Start 或 Stop 并发则按态推进 /
+   *        Settle stop_busy_ in owner and advance any concurrent Start or Stop
    */
-  std::atomic<uint32_t> stop_requested_{0U};
-  /// 一次 Stop 从开始处理到断开总线之间为真；Start 等它清零 / True from the start of
-  /// a Stop's handling until it has detached; Start waits until it clears
-  std::atomic<uint32_t> stop_busy_{0U};
+  void SettleStopBusy(bool in_isr);
+  /**
+   * @brief 在 StartController() 返回后结算 START_* 期间并发到达的 Stop/Fail 请求 /
+   *        Settle Stop/Fail requests that arrived concurrently during StartController()
+   */
+  void FinishStartBusy(bool in_isr);
+
+  static constexpr uint32_t STOP_IDLE = 0U;
+  static constexpr uint32_t START_ACTIVE = 1U;
+  static constexpr uint32_t START_STOP_PENDING = 2U;
+  static constexpr uint32_t START_FAIL_PENDING = 3U;
+  static constexpr uint32_t START_STOP_FAIL_PENDING = 4U;
+  static constexpr uint32_t STOP_QUEUED = 5U;
+  static constexpr uint32_t STOP_ACTIVE = 6U;
+  static constexpr uint32_t STOP_ACTIVE_STOP = 7U;
+  static constexpr uint32_t STOP_RESTART = 8U;
+  static constexpr uint32_t STOP_STATE_MASK = 0x0FU;
+  /// 最近一次 Stop() 的停止意图位：延迟的恢复事件不得让已停止设备重连 /
+  /// Sticky intent bit from Stop(): stale recovery events cannot re-attach a stopped
+  /// device
+  static constexpr uint32_t STOPPED_INTENT_BIT = 0x10U;
+
+  /// Start/Stop 跨上下文协调状态（消除 StartController 与 Stop/Deinit 的重入竞态）/
+  /// Cross-context Start/Stop state synchronizing StartController against Stop/Deinit
+  std::atomic<uint32_t> stop_busy_{STOP_IDLE};
 
   /// @name 仅 owner / Owner only
   /// @{

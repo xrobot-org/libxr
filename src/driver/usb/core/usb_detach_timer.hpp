@@ -45,15 +45,22 @@ namespace LibXR::USB
  *   Start).
  * - ATTACH_DUE：时间已够且要接上，POLL_EVENT 已发布，等 owner 接上。/ The time has passed
  *   and an attach is wanted; POLL_EVENT is published and the owner is to attach.
+ * - ATTACHING：owner 已通过 BeginAttach() 接手接上过程，完成后由 EndAttach() 退回
+ *   ATTACHED。/ The owner has started attaching via BeginAttach(), returning to ATTACHED
+ *   when EndAttach() completes.
  *
- * @note 计时只从 ATTACHED 开始。已经断开时再次断开（等断开期间又复位或又停止）不重新
- *       计时：总线从第一次断开起一直断着，主机看到的断开就是从那时算起。所以计时对象的
- *       Start() 只在它空闲时调用，BUSY 不会出现，更不会传到应用。
- *       Counting starts only from ATTACHED. A detach while already detached (another
- *       reset or stop while the detach runs) does not restart it: the bus has stayed
- *       detached since the first detach, and that is when the host's view of it began.
- *       So the condition's Start() is called only while it is idle; BUSY cannot occur,
- *       let alone reach the application.
+ * @note 计时只从 ATTACHED（或 ATTACHING）开始。已经断开时再次断开（等断开期间又复位或
+ *       又停止）不重新计时：总线从第一次断开起一直断着，主机看到的断开就是从那时算起。正常
+ *       计时下计时对象的 Start() 在它空闲时调用；例外是 defer 重试期间
+ *       （DEFER_RETRY_MS）定时器仍被占用，此时 OnHalted() 收到 ErrorCode::BUSY，并由
+ *       Done() 重新开始完整的 detach_ms_ 计时，不会传到应用。
+ *       Counting starts only from ATTACHED (or ATTACHING). A detach while already
+ *       detached (another reset or stop while the detach runs) does not restart it: the
+ *       bus has stayed detached since the first detach, and that is when the host's view
+ *       of it began. Normally the condition's Start() is called while idle; the
+ *       exception is a pending defer retry (DEFER_RETRY_MS), where Start() returns
+ *       ErrorCode::BUSY and Done() restarts the full detach_ms_ count internally, never
+ *       reaching the application.
  * @note 有 PendInterrupt 的后端：结果函数调用 RequestPoll，只发布并挂起控制器中断，
  *       在任何节拍上下文都合法（FreeRTOS 的节拍中断不高于
  *       configMAX_SYSCALL_INTERRUPT_PRIORITY，见 system/freertos/libxr_system.hpp）。
@@ -91,8 +98,9 @@ class DetachTimer
     DETACHED,    ///< 时间早已够，不要接上 / The time passed long ago, no attach wanted
   };
 
-  /// 唤醒接上的一轮（代替 RequestPoll）；节拍上下文调用，成功返回 true / Wakes the attach
-  /// pass (instead of RequestPoll); called in the tick context, true on success
+  /// 唤醒接上的一轮（代替 RequestPoll）；由节拍上下文或调用 WakeAttachDue()
+  /// 的上下文调用， 成功返回 true / Wakes the attach pass (instead of RequestPoll);
+  /// called in the tick context or caller context via WakeAttachDue(), true on success
   using DeferFun = bool (*)(void* arg);
 
   /**
@@ -115,13 +123,15 @@ class DetachTimer
    *                      false）/ Whether to attach when the time has passed
    *                      (ResetController: true; StopController and construction: false)
    * @return 见 HaltResult / See HaltResult
-   * @note 调用者：HaltController 之后，owner 中，或构造中（中断线使能之前）。不等待。
-   *       ATTACHED 时开始计时；正在计时时只更新"要接上"；DETACHED 时：要接上返回
-   *       ATTACH_NOW，否则保持。
-   *       Caller: after HaltController, in the owner, or in the constructor (before the
-   *       line is enabled). Never waits. From ATTACHED it starts counting; while counting
-   *       it only updates "attach wanted"; from DETACHED it returns ATTACH_NOW if an
-   *       attach is wanted and stays otherwise.
+   * @note 调用者：HaltController 之后，owner、TryCompleteHold（由最后一个退出的
+   *       pre-owner Dispatch 推进）或构造中（中断线使能之前）。不等待。ATTACHED /
+   *       ATTACHING 时开始计时；正在计时时只更新"要接上"；DETACHED / ATTACH_DUE 时：
+   *       要接上返回 ATTACH_NOW，否则保持。
+   *       Caller: after HaltController, in the owner, in TryCompleteHold (driven by the
+   *       last exiting pre-owner Dispatch), or in the constructor (before the line is
+   *       enabled). Never waits. From ATTACHED/ATTACHING it starts counting; while
+   *       counting it only updates "attach wanted"; from DETACHED/ATTACH_DUE it returns
+   *       ATTACH_NOW if an attach is wanted and stays DETACHED otherwise.
    * @note 计时开始时记下 TickCount() 和 Timebase 的时刻，供 WantAttach 的检测用。
    *       When counting starts, TickCount() and the Timebase time are recorded for the
    *       check in WantAttach.
@@ -131,11 +141,12 @@ class DetachTimer
   /**
    * @brief StartController 要接上 / StartController wants to attach
    * @return true：现在接上（ATTACHED，或时间已够的 DETACHED），调用者就地接上；
-   *         false：还在计时，已记下"要接上"，调用者不接上、不等待，只使能中断线
+   *         false：未接上（仍在计时 DETACHING / DETACHING_WANTED，或已由 owner 接手
+   *         ATTACH_DUE / ATTACHING），调用者不直接接上、不等待，按需保持使能中断线
    *         true: attach now (ATTACHED, or DETACHED with the time passed); the caller
-   *         attaches in place. false: still counting; "attach wanted" is
-   *         recorded and the caller neither attaches nor waits, it only enables the
-   *         interrupt line
+   *         attaches in place. false: did not attach now (still counting DETACHING /
+   *         DETACHING_WANTED, or already queued for/being handled by owner via ATTACH_DUE
+   *         / ATTACHING); the caller neither attaches nor waits.
    * @note 调用者：StartController，应用上下文。与结果函数（节拍）和 owner 并发，CAS。
    *       计时中时做没有节拍的检测（见类说明）。
    *       Caller: StartController, application context. Concurrent with the result
@@ -154,6 +165,39 @@ class DetachTimer
    */
   bool TakeAttach();
 
+  /// owner 开始接上后半段（ATTACH_DUE → ATTACHING）；仅 owner，完成后调 EndAttach() /
+  /// The owner begins the second-half attach (ATTACH_DUE -> ATTACHING); owner only, pair
+  /// with EndAttach()
+  bool BeginAttach();
+
+  /// owner 完成接上（ATTACHING → ATTACHED）；与 BeginAttach() 配对 / The owner finishes
+  /// attaching (ATTACHING -> ATTACHED); pair with BeginAttach()
+  void EndAttach();
+
+  /**
+   * @brief 在未进入计时（ATTACHED / DETACHED）时把状态推入 ATTACH_DUE / Transition
+   *        ATTACHED or DETACHED into ATTACH_DUE when no detach wait is active
+   * @return true：状态已处于或成功转为 ATTACH_DUE；false：仍在计时或正在接上（DETACHING /
+   *         DETACHING_WANTED / ATTACHING） / true: state is now (or already was)
+   *         ATTACH_DUE; false: counting or attaching (DETACHING / DETACHING_WANTED /
+   *         ATTACHING)
+   */
+  bool MarkAttachDue();
+
+  /**
+   * @brief 若状态仍处于 ATTACH_DUE，按需唤醒 owner 完成接上 / Wake the owner pass if
+   *        state is still ATTACH_DUE
+   * @param in_isr 当前是否在中断上下文 / Whether called from ISR context
+   */
+  void WakeAttachDue(bool in_isr);
+
+  /// 是否已到点等待 owner 接上（ATTACH_DUE）；任何上下文 / Whether an attach is due
+  /// (ATTACH_DUE); any context
+  bool AttachDue() const
+  {
+    return state_.load(std::memory_order_acquire) == State::ATTACH_DUE;
+  }
+
   /// 断开中（ATTACHED 以外的任何状态）；任何上下文 / Detached (any state other than
   /// ATTACHED); any context
   bool Detached() const;
@@ -166,6 +210,7 @@ class DetachTimer
     DETACHING_WANTED,
     DETACHED,
     ATTACH_DUE,
+    ATTACHING,
   };
 
   /// 恒成立：只用计时对象的延时 / Always true: only the condition's delay is used

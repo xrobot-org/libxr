@@ -291,13 +291,17 @@ class HPMUSBDevice : public HPMUSBController,
 
   /**
    * @brief 打开中断并接上总线 / Enable interrupts and attach to the bus
-   * @note 调用者：应用，线程中。在 owner 之外写 USBSTS、USBINTR 和 USBCMD，
-   *       期间屏蔽本中断线；owner 总在本中断里运行，所以这期间没有 owner 访问寄存器。
-   *       Caller: the application, in a thread. Writes USBSTS, USBINTR and USBCMD
-   *       outside the owner with this line masked; the owner always runs in this
-   *       interrupt, so no owner touches the registers meanwhile.
+   * @note 调用者：应用（in_owner = false）或在与 Stop 重叠时由 SettleStopBusy 在 owner
+   *       内补调（in_owner = true）。写 USBSTS、USBINTR 和 USBCMD；仅 in_owner = false
+   *       时屏蔽本中断线，in_owner = true 时不触碰 MaskInterrupt/UnmaskInterrupt（见
+   *       DeviceCore::StartController）。
+   *       Caller: the application (in_owner = false), or SettleStopBusy inside the owner
+   *       when overlapping an in-flight Stop (in_owner = true). Writes USBSTS, USBINTR
+   *       and USBCMD; masks the line only when in_owner = false and skips
+   *       MaskInterrupt/UnmaskInterrupt when in_owner = true (see
+   *       DeviceCore::StartController).
    */
-  void StartController(bool in_isr) override;
+  void StartController(bool in_isr, bool in_owner) override;
 
   /**
    * @brief 断开总线并让控制器静止 / Detach from the bus and make the controller
@@ -400,17 +404,16 @@ class HPMUSBDevice : public HPMUSBController,
    * @brief 最短断开时间 / Minimum detach time
    * @note HaltController 之后调用 OnHalted：ResetController 传 true，StopController 传
    *       false，都立即返回。StartController 用 WantAttach：true 时就地接上，false 时只
-   *       使能中断线。ServiceHardware 开头 TakeAttach 为 true 时做后半段（接上）。
+   *       使能中断线。ServiceHardware 开头 BeginAttach 为 true 时做后半段（接上、
+   *       EndAttach）。
    *       OnHalted after HaltController: true from ResetController, false from
    *       StopController; both return at once. StartController uses WantAttach: on true
    *       it attaches in place, on false it only enables the interrupt line. At the start
-   *       of ServiceHardware, when TakeAttach is true, the second half (the attach)
-   *       runs.
-   *       节拍来自系统层（FreeRTOS、ThreadX 的包装）；裸机时板级工程每毫秒调用
-   *       DriverAsyncCondition::OnTick，见 HPMTimebase。
-   *       The tick comes from the system layer (the FreeRTOS or ThreadX wrap);
-   *       bare-metal, the board project calls DriverAsyncCondition::OnTick every
-   *       millisecond, see HPMTimebase.
+   *       of ServiceHardware, when BeginAttach returns true, the second half runs and
+   * ends with EndAttach. 节拍来自系统层（FreeRTOS、ThreadX
+   * 的包装）；裸机时板级工程每毫秒调用 DriverAsyncCondition::OnTick，见 HPMTimebase。 The
+   * tick comes from the system layer (the FreeRTOS or ThreadX wrap); bare-metal, the
+   * board project calls DriverAsyncCondition::OnTick every millisecond, see HPMTimebase.
    */
   USB::DetachTimer detach_{*this, RESET_DETACH_MS};
   /// URI 之后还没有报告复位 / A URI was seen and the reset is not reported yet

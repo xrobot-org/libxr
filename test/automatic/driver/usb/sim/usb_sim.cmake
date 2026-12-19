@@ -45,4 +45,9 @@ if(XR_TEST_PYTHON3_EXECUTABLE)
                                        "${USB_SIM_DIR}/../check_dap_wake_model.py"
   )
   set_tests_properties(dap_wake_model PROPERTIES TIMEOUT 30)
+  add_test(NAME usb_lifecycle_model
+           COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B
+                   "${USB_SIM_DIR}/../check_usb_lifecycle_model.py"
+  )
+  set_tests_properties(usb_lifecycle_model PROPERTIES TIMEOUT 30)
 endif()

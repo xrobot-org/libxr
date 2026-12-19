@@ -463,7 +463,7 @@ class FakeUsb : public DeviceService, public DeviceCore
   /// 进入控制器中断，不带新事件 / Enter the controller interrupt without a new event
   void Fire() { OnControllerInterrupt(); }
 
-  void StartController(bool) override {}
+  void StartController(bool, bool) override {}
   void StopController(bool) override {}
 
   std::vector<std::pair<uint8_t, AddressStage>> addresses;

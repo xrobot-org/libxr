@@ -376,6 +376,13 @@ struct EndpointSuite
       StopOutcome outcome{ErrorCode::ABORTED, 0U};
       if (reset)
       {
+        if (!stop_outcomes.empty())
+        {
+          outcome = stop_outcomes.front();
+          stop_outcomes.pop_front();
+          --depth;
+          return outcome;
+        }
         busy = false;
         ahead = 0;
         stop_pending = false;
@@ -3382,6 +3389,74 @@ struct EndpointSuite
     }
   }
 
+  static void CheckCloseAfterResetFailed(bool direct)
+  {
+    // Stop::FAILED 且仍未停稳：维持 FAILED 并钉住直达 DMA 槽，再次复位停稳后释放并恢复 /
+    // Stop::FAILED still unsettled in CloseAfterReset: keep FAILED and pin direct DMA
+    // slots until a later reset returns ABORTED.
+    {
+      auto b = At(Row::DF, direct);
+      b->ep.stop_outcomes = {{ErrorCode::PENDING, 0U}};
+      b->ResetAll();
+      TEST_ASSERT(b->ep.CallsAre({Hw::STOP}) && b->rec.seen.empty());
+      TEST_ASSERT(b->ep.GetState() == State::DISABLED);
+      TEST_ASSERT(Configure(b->dev, b->ep, Direction::IN, Type::BULK, 64U) ==
+                  ErrorCode::STATE_ERR);
+      TEST_ASSERT(Stall(b->dev, b->ep) == ErrorCode::STATE_ERR);
+      TEST_ASSERT(ClearStall(b->dev, b->ep) == ErrorCode::STATE_ERR);
+      Slot slot;
+      TEST_ASSERT(b->ep.AcquireSlot(slot) == ErrorCode::STATE_ERR);
+
+      b->Clear();
+      b->ResetAll();
+      TEST_ASSERT(b->ep.CallsAre({Hw::STOP, Hw::CLOSE}) && b->rec.seen.empty());
+      TEST_ASSERT(Configure(b->dev, b->ep, Direction::IN, Type::BULK, 64U) ==
+                  ErrorCode::OK);
+      TEST_ASSERT(b->FreeSlots() == 2U);
+    }
+
+    // Row::IF 带排队请求在 CloseAfterReset 未停稳：排队请求当场 ABORTED，槽位继续钉住 /
+    // Row::IF with a queued request unsettled in CloseAfterReset: queued aborted, slot
+    // pinned until second reset.
+    {
+      auto b = At(Row::IF, direct);
+      b->Send(20U);
+      b->ep.stop_outcomes = {{ErrorCode::PENDING, 0U}};
+      b->ResetAll();
+      TEST_ASSERT(b->ep.CallsAre({Hw::STOP}) && b->SeenAre({ErrorCode::ABORTED}));
+      TEST_ASSERT(b->ep.GetState() == State::DISABLED);
+      TEST_ASSERT(Configure(b->dev, b->ep, Direction::IN, Type::BULK, 64U) ==
+                  ErrorCode::STATE_ERR);
+
+      b->Clear();
+      b->ResetAll();
+      TEST_ASSERT(b->ep.CallsAre({Hw::STOP, Hw::CLOSE}) && b->rec.seen.empty());
+      TEST_ASSERT(Configure(b->dev, b->ep, Direction::IN, Type::BULK, 64U) ==
+                  ErrorCode::OK);
+      TEST_ASSERT(b->FreeSlots() == 2U);
+    }
+
+    // Row::I1 无事先 Flush 直接在 CloseAfterReset 未停稳：在途请求 ABORTED，槽位钉住 /
+    // Row::I1 unsettled directly inside CloseAfterReset: in-flight aborted, direct slot
+    // pinned until second reset.
+    {
+      auto b = At(Row::I1, direct);
+      b->ep.stop_outcomes = {{ErrorCode::PENDING, 0U}};
+      b->ResetAll();
+      TEST_ASSERT(b->ep.CallsAre({Hw::STOP}) && b->SeenAre({ErrorCode::ABORTED}));
+      TEST_ASSERT(b->ep.GetState() == State::DISABLED);
+      TEST_ASSERT(Configure(b->dev, b->ep, Direction::IN, Type::BULK, 64U) ==
+                  ErrorCode::STATE_ERR);
+
+      b->Clear();
+      b->ResetAll();
+      TEST_ASSERT(b->ep.CallsAre({Hw::STOP, Hw::CLOSE}) && b->rec.seen.empty());
+      TEST_ASSERT(Configure(b->dev, b->ep, Direction::IN, Type::BULK, 64U) ==
+                  ErrorCode::OK);
+      TEST_ASSERT(b->FreeSlots() == 2U);
+    }
+  }
+
   /// 推迟动作的链：后端调用顺序与回调次数 / Chains of deferred steps: backend call order
   /// and callback count
   static void CheckDeferredChains(bool direct)
@@ -5374,6 +5449,7 @@ struct EndpointSuite
     CheckContractAsserts();
     for (const bool direct : {true, false})
     {
+      CheckCloseAfterResetFailed(direct);
       CheckStopsAgainstThreads(direct, false);
       CheckStopsAgainstThreads(direct, true);
     }

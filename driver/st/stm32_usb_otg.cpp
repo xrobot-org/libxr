@@ -96,6 +96,30 @@ constexpr size_t MAX_BYTES = 524284U;
 // Every DIEPINT event bit except INEPNE; the IN stop manages INEPNE itself.
 constexpr uint32_t DIEPINT_ALL_BUT_NAK_EFFECTIVE = 0xFB7FU & ~USB_OTG_DIEPINT_INEPNE;
 
+// 写 0 到 EPENA、EPDIS、SODDFRM、SD0PID_SEVNFRM、SNAK、CNAK 均无效果；读改写回
+// EPENA=1 会破坏 IN TX FIFO 状态（STM32H723
+// 实测）。统一清掉这些一次写位，仅保留配置与状态位。 Writing 0 to EPENA, EPDIS, SODDFRM,
+// SD0PID_SEVNFRM, SNAK, and CNAK is a no-op; reading-modifying-writing EPENA=1 back
+// corrupts IN TX FIFO state (STM32H723 measured). Clear all write-1 action bits in every
+// read-modify-write, preserving config and status bits.
+constexpr uint32_t DXEPCTL_KEEP =
+    ~(USB_OTG_DIEPCTL_EPENA | USB_OTG_DIEPCTL_EPDIS | USB_OTG_DIEPCTL_SODDFRM |
+      USB_OTG_DIEPCTL_SD0PID_SEVNFRM | USB_OTG_DIEPCTL_SNAK | USB_OTG_DIEPCTL_CNAK);
+
+static_assert(USB_OTG_DIEPCTL_EPENA == USB_OTG_DOEPCTL_EPENA &&
+                  USB_OTG_DIEPCTL_EPDIS == USB_OTG_DOEPCTL_EPDIS &&
+                  USB_OTG_DIEPCTL_SODDFRM == USB_OTG_DOEPCTL_SODDFRM &&
+                  USB_OTG_DIEPCTL_SD0PID_SEVNFRM == USB_OTG_DOEPCTL_SD0PID_SEVNFRM &&
+                  USB_OTG_DIEPCTL_SNAK == USB_OTG_DOEPCTL_SNAK &&
+                  USB_OTG_DIEPCTL_CNAK == USB_OTG_DOEPCTL_CNAK &&
+                  USB_OTG_DIEPCTL_STALL == USB_OTG_DOEPCTL_STALL,
+              "DIEPCTL and DOEPCTL share control bit layout");
+
+inline void UpdateEpCtl(volatile uint32_t& ctl, uint32_t set, uint32_t clear = 0U)
+{
+  ctl = ((ctl & DXEPCTL_KEEP) & ~clear) | set;
+}
+
 uint32_t Address(const void* pointer)
 {
   return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pointer));
@@ -323,7 +347,7 @@ void STM32OtgController::ArmSetup()
   if (hw_.dma)
   {
     out0->DOEPDMA = Address(hw_.ep0_dma_buffer.addr_);
-    out0->DOEPCTL |= USB_OTG_DOEPCTL_EPENA | USB_OTG_DOEPCTL_USBAEP;
+    UpdateEpCtl(out0->DOEPCTL, USB_OTG_DOEPCTL_EPENA | USB_OTG_DOEPCTL_USBAEP);
   }
 }
 
@@ -457,25 +481,41 @@ STM32USBOtgDevice::STM32USBOtgDevice(
   devices_[index_] = this;
 }
 
-void STM32USBOtgDevice::StartController(bool in_isr)
+void STM32USBOtgDevice::StartController(bool in_isr, bool in_owner)
 {
   UNUSED(in_isr);
-  // 断开时间未到时只记下"要接上"并使能中断线，到点后 owner 接上。
-  // While the detach time has not passed only "attach wanted" is recorded and the line
-  // enabled; the owner attaches once the time has passed.
-  if (detach_.WantAttach())
+  if (!in_owner)
   {
     MaskInterrupt();
-    last_sof_position_ = NO_SOF_POSITION;
-    Connect();
   }
-  UnmaskInterrupt();
+  if (halt_failed_)
+  {
+    if (!in_owner)
+    {
+      UnmaskInterrupt();
+    }
+    return;
+  }
+  if (detach_.WantAttach())
+  {
+    const bool connected = (core_->GAHBCFG & USB_OTG_GAHBCFG_GINT) != 0U &&
+                           (Device()->DCTL & USB_OTG_DCTL_SDIS) == 0U;
+    if (!connected)
+    {
+      last_sof_position_ = NO_SOF_POSITION;
+      Connect();
+    }
+  }
+  if (!in_owner)
+  {
+    UnmaskInterrupt();
+  }
 }
 
 void STM32USBOtgDevice::StopController(bool in_isr)
 {
   UNUSED(in_isr);
-  HaltController();
+  (void)HaltController();
   core_->GAHBCFG &= ~USB_OTG_GAHBCFG_GINT;
   core_->GINTMSK &= ~USB_OTG_GINTMSK_SOFM;
   (void)detach_.OnHalted(false);
@@ -507,9 +547,16 @@ void STM32USBOtgDevice::SetAddress(uint8_t address, AddressStage stage)
 
 void STM32USBOtgDevice::OnControlReady() { ArmSetup(); }
 
-void STM32USBOtgDevice::HaltController()
+bool STM32USBOtgDevice::HaltController()
 {
   (void)USB_DevDisconnect(core_);
+  if (halt_failed_)
+  {
+    core_->GAHBCFG &= ~USB_OTG_GAHBCFG_GINT;
+    core_->GINTMSK = 0U;
+    return false;
+  }
+  bool all_quiescent = true;
   // 断开后总线上没有包，NAK 生效和禁用只取决于芯片，照停止的步骤做完（RM0468 p.2807、
   // p.2799-2800）。只写 EPDIS 而不等握手会把端点留在使能状态：STM32H723 实测重新接上后
   // EP0 IN 还带着旧请求，主机枚举晚 5.7~7.1 s 或失败。
@@ -528,15 +575,21 @@ void STM32USBOtgDevice::HaltController()
     if ((in->DIEPCTL & USB_OTG_DIEPCTL_EPENA) != 0U)
     {
       in->DIEPINT = USB_OTG_DIEPINT_INEPNE;
-      in->DIEPCTL |= USB_OTG_DIEPCTL_SNAK;
-      (void)Spin(
-          [in]()
-          {
-            return (in->DIEPINT & USB_OTG_DIEPINT_INEPNE) != 0U ||
-                   (in->DIEPCTL & USB_OTG_DIEPCTL_EPENA) == 0U;
-          });
+      UpdateEpCtl(in->DIEPCTL, USB_OTG_DIEPCTL_SNAK);
+      if (!Spin(
+              [in]()
+              {
+                return (in->DIEPINT & USB_OTG_DIEPINT_INEPNE) != 0U ||
+                       (in->DIEPCTL & USB_OTG_DIEPCTL_EPENA) == 0U;
+              }))
+      {
+        all_quiescent = false;
+      }
     }
-    (void)in_[i]->DisableIn();
+    if (!in_[i]->DisableIn())
+    {
+      all_quiescent = false;
+    }
   }
   bool out_enabled = false;
   for (uint8_t i = 1; i < endpoint_count_; ++i)
@@ -551,20 +604,23 @@ void STM32USBOtgDevice::HaltController()
     {
       RequestGlobalOutNak();
     }
-    (void)Spin(
-        [this]()
-        {
-          if (!hw_.dma)
-          {
-            DrainRxFifo();
-          }
-          return (core_->GINTSTS & USB_OTG_GINTSTS_BOUTNAKEFF) != 0U;
-        });
+    if (!Spin(
+            [this]()
+            {
+              if (!hw_.dma)
+              {
+                DrainRxFifo();
+              }
+              return (core_->GINTSTS & USB_OTG_GINTSTS_BOUTNAKEFF) != 0U;
+            }))
+    {
+      all_quiescent = false;
+    }
     for (uint8_t i = 1; i < endpoint_count_; ++i)
     {
-      if (out_[i] != nullptr)
+      if (out_[i] != nullptr && !out_[i]->DisableOut())
       {
-        (void)out_[i]->DisableOut();
+        all_quiescent = false;
       }
     }
   }
@@ -572,10 +628,19 @@ void STM32USBOtgDevice::HaltController()
   // p.2736); it only gets NAK.
   if ((OutEp(0)->DOEPCTL & USB_OTG_DOEPCTL_EPENA) != 0U)
   {
-    OutEp(0)->DOEPCTL |= USB_OTG_DOEPCTL_SNAK;
+    UpdateEpCtl(OutEp(0)->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
   }
-  (void)USB_FlushTxFifo(core_, 0x10U);
-  (void)USB_FlushRxFifo(core_);
+  if (all_quiescent)
+  {
+    if (USB_FlushTxFifo(core_, 0x10U) != HAL_OK || USB_FlushRxFifo(core_) != HAL_OK)
+    {
+      all_quiescent = false;
+    }
+  }
+  if (!all_quiescent)
+  {
+    halt_failed_ = true;
+  }
   for (uint8_t i = 0; i < endpoint_count_; ++i)
   {
     InEp(i)->DIEPINT = 0xFB7FU;
@@ -583,16 +648,30 @@ void STM32USBOtgDevice::HaltController()
   }
   Device()->DIEPEMPMSK = 0U;
   last_sof_position_ = NO_SOF_POSITION;
-  // 硬件上已没有任何请求：未结束的停止作废、不再报告，全局 OUT NAK 撤销。
-  // The hardware holds no request any more: pending stops are void and reported no
-  // more, and the global OUT NAK is withdrawn.
+  if (halt_failed_)
+  {
+    // 硬件未能停稳：关闭控制器中断并锁存故障，直至硬件复位前拒绝重新接通或释放仍占用的
+    // DMA 槽位。
+    // Hardware failed to quiesce: silence controller interrupts and latch the fault,
+    // refusing reconnect or reuse of still-live DMA slots until hardware reset.
+    core_->GAHBCFG &= ~USB_OTG_GAHBCFG_GINT;
+    core_->GINTMSK = 0U;
+  }
+  // 停稳时硬件上已没有任何请求：未结束的停止作废、不再报告，全局 OUT NAK 撤销；未能停稳
+  // 时保留 active_ 以锁住对应槽位，直到上层 StopHardware() 见到 halt_failed_ 返回
+  // PENDING。 When quiescent the hardware holds no request: pending stops are void and
+  // reported no more, and global OUT NAK is withdrawn; on failure keep active_ so live
+  // DMA slots stay pinned until StopHardware() observes halt_failed_ and returns PENDING.
   for (uint8_t i = 0; i < endpoint_count_; ++i)
   {
     for (STM32OtgEndpoint* ep : {in_[i], out_[i]})
     {
       if (ep != nullptr)
       {
-        ep->active_ = false;
+        if (!halt_failed_)
+        {
+          ep->active_ = false;
+        }
         ep->stopping_ = false;
         ep->self_stop_ = false;
         ep->stop_failed_ = false;
@@ -606,6 +685,7 @@ void STM32USBOtgDevice::HaltController()
   Device()->DIEPMSK &= ~USB_OTG_DIEPMSK_INEPNEM;
   core_->GINTMSK &= ~USB_OTG_GINTMSK_GONAKEFFM;
   Device()->DCTL |= USB_OTG_DCTL_CGONAK;
+  return !halt_failed_;
 }
 
 void STM32USBOtgDevice::ResetController(bool in_isr)
@@ -619,7 +699,11 @@ void STM32USBOtgDevice::ResetController(bool in_isr)
   // went unseen 9 times out of 10). Only the detach happens here, no wait: detach_
   // counts RESET_DETACH_MS on the tick and the owner attaches at the start of
   // ServiceHardware once it has passed.
-  HaltController();
+  if (!HaltController())
+  {
+    (void)detach_.OnHalted(false);
+    return;
+  }
   if (detach_.OnHalted(true) == USB::DetachTimer::HaltResult::ATTACH_NOW)
   {
     last_sof_position_ = NO_SOF_POSITION;
@@ -687,13 +771,18 @@ void STM32USBOtgDevice::Dispatch(USB_OTG_GlobalTypeDef* core)
 
 void STM32USBOtgDevice::ServiceHardware(bool in_isr)
 {
+  if (halt_failed_)
+  {
+    return;
+  }
   // 断开时间已到、要接上：先接上，再读这一轮的快照。
   // The detach time has passed and an attach is wanted: attach first, then take this
   // pass's snapshot.
-  if (detach_.TakeAttach())
+  if (detach_.BeginAttach())
   {
     last_sof_position_ = NO_SOF_POSITION;
     Connect();
+    detach_.EndAttach();
   }
   // 一次快照，不重读。顺序：总线复位、枚举完成（报告复位）、RX FIFO、IN（完成先于
   // SETUP）、OUT（数据完成、EP0 IN 完成、SETUP）、等时漏帧、SOF、恢复、挂起、断开。
@@ -772,8 +861,8 @@ void STM32USBOtgDevice::ServiceHardware(bool in_isr)
       {
         continue;
       }
-      regs->DOEPCTL |=
-          frame_odd ? USB_OTG_DOEPCTL_SD0PID_SEVNFRM : USB_OTG_DOEPCTL_SODDFRM;
+      UpdateEpCtl(regs->DOEPCTL,
+                  frame_odd ? USB_OTG_DOEPCTL_SD0PID_SEVNFRM : USB_OTG_DOEPCTL_SODDFRM);
     }
   }
   if ((status & USB_OTG_GINTSTS_SOF) != 0U)
@@ -848,7 +937,14 @@ void STM32USBOtgDevice::FinishPendingStops(bool in_isr)
         !ep->FinishStop(in_isr, true))
     {
       ep->stop_failed_ = true;
-      ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+      if (ep->self_stop_)
+      {
+        NotifyStopFailed();
+      }
+      else
+      {
+        ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+      }
     }
   }
   if (out_stops_ == 0U)
@@ -876,7 +972,14 @@ void STM32USBOtgDevice::FinishPendingStops(bool in_isr)
         !(effective && ep->FinishStop(in_isr, true)))
     {
       ep->stop_failed_ = true;
-      ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+      if (ep->self_stop_)
+      {
+        NotifyStopFailed();
+      }
+      else
+      {
+        ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+      }
     }
   }
 }
@@ -925,18 +1028,25 @@ void STM32USBOtgDevice::CountStopTimeouts(bool in_isr)
       {
         continue;
       }
-      if (ep->stop_sofs_ < STM32OtgEndpoint::STOP_TIMEOUT_SOFS)
+      if (++ep->stop_sofs_ < STM32OtgEndpoint::STOP_TIMEOUT_SOFS)
       {
-        ++ep->stop_sofs_;
         continue;
       }
-      // 到上限再查一次；后端自己发起的停止没有核心在等，不报 TIMEOUT，继续等。
-      // One more check at the bound; a backend-issued stop has no core waiting for it,
-      // so no TIMEOUT is reported and it keeps waiting.
-      if (!ep->FinishStop(in_isr, false) && !ep->self_stop_)
+      // 到上限再查一次；后端自己发起的停止无核心在等，停不稳则通过 NotifyStopFailed
+      // 锁存故障。
+      // One more check at the bound; a backend-issued stop has no core waiting for it, so
+      // a stalled stop latches a fault via NotifyStopFailed.
+      if (!ep->FinishStop(in_isr, false))
       {
         ep->stop_failed_ = true;
-        ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+        if (ep->self_stop_)
+        {
+          NotifyStopFailed();
+        }
+        else
+        {
+          ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+        }
       }
     }
   }
@@ -959,9 +1069,9 @@ void STM32USBOtgDevice::OnUsbReset(bool in_isr)
     auto* in = InEp(i);
     auto* out = OutEp(i);
     in->DIEPINT = DIEPINT_ALL_BUT_NAK_EFFECTIVE & ~USB_OTG_DIEPINT_XFRC;
-    in->DIEPCTL = (in->DIEPCTL & ~USB_OTG_DIEPCTL_STALL) | USB_OTG_DIEPCTL_SNAK;
+    UpdateEpCtl(in->DIEPCTL, USB_OTG_DIEPCTL_SNAK, USB_OTG_DIEPCTL_STALL);
     out->DOEPINT = 0xFB7FU & ~USB_OTG_DOEPINT_XFRC;
-    out->DOEPCTL = (out->DOEPCTL & ~USB_OTG_DOEPCTL_STALL) | USB_OTG_DOEPCTL_SNAK;
+    UpdateEpCtl(out->DOEPCTL, USB_OTG_DOEPCTL_SNAK, USB_OTG_DOEPCTL_STALL);
   }
   // 复位期间总线上没有包：未结束的停止在这里结束，早于 ENUMDNE 报告的复位。
   // No packet is on the bus during the reset: pending stops end here, before the reset
@@ -1184,9 +1294,25 @@ void STM32USBOtgDevice::HandleSetup(bool in_isr, USB_OTG_OUTEndpointTypeDef* out
   // A pending stop on the control endpoint ends before the SETUP is handed over: the
   // core made EP0 IN NAK when the SETUP arrived (RM0468 p.2797), so the disable
   // handshake is bounded by the chip.
-  if (in_[0] != nullptr && in_[0]->stopping_ && !in_[0]->stop_failed_)
+  if (in_[0] != nullptr && in_[0]->stopping_)
   {
-    (void)in_[0]->FinishStop(in_isr, true);
+    if (in_[0]->stop_failed_)
+    {
+      return;
+    }
+    if (!in_[0]->FinishStop(in_isr, true))
+    {
+      in_[0]->stop_failed_ = true;
+      if (in_[0]->self_stop_)
+      {
+        NotifyStopFailed();
+      }
+      else
+      {
+        in_[0]->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+      }
+      return;
+    }
   }
   setup_pending_ = false;
   OnSetup(in_isr, packet);
@@ -1356,14 +1482,14 @@ void STM32OtgEndpoint::ConfigureHardware(const Config& cfg)
     dev->DAINTMSK |= 1UL << num;
     if (num == 0U)
     {
-      regs->DIEPCTL = (regs->DIEPCTL & ~USB_OTG_DIEPCTL_MPSIZ) | Ep0SizeCode(packet);
+      UpdateEpCtl(regs->DIEPCTL, Ep0SizeCode(packet), USB_OTG_DIEPCTL_MPSIZ);
       return;
     }
-    regs->DIEPCTL = (regs->DIEPCTL & ~(USB_OTG_DIEPCTL_MPSIZ | USB_OTG_DIEPCTL_EPTYP |
-                                       USB_OTG_DIEPCTL_TXFNUM)) |
-                    (packet & USB_OTG_DIEPCTL_MPSIZ) | EndpointType(cfg.type) |
+    UpdateEpCtl(regs->DIEPCTL,
+                (packet & USB_OTG_DIEPCTL_MPSIZ) | EndpointType(cfg.type) |
                     (static_cast<uint32_t>(num) << USB_OTG_DIEPCTL_TXFNUM_Pos) |
-                    USB_OTG_DIEPCTL_SD0PID_SEVNFRM | USB_OTG_DIEPCTL_USBAEP;
+                    USB_OTG_DIEPCTL_SD0PID_SEVNFRM | USB_OTG_DIEPCTL_USBAEP,
+                USB_OTG_DIEPCTL_MPSIZ | USB_OTG_DIEPCTL_EPTYP | USB_OTG_DIEPCTL_TXFNUM);
     return;
   }
   dev->DAINTMSK |= (1UL << num) << 16U;
@@ -1374,9 +1500,10 @@ void STM32OtgEndpoint::ConfigureHardware(const Config& cfg)
     return;
   }
   auto* regs = controller_.OutEp(num);
-  regs->DOEPCTL = (regs->DOEPCTL & ~(USB_OTG_DOEPCTL_MPSIZ | USB_OTG_DOEPCTL_EPTYP)) |
-                  (packet & USB_OTG_DOEPCTL_MPSIZ) | EndpointType(cfg.type) |
-                  USB_OTG_DOEPCTL_SD0PID_SEVNFRM | USB_OTG_DOEPCTL_USBAEP;
+  UpdateEpCtl(regs->DOEPCTL,
+              (packet & USB_OTG_DOEPCTL_MPSIZ) | EndpointType(cfg.type) |
+                  USB_OTG_DOEPCTL_SD0PID_SEVNFRM | USB_OTG_DOEPCTL_USBAEP,
+              USB_OTG_DOEPCTL_MPSIZ | USB_OTG_DOEPCTL_EPTYP);
 }
 
 void STM32OtgEndpoint::CloseHardware(bool in_isr)
@@ -1398,11 +1525,11 @@ void STM32OtgEndpoint::CloseHardware(bool in_isr)
   {
     dev->DIEPEMPMSK &= ~(1UL << num);
     dev->DAINTMSK &= ~(1UL << num);
-    controller_.InEp(num)->DIEPCTL |= USB_OTG_DIEPCTL_SNAK;
+    UpdateEpCtl(controller_.InEp(num)->DIEPCTL, USB_OTG_DIEPCTL_SNAK);
     return;
   }
   dev->DAINTMSK &= ~((1UL << num) << 16U);
-  controller_.OutEp(num)->DOEPCTL |= USB_OTG_DOEPCTL_SNAK;
+  UpdateEpCtl(controller_.OutEp(num)->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
 }
 
 ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
@@ -1446,13 +1573,13 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
       }
       regs->DIEPDMA = Address(hw_data_);
     }
+    uint32_t ctl_set = USB_OTG_DIEPCTL_CNAK | USB_OTG_DIEPCTL_EPENA;
     if (iso)
     {
-      regs->DIEPCTL |=
-          OddFrame(dev) ? USB_OTG_DIEPCTL_SD0PID_SEVNFRM : USB_OTG_DIEPCTL_SODDFRM;
+      ctl_set |= OddFrame(dev) ? USB_OTG_DIEPCTL_SD0PID_SEVNFRM : USB_OTG_DIEPCTL_SODDFRM;
     }
     active_ = true;
-    regs->DIEPCTL |= USB_OTG_DIEPCTL_CNAK | USB_OTG_DIEPCTL_EPENA;
+    UpdateEpCtl(regs->DIEPCTL, ctl_set);
     if (!Dma() && length != 0U)
     {
       // 立即写入当前能放下的数据，而不是等待下一次 TXFE 中断。
@@ -1471,7 +1598,7 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
       // NAK the core set for it, and this reply belongs to the superseded transfer, so
       // it is retracted.
       dev->DIEPEMPMSK &= ~1UL;
-      regs->DIEPCTL |= USB_OTG_DIEPCTL_SNAK;
+      UpdateEpCtl(regs->DIEPCTL, USB_OTG_DIEPCTL_SNAK);
       if (DisableIn())
       {
         active_ = false;
@@ -1490,6 +1617,7 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   }
 
   auto* regs = controller_.OutEp(num);
+  uint32_t out_ctl_set = USB_OTG_DOEPCTL_CNAK | USB_OTG_DOEPCTL_EPENA;
   if (num == 0U)
   {
     // 已收到还没有交付的 SETUP 时不装入：DMA 模式下改写 DOEPDMA 会丢掉它的位置。
@@ -1537,18 +1665,18 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
     }
     if (iso)
     {
-      regs->DOEPCTL |=
+      out_ctl_set |=
           OddFrame(dev) ? USB_OTG_DOEPCTL_SD0PID_SEVNFRM : USB_OTG_DOEPCTL_SODDFRM;
     }
   }
   active_ = true;
-  regs->DOEPCTL |= USB_OTG_DOEPCTL_CNAK | USB_OTG_DOEPCTL_EPENA;
+  UpdateEpCtl(regs->DOEPCTL, out_ctl_set);
   if (num == 0U && controller_.SetupLatched())
   {
     // 装入之后才看到 SETUP：EP0 OUT 不能禁用，写回 NAK；SETUP 的接收不受影响。
     // The SETUP showed up after the load: EP0 OUT cannot be disabled, so the NAK is
     // written back; SETUP reception is not affected.
-    regs->DOEPCTL |= USB_OTG_DOEPCTL_SNAK;
+    UpdateEpCtl(regs->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
     active_ = false;
     return ErrorCode::FAILED;
   }
@@ -1693,6 +1821,10 @@ Endpoint::StopOutcome STM32OtgEndpoint::StopHardware(bool in_isr)
   {
     return {ErrorCode::ABORTED, 0U};
   }
+  if (controller_.halt_failed_)
+  {
+    return {ErrorCode::PENDING, 0U};
+  }
   // 核心来停的时候，后端自己发起的停止（或已报过 TIMEOUT 的停止）可能还没有结束：从这里
   // 起它算核心的停止。
   // When the core stops the request, a stop the backend issued itself (or one already
@@ -1833,7 +1965,7 @@ Endpoint::StopOutcome STM32OtgEndpoint::StopIn()
     else if (!effective)
     {
       regs->DIEPINT = USB_OTG_DIEPINT_INEPNE;
-      regs->DIEPCTL |= USB_OTG_DIEPCTL_SNAK;
+      UpdateEpCtl(regs->DIEPCTL, USB_OTG_DIEPCTL_SNAK);
       effective = (regs->DIEPINT & USB_OTG_DIEPINT_INEPNE) != 0U ||
                   (regs->DIEPCTL & USB_OTG_DIEPCTL_EPENA) == 0U;
     }
@@ -1854,8 +1986,13 @@ bool STM32OtgEndpoint::DisableIn()
   if ((regs->DIEPCTL & USB_OTG_DIEPCTL_EPENA) != 0U)
   {
     regs->DIEPINT = USB_OTG_DIEPINT_EPDISD;
-    regs->DIEPCTL |= USB_OTG_DIEPCTL_EPDIS | USB_OTG_DIEPCTL_SNAK;
-    if (!Spin([regs]() { return (regs->DIEPINT & USB_OTG_DIEPINT_EPDISD) != 0U; }))
+    UpdateEpCtl(regs->DIEPCTL, USB_OTG_DIEPCTL_EPDIS | USB_OTG_DIEPCTL_SNAK);
+    if (!Spin(
+            [regs]()
+            {
+              return (regs->DIEPINT & USB_OTG_DIEPINT_EPDISD) != 0U ||
+                     (regs->DIEPCTL & USB_OTG_DIEPCTL_EPENA) == 0U;
+            }))
     {
       return false;
     }
@@ -1950,7 +2087,7 @@ bool STM32OtgEndpoint::DisableOut()
     return true;
   }
   regs->DOEPINT = USB_OTG_DOEPINT_EPDISD;
-  regs->DOEPCTL |= USB_OTG_DOEPCTL_EPDIS | USB_OTG_DOEPCTL_SNAK;
+  UpdateEpCtl(regs->DOEPCTL, USB_OTG_DOEPCTL_EPDIS | USB_OTG_DOEPCTL_SNAK);
   const bool fifo = !Dma();
   STM32OtgController& controller = controller_;
   const bool disabled = Spin(
@@ -1960,7 +2097,8 @@ bool STM32OtgEndpoint::DisableOut()
         {
           controller.DrainRxFifo();
         }
-        return (regs->DOEPINT & USB_OTG_DOEPINT_EPDISD) != 0U;
+        return (regs->DOEPINT & USB_OTG_DOEPINT_EPDISD) != 0U ||
+               (regs->DOEPCTL & USB_OTG_DOEPCTL_EPENA) == 0U;
       });
   if (disabled)
   {
@@ -1979,7 +2117,7 @@ Endpoint::StopOutcome STM32OtgEndpoint::StopOutEp0()
   // the endpoint is quiescent once SNAK is written. EPENA and STUPCNT stay, DMA needs
   // them to keep receiving SETUPs.
   auto* regs = controller_.OutEp(0);
-  regs->DOEPCTL |= USB_OTG_DOEPCTL_SNAK;
+  UpdateEpCtl(regs->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
   const uint32_t events = regs->DOEPINT;
   if ((events & USB_OTG_DOEPINT_XFRC) != 0U && (events & USB_OTG_DOEPINT_STUP) == 0U)
   {
@@ -2010,20 +2148,10 @@ ErrorCode STM32OtgEndpoint::StallHardware(bool in_isr)
   const uint8_t num = Num();
   if (IsIn())
   {
-    auto* regs = controller_.InEp(num);
-    if ((regs->DIEPCTL & USB_OTG_DIEPCTL_EPENA) == 0U && num != 0U)
-    {
-      regs->DIEPCTL &= ~USB_OTG_DIEPCTL_EPDIS;
-    }
-    regs->DIEPCTL |= USB_OTG_DIEPCTL_STALL;
+    UpdateEpCtl(controller_.InEp(num)->DIEPCTL, USB_OTG_DIEPCTL_STALL);
     return ErrorCode::OK;
   }
-  auto* regs = controller_.OutEp(num);
-  if ((regs->DOEPCTL & USB_OTG_DOEPCTL_EPENA) == 0U && num != 0U)
-  {
-    regs->DOEPCTL &= ~USB_OTG_DOEPCTL_EPDIS;
-  }
-  regs->DOEPCTL |= USB_OTG_DOEPCTL_STALL;
+  UpdateEpCtl(controller_.OutEp(num)->DOEPCTL, USB_OTG_DOEPCTL_STALL);
   // DMA 时只有 EP0 OUT 使能 core 才存 SETUP；被 STALL 的请求没有状态阶段来重新使能它
   // （HAL_PCD_EP_SetStall 也这样做）。
   // With DMA a SETUP is stored only while EP0 OUT is enabled, and a stalled request has
@@ -2044,30 +2172,16 @@ ErrorCode STM32OtgEndpoint::ClearStallHardware(bool in_isr)
   {
     return ErrorCode::OK;
   }
-  // 一次写入，EPENA、EPDIS 写 0（0 不改变它们）：读改写会把读到的 EPENA=1 写回，端点在
-  // TX FIFO 里已有包时这次写入让 IN 端点再也不发数据（STM32H723 FIFO 模式实测，只有复位
-  // 能恢复）。CNAK、SNAK、SD1PID 也写 0，NAK 状态不变。
-  // One write with EPENA and EPDIS written as 0 (0 leaves them unchanged): a
-  // read-modify-write writes back the EPENA=1 it read, and with a packet already in the
-  // TX FIFO that write keeps the IN endpoint from ever sending again (measured on an
-  // STM32H723 in FIFO mode, only a reset recovers it). CNAK, SNAK and SD1PID are written
-  // as 0 too, so the NAK state stays.
-  constexpr uint32_t KEEP =
-      ~(USB_OTG_DIEPCTL_EPENA | USB_OTG_DIEPCTL_EPDIS | USB_OTG_DIEPCTL_SODDFRM |
-        USB_OTG_DIEPCTL_SD0PID_SEVNFRM | USB_OTG_DIEPCTL_SNAK | USB_OTG_DIEPCTL_CNAK |
-        USB_OTG_DIEPCTL_STALL);
-  static_assert(USB_OTG_DIEPCTL_EPENA == USB_OTG_DOEPCTL_EPENA &&
-                    USB_OTG_DIEPCTL_SNAK == USB_OTG_DOEPCTL_SNAK &&
-                    USB_OTG_DIEPCTL_STALL == USB_OTG_DOEPCTL_STALL &&
-                    USB_OTG_DIEPCTL_SD0PID_SEVNFRM == USB_OTG_DOEPCTL_SD0PID_SEVNFRM,
-                "DIEPCTL and DOEPCTL share the bit layout used here");
+  // 一次写入，EPENA、EPDIS 写 0（0 不改变它们）：CNAK、SNAK、SD1PID 也写 0，NAK
+  // 状态不变。 One write with EPENA and EPDIS written as 0 (0 leaves them unchanged):
+  // CNAK, SNAK and SD1PID are written as 0 too, so the NAK state stays.
   const uint32_t data0 =
       (GetConfig().type == Type::BULK || GetConfig().type == Type::INTR)
           ? USB_OTG_DIEPCTL_SD0PID_SEVNFRM
           : 0U;
   volatile uint32_t& ctl =
       IsIn() ? controller_.InEp(num)->DIEPCTL : controller_.OutEp(num)->DOEPCTL;
-  ctl = (ctl & KEEP) | data0;
+  UpdateEpCtl(ctl, data0, USB_OTG_DIEPCTL_STALL);
   return ErrorCode::OK;
 }
 

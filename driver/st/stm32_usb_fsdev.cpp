@@ -179,6 +179,13 @@ void STM32USBDeviceDevFs::InitPlatform()
   {
     lines_[line_count_++] = line;
   }
+#if defined(LIBXR_STM32_FSDEV_SHARED_IRQ)
+  SetSharedIrq(LIBXR_STM32_FSDEV_SHARED_IRQ != 0);
+#elif defined(STM32F3) && defined(SYSCFG_CFGR1_USB_IT_RMP)
+  SetSharedIrq((SYSCFG->CFGR1 & SYSCFG_CFGR1_USB_IT_RMP) == 0U);
+#elif defined(STM32G0) && defined(UCPD1)
+  SetSharedIrq(true);
+#endif
 
   // owner 总在控制器中断里（PendInterrupt 挂起 NVIC 线），可以用 EP0 的快速确认和状态
   // OUT 的晚放行。
@@ -236,6 +243,7 @@ bool STM32USBDeviceDevFs::HoldDetached()
   WriteCntr(static_cast<uint16_t>(USB::FSDEV_CNTR_FRES | USB::FSDEV_CNTR_PDWN));
   WriteRegister(USB::FSDEV_REG_ISTR, 0U);
   (void)ReadIstr();
+  __DSB();
   const bool clock_off = UsbClock(false);
   __HAL_RCC_GPIOA_CLK_ENABLE();
   // 先把输出锁存写 0，再切成推挽输出，切换时不会先出一个高电平。 / The output latch is

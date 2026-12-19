@@ -361,7 +361,7 @@ ErrorCode FSDevEndpointCore::CheckHardwareBase(const Endpoint::Config& cfg) cons
 
 void FSDevEndpointCore::ConfigureHardwareNonIso(const Endpoint::Config& cfg)
 {
-  if (device_.detach_held_)
+  if (device_.IsHardwareHeld())
   {
     return;
   }
@@ -398,7 +398,7 @@ void FSDevEndpointCore::CloseHardwareNonIso()
           static_cast<uint16_t>(device_.rx_counts_valid_ & ~(1U << num));
     }
   }
-  if (device_.detach_held_ || num == 0U || iso_)
+  if (device_.IsHardwareHeld() || num == 0U || iso_)
   {
     return;
   }
@@ -407,7 +407,7 @@ void FSDevEndpointCore::CloseHardwareNonIso()
 
 ErrorCode FSDevEndpointCore::StartHardwareNonIso(uint8_t* data, size_t length)
 {
-  if (device_.detach_held_)
+  if (device_.IsHardwareHeld())
   {
     return ErrorCode::FAILED;
   }
@@ -441,7 +441,7 @@ ErrorCode FSDevEndpointCore::StartHardwareNonIso(uint8_t* data, size_t length)
 
 ErrorCode FSDevEndpointCore::StopHardwareNonIso(size_t& actual)
 {
-  if (device_.detach_held_)
+  if (device_.IsHardwareHeld())
   {
     busy_ = false;
     stopping_ = false;
@@ -566,7 +566,7 @@ void FSDevEndpointCore::AdvanceStop(bool in_isr, uint16_t frame, bool force)
 
 ErrorCode FSDevEndpointCore::StallHardwareNonIso()
 {
-  if (device_.detach_held_)
+  if (device_.IsHardwareHeld())
   {
     return ErrorCode::FAILED;
   }
@@ -580,7 +580,7 @@ ErrorCode FSDevEndpointCore::StallHardwareNonIso()
 
 ErrorCode FSDevEndpointCore::ClearStallHardwareNonIso()
 {
-  if (device_.detach_held_)
+  if (device_.IsHardwareHeld())
   {
     return ErrorCode::FAILED;
   }
@@ -849,22 +849,96 @@ void FSDevDevice::InitController()
   // 中断源保持关闭，Start 才打开；上拉在 Start 最后接通。
   // The interrupt sources stay off until Start; the pull-up comes on last in Start.
   WriteCntr(static_cast<uint16_t>(ReadCntr() & ~(FSDEV_CNTR_RUN_MASK | FSDEV_CNTR_SOFM)));
-  controller_ready_ = true;
+  uint32_t state = disp_state_.load(std::memory_order_acquire);
+  for (;;)
+  {
+    const uint32_t next = (state & ~DISP_ATTACHED) | DISP_READY;
+    if (disp_state_.compare_exchange_weak(state, next, std::memory_order_acq_rel,
+                                          std::memory_order_acquire))
+    {
+      break;
+    }
+  }
 }
 
-void FSDevDevice::StartController(bool in_isr)
+void FSDevDevice::StartController(bool in_isr, bool in_owner)
 {
-  UNUSED(in_isr);
+  // 已完成接上且未处于断开保持时幂等返回，不在线程侧无屏蔽改写 CNTR。 / Return
+  // immediately when already attached and unheld without touching CNTR unlocked.
+  constexpr uint32_t IDLE_ATTACHED_MASK =
+      DISP_ATTACHED | DISP_HOLD_PENDING | DISP_HOLDING | DISP_DETACH_HELD;
+  uint32_t init_state = disp_state_.load(std::memory_order_acquire);
+  for (;;)
+  {
+    if ((init_state & IDLE_ATTACHED_MASK) == DISP_ATTACHED && !detach_.Detached())
+    {
+      return;
+    }
+    if ((init_state & (DISP_HOLDING | DISP_HOLD_PENDING)) != 0U)
+    {
+      if (disp_state_.compare_exchange_weak(init_state, init_state | DISP_ATTACH_WANTED,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire))
+      {
+        if ((init_state & DISP_HOLD_PENDING) != 0U &&
+            (init_state & DISP_ACTIVE_MASK) == 0U)
+        {
+          TryCompleteHold(in_isr);
+        }
+        return;
+      }
+      continue;
+    }
+    break;
+  }
   // 断开时间未到时只记下"要接上"，到点后 Dispatch 接上；中断线一直是使能的。
   // While the detach time has not passed only "attach wanted" is recorded and Dispatch
   // attaches once it has; the line has been enabled all along.
   if (detach_.WantAttach())
   {
-    AttachAgain();
+    uint32_t cur = disp_state_.load(std::memory_order_acquire);
+    for (;;)
+    {
+      if ((cur & IDLE_ATTACHED_MASK) == DISP_ATTACHED)
+      {
+        return;
+      }
+      if ((cur & (DISP_HOLDING | DISP_HOLD_PENDING)) != 0U)
+      {
+        if (disp_state_.compare_exchange_weak(cur, cur | DISP_ATTACH_WANTED,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire))
+        {
+          if ((cur & DISP_HOLD_PENDING) != 0U && (cur & DISP_ACTIVE_MASK) == 0U)
+          {
+            TryCompleteHold(in_isr);
+          }
+          return;
+        }
+        continue;
+      }
+      break;
+    }
+    if (in_owner || shared_irq_ || (cur & DISP_ACTIVE_MASK) != 0U)
+    {
+      // in_owner（SettleStopBusy 处于 Serve 已开线的 device_handler_.Run 内）、共享中断线
+      // 或尚有活跃 pre-owner 帧时不直接接通，统一交由下一轮受屏蔽的 ServiceHardware()
+      // 经 BeginAttach()/AttachAgain(true)/EndAttach() 完成。
+      // Inside device_handler_.Run() (in_owner, where Serve() already unmasked
+      // HARDWARE_EVENT), on shared IRQ lines, or with active pre-owner frames, delegate
+      // attach to the next masked ServiceHardware() pass via BeginAttach() /
+      // AttachAgain(true) / EndAttach().
+      if (detach_.MarkAttachDue())
+      {
+        detach_.WakeAttachDue(in_isr);
+      }
+      return;
+    }
+    AttachAgain(false);
   }
 }
 
-void FSDevDevice::AttachAgain()
+void FSDevDevice::AttachAgain(bool in_owner)
 {
   // 断开要保持到主机看得见，否则主机不复位总线：全速下只断开几十微秒，主机多半看不见
   // （CH32V208、STM32H723 实测），5 ms 以上都看得见。到这里时 detach_ 已计够 DETACH_MS。
@@ -872,38 +946,155 @@ void FSDevDevice::AttachAgain()
   // at full speed a detach of some tens of microseconds mostly goes unseen (measured on
   // a CH32V208 and an STM32H723), and 5 ms or more was always seen. detach_ has counted
   // DETACH_MS by the time this runs.
-  const bool was_held = detach_held_;
+  ASSERT(in_owner || !shared_irq_);
+  const bool was_held = IsDetachHeld();
+  const bool mask_self = !in_owner;
+  if (mask_self)
+  {
+    MaskInterrupt();
+  }
   if (was_held)
   {
-    // 先屏蔽中断再开时钟重初始化，待 CNTR/Connect 就绪后再放开，避免半初始化态抢入中断。
-    // Mask IRQ before enabling clock and re-initializing, then unmask once ready.
-    MaskInterrupt();
+    // 独立中断线且不在 owner 中时已先屏蔽再开时钟重初始化；owner 内由外层屏蔽保护。
+    // Dedicated lines outside the owner mask across clock enable and re-init; inside the
+    // owner OnControllerInterrupt holds the mask.
     ReleaseDetached();
-    detach_held_ = false;
     InitController();
   }
-  REQUIRE(controller_ready_);
+  REQUIRE((disp_state_.load(std::memory_order_acquire) & DISP_READY) != 0U);
   WriteCntr(static_cast<uint16_t>(ReadCntr() | FSDEV_CNTR_RUN_MASK | FSDEV_CNTR_SOFM));
   Connect(true);
-  if (was_held)
+  const uint32_t clear_bits =
+      (was_held ? (DISP_DETACH_HELD | DISP_HOLD_PENDING) : DISP_HOLD_PENDING) |
+      DISP_SERVICE_MISSED;
+  uint32_t prev = disp_state_.load(std::memory_order_acquire);
+  for (;;)
   {
-    // Dispatch 在拉住期间屏蔽了中断线（见 Dispatch）。 / Dispatch masked the line while
-    // held (see Dispatch).
+    const uint32_t next = (prev & ~clear_bits) | DISP_ATTACHED;
+    if (disp_state_.compare_exchange_weak(prev, next, std::memory_order_acq_rel,
+                                          std::memory_order_acquire))
+    {
+      break;
+    }
+  }
+  if (mask_self)
+  {
     UnmaskInterrupt();
+  }
+  if (!in_owner && (prev & DISP_SERVICE_MISSED) != 0U)
+  {
+    (void)PendInterrupt();
+  }
+}
+
+void FSDevDevice::TryCompleteHold(bool in_isr)
+{
+  uint32_t cur = disp_state_.load(std::memory_order_acquire);
+  for (;;)
+  {
+    if ((cur & DISP_HOLD_PENDING) == 0U || (cur & DISP_ACTIVE_MASK) != 0U)
+    {
+      return;
+    }
+    const uint32_t next = (cur & ~DISP_HOLD_PENDING) | DISP_HOLDING;
+    if (disp_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                          std::memory_order_acquire))
+    {
+      break;
+    }
+  }
+  setup_shadow_pending_ = false;
+  ep0_shadow_pending_ = false;
+  status_window_ = false;
+  window_sofs_ = 0U;
+  sof_latched_ = false;
+  latched_ = 0U;
+  rx_counts_valid_ = 0U;
+  // 在所有 pre-owner Dispatch 退出后再复位 EPnR 并清零缓存状态，避免被抢占的 LP
+  // 写回旧值；HoldDetached() 真正完成后才推进 DetachTimer 开始计 DETACH_MS。
+  // Reset EPnR and clear latched counts only once all pre-owner Dispatch frames exited so
+  // a preempted LP handler cannot overwrite post-halt state, then start DetachTimer
+  // only after HoldDetached() finishes.
+  InitController();
+  const bool held = HoldDetached();
+  const bool initial_wanted =
+      (disp_state_.fetch_and(~DISP_ATTACH_WANTED, std::memory_order_acq_rel) &
+       DISP_ATTACH_WANTED) != 0U;
+  const DetachTimer::HaltResult res = detach_.OnHalted(initial_wanted);
+  bool wake_attach = (res == DetachTimer::HaltResult::ATTACH_NOW);
+  if (wake_attach)
+  {
+    (void)detach_.MarkAttachDue();
+  }
+  bool service_missed = false;
+  bool defer_masked = false;
+  cur = disp_state_.load(std::memory_order_acquire);
+  for (;;)
+  {
+    if ((cur & DISP_ATTACH_WANTED) != 0U)
+    {
+      if (disp_state_.compare_exchange_weak(cur, cur & ~DISP_ATTACH_WANTED,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire))
+      {
+        if (detach_.WantAttach() || detach_.AttachDue())
+        {
+          (void)detach_.MarkAttachDue();
+          wake_attach = true;
+        }
+        cur = disp_state_.load(std::memory_order_acquire);
+      }
+      continue;
+    }
+    if (detach_.AttachDue())
+    {
+      wake_attach = true;
+    }
+    service_missed = (cur & DISP_SERVICE_MISSED) != 0U;
+    defer_masked = (cur & DISP_DEFER_MASKED) != 0U;
+    uint32_t next = cur & ~(DISP_HOLDING | DISP_DEFER_MASKED);
+    if (held)
+    {
+      next |= DISP_DETACH_HELD;
+    }
+    else
+    {
+      next &= ~DISP_SERVICE_MISSED;
+    }
+    if (disp_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                          std::memory_order_acquire))
+    {
+      break;
+    }
+  }
+  if (defer_masked && (!held || shared_irq_))
+  {
+    UnmaskInterrupt();
+  }
+  if (wake_attach)
+  {
+    detach_.WakeAttachDue(in_isr);
+  }
+  else if (!held && service_missed)
+  {
+    (void)PendInterrupt();
   }
 }
 
 bool FSDevDevice::WakeHeld(void* arg)
 {
   auto* self = static_cast<FSDevDevice*>(arg);
-  // 拉住期间 Dispatch 屏蔽了中断线：先打开再挂起，Dispatch 随即接上。不碰 USB 寄存器。
-  // Dispatch masked the line while held: open it, then pend, and Dispatch attaches. No
-  // USB register is touched.
-  self->UnmaskInterrupt();
+  // 拉住期间 Dispatch 按需屏蔽了中断线：先打开再挂起，Dispatch 随即接上。不碰 USB
+  // 寄存器。 Dispatch masked the line while held when unshared: open it, then pend, and
+  // Dispatch attaches. No USB register is touched.
+  if (!self->shared_irq_)
+  {
+    self->UnmaskInterrupt();
+  }
   return self->PendInterrupt();
 }
 
-void FSDevDevice::HaltController()
+void FSDevDevice::HaltController(bool attach_wanted, bool in_isr)
 {
   for (FSDevEndpointCore* const* table : {in_, out_})
   {
@@ -924,37 +1115,60 @@ void FSDevDevice::HaltController()
   }
   pending_stops_ = 0U;
   suspended_ = false;
-  setup_shadow_pending_ = false;
   ep0_out_data_ = false;
-  ep0_shadow_pending_ = false;
-  status_window_ = false;
-  window_sofs_ = 0U;
-  sof_latched_ = false;
-  latched_ = 0U;
-  rx_counts_valid_ = 0U;
-  if (detach_held_)
+  uint32_t cur = disp_state_.load(std::memory_order_acquire);
+  for (;;)
   {
-    // 时钟已关闭且 D+ 正由 GPIO 拉低（已保存引脚原配置）：禁止再次 Init/HoldDetached，
-    // 否则会关闭时钟前访问寄存器并覆盖 dp_saved_[]。
-    // Already held detached (clock off, D+ pulled low by GPIO with dp_saved_ saved):
-    // skip hardware writes so registers aren't touched and dp_saved_ isn't overwritten.
-    return;
+    if ((cur & DISP_DETACH_HELD) != 0U)
+    {
+      // 时钟已关闭（或保持中），推进断开计时状态并按需清除挂起接上标记。
+      // Already held: update detach timer, clear DISP_ATTACHED (and DISP_ATTACH_WANTED
+      // unless attaching immediately), then wake owner if ATTACH_NOW.
+      const DetachTimer::HaltResult res = detach_.OnHalted(attach_wanted);
+      const uint32_t clear_bits = (res != DetachTimer::HaltResult::ATTACH_NOW)
+                                      ? (DISP_ATTACHED | DISP_ATTACH_WANTED)
+                                      : DISP_ATTACHED;
+      disp_state_.fetch_and(~clear_bits, std::memory_order_acq_rel);
+      if (res == DetachTimer::HaltResult::ATTACH_NOW && detach_.MarkAttachDue())
+      {
+        detach_.WakeAttachDue(in_isr);
+      }
+      return;
+    }
+    if ((cur & (DISP_HOLD_PENDING | DISP_HOLDING)) != 0U)
+    {
+      const uint32_t next = attach_wanted ? ((cur & ~DISP_ATTACHED) | DISP_ATTACH_WANTED)
+                                          : (cur & ~(DISP_ATTACHED | DISP_ATTACH_WANTED));
+      if (disp_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                            std::memory_order_acquire))
+      {
+        return;
+      }
+      continue;
+    }
+    break;
   }
   Connect(false);
-  // 强制复位清掉全部 EPnR，并关掉中断源。 / The forced reset clears every EPnR and
-  // switches the interrupt sources off.
-  InitController();
-  // 平台可在断开期间把 D+ 拉低（外部上拉的板子）。 / The platform may hold D+ low while
-  // detached (boards with an external pull-up).
-  detach_held_ = HoldDetached();
+  cur = disp_state_.load(std::memory_order_acquire);
+  for (;;)
+  {
+    // 先置 DISP_HOLD_PENDING 并原子清掉 DISP_ATTACHED，消除无保护空窗；等
+    // TryCompleteHold() 完成 HoldDetached() 后再推进 DetachTimer。
+    // Atomically clear DISP_ATTACHED and set DISP_HOLD_PENDING before inspecting active
+    // pre-owner Dispatch count; DetachTimer advances inside TryCompleteHold() once
+    // HoldDetached() completes.
+    const uint32_t next = (cur & ~(DISP_ATTACHED | DISP_ATTACH_WANTED)) |
+                          DISP_HOLD_PENDING | (attach_wanted ? DISP_ATTACH_WANTED : 0U);
+    if (disp_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                          std::memory_order_acquire))
+    {
+      break;
+    }
+  }
+  TryCompleteHold(in_isr);
 }
 
-void FSDevDevice::StopController(bool in_isr)
-{
-  UNUSED(in_isr);
-  HaltController();
-  (void)detach_.OnHalted(false);
-}
+void FSDevDevice::StopController(bool in_isr) { HaltController(false, in_isr); }
 
 void FSDevDevice::SetAddress(uint8_t address, AddressStage stage)
 {
@@ -966,44 +1180,99 @@ void FSDevDevice::SetAddress(uint8_t address, AddressStage stage)
   }
 }
 
-void FSDevDevice::ResetController(bool in_isr)
-{
-  UNUSED(in_isr);
-  // 只断开，不等：到点后 Dispatch 接上。 / Detach only, no wait: Dispatch attaches once
-  // the time has passed.
-  HaltController();
-  rx_counts_valid_ = 0U;
-  if (detach_.OnHalted(true) == DetachTimer::HaltResult::ATTACH_NOW)
-  {
-    AttachAgain();
-  }
-}
+void FSDevDevice::ResetController(bool in_isr) { HaltController(true, in_isr); }
 
 void FSDevDevice::Dispatch()
 {
   FSDevDevice* device = self_;
-  if (device == nullptr || !device->controller_ready_)
+  if (device == nullptr)
   {
     return;
   }
-  // 断开时间已到、要接上：先接上（D+ 拉住时也在这里放开），再照常进入。
-  // The detach time has passed and an attach is wanted: attach first (releasing D+ here
-  // when it is held), then enter as usual.
-  if (device->detach_.TakeAttach())
+  uint32_t state = device->disp_state_.load(std::memory_order_acquire);
+  if ((state & DISP_READY) == 0U)
   {
-    device->AttachAgain();
+    return;
   }
-  if (device->detach_held_)
+  bool claimed_pre_owner = false;
+  for (;;)
   {
-    // 时钟关着，控制器的中断请求停在关时钟那一刻的状态，可能一直有效（STM32F103 实测：
-    // 中断线反复进入，节拍中断优先级更低、得不到运行，断开永远不结束）。拉住期间屏蔽
-    // 中断线，到点时由节拍重新打开（WakeHeld）。
-    // With the clock off the controller's interrupt request stays as it was when the
-    // clock went off and may stay active (measured on an STM32F103: the line kept
-    // entering, the lower-priority tick interrupt never ran and the detach never
-    // ended). The line is masked while held and the tick opens it again when the time
-    // has passed (WakeHeld).
-    device->MaskInterrupt();
+    if ((state & DISP_DETACH_HELD) != 0U)
+    {
+      // 时钟已关闭：到点则进 owner 接上；否则不碰寄存器，非共享线屏蔽，无论是否共享均
+      // 记下 DISP_SERVICE_MISSED，按 Dekker 双查避免 Start/WakeHeld 丢唤醒。
+      // Clock gated: enter owner if attach is due; else mask dedicated lines and record
+      // DISP_SERVICE_MISSED on both dedicated and shared lines, using Dekker re-check to
+      // avoid missed wakes.
+      if (device->detach_.AttachDue())
+      {
+        device->OnControllerInterrupt();
+        return;
+      }
+      if (!device->shared_irq_)
+      {
+        device->MaskInterrupt();
+      }
+      device->disp_state_.fetch_or(DISP_SERVICE_MISSED, std::memory_order_acq_rel);
+      const uint32_t after = device->disp_state_.load(std::memory_order_acquire);
+      if ((after & DISP_DETACH_HELD) == 0U || device->detach_.AttachDue())
+      {
+        device->OnControllerInterrupt();
+      }
+      return;
+    }
+    if ((state & (DISP_HOLDING | DISP_HOLD_PENDING)) != 0U)
+    {
+      if ((state & (DISP_HOLDING | DISP_PRE_OWNER)) == 0U && device->detach_.AttachDue())
+      {
+        device->OnControllerInterrupt();
+        return;
+      }
+      // HoldDetached/DISP_HOLD_PENDING 期间先屏蔽并记 DISP_SERVICE_MISSED 与
+      // DISP_DEFER_MASKED，避免高优持久 USB 中断在清 ISTR 前反复重入；再按 Dekker 双查。
+      // Mask first across hold-pending/holding windows so a higher-priority persistent
+      // IRQ cannot spin before InitController() clears ISTR, then apply a Dekker
+      // re-check.
+      device->MaskInterrupt();
+      const uint32_t mark =
+          device->detach_.AttachDue()
+              ? (DISP_SERVICE_MISSED | DISP_DEFER_MASKED | DISP_ATTACH_WANTED)
+              : (DISP_SERVICE_MISSED | DISP_DEFER_MASKED);
+      device->disp_state_.fetch_or(mark, std::memory_order_acq_rel);
+      const uint32_t after = device->disp_state_.load(std::memory_order_acquire);
+      if ((after & (DISP_HOLDING | DISP_HOLD_PENDING)) == 0U)
+      {
+        if ((after & DISP_DETACH_HELD) == 0U || device->detach_.AttachDue())
+        {
+          device->disp_state_.fetch_and(~DISP_DEFER_MASKED, std::memory_order_acq_rel);
+          device->OnControllerInterrupt();
+          return;
+        }
+        if ((device->disp_state_.fetch_and(~DISP_DEFER_MASKED,
+                                           std::memory_order_acq_rel) &
+             DISP_DEFER_MASKED) != 0U &&
+            device->shared_irq_)
+        {
+          device->UnmaskInterrupt();
+        }
+      }
+      return;
+    }
+    if ((state & DISP_PRE_OWNER) != 0U)
+    {
+      break;
+    }
+    if (device->disp_state_.compare_exchange_weak(state, (state + 1U) | DISP_PRE_OWNER,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_acquire))
+    {
+      claimed_pre_owner = true;
+      break;
+    }
+  }
+  if (!claimed_pre_owner)
+  {
+    device->OnControllerInterrupt();
     return;
   }
   if (device->ep0_bulk_gate_)
@@ -1017,14 +1286,51 @@ void FSDevDevice::Dispatch()
   // EnableRxCountSweep：EP0 的入口处理之后扫一遍 OUT 计数。 / EnableRxCountSweep: the
   // OUT counts are swept after the EP0 entry steps.
   device->LatchRxCounts();
-  if (device->status_window_ && device->HoldStatusWindow())
+  const bool stay_in_window = device->status_window_ && device->HoldStatusWindow();
+  const uint32_t prev =
+      device->disp_state_.fetch_sub(DISP_PRE_OWNER | 1U, std::memory_order_acq_rel);
+  if ((prev & DISP_HOLD_PENDING) != 0U)
+  {
+    if ((prev & DISP_ACTIVE_MASK) == 1U)
+    {
+      device->TryCompleteHold(true);
+    }
+    return;
+  }
+  if (stay_in_window && (prev & (DISP_SERVICE_MISSED | DISP_DEFER_MASKED)) == 0U)
   {
     return;
+  }
+  if ((prev & (DISP_SERVICE_MISSED | DISP_DEFER_MASKED)) != 0U)
+  {
+    device->disp_state_.fetch_and(~(DISP_SERVICE_MISSED | DISP_DEFER_MASKED),
+                                  std::memory_order_acq_rel);
   }
   device->OnControllerInterrupt();
   if (device->ep0_late_status_)
   {
+    uint32_t post = device->disp_state_.load(std::memory_order_acquire);
+    for (;;)
+    {
+      if ((post & (DISP_DETACH_HELD | DISP_HOLDING | DISP_HOLD_PENDING |
+                   DISP_PRE_OWNER)) != 0U ||
+          (post & DISP_READY) == 0U)
+      {
+        return;
+      }
+      if (device->disp_state_.compare_exchange_weak(
+              post, post + 1U, std::memory_order_acq_rel, std::memory_order_acquire))
+      {
+        break;
+      }
+    }
     device->ReleaseEp0Status();
+    const uint32_t post_prev =
+        device->disp_state_.fetch_sub(1U, std::memory_order_acq_rel);
+    if ((post_prev & DISP_ACTIVE_MASK) == 1U && (post_prev & DISP_HOLD_PENDING) != 0U)
+    {
+      device->TryCompleteHold(true);
+    }
   }
 }
 
@@ -1253,9 +1559,9 @@ void FSDevDevice::ServiceSetupShadow(bool in_isr)
   {
     HandleCtrTx(in_isr, 0U);
   }
-  setup_shadow_pending_ = false;
   SetupPacket setup;
   std::memcpy(&setup, setup_shadow_, sizeof(setup));
+  setup_shadow_pending_ = false;
   in_[0]->AdvanceStop(in_isr, 0U, true);
   out_[0]->AdvanceStop(in_isr, 0U, true);
   OnSetup(in_isr, setup);
@@ -1270,9 +1576,14 @@ void FSDevDevice::ServiceEp0Shadow(bool in_isr)
   {
     HandleCtrTx(in_isr, 0U);
   }
-  ep0_shadow_pending_ = false;
   const size_t bytes = LibXR::min(size_t{ep0_shadow_count_}, sizeof(ep0_shadow_));
-  out_[0]->OnShadowPacket(in_isr, ep0_shadow_, bytes);
+  uint8_t packet[sizeof(ep0_shadow_)];
+  if (bytes != 0U)
+  {
+    std::memcpy(packet, ep0_shadow_, bytes);
+  }
+  ep0_shadow_pending_ = false;
+  out_[0]->OnShadowPacket(in_isr, packet, bytes);
 }
 
 void FSDevDevice::ClearCtrTx(uint8_t num)
@@ -1308,6 +1619,37 @@ void FSDevDevice::ClearCtrRx(uint8_t num, bool keep_rx_count)
 
 void FSDevDevice::ServiceHardware(bool in_isr)
 {
+  defer_unmask_ = false;
+  const uint32_t cur = disp_state_.load(std::memory_order_acquire);
+  if ((cur & (DISP_PRE_OWNER | DISP_HOLDING | DISP_HOLD_PENDING)) != 0U)
+  {
+    const uint32_t mark =
+        ((cur & (DISP_HOLDING | DISP_HOLD_PENDING)) != 0U && detach_.AttachDue())
+            ? (DISP_SERVICE_MISSED | DISP_DEFER_MASKED | DISP_ATTACH_WANTED)
+            : (DISP_SERVICE_MISSED | DISP_DEFER_MASKED);
+    disp_state_.fetch_or(mark, std::memory_order_acq_rel);
+    const uint32_t after = disp_state_.load(std::memory_order_acquire);
+    if ((after & (DISP_PRE_OWNER | DISP_HOLDING | DISP_HOLD_PENDING)) != 0U)
+    {
+      defer_unmask_ = true;
+      return;
+    }
+    disp_state_.fetch_and(~DISP_DEFER_MASKED, std::memory_order_acq_rel);
+    if ((after & DISP_DETACH_HELD) != 0U && !detach_.AttachDue())
+    {
+      defer_unmask_ = !shared_irq_;
+      return;
+    }
+  }
+  if (detach_.BeginAttach())
+  {
+    AttachAgain(true);
+    detach_.EndAttach();
+  }
+  if (IsHardwareHeld())
+  {
+    return;
+  }
   // 噪声位按进入时的快照清：掩码里混进有处理分支的标志时，快照之后锁存的那次事件会被
   // 直接清掉。
   // The noise flags are cleared from the snapshot taken on entry: a handled flag inside
