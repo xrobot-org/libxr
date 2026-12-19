@@ -109,6 +109,21 @@ class DapLinkV2Class : public DeviceClass
    */
   using CommandLengthHookFun = Detail::DapCommandLengthHookFun;
 
+  /**
+   * @brief 标准命令完成钩子，在标准分发结束后、响应提交前同步调用 / Post-dispatch
+   *        completion hook invoked synchronously after standard command execution and
+   *        before the response buffer is submitted or released
+   *
+   * 仅对未由 `CommandHookFun` 拦截的标准命令触发（涵盖单条命令、`DAP_ExecuteCommands` /
+   * `DAP_QueueCommands` 内每条子命令及 `ExecuteExternal()`）；`resp` 与 `out_len` 为标准
+   * 处理器写入的实际回复，仅在回调期间有效。
+   * Triggered only for standard commands not handled by `CommandHookFun` (covering
+   * single commands, every subcommand inside `DAP_ExecuteCommands` /
+   * `DAP_QueueCommands`, and `ExecuteExternal()`); `resp` and `out_len` hold the actual
+   * reply written by the standard handler and remain valid for the callback duration.
+   */
+  using CommandPostHookFun = Detail::DapCommandPostHookFun;
+
   /// 会话复位闸门：返回 false 时，USB 绑定/解绑不复位 SWD 与 DAP 状态 / Session reset
   /// gate: when it returns false, a USB bind/unbind does not reset the SWD and DAP state
   using SessionResetGateFun = Detail::DapSessionResetGateFun;
@@ -181,14 +196,16 @@ class DapLinkV2Class : public DeviceClass
    * commands (0x80..0x9F) and whole-packet receive framing can determine their length.
    * Without length a batch containing a vendor command answers DAP_ERROR.
    *
-   * @param hook   命令处理钩子 / Command handler hook
-   * @param ctx    钩子上下文，原样传回 / Hook context passed through
-   * @param length 可选的厂商命令长度钩子 / Optional vendor command length hook
+   * @param hook      命令处理钩子 / Command handler hook
+   * @param ctx       钩子上下文，原样传回 / Hook context passed through
+   * @param length    可选的厂商命令长度钩子 / Optional vendor command length hook
+   * @param post_hook 可选的标准命令完成钩子 / Optional post-dispatch completion hook
    */
   void SetCommandHook(CommandHookFun hook, void* ctx = nullptr,
-                      CommandLengthHookFun length = nullptr)
+                      CommandLengthHookFun length = nullptr,
+                      CommandPostHookFun post_hook = nullptr)
   {
-    framing_.SetCommandHook(hook, ctx, length);
+    framing_.SetCommandHook(hook, ctx, length, post_hook);
   }
 
   /**
@@ -1368,6 +1385,14 @@ class DapLinkV2Class : public DeviceClass
       return ErrorCode::OK;
     }
 
+    const ErrorCode ec = DispatchStandardCommand(req, req_len, resp, resp_cap, out_len);
+    framing_.NotifyCommandPostHook(req, req_len, resp, out_len);
+    return ec;
+  }
+
+  ErrorCode DispatchStandardCommand(const uint8_t* req, uint16_t req_len, uint8_t* resp,
+                                    uint16_t resp_cap, uint16_t& out_len)
+  {
     switch (req[0])
     {
       case Detail::DapToU8(DapLinkV2Def::CommandId::INFO):
