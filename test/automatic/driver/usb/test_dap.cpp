@@ -6426,6 +6426,113 @@ void TestV2RequestExternalAbort()
               resps[0][1] == 1U && resps[0][2] == DDef::DAP_TRANSFER_OK);
 }
 
+void TestV2CommandPostHook()
+{
+  struct Record
+  {
+    Bytes req;
+    Bytes resp;
+  };
+  struct HookCtx
+  {
+    size_t pre_handled = 0U;
+    std::vector<Record> posts;
+  };
+
+  auto pre_hook = [](void* raw, const uint8_t* req, uint16_t req_len, uint8_t* resp,
+                     uint16_t resp_cap, uint16_t& out_len) -> bool
+  {
+    if (req_len >= 1U && req[0] == 0x81U && resp_cap >= 2U)
+    {
+      auto* ctx = static_cast<HookCtx*>(raw);
+      ++ctx->pre_handled;
+      resp[0] = 0x81U;
+      resp[1] = 0x00U;
+      out_len = 2U;
+      return true;
+    }
+    return false;
+  };
+
+  auto post_hook = [](void* raw, const uint8_t* req, uint16_t req_len,
+                      const uint8_t* resp, uint16_t out_len)
+  {
+    auto* ctx = static_cast<HookCtx*>(raw);
+    Record rec{};
+    rec.req.assign(req, req + req_len);
+    rec.resp.assign(resp, resp + out_len);
+    ctx->posts.push_back(std::move(rec));
+  };
+
+  const uint8_t EXEC_CMD = static_cast<uint8_t>(CommandId::EXECUTE_COMMANDS);
+
+  // 1-5: single SWD connect, rejected JTAG connect, trailing batch connect,
+  //      ExecuteExternal(), and pre-hook-handled command (must skip post_hook).
+  {
+    V2Bench b;
+    HookCtx ctx;
+    b.dap.SetCommandHook(pre_hook, &ctx, nullptr, post_hook);
+    Enumerate(b.dev, b.hw);
+
+    // 1. Single USB Step() SWD connect
+    b.Send({CONNECT, 0x01U});
+    b.DrainIn();
+    TEST_ASSERT(ctx.posts.size() == 1U);
+    TEST_ASSERT(ctx.posts[0].req == (Bytes{CONNECT, 0x01U}));
+    TEST_ASSERT(ctx.posts[0].resp == (Bytes{CONNECT, 0x01U}));
+
+    // 2. Single USB Step() rejected JTAG connect (no JTAG backend attached)
+    ctx.posts.clear();
+    b.Send({CONNECT, 0x02U});
+    b.DrainIn();
+    TEST_ASSERT(ctx.posts.size() == 1U);
+    TEST_ASSERT(ctx.posts[0].req == (Bytes{CONNECT, 0x02U}));
+    TEST_ASSERT(ctx.posts[0].resp == (Bytes{CONNECT, 0x00U}));
+
+    // 3. Batched USB Step() EXECUTE_COMMANDS [INFO(0x01), CONNECT(JTAG)] (trailing)
+    ctx.posts.clear();
+    b.Send({EXEC_CMD, 0x02U, INFO, 0x01U, CONNECT, 0x02U});
+    b.DrainIn();
+    TEST_ASSERT(ctx.posts.size() == 3U);
+    TEST_ASSERT(ctx.posts[0].req == (Bytes{INFO, 0x01U}));
+    TEST_ASSERT(ctx.posts[1].req == (Bytes{CONNECT, 0x02U}));
+    TEST_ASSERT(ctx.posts[1].resp == (Bytes{CONNECT, 0x00U}));
+    TEST_ASSERT(ctx.posts[2].req[0] == EXEC_CMD);
+
+    // 4. ExecuteExternal() rejected JTAG connect
+    ctx.posts.clear();
+    const uint8_t ext_req[2] = {CONNECT, 0x02U};
+    uint8_t ext_resp[8] = {};
+    uint16_t ext_out = 0U;
+    TEST_ASSERT(b.dap.ExecuteExternal(ext_req, sizeof(ext_req), ext_resp,
+                                      sizeof(ext_resp), ext_out) == ErrorCode::OK);
+    TEST_ASSERT(ext_out == 2U && ext_resp[0] == CONNECT && ext_resp[1] == 0x00U);
+    TEST_ASSERT(ctx.posts.size() == 1U);
+    TEST_ASSERT(ctx.posts[0].resp == (Bytes{CONNECT, 0x00U}));
+
+    // 5. Command handled by pre_hook must NOT invoke post_hook
+    ctx.posts.clear();
+    b.Send({0x81U});
+    b.DrainIn();
+    TEST_ASSERT(ctx.pre_handled == 1U);
+    TEST_ASSERT(ctx.posts.empty());
+  }
+
+  // 6. Legacy 3-argument SetCommandHook(hook, ctx, length) remains compatible.
+  {
+    V2Bench b;
+    HookCtx ctx;
+    b.dap.SetCommandHook(pre_hook, &ctx, nullptr);
+    Enumerate(b.dev, b.hw);
+    b.Send({0x81U});
+    b.DrainIn();
+    TEST_ASSERT(ctx.pre_handled == 1U);
+    b.Send({CONNECT, 0x01U});
+    b.DrainIn();
+    TEST_ASSERT(Responses(b.hw.ep1_in).back() == (Bytes{CONNECT, 0x01U}));
+  }
+}
+
 }  // namespace
 
 void test_usb_dap()
@@ -6481,4 +6588,5 @@ void test_usb_dap()
   TestV2SubmitAsyncDropsAbortAndSwdSignatureCompat();
   TestV2AbortOutcomeAndFaultPreservation();
   TestV2RequestExternalAbort();
+  TestV2CommandPostHook();
 }

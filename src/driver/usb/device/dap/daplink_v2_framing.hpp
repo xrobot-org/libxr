@@ -31,6 +31,10 @@ using DapCommandHookFun = bool (*)(void* ctx, const uint8_t* req, uint16_t req_l
 /// @brief 厂商命令长度解析钩子函数类型 / Vendor command length parser hook signature
 using DapCommandLengthHookFun = bool (*)(void* ctx, const uint8_t* req, uint16_t avail,
                                          uint16_t& len);
+/// @brief 标准命令执行完成观察钩子函数类型 / Post-dispatch standard command
+///        completion observer callback signature
+using DapCommandPostHookFun = void (*)(void* ctx, const uint8_t* req, uint16_t req_len,
+                                       const uint8_t* resp, uint16_t out_len);
 /// @brief USB 会话复位闸门回调类型 / USB session reset gate callback signature
 using DapSessionResetGateFun = bool (*)(void* ctx);
 
@@ -142,13 +146,16 @@ class DapLinkV2Framing
   /// @brief 设置 DAP_Info 字符串表 / Set DAP_Info string table
   void SetInfoStrings(const DapLinkV2InfoStrings& info) { info_ = info; }
 
-  /// @brief 注册命令钩子与厂商长度钩子 / Register command and vendor-length hooks
+  /// @brief 注册命令钩子、厂商长度钩子与标准命令完成钩子 / Register command,
+  ///        vendor-length, and post-dispatch completion hooks
   void SetCommandHook(DapCommandHookFun hook, void* ctx,
-                      DapCommandLengthHookFun length_hook)
+                      DapCommandLengthHookFun length_hook,
+                      DapCommandPostHookFun post_hook = nullptr)
   {
     command_hook_ = hook;
     command_hook_ctx_ = ctx;
     command_length_hook_ = length_hook;
+    command_post_hook_ = post_hook;
   }
 
   /// @brief 尝试执行已注册的命令钩子 / Invoke registered command hook if installed
@@ -157,6 +164,17 @@ class DapLinkV2Framing
   {
     return command_hook_ != nullptr &&
            command_hook_(command_hook_ctx_, req, req_len, resp, resp_cap, out_len);
+  }
+
+  /// @brief 标准命令分发完成后通知完成钩子 / Notify post-dispatch observer after
+  ///        standard command execution
+  void NotifyCommandPostHook(const uint8_t* req, uint16_t req_len, const uint8_t* resp,
+                             uint16_t out_len) const
+  {
+    if (command_post_hook_ != nullptr)
+    {
+      command_post_hook_(command_hook_ctx_, req, req_len, resp, out_len);
+    }
   }
 
   /// @brief 查询命令是否支持按内容判定长度 / Return whether command length can be
@@ -218,6 +236,7 @@ class DapLinkV2Framing
 
   DapCommandHookFun command_hook_ = nullptr;
   DapCommandLengthHookFun command_length_hook_ = nullptr;
+  DapCommandPostHookFun command_post_hook_ = nullptr;
   void* command_hook_ctx_ = nullptr;
   DapLinkV2InfoStrings info_{"XRobot", "DAPLinkV2", "00000001", "2.0.0", "XRUSB",
                              "XRDAP",  "XRobot",    "DAP_DEMO", "0.1.0"};
