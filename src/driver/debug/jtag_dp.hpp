@@ -368,11 +368,27 @@ class JtagDp final
       return ErrorCode::SIZE_ERR;
     }
 
-    uint8_t buf[MAX_BYTES] = {};
-    PutOnes(buf, 0u, pre);
-    PutBits(buf, pre, ir, ir_bits);
-    PutOnes(buf, pre + ir_bits, post);
-    const ErrorCode ec = jtag_.ShiftIR(total_bits, buf, nullptr);
+    const uint32_t total_bytes = (total_bits + 7u) / 8u;
+    ErrorCode ec = ErrorCode::OK;
+    if (total_bits <= 64u)
+    {
+      const uint64_t pre_mask = LowBitsMask(pre);
+      const uint64_t ir_mask = LowBitsMask(ir_bits);
+      const uint64_t val_bits = (static_cast<uint64_t>(ir) & ir_mask) << pre;
+      const uint32_t post_off = pre + ir_bits;
+      const uint64_t post_mask = (post == 0u) ? 0u : (LowBitsMask(post) << post_off);
+      uint8_t buf[8] = {};
+      PackLe64(pre_mask | val_bits | post_mask, total_bytes, buf);
+      ec = jtag_.ShiftIR(total_bits, buf, nullptr);
+    }
+    else
+    {
+      uint8_t buf[MAX_BYTES] = {};
+      PutOnes(buf, 0u, pre);
+      PutBits(buf, pre, ir, ir_bits);
+      PutOnes(buf, pre + ir_bits, post);
+      ec = jtag_.ShiftIR(total_bits, buf, nullptr);
+    }
     if (ec == ErrorCode::OK)
     {
       current_ir_ = ir;
@@ -392,6 +408,33 @@ class JtagDp final
       return ErrorCode::SIZE_ERR;
     }
 
+    const uint32_t total_bytes = (total_bits + 7u) / 8u;
+    if (total_bits <= 64u && value_bits <= 64u)
+    {
+      const uint64_t pre_mask = LowBitsMask(pre);
+      const uint64_t val_mask = LowBitsMask(value_bits);
+      const uint64_t val_bits = (value_bits == 0u) ? 0u : ((in_value & val_mask) << pre);
+      const uint32_t post_off = pre + value_bits;
+      const uint64_t post_mask = (post == 0u) ? 0u : (LowBitsMask(post) << post_off);
+      uint8_t tx[8] = {};
+      uint8_t rx[8] = {};
+      PackLe64(pre_mask | val_bits | post_mask, total_bytes, tx);
+
+      const ErrorCode ec = jtag_.ShiftDR(total_bits, tx, rx);
+      if (ec != ErrorCode::OK)
+      {
+        return ec;
+      }
+
+      uint64_t rx_word = 0u;
+      for (uint32_t i = 0u; i < total_bytes; ++i)
+      {
+        rx_word |= static_cast<uint64_t>(rx[i]) << (i * 8u);
+      }
+      out_value = (value_bits == 0u) ? 0u : ((rx_word >> pre) & val_mask);
+      return ErrorCode::OK;
+    }
+
     uint8_t tx[MAX_BYTES] = {};
     uint8_t rx[MAX_BYTES] = {};
     PutOnes(tx, 0u, pre);
@@ -406,6 +449,20 @@ class JtagDp final
 
     out_value = GetBits64(rx, pre, value_bits);
     return ErrorCode::OK;
+  }
+
+  static constexpr uint64_t LowBitsMask(uint32_t bits)
+  {
+    return (bits == 0u) ? 0u
+                        : ((bits >= 64u) ? ~uint64_t{0u} : ((uint64_t{1u} << bits) - 1u));
+  }
+
+  static void PackLe64(uint64_t word, uint32_t byte_count, uint8_t* out)
+  {
+    for (uint32_t i = 0u; i < byte_count; ++i)
+    {
+      out[i] = static_cast<uint8_t>((word >> (i * 8u)) & 0xFFu);
+    }
   }
 
   static void PutOnes(uint8_t* buf, uint32_t bit_off, uint32_t bits)
