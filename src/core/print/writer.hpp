@@ -49,10 +49,10 @@ namespace Detail::WriterFloatLimit
 template <typename Float>
 [[nodiscard]] constexpr size_t FixedTextLimit()
 {
-  constexpr size_t decimal_point =
-      (Config::max_float_precision != 0 || Config::enable_alternate) ? 1U : 0U;
-  return Config::max_float_integer_digits + decimal_point +
-         static_cast<size_t>(Config::max_float_precision);
+  constexpr size_t DECIMAL_POINT =
+      (Config::MAX_FLOAT_PRECISION != 0 || Config::ENABLE_ALTERNATE) ? 1U : 0U;
+  return Config::MAX_FLOAT_INTEGER_DIGITS + DECIMAL_POINT +
+         static_cast<size_t>(Config::MAX_FLOAT_PRECISION);
 }
 
 /**
@@ -64,12 +64,12 @@ template <typename Float>
 template <typename Float>
 [[nodiscard]] constexpr size_t ScientificTextLimit()
 {
-  constexpr size_t decimal_point =
-      (Config::max_float_precision != 0 || Config::enable_alternate) ? 1U : 0U;
-  constexpr size_t exponent_digits =
+  constexpr size_t DECIMAL_POINT =
+      (Config::MAX_FLOAT_PRECISION != 0 || Config::ENABLE_ALTERNATE) ? 1U : 0U;
+  constexpr size_t EXPONENT_DIGITS =
       DecimalDigitCount(static_cast<size_t>(std::numeric_limits<Float>::max_exponent10));
-  return 1U + decimal_point + static_cast<size_t>(Config::max_float_precision) + 2U +
-         exponent_digits;
+  return 1U + DECIMAL_POINT + static_cast<size_t>(Config::MAX_FLOAT_PRECISION) + 2U +
+         EXPONENT_DIGITS;
 }
 
 /**
@@ -81,9 +81,9 @@ template <typename Float>
 template <typename Float>
 [[nodiscard]] constexpr size_t FloatTextLimit()
 {
-  constexpr size_t fixed_limit = FixedTextLimit<Float>();
-  constexpr size_t scientific_limit = ScientificTextLimit<Float>();
-  return fixed_limit > scientific_limit ? fixed_limit : scientific_limit;
+  constexpr size_t FIXED_LIMIT = FixedTextLimit<Float>();
+  constexpr size_t SCIENTIFIC_LIMIT = ScientificTextLimit<Float>();
+  return FIXED_LIMIT > SCIENTIFIC_LIMIT ? FIXED_LIMIT : SCIENTIFIC_LIMIT;
 }
 
 /**
@@ -94,20 +94,20 @@ template <typename Float>
 [[nodiscard]] constexpr size_t ComputeBufferCapacity()
 {
   size_t capacity = 4;
-  if constexpr (Config::enable_float_fixed || Config::enable_float_scientific ||
-                Config::enable_float_general)
+  if constexpr (Config::ENABLE_FLOAT_FIXED || Config::ENABLE_FLOAT_SCIENTIFIC ||
+                Config::ENABLE_FLOAT_GENERAL)
   {
     capacity = FloatTextLimit<float>();
   }
-  if constexpr (Config::enable_float_double)
+  if constexpr (Config::ENABLE_FLOAT_DOUBLE)
   {
-    constexpr size_t double_limit = FloatTextLimit<double>();
-    capacity = capacity > double_limit ? capacity : double_limit;
+    constexpr size_t DOUBLE_LIMIT = FloatTextLimit<double>();
+    capacity = capacity > DOUBLE_LIMIT ? capacity : DOUBLE_LIMIT;
   }
-  if constexpr (Config::enable_float_long_double)
+  if constexpr (Config::ENABLE_FLOAT_LONG_DOUBLE)
   {
-    constexpr size_t long_double_limit = FloatTextLimit<long double>();
-    capacity = capacity > long_double_limit ? capacity : long_double_limit;
+    constexpr size_t LONG_DOUBLE_LIMIT = FloatTextLimit<long double>();
+    capacity = capacity > LONG_DOUBLE_LIMIT ? capacity : LONG_DOUBLE_LIMIT;
   }
   return capacity;
 }
@@ -163,10 +163,10 @@ class Writer
    * @brief 为某个已编译参数列表生成栈上参数字节块 / Emit the stack argument byte blob for
    * one compiled argument list
    */
-  static constexpr uint8_t unspecified_precision = 0xFF;
+  static constexpr uint8_t UNSPECIFIED_PRECISION = 0xFF;
   template <FormatPackKind K>
   static constexpr bool dependent_false_v = false;
-  static constexpr size_t float_buffer_capacity =
+  static constexpr size_t FLOAT_BUFFER_CAPACITY =
       Detail::WriterFloatLimit::ComputeBufferCapacity();
 
   /**
@@ -187,8 +187,8 @@ class Writer
     uint8_t flags = 0;  ///< 字段修饰位集合 / FormatFlag bitset
     char fill = ' ';    ///< 字段填充字符 / field fill character
     uint8_t width = 0;  ///< 字段宽度，未指定时为 0 / field width, or zero when absent
-    uint8_t precision = unspecified_precision;  ///< 字段精度，未指定时为哨兵值
-                                                ///< precision, or unspecified_precision
+    uint8_t precision = UNSPECIFIED_PRECISION;  ///< 字段精度，未指定时为哨兵值
+                                                ///< precision, or UNSPECIFIED_PRECISION
 
     /**
      * @brief 判断是否请求了左对齐 / Return whether left alignment is requested
@@ -197,7 +197,7 @@ class Writer
      */
     [[nodiscard]] constexpr bool LeftAlign() const
     {
-      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::LeftAlign));
+      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::LEFT_ALIGN));
     }
 
     /**
@@ -208,7 +208,7 @@ class Writer
      */
     [[nodiscard]] constexpr bool ForceSign() const
     {
-      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::ForceSign));
+      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::FORCE_SIGN));
     }
 
     /**
@@ -218,7 +218,7 @@ class Writer
      */
     [[nodiscard]] constexpr bool CenterAlign() const
     {
-      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::CenterAlign));
+      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::CENTER_ALIGN));
     }
 
     /**
@@ -229,7 +229,7 @@ class Writer
      */
     [[nodiscard]] constexpr bool SpaceSign() const
     {
-      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::SpaceSign));
+      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::SPACE_SIGN));
     }
 
     /**
@@ -239,7 +239,7 @@ class Writer
      */
     [[nodiscard]] constexpr bool Alternate() const
     {
-      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::Alternate));
+      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::ALTERNATE));
     }
 
     /**
@@ -249,7 +249,7 @@ class Writer
      */
     [[nodiscard]] constexpr bool ZeroPad() const
     {
-      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::ZeroPad));
+      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::ZERO_PAD));
     }
 
     /**
@@ -259,7 +259,7 @@ class Writer
      */
     [[nodiscard]] constexpr bool UpperCase() const
     {
-      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::UpperCase));
+      return Writer::HasFlag(flags, static_cast<uint8_t>(FormatFlag::UPPER_CASE));
     }
 
     /**
@@ -269,7 +269,7 @@ class Writer
      */
     [[nodiscard]] constexpr bool HasPrecision() const
     {
-      return precision != unspecified_precision;
+      return precision != UNSPECIFIED_PRECISION;
     }
   };
 
@@ -704,8 +704,8 @@ class Writer
     }
     else
     {
-      constexpr size_t packed_arg_bytes = PackedArgumentBytes<ArgumentInfoList>();
-      uint8_t packed[packed_arg_bytes];
+      constexpr size_t PACKED_ARG_BYTES = PackedArgumentBytes<ArgumentInfoList>();
+      uint8_t packed[PACKED_ARG_BYTES];
       auto tuple = std::forward_as_tuple(std::forward<Args>(args)...);
       auto* cursor = packed;
       StoreArgumentsOrdered<ArgumentInfoList, ArgumentOrder>(cursor, tuple);

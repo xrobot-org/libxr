@@ -174,11 +174,11 @@ class DatabaseRawSequential : public Database
     /**
      * @brief 构造一个指定元数据的键头
      *        Construct one key header with explicit metadata.
-     * @param nextKey 是否还有后继键 / Whether another key follows this one.
-     * @param nameLength 键名长度 / Key name length.
-     * @param dataSize 数据字节数 / Payload size in bytes.
+     * @param next_key 是否还有后继键 / Whether another key follows this one.
+     * @param name_length 键名长度 / Key name length.
+     * @param data_size 数据字节数 / Payload size in bytes.
      */
-    KeyInfo(bool nextKey, uint8_t nameLength, uint32_t dataSize);
+    KeyInfo(bool next_key, uint8_t name_length, uint32_t data_size);
 
     /**
      * @brief 设置是否存在后继键 / Set whether another key follows.

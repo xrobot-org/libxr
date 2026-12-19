@@ -53,8 +53,8 @@ struct IndexingState
  * `n$` on success
  * @param indexing 源级索引模式跟踪状态 / Source-level indexing mode tracker
  * @param conversion 当前正在填充的转换项 / Conversion being filled
- * @return 解析成功或本段没有位置参数选择器时返回 `Error::None`；出错时返回首个解析错误 /
- * Returns the first parse error, or `Error::None` when no positional selector is present
+ * @return 解析成功或本段没有位置参数选择器时返回 `Error::NONE`；出错时返回首个解析错误 /
+ * Returns the first parse error, or `Error::NONE` when no positional selector is present
  * or parsing succeeds
  */
 [[nodiscard]] consteval Error ParseArgumentIndex(std::string_view source, size_t& pos,
@@ -63,7 +63,7 @@ struct IndexingState
 {
   if (pos >= source.size() || !IsDigit(source[pos]))
   {
-    return Error::None;
+    return Error::NONE;
   }
 
   size_t probe = pos;
@@ -73,7 +73,7 @@ struct IndexingState
     auto digit = static_cast<size_t>(source[probe] - '0');
     if (index > (std::numeric_limits<size_t>::max() - digit) / 10)
     {
-      return Error::NumberOverflow;
+      return Error::NUMBER_OVERFLOW;
     }
 
     index = index * 10 + digit;
@@ -82,28 +82,28 @@ struct IndexingState
 
   if (probe >= source.size() || source[probe] != '$')
   {
-    return Error::None;
+    return Error::NONE;
   }
 
-  if (!Config::enable_explicit_argument_indexing)
+  if (!Config::ENABLE_EXPLICIT_ARGUMENT_INDEXING)
   {
-    return Error::PositionalArgumentDisabled;
+    return Error::POSITIONAL_ARGUMENT_DISABLED;
   }
 
   if (index == 0)
   {
-    return Error::InvalidArgumentIndex;
+    return Error::INVALID_ARGUMENT_INDEX;
   }
   if (indexing.uses_sequential)
   {
-    return Error::MixedIndexing;
+    return Error::MIXED_INDEXING;
   }
 
   indexing.uses_positional = true;
   conversion.positional = true;
   conversion.arg_index = index - 1;
   pos = probe + 1;
-  return Error::None;
+  return Error::NONE;
 }
 
 /**
@@ -114,7 +114,7 @@ struct IndexingState
  * the fragment on success
  * @param limit 该字段允许的最大值 / Inclusive upper bound accepted by this field
  * @param value 输出解析结果 / Parsed result output
- * @return 成功返回 `Error::None`；溢出或语法非法时返回对应错误 / Returns `Error::None` on
+ * @return 成功返回 `Error::NONE`；溢出或语法非法时返回对应错误 / Returns `Error::NONE` on
  * success, or the first overflow or syntax failure
  */
 [[nodiscard]] consteval Error ParseByte(std::string_view source, size_t& pos,
@@ -123,7 +123,7 @@ struct IndexingState
   value = 0;
   if (pos >= source.size() || !IsDigit(source[pos]))
   {
-    return Error::None;
+    return Error::NONE;
   }
 
   while (pos < source.size() && IsDigit(source[pos]))
@@ -131,12 +131,12 @@ struct IndexingState
     auto digit = static_cast<uint8_t>(source[pos] - '0');
     if (value > static_cast<uint8_t>((limit - digit) / 10))
     {
-      return Error::NumberOverflow;
+      return Error::NUMBER_OVERFLOW;
     }
 
     value = static_cast<uint8_t>(value * 10 + digit);
     ++pos;
   }
 
-  return Error::None;
+  return Error::NONE;
 }

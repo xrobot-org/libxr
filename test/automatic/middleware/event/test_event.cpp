@@ -16,14 +16,14 @@
 
 namespace
 {
-constinit LibXR::Event g_constinit_event{};
+constinit LibXR::Event constinit_event{};
 }
 
 void test_event()
 {
   static_assert(noexcept(LibXR::Event{}));
   static_assert(sizeof(LibXR::Event) == sizeof(void*));
-  g_constinit_event.Active(0xDEADU);
+  constinit_event.Active(0xDEADU);
 
   static int event_arg = 0;
   static bool last_in_isr = false;

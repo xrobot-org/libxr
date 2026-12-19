@@ -32,42 +32,42 @@ struct TypeTraits
                                   std::type_identity<Decayed>>::type;
 
   /// 是否为有符号整数 / Whether `Normalized` is a signed integer type.
-  static constexpr bool is_signed_integer = std::is_integral_v<Normalized> &&
+  static constexpr bool IS_SIGNED_INTEGER = std::is_integral_v<Normalized> &&
                                             !std::is_same_v<Normalized, bool> &&
                                             std::is_signed_v<Normalized>;
   /// 是否为无符号整数 / Whether `Normalized` is an unsigned integer type.
-  static constexpr bool is_unsigned_integer = std::is_integral_v<Normalized> &&
+  static constexpr bool IS_UNSIGNED_INTEGER = std::is_integral_v<Normalized> &&
                                               !std::is_same_v<Normalized, bool> &&
                                               std::is_unsigned_v<Normalized>;
   /// 是否可按默认 `int` 宽度打包 / Whether representable within signed `int` width.
-  static constexpr bool is_default_signed_integer =
-      is_signed_integer && sizeof(Normalized) <= sizeof(int);
+  static constexpr bool IS_DEFAULT_SIGNED_INTEGER =
+      IS_SIGNED_INTEGER && sizeof(Normalized) <= sizeof(int);
   /// 是否可按默认 `unsigned int` 宽度打包 / Whether representable within `unsigned int`.
-  static constexpr bool is_default_unsigned_integer =
-      is_unsigned_integer && sizeof(Normalized) <= sizeof(unsigned int);
+  static constexpr bool IS_DEFAULT_UNSIGNED_INTEGER =
+      IS_UNSIGNED_INTEGER && sizeof(Normalized) <= sizeof(unsigned int);
   /// 是否为 `char` 数组 / Whether `Decayed` is a character array.
-  static constexpr bool is_char_array =
+  static constexpr bool IS_CHAR_ARRAY =
       std::is_array_v<Decayed> &&
       std::is_same_v<std::remove_cv_t<std::remove_extent_t<Decayed>>, char>;
   /// 是否为 C 字符串类型 / Whether `Decayed` is a C-string pointer or char array.
-  static constexpr bool is_c_string = std::is_same_v<Decayed, const char*> ||
-                                      std::is_same_v<Decayed, char*> || is_char_array;
+  static constexpr bool IS_C_STRING = std::is_same_v<Decayed, const char*> ||
+                                      std::is_same_v<Decayed, char*> || IS_CHAR_ARRAY;
   /// 是否为字符串视图可接收类型 / Whether compatible with `std::string_view` packing.
-  static constexpr bool is_string_like = is_c_string ||
+  static constexpr bool IS_STRING_LIKE = IS_C_STRING ||
                                          std::is_same_v<Decayed, std::string_view> ||
                                          std::is_same_v<Decayed, std::string>;
   /// 是否为指针或空指针类型 / Whether `Decayed` is a data pointer or `std::nullptr_t`.
-  static constexpr bool is_pointer_like =
+  static constexpr bool IS_POINTER_LIKE =
       (std::is_pointer_v<Decayed> &&
        !std::is_function_v<std::remove_pointer_t<Decayed>>) ||
       std::is_same_v<Decayed, std::nullptr_t>;
   /// 是否可作字符格式输出 / Whether `Normalized` is integral and character-compatible.
-  static constexpr bool is_character_like = std::is_integral_v<Normalized>;
+  static constexpr bool IS_CHARACTER_LIKE = std::is_integral_v<Normalized>;
   /// 是否为 `float` 或 `double` / Whether `Decayed` is `float` or `double`.
-  static constexpr bool is_float =
+  static constexpr bool IS_FLOAT =
       std::is_same_v<Decayed, float> || std::is_same_v<Decayed, double>;
   /// 是否为 `long double` / Whether `Decayed` is `long double`.
-  static constexpr bool is_long_double = std::is_same_v<Decayed, long double>;
+  static constexpr bool IS_LONG_DOUBLE = std::is_same_v<Decayed, long double>;
 
   /**
    * @brief 判断当前 C++ 实参类型是否满足某条编译期匹配规则 / Returns whether this C++
@@ -78,55 +78,55 @@ struct TypeTraits
    */
   [[nodiscard]] static consteval bool MatchesRule(FormatArgumentRule rule)
   {
-    if (rule == FormatArgumentRule::None)
+    if (rule == FormatArgumentRule::NONE)
     {
       return true;
     }
 
     switch (rule)
     {
-      case FormatArgumentRule::SignedAny:
-        return is_default_signed_integer;
-      case FormatArgumentRule::SignedChar:
+      case FormatArgumentRule::SIGNED_ANY:
+        return IS_DEFAULT_SIGNED_INTEGER;
+      case FormatArgumentRule::SIGNED_CHAR:
         return std::is_same_v<Normalized, signed char>;
-      case FormatArgumentRule::SignedShort:
+      case FormatArgumentRule::SIGNED_SHORT:
         return std::is_same_v<Normalized, short>;
-      case FormatArgumentRule::SignedLong:
+      case FormatArgumentRule::SIGNED_LONG:
         return std::is_same_v<Normalized, long>;
-      case FormatArgumentRule::SignedLongLong:
+      case FormatArgumentRule::SIGNED_LONG_LONG:
         return std::is_same_v<Normalized, long long>;
-      case FormatArgumentRule::SignedIntMax:
+      case FormatArgumentRule::SIGNED_INT_MAX:
         return std::is_same_v<Normalized, intmax_t>;
-      case FormatArgumentRule::SignedSize:
+      case FormatArgumentRule::SIGNED_SIZE:
         return std::is_same_v<Normalized, std::make_signed_t<size_t>>;
-      case FormatArgumentRule::SignedPtrDiff:
+      case FormatArgumentRule::SIGNED_PTR_DIFF:
         return std::is_same_v<Normalized, ptrdiff_t>;
-      case FormatArgumentRule::UnsignedAny:
-        return is_default_unsigned_integer;
-      case FormatArgumentRule::UnsignedChar:
+      case FormatArgumentRule::UNSIGNED_ANY:
+        return IS_DEFAULT_UNSIGNED_INTEGER;
+      case FormatArgumentRule::UNSIGNED_CHAR:
         return std::is_same_v<Normalized, unsigned char>;
-      case FormatArgumentRule::UnsignedShort:
+      case FormatArgumentRule::UNSIGNED_SHORT:
         return std::is_same_v<Normalized, unsigned short>;
-      case FormatArgumentRule::UnsignedLong:
+      case FormatArgumentRule::UNSIGNED_LONG:
         return std::is_same_v<Normalized, unsigned long>;
-      case FormatArgumentRule::UnsignedLongLong:
+      case FormatArgumentRule::UNSIGNED_LONG_LONG:
         return std::is_same_v<Normalized, unsigned long long>;
-      case FormatArgumentRule::UnsignedIntMax:
+      case FormatArgumentRule::UNSIGNED_INT_MAX:
         return std::is_same_v<Normalized, uintmax_t>;
-      case FormatArgumentRule::UnsignedSize:
+      case FormatArgumentRule::UNSIGNED_SIZE:
         return std::is_same_v<Normalized, size_t>;
-      case FormatArgumentRule::UnsignedPtrDiff:
+      case FormatArgumentRule::UNSIGNED_PTR_DIFF:
         return std::is_same_v<Normalized, std::make_unsigned_t<ptrdiff_t>>;
-      case FormatArgumentRule::Pointer:
-        return is_pointer_like;
-      case FormatArgumentRule::Character:
-        return is_character_like;
-      case FormatArgumentRule::String:
-        return is_string_like;
-      case FormatArgumentRule::Float:
-        return is_float;
-      case FormatArgumentRule::LongDouble:
-        return is_long_double;
+      case FormatArgumentRule::POINTER:
+        return IS_POINTER_LIKE;
+      case FormatArgumentRule::CHARACTER:
+        return IS_CHARACTER_LIKE;
+      case FormatArgumentRule::STRING:
+        return IS_STRING_LIKE;
+      case FormatArgumentRule::FLOAT:
+        return IS_FLOAT;
+      case FormatArgumentRule::LONG_DOUBLE:
+        return IS_LONG_DOUBLE;
       default:
         return false;
     }

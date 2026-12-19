@@ -46,8 +46,8 @@ namespace
 constexpr uint32_t DEFAULT_LINE_FITTING_VREF_MV = 1100U;
 constexpr int64_t ONESHOT_CONVERT_TIMEOUT_US = 2000LL;
 #if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED && (SOC_ADC_PERIPH_NUM > 1)
-StaticSemaphore_t g_shared_oneshot_mutex_buf;
-SemaphoreHandle_t g_shared_oneshot_mutex = nullptr;
+StaticSemaphore_t shared_oneshot_mutex_buf;
+SemaphoreHandle_t shared_oneshot_mutex = nullptr;
 #endif
 
 bool ConvertOneshotBounded(adc_oneshot_hal_ctx_t* hal, int& out_raw)
@@ -271,8 +271,8 @@ float ESP32ADC::ReadChannel(uint8_t idx)
   }
 
 #if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED && (SOC_ADC_PERIPH_NUM > 1)
-  if ((g_shared_oneshot_mutex == nullptr) ||
-      (xSemaphoreTake(g_shared_oneshot_mutex, portMAX_DELAY) != pdTRUE))
+  if ((shared_oneshot_mutex == nullptr) ||
+      (xSemaphoreTake(shared_oneshot_mutex, portMAX_DELAY) != pdTRUE))
   {
     return 0.f;
   }
@@ -280,13 +280,13 @@ float ESP32ADC::ReadChannel(uint8_t idx)
   // on either unit cannot touch shared APB_SARADC registers mid-conversion.
   if (adc_lock_try_acquire(ADC_UNIT_1) != ESP_OK)
   {
-    (void)xSemaphoreGive(g_shared_oneshot_mutex);
+    (void)xSemaphoreGive(shared_oneshot_mutex);
     return 0.f;
   }
   if (adc_lock_try_acquire(ADC_UNIT_2) != ESP_OK)
   {
     (void)adc_lock_release(ADC_UNIT_1);
-    (void)xSemaphoreGive(g_shared_oneshot_mutex);
+    (void)xSemaphoreGive(shared_oneshot_mutex);
     return 0.f;
   }
 #else
@@ -357,7 +357,7 @@ float ESP32ADC::ReadChannel(uint8_t idx)
   const esp_err_t unlock_err_1 = adc_lock_release(ADC_UNIT_1);
   const esp_err_t unlock_err =
       ((unlock_err_1 == ESP_OK) && (unlock_err_2 == ESP_OK)) ? ESP_OK : ESP_FAIL;
-  (void)xSemaphoreGive(g_shared_oneshot_mutex);
+  (void)xSemaphoreGive(shared_oneshot_mutex);
 #else
   const esp_err_t unlock_err = adc_lock_release(unit_);
 #endif
@@ -374,11 +374,11 @@ float ESP32ADC::ReadChannel(uint8_t idx)
 bool ESP32ADC::EnsureSharedOneshotMutex()
 {
   portENTER_CRITICAL(&rtc_spinlock);
-  if (g_shared_oneshot_mutex == nullptr)
+  if (shared_oneshot_mutex == nullptr)
   {
-    g_shared_oneshot_mutex = xSemaphoreCreateMutexStatic(&g_shared_oneshot_mutex_buf);
+    shared_oneshot_mutex = xSemaphoreCreateMutexStatic(&shared_oneshot_mutex_buf);
   }
-  const bool ok = (g_shared_oneshot_mutex != nullptr);
+  const bool ok = (shared_oneshot_mutex != nullptr);
   portEXIT_CRITICAL(&rtc_spinlock);
   return ok;
 }

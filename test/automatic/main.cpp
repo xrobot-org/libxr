@@ -210,7 +210,7 @@ struct GroupedTestCase
   TestCase test_case;
 };
 
-constexpr GroupedTestCase kMainTestCases[] = {
+constexpr GroupedTestCase MAIN_TEST_CASES[] = {
     {"timer_tests", {"timer_semantics", &RunVoidEntry<test_timer_semantics>, true}},
     {"timer_tests", {"timer_scheduler", &RunVoidEntry<test_timer_scheduler>, true}},
     {"linux_uart_tests",
@@ -378,7 +378,7 @@ int main(int argc, char** argv)
   }
 
   const char* current_group = nullptr;
-  for (const auto& entry : kMainTestCases)
+  for (const auto& entry : MAIN_TEST_CASES)
   {
     if (selected && std::strcmp(selected, entry.test_case.name) != 0)
     {

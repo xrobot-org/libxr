@@ -73,8 +73,8 @@ class Timebase
       return;
     }
 
-    const uint64_t START = static_cast<uint64_t>(Timebase::GetMicroseconds());
-    while ((static_cast<uint64_t>(Timebase::GetMicroseconds()) - START) < us)
+    const uint64_t start = static_cast<uint64_t>(Timebase::GetMicroseconds());
+    while ((static_cast<uint64_t>(Timebase::GetMicroseconds()) - start) < us)
     {
       // busy-wait
     }

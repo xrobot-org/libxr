@@ -249,7 +249,7 @@ class EllipsoidFit
 
     const Scalar col_scale[UNKNOWNS] = {inv_ly2, inv_lz2, inv_lx,
                                         inv_ly,  inv_lz,  static_cast<Scalar>(1)};
-    Scalar m_norm[UNKNOWNS][UNKNOWNS];
+    Scalar normalized_matrix[UNKNOWNS][UNKNOWNS];
     Scalar rhs_norm[UNKNOWNS];
     for (size_t r = 0; r < UNKNOWNS; r++)
     {
@@ -260,8 +260,8 @@ class EllipsoidFit
         {
           return false;
         }
-        m_norm[r][c] = val;
-        m_norm[c][r] = val;
+        normalized_matrix[r][c] = val;
+        normalized_matrix[c][r] = val;
       }
       const Scalar rhs_val = (rhs_[r] * inv) * col_scale[r] * inv_lx2;
       if (!std::isfinite(rhs_val))
@@ -274,11 +274,12 @@ class EllipsoidFit
     Scalar eq[UNKNOWNS];
     for (size_t k = 0; k < UNKNOWNS; k++)
     {
-      if (!(m_norm[k][k] > static_cast<Scalar>(0)) || !std::isfinite(m_norm[k][k]))
+      if (!(normalized_matrix[k][k] > static_cast<Scalar>(0)) ||
+          !std::isfinite(normalized_matrix[k][k]))
       {
         return false;
       }
-      eq[k] = static_cast<Scalar>(1) / std::sqrt(m_norm[k][k]);
+      eq[k] = static_cast<Scalar>(1) / std::sqrt(normalized_matrix[k][k]);
       if (!std::isfinite(eq[k]) || !(eq[k] > static_cast<Scalar>(0)))
       {
         return false;
@@ -290,7 +291,7 @@ class EllipsoidFit
     {
       for (size_t c = 0; c < UNKNOWNS; c++)
       {
-        m[r][c] = m_norm[r][c] * eq[r] * eq[c];
+        m[r][c] = normalized_matrix[r][c] * eq[r] * eq[c];
       }
       m[r][UNKNOWNS] = rhs_norm[r] * eq[r];
     }
@@ -301,27 +302,27 @@ class EllipsoidFit
       return false;
     }
 
-    Scalar s_norm[UNKNOWNS];
+    Scalar normalized_solution[UNKNOWNS];
     for (size_t k = 0; k < UNKNOWNS; k++)
     {
-      s_norm[k] = u[k] * eq[k];
-      if (!std::isfinite(s_norm[k]))
+      normalized_solution[k] = u[k] * eq[k];
+      if (!std::isfinite(normalized_solution[k]))
       {
         return false;
       }
     }
 
-    const Scalar a_n = s_norm[0];
-    const Scalar b_n = s_norm[1];
+    const Scalar a_n = normalized_solution[0];
+    const Scalar b_n = normalized_solution[1];
     if (!(a_n > static_cast<Scalar>(0)) || !(b_n > static_cast<Scalar>(0)))
     {
       return false;
     }
 
-    const Scalar u0 = -s_norm[2] * half;
-    const Scalar v0 = -s_norm[3] * half / a_n;
-    const Scalar w0 = -s_norm[4] * half / b_n;
-    const Scalar r2_u = u0 * u0 + a_n * v0 * v0 + b_n * w0 * w0 - s_norm[5];
+    const Scalar u0 = -normalized_solution[2] * half;
+    const Scalar v0 = -normalized_solution[3] * half / a_n;
+    const Scalar w0 = -normalized_solution[4] * half / b_n;
+    const Scalar r2_u = u0 * u0 + a_n * v0 * v0 + b_n * w0 * w0 - normalized_solution[5];
     if (!(r2_u > static_cast<Scalar>(0)) || !std::isfinite(r2_u))
     {
       return false;
@@ -346,9 +347,9 @@ class EllipsoidFit
       Scalar row = static_cast<Scalar>(0);
       for (size_t c = 0; c < UNKNOWNS; c++)
       {
-        row += m_norm[r][c] * s_norm[c];
+        row += normalized_matrix[r][c] * normalized_solution[c];
       }
-      sse_norm += s_norm[r] * (row - static_cast<Scalar>(2) * rhs_norm[r]);
+      sse_norm += normalized_solution[r] * (row - static_cast<Scalar>(2) * rhs_norm[r]);
     }
     const Scalar res = sse_norm > static_cast<Scalar>(0)
                            ? std::sqrt(sse_norm) * lx * half / ru

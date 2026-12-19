@@ -141,11 +141,11 @@ class Endpoint
   {
   }
 
-  LinuxCANFD& can() { return can_; }
-  FrameQueue& queue() { return queue_; }
-  void set_mode(SinkMode mode) { mode_.store(mode, std::memory_order_release); }
+  LinuxCANFD& Can() { return can_; }
+  FrameQueue& Queue() { return queue_; }
+  void SetMode(SinkMode mode) { mode_.store(mode, std::memory_order_release); }
 
-  void reset()
+  void Reset()
   {
     queue_.Reset();
     calls_.store(0, std::memory_order_relaxed);
@@ -153,9 +153,9 @@ class Endpoint
     send_result_.store(0, std::memory_order_relaxed);
   }
 
-  uint32_t calls() const { return calls_.load(std::memory_order_acquire); }
-  int close_result() const { return close_result_.load(std::memory_order_acquire); }
-  int send_result() const { return send_result_.load(std::memory_order_acquire); }
+  uint32_t Calls() const { return calls_.load(std::memory_order_acquire); }
+  int CloseResult() const { return close_result_.load(std::memory_order_acquire); }
+  int SendResult() const { return send_result_.load(std::memory_order_acquire); }
 
   void Register()
   {
@@ -306,8 +306,8 @@ void OpenPair(Endpoint& a, Endpoint& b)
 
 void ClosePair(Endpoint& a, Endpoint& b)
 {
-  (void)a.can().Close();
-  (void)b.can().Close();
+  (void)a.Can().Close();
+  (void)b.Can().Close();
 }
 
 /// 收发一帧经典 CAN 并逐字段核对 / Send one classic frame and verify every field.
@@ -323,18 +323,18 @@ void CheckClassicFrame(Endpoint& tx, Endpoint& rx, uint32_t id, CAN::Type type,
     pack.data[i] = static_cast<uint8_t>(id + i * 7U + 3U);
   }
 
-  rx.reset();
-  tx.reset();
-  TEST_ASSERT(tx.can().AddMessage(pack) == ErrorCode::OK);
+  rx.Reset();
+  tx.Reset();
+  TEST_ASSERT(tx.Can().AddMessage(pack) == ErrorCode::OK);
 
   Frame received;
-  TEST_ASSERT(rx.queue().Wait(received));
+  TEST_ASSERT(rx.Queue().Wait(received));
   TEST_ASSERT(!received.fd);
   TEST_ASSERT(received.id == id);
   TEST_ASSERT(received.type == type);
   TEST_ASSERT(received.len == dlc);
   TEST_ASSERT(dlc == 0 || std::memcmp(received.data, pack.data, dlc) == 0);
-  TEST_ASSERT(tx.queue().Empty());
+  TEST_ASSERT(tx.Queue().Empty());
 }
 
 /// 收发一帧远程帧并核对类型与 DLC / Send one remote frame and verify type and DLC.
@@ -346,11 +346,11 @@ void CheckRemoteFrame(Endpoint& tx, Endpoint& rx, uint32_t id, CAN::Type type,
   pack.type = type;
   pack.dlc = dlc;
 
-  rx.reset();
-  TEST_ASSERT(tx.can().AddMessage(pack) == ErrorCode::OK);
+  rx.Reset();
+  TEST_ASSERT(tx.Can().AddMessage(pack) == ErrorCode::OK);
 
   Frame received;
-  TEST_ASSERT(rx.queue().Wait(received));
+  TEST_ASSERT(rx.Queue().Wait(received));
   TEST_ASSERT(!received.fd);
   TEST_ASSERT(received.id == id);
   TEST_ASSERT(received.type == type);
@@ -370,11 +370,11 @@ void CheckFdFrame(Endpoint& tx, Endpoint& rx, uint32_t id, CAN::Type type, uint8
     pack.data[i] = static_cast<uint8_t>(i * 11U + 5U);
   }
 
-  rx.reset();
-  TEST_ASSERT(tx.can().AddMessage(pack) == ErrorCode::OK);
+  rx.Reset();
+  TEST_ASSERT(tx.Can().AddMessage(pack) == ErrorCode::OK);
 
   Frame received;
-  TEST_ASSERT(rx.queue().Wait(received));
+  TEST_ASSERT(rx.Queue().Wait(received));
   TEST_ASSERT(received.fd);
   TEST_ASSERT(received.id == id);
   TEST_ASSERT(received.type == type);
@@ -415,14 +415,14 @@ void TestConstructorWaitsForUp(const TestConfig& config)
 void TestLifecycle(const TestConfig& config)
 {
   Endpoint endpoint(config.a, true, false);
-  TEST_ASSERT(endpoint.can().Close() == ErrorCode::OK);
+  TEST_ASSERT(endpoint.Can().Close() == ErrorCode::OK);
 
   CAN::ClassicPack pack{};
   pack.id = 0x100;
   pack.type = CAN::Type::STANDARD;
   pack.dlc = 1;
-  TEST_ASSERT(endpoint.can().AddMessage(pack) == ErrorCode::STATE_ERR);
-  TEST_ASSERT(endpoint.can().Close() == ErrorCode::OK);
+  TEST_ASSERT(endpoint.Can().AddMessage(pack) == ErrorCode::STATE_ERR);
+  TEST_ASSERT(endpoint.Can().Close() == ErrorCode::OK);
 }
 
 /// 非法配置在触碰链路前就会被拒绝，不需要 CAP_NET_ADMIN。
@@ -434,28 +434,28 @@ void TestConfigValidation(const TestConfig& config)
   CAN::Configuration invalid_classic{};
   invalid_classic.bitrate = 500000;
   invalid_classic.sample_point = 1.5f;
-  TEST_ASSERT(endpoint.can().SetConfig(invalid_classic) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(endpoint.Can().SetConfig(invalid_classic) == ErrorCode::ARG_ERR);
 
   FDCAN::Configuration data_without_fd{};
   data_without_fd.bitrate = 500000;
   data_without_fd.data_bitrate = 2000000;
-  TEST_ASSERT(endpoint.can().SetConfig(data_without_fd) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(endpoint.Can().SetConfig(data_without_fd) == ErrorCode::ARG_ERR);
 
   FDCAN::Configuration incomplete_timing{};
   incomplete_timing.bit_timing.brp = 2;
-  TEST_ASSERT(endpoint.can().SetConfig(incomplete_timing) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(endpoint.Can().SetConfig(incomplete_timing) == ErrorCode::ARG_ERR);
 
   CAN::Configuration explicit_timing{};
   explicit_timing.bit_timing = {2, 1, 5, 2, 1};
-  TEST_ASSERT(endpoint.can().SetConfig(explicit_timing) == ErrorCode::NOT_SUPPORT);
+  TEST_ASSERT(endpoint.Can().SetConfig(explicit_timing) == ErrorCode::NOT_SUPPORT);
   explicit_timing.bitrate = 500000;
-  TEST_ASSERT(endpoint.can().SetConfig(explicit_timing) == ErrorCode::NOT_SUPPORT);
+  TEST_ASSERT(endpoint.Can().SetConfig(explicit_timing) == ErrorCode::NOT_SUPPORT);
 
   FDCAN::Configuration explicit_data{};
   explicit_data.bitrate = 500000;
   explicit_data.fd_mode.fd_enabled = true;
   explicit_data.data_timing = {2, 1, 5, 2, 1};
-  TEST_ASSERT(endpoint.can().SetConfig(explicit_data) == ErrorCode::NOT_SUPPORT);
+  TEST_ASSERT(endpoint.Can().SetConfig(explicit_data) == ErrorCode::NOT_SUPPORT);
 }
 
 void TestClassicTraffic(const TestConfig& config, bool with_remote)
@@ -493,8 +493,8 @@ void TestFdTraffic(const TestConfig& config)
   Endpoint a(config.a, true, true);
   Endpoint b(config.b, true, true);
   OpenPair(a, b);
-  TEST_ASSERT(a.can().SupportsFD());
-  TEST_ASSERT(b.can().SupportsFD());
+  TEST_ASSERT(a.Can().SupportsFD());
+  TEST_ASSERT(b.Can().SupportsFD());
 
   const uint8_t lengths[] = {0, 1, 2, 4, 8, 9, 12, 16, 20, 24, 32, 48, 64};
   for (const uint8_t len : lengths)
@@ -512,13 +512,13 @@ void TestFdNotSupported(const TestConfig& config)
   Endpoint a(config.a, false, false);
   Endpoint b(config.b, false, false);
   OpenPair(a, b);
-  TEST_ASSERT(!a.can().SupportsFD());
+  TEST_ASSERT(!a.Can().SupportsFD());
 
   FDCAN::FDPack pack{};
   pack.id = 0x1A1;
   pack.type = CAN::Type::STANDARD;
   pack.len = 8;
-  TEST_ASSERT(a.can().AddMessage(pack) == ErrorCode::NOT_SUPPORT);
+  TEST_ASSERT(a.Can().AddMessage(pack) == ErrorCode::NOT_SUPPORT);
   ClosePair(a, b);
 }
 
@@ -529,30 +529,30 @@ void TestCallbackReentry(const TestConfig& config)
   OpenPair(a, b);
 
   // 回调内调用 Close 必须返回 BUSY / Close from the RX callback must report BUSY.
-  b.set_mode(SinkMode::CLOSE_IN_CALLBACK);
+  b.SetMode(SinkMode::CLOSE_IN_CALLBACK);
   CAN::ClassicPack pack{};
   pack.id = 0x200;
   pack.type = CAN::Type::STANDARD;
   pack.dlc = 1;
-  TEST_ASSERT(a.can().AddMessage(pack) == ErrorCode::OK);
-  for (uint32_t waited = 0; waited < WAIT_TIMEOUT_MS && b.calls() == 0; ++waited)
+  TEST_ASSERT(a.Can().AddMessage(pack) == ErrorCode::OK);
+  for (uint32_t waited = 0; waited < WAIT_TIMEOUT_MS && b.Calls() == 0; ++waited)
   {
     usleep(1000);
   }
-  TEST_ASSERT(b.calls() > 0);
-  TEST_ASSERT(b.close_result() == static_cast<int>(ErrorCode::BUSY));
+  TEST_ASSERT(b.Calls() > 0);
+  TEST_ASSERT(b.CloseResult() == static_cast<int>(ErrorCode::BUSY));
 
   // 回调内发送必须成功，且对端能收到 / Sending from the callback must reach the peer.
-  b.set_mode(SinkMode::SEND_IN_CALLBACK);
-  a.reset();
-  TEST_ASSERT(a.can().AddMessage(pack) == ErrorCode::OK);
-  for (uint32_t waited = 0; waited < WAIT_TIMEOUT_MS && b.calls() < 2; ++waited)
+  b.SetMode(SinkMode::SEND_IN_CALLBACK);
+  a.Reset();
+  TEST_ASSERT(a.Can().AddMessage(pack) == ErrorCode::OK);
+  for (uint32_t waited = 0; waited < WAIT_TIMEOUT_MS && b.Calls() < 2; ++waited)
   {
     usleep(1000);
   }
   Frame reply;
-  TEST_ASSERT(b.send_result() == static_cast<int>(ErrorCode::OK));
-  TEST_ASSERT(a.queue().Wait(reply));
+  TEST_ASSERT(b.SendResult() == static_cast<int>(ErrorCode::OK));
+  TEST_ASSERT(a.Queue().Wait(reply));
   TEST_ASSERT(reply.id == 0x7FE);
 
   ClosePair(a, b);
@@ -562,7 +562,7 @@ void TestErrorState(const TestConfig& config)
 {
   Endpoint a(config.a, true, false);
   CAN::ErrorState state{};
-  const ErrorCode code = a.can().GetErrorState(state);
+  const ErrorCode code = a.Can().GetErrorState(state);
   TEST_ASSERT(code == ErrorCode::OK);
   TEST_ASSERT(state.tx_error_counter <= 255);
 }
@@ -572,7 +572,7 @@ void TestConcurrentSenders(const TestConfig& config)
   Endpoint a(config.a, true, false);
   Endpoint b(config.b, true, false);
   OpenPair(a, b);
-  b.reset();
+  b.Reset();
 
   constexpr uint32_t PER_THREAD = 200;
   auto sender = [&a](uint32_t thread_id)
@@ -585,7 +585,7 @@ void TestConcurrentSenders(const TestConfig& config)
       pack.dlc = 4;
       const uint32_t value = (thread_id << 16) | i;
       std::memcpy(pack.data, &value, sizeof(value));
-      while (a.can().AddMessage(pack) == ErrorCode::FULL)
+      while (a.Can().AddMessage(pack) == ErrorCode::FULL)
       {
         usleep(50);
       }
@@ -599,12 +599,12 @@ void TestConcurrentSenders(const TestConfig& config)
 
   uint32_t received = 0;
   Frame frame;
-  while (received < 2 * PER_THREAD && b.queue().Wait(frame, 200))
+  while (received < 2 * PER_THREAD && b.Queue().Wait(frame, 200))
   {
     ++received;
   }
   TEST_ASSERT(received == 2 * PER_THREAD);
-  TEST_ASSERT(!b.queue().Overflowed());
+  TEST_ASSERT(!b.Queue().Overflowed());
 
   ClosePair(a, b);
 }

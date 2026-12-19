@@ -36,19 +36,19 @@ using namespace LibXRPrintConfigTest;
 static_assert(LibXR::Format<"{}">::Matches<int>());
 static_assert(LibXR::Format<"{:d}">::Matches<int>());
 static_assert(LibXR::Format<"{:f}">::Matches<float>());
-static_assert(PrintfSourceError<"%d %f %%">() == Printf::Error::None);
+static_assert(PrintfSourceError<"%d %f %%">() == Printf::Error::NONE);
 
 // Brace source analysis：被关闭的语法在参数匹配前就应返回对应错误。
 // Brace source analysis: disabled syntax should fail before argument matching.
-static_assert(FormatSourceError<"{:5d}">() == Error::InvalidSpecifier);
-static_assert(FormatSourceError<"{:.2f}">() == Error::InvalidSpecifier);
-static_assert(FormatSourceError<"{:#x}">() == Error::InvalidSpecifier);
-static_assert(FormatSourceError<"{0}">() == Error::ManualIndexingDisabled);
-static_assert(FormatSourceError<"{1:d}">() == Error::ManualIndexingDisabled);
+static_assert(FormatSourceError<"{:5d}">() == Error::INVALID_SPECIFIER);
+static_assert(FormatSourceError<"{:.2f}">() == Error::INVALID_SPECIFIER);
+static_assert(FormatSourceError<"{:#x}">() == Error::INVALID_SPECIFIER);
+static_assert(FormatSourceError<"{0}">() == Error::MANUAL_INDEXING_DISABLED);
+static_assert(FormatSourceError<"{1:d}">() == Error::MANUAL_INDEXING_DISABLED);
 
 // Printf source analysis：宽度、精度、alternate 和 positional 各自返回禁用错误。
 // Printf source analysis: width, precision, alternate, and positional syntax each fail.
-static_assert(PrintfSourceError<"%5d">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%.2f">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%#x">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%1$d">() == Printf::Error::PositionalArgumentDisabled);
+static_assert(PrintfSourceError<"%5d">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%.2f">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%#x">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%1$d">() == Printf::Error::POSITIONAL_ARGUMENT_DISABLED);

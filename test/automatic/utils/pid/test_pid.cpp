@@ -15,7 +15,7 @@
 #include "test.hpp"
 #include "test_assert.hpp"
 
-static inline bool near(double a, double b, double eps = 1e-6)
+static inline bool Near(double a, double b, double eps = 1e-6)
 {
   return std::abs(a - b) <= eps;
 }
@@ -35,11 +35,11 @@ void RunPidResponseTests()
 
     LibXR::PID<> pid(param);
 
-    const double OUT1 = pid.Calculate(1.0, 0.0, 0.1);
-    TEST_ASSERT(equal(OUT1, 2.05));
+    const double ou_t1 = pid.Calculate(1.0, 0.0, 0.1);
+    TEST_ASSERT(Equal(ou_t1, 2.05));
 
-    const double OUT2 = pid.Calculate(1.0, 0.0, 0.1);
-    TEST_ASSERT(equal(OUT2, 2.1));
+    const double ou_t2 = pid.Calculate(1.0, 0.0, 0.1);
+    TEST_ASSERT(Equal(ou_t2, 2.1));
 
     for (int i = 0; i < 50; ++i)
     {
@@ -60,10 +60,10 @@ void RunPidResponseTests()
 
     LibXR::PID<> pid(param);
 
-    const double OUT = pid.Calculate(1.0, 0.0, 0.1);
-    TEST_ASSERT(std::abs(OUT) <= param.out_limit + 1e-6);
-    TEST_ASSERT(near(OUT, 1.0, 1e-6));
-    TEST_ASSERT(near(pid.LastOutput(), 1.0, 1e-6));
+    const double out = pid.Calculate(1.0, 0.0, 0.1);
+    TEST_ASSERT(std::abs(out) <= param.out_limit + 1e-6);
+    TEST_ASSERT(Near(out, 1.0, 1e-6));
+    TEST_ASSERT(Near(pid.LastOutput(), 1.0, 1e-6));
   }
   // 3) Anti-windup gating: saturation prevents windup
   {
@@ -100,8 +100,8 @@ void RunPidResponseTests()
     LibXR::PID<> pid(param);
     pid.SetIntegralError(1.0);  // start saturated from I term
 
-    const double OUT0 = pid.Calculate(0.0, 0.0, 0.1);
-    TEST_ASSERT(std::abs(OUT0) <= param.out_limit + 1e-6);
+    const double ou_t0 = pid.Calculate(0.0, 0.0, 0.1);
+    TEST_ASSERT(std::abs(ou_t0) <= param.out_limit + 1e-6);
 
     // Apply negative error to drive integral down (unwind).
     for (int i = 0; i < 10; ++i)
@@ -128,8 +128,8 @@ void RunPidResponseTests()
     // I: i_ = 0 + 1*0.1 = 0.1 => i_out = 0.1*0.5 = 0.05
     // D: fb_dot=10 => fb_d_k=10 => d_out = 10*0.1 = 1.0
     // out = p*e_k + i_out - d_out = 2 + 0.05 - 1.0 = 1.05
-    const double OUT = pid.Calculate(1.0, 0.0, 10.0, 0.1);
-    TEST_ASSERT(near(OUT, 1.05, 1e-6));
+    const double out = pid.Calculate(1.0, 0.0, 10.0, 0.1);
+    TEST_ASSERT(Near(out, 1.05, 1e-6));
   }
   //
 }
@@ -150,7 +150,7 @@ void RunPidStateTests()
 
     (void)pid.Calculate(0.0, 0.3, 0.1);
     // eps 放宽：兼容默认 Scalar 为 float 的实现
-    TEST_ASSERT(near(pid.LastFeedback(), 0.3, 1e-6));
+    TEST_ASSERT(Near(pid.LastFeedback(), 0.3, 1e-6));
   }
   // 7) LastDerivative() meaning: stores k * d(fb)/dt (diff mode)
   {
@@ -167,7 +167,7 @@ void RunPidStateTests()
     (void)pid.Calculate(0.0, 0.0, 0.1);  // establishes last_fb = 0
     (void)pid.Calculate(0.0, 1.0, 0.1);  // fb_dot = 10, scaled by k => 20
 
-    TEST_ASSERT(near(pid.LastDerivative(), 20.0, 1e-6));
+    TEST_ASSERT(Near(pid.LastDerivative(), 20.0, 1e-6));
   }
   // 8) Invalid inputs: dt<=0 / NaN return last output
   {
@@ -181,15 +181,15 @@ void RunPidStateTests()
 
     LibXR::PID<> pid(param);
 
-    const double OUT1 = pid.Calculate(1.0, 0.0, 0.1);
-    TEST_ASSERT(std::isfinite(OUT1));
+    const double ou_t1 = pid.Calculate(1.0, 0.0, 0.1);
+    TEST_ASSERT(std::isfinite(ou_t1));
 
-    const double OUT_DT0 = pid.Calculate(1.0, 0.0, 0.0);
-    TEST_ASSERT(near(OUT_DT0, OUT1, 1e-12));
+    const double out_d_t0 = pid.Calculate(1.0, 0.0, 0.0);
+    TEST_ASSERT(Near(out_d_t0, ou_t1, 1e-12));
 
-    const double STD_NAN = std::numeric_limits<double>::quiet_NaN();
-    const double OUT_NAN = pid.Calculate(STD_NAN, 0.0, 0.1);
-    TEST_ASSERT(near(OUT_NAN, OUT1, 1e-12));
+    const double std_nan = std::numeric_limits<double>::quiet_NaN();
+    const double out_nan = pid.Calculate(std_nan, 0.0, 0.1);
+    TEST_ASSERT(Near(out_nan, ou_t1, 1e-12));
   }
   // 9) Reset clears states
   {
@@ -206,11 +206,11 @@ void RunPidStateTests()
     (void)pid.Calculate(1.0, 0.0, 0.1);
     pid.Reset();
 
-    TEST_ASSERT(near(pid.GetIntegralError(), 0.0, 1e-12));
-    TEST_ASSERT(near(pid.LastError(), 0.0, 1e-12));
-    TEST_ASSERT(near(pid.LastFeedback(), 0.0, 1e-12));
-    TEST_ASSERT(near(pid.LastOutput(), 0.0, 1e-12));
-    TEST_ASSERT(near(pid.LastDerivative(), 0.0, 1e-12));
+    TEST_ASSERT(Near(pid.GetIntegralError(), 0.0, 1e-12));
+    TEST_ASSERT(Near(pid.LastError(), 0.0, 1e-12));
+    TEST_ASSERT(Near(pid.LastFeedback(), 0.0, 1e-12));
+    TEST_ASSERT(Near(pid.LastOutput(), 0.0, 1e-12));
+    TEST_ASSERT(Near(pid.LastDerivative(), 0.0, 1e-12));
   }
   // 10) Semantics: i_limit==0 disables I and forces i_ = 0
   {
@@ -227,8 +227,8 @@ void RunPidStateTests()
     pid.SetIntegralError(1.0);  // even if preset, Calculate() should clear it
     (void)pid.Calculate(1.0, 0.0, 0.1);
 
-    TEST_ASSERT(near(pid.GetIntegralError(), 0.0, 1e-12));
-    TEST_ASSERT(near(pid.LastOutput(), 0.0, 1e-12));
+    TEST_ASSERT(Near(pid.GetIntegralError(), 0.0, 1e-12));
+    TEST_ASSERT(Near(pid.LastOutput(), 0.0, 1e-12));
   }
   // 11) Behavior: out_limit==0 disables output clamping
   {
@@ -242,9 +242,9 @@ void RunPidStateTests()
 
     LibXR::PID<> pid(param);
 
-    const double OUT = pid.Calculate(1.0, 0.0, 0.1);
-    TEST_ASSERT(near(OUT, 100.0, 1e-6));
-    TEST_ASSERT(near(pid.LastOutput(), 100.0, 1e-6));
+    const double out = pid.Calculate(1.0, 0.0, 0.1);
+    TEST_ASSERT(Near(out, 100.0, 1e-6));
+    TEST_ASSERT(Near(pid.LastOutput(), 100.0, 1e-6));
   }
   //
 }
@@ -264,21 +264,21 @@ void RunPidCycleTests()
     param.i_limit = static_cast<S>(0.0);
     param.out_limit = static_cast<S>(0.0);
 
-    const S SP =
+    const S sp =
         static_cast<S>(1000.0);  // 明显超出常见周期范围，应该触发 CycleValue wrap
-    const S FB = static_cast<S>(0.2);
-    const S DT = static_cast<S>(0.1);
+    const S fb = static_cast<S>(0.2);
+    const S dt = static_cast<S>(0.1);
 
     // cycle = false: err = sp - fb
     {
       param.cycle = false;
       LibXR::PID<> pid(param);
 
-      const double OUT = pid.Calculate(SP, FB, DT);
-      const double EXPECT = static_cast<double>(SP - FB);
+      const double out = pid.Calculate(sp, fb, dt);
+      const double expect = static_cast<double>(sp - fb);
 
-      TEST_ASSERT(near(OUT, EXPECT, 1e-6));
-      TEST_ASSERT(near(pid.LastError(), EXPECT, 1e-6));
+      TEST_ASSERT(Near(out, expect, 1e-6));
+      TEST_ASSERT(Near(pid.LastError(), expect, 1e-6));
     }
 
     // cycle = true: err = CycleValue(sp) - fb
@@ -286,15 +286,15 @@ void RunPidCycleTests()
       param.cycle = true;
       LibXR::PID<> pid(param);
 
-      const double EXPECT_CYCLE = static_cast<double>(LibXR::CycleValue<S>(SP) - FB);
-      const double EXPECT_LINEAR = static_cast<double>(SP - FB);
+      const double expect_cycle = static_cast<double>(LibXR::CycleValue<S>(sp) - fb);
+      const double expect_linear = static_cast<double>(sp - fb);
 
-      TEST_ASSERT(std::isfinite(EXPECT_CYCLE));
-      TEST_ASSERT(std::abs(EXPECT_CYCLE - EXPECT_LINEAR) > 1.0);
+      TEST_ASSERT(std::isfinite(expect_cycle));
+      TEST_ASSERT(std::abs(expect_cycle - expect_linear) > 1.0);
 
-      const double OUT = pid.Calculate(SP, FB, DT);
-      TEST_ASSERT(near(OUT, EXPECT_CYCLE, 1e-6));
-      TEST_ASSERT(near(pid.LastError(), EXPECT_CYCLE, 1e-6));
+      const double out = pid.Calculate(sp, fb, dt);
+      TEST_ASSERT(Near(out, expect_cycle, 1e-6));
+      TEST_ASSERT(Near(pid.LastError(), expect_cycle, 1e-6));
     }
   }
 }

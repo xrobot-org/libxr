@@ -762,14 +762,7 @@ class DFUClass : public DfuInterfaceClassBase
         RefreshDownloadStatus();
         break;
       case DFUState::DFU_MANIFEST_SYNC:
-        if (manifest_started_)
-        {
-          RefreshManifestStatus();
-        }
-        else
-        {
-          StartManifest();
-        }
+        StartManifest();
         break;
       case DFUState::DFU_MANIFEST:
         RefreshManifestStatus();
@@ -796,7 +789,6 @@ class DFUClass : public DfuInterfaceClassBase
     }
     status_ = DFUStatusCode::OK;
     state_ = DFUState::DFU_MANIFEST;
-    manifest_started_ = true;
   }
 
   void RefreshDownloadStatus()
@@ -843,14 +835,12 @@ class DFUClass : public DfuInterfaceClassBase
     }
     // 完成后：能容忍 manifest 的回 IDLE，否则等复位。
     // Done: back to IDLE when manifestation tolerant, otherwise wait for a reset.
-    manifest_started_ = false;
     state_ = caps_.manifestation_tolerant ? DFUState::DFU_IDLE
                                           : DFUState::DFU_MANIFEST_WAIT_RESET;
   }
 
   void ClearErrorState()
   {
-    manifest_started_ = false;
     status_ = DFUStatusCode::OK;
     state_ = DFUState::DFU_IDLE;
     poll_timeout_ms_ = 0U;
@@ -882,9 +872,6 @@ class DFUClass : public DfuInterfaceClassBase
   DFUStatusCode status_ = DFUStatusCode::OK;  ///< 锁存的状态码 / Latched status code
   /// 最近一次报告的 bwPollTimeout / Latest reported bwPollTimeout
   uint32_t poll_timeout_ms_ = 0U;
-  /// MANIFEST-SYNC 是 manifest 之后的那一次（不再启动 manifest）/ This MANIFEST-SYNC
-  /// follows manifestation (do not start it again)
-  bool manifest_started_ = false;
   DFUStatusResponse status_response_{};  ///< GETSTATUS 应答 / GETSTATUS answer
   uint8_t state_response_ = 0U;          ///< GETSTATE 应答 / GETSTATE answer
   /// UPLOAD 应答 / UPLOAD answer

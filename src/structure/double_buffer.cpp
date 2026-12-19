@@ -23,11 +23,11 @@ void DoubleBuffer::Reset()
 void DoubleBuffer::Init(const LibXR::RawData& raw_data)
 {
   constexpr size_t ALIGN = alignof(size_t);
-  const bool EMPTY_STORAGE = (raw_data.addr_ == nullptr) && (raw_data.size_ == 0U);
+  const bool empty_storage = (raw_data.addr_ == nullptr) && (raw_data.size_ == 0U);
 
-  ASSERT(EMPTY_STORAGE || (raw_data.addr_ != nullptr));
+  ASSERT(empty_storage || (raw_data.addr_ != nullptr));
 
-  if (!EMPTY_STORAGE)
+  if (!empty_storage)
   {
     ASSERT(raw_data.size_ > 0U);
     ASSERT((reinterpret_cast<uintptr_t>(raw_data.addr_) % ALIGN) == 0U);
@@ -36,7 +36,7 @@ void DoubleBuffer::Init(const LibXR::RawData& raw_data)
 
   size_ = raw_data.size_ / 2U;
   buffer_[0] = static_cast<uint8_t*>(raw_data.addr_);
-  buffer_[1] = EMPTY_STORAGE ? nullptr : (static_cast<uint8_t*>(raw_data.addr_) + size_);
+  buffer_[1] = empty_storage ? nullptr : (static_cast<uint8_t*>(raw_data.addr_) + size_);
   Reset();
 }
 

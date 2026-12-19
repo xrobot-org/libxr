@@ -31,8 +31,8 @@ static_assert(LibXR::CommonOrdered<int, double>);
 
 void test_def()
 {
-  TEST_ASSERT(equal(LibXR::TWO_PI, LibXR::PI * 2.0));
-  TEST_ASSERT(equal(LibXR::STANDARD_GRAVITY, 9.80665));
+  TEST_ASSERT(Equal(LibXR::TWO_PI, LibXR::PI * 2.0));
+  TEST_ASSERT(Equal(LibXR::STANDARD_GRAVITY, 9.80665));
   TEST_ASSERT(LibXR::ALIGN_SIZE == sizeof(void*));
   TEST_ASSERT(LibXR::CACHE_LINE_SIZE == (sizeof(void*) == 8 ? 64u : 32u));
   TEST_ASSERT(std::string_view(DEF2STR(LIBXR_TEST_TOKEN)) == "LIBXR_TEST_TOKEN");

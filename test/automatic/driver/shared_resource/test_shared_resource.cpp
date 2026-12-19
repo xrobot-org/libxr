@@ -27,8 +27,8 @@ namespace
 
 constexpr int FATAL_EXIT = 77;
 
-constinit LibXR::IndexedResourceRegistry<4U> g_global_indexed_registry{};
-constinit LibXR::SharedIrqTable<4U> g_global_shared_irq{};
+constinit LibXR::IndexedResourceRegistry<4U> global_indexed_registry{};
+constinit LibXR::SharedIrqTable<4U> global_shared_irq{};
 
 struct TraceState
 {
@@ -37,29 +37,29 @@ struct TraceState
   int alt_count{0};
 };
 
-TraceState g_trace{};
+TraceState trace{};
 
-void Slot0Handler() { g_trace.ids[g_trace.count++] = 0; }
-void Slot1Handler() { g_trace.ids[g_trace.count++] = 1; }
-void Slot2Handler() { g_trace.ids[g_trace.count++] = 2; }
-void AltHandler() { g_trace.alt_count += 1; }
+void Slot0Handler() { trace.ids[trace.count++] = 0; }
+void Slot1Handler() { trace.ids[trace.count++] = 1; }
+void Slot2Handler() { trace.ids[trace.count++] = 2; }
+void AltHandler() { trace.alt_count += 1; }
 
-void ResetTrace() { g_trace = TraceState{}; }
+void ResetTrace() { trace = TraceState{}; }
 
 template <typename Func>
 bool EndsFatally(Func&& func)
 {
   std::fflush(nullptr);
-  const pid_t CHILD = fork();
-  TEST_ASSERT(CHILD >= 0);
-  if (CHILD == 0)
+  const pid_t child = fork();
+  TEST_ASSERT(child >= 0);
+  if (child == 0)
   {
     LibXR::TestFatalHook::ArmExitOnFatal(FATAL_EXIT);
     func();
     _exit(0);
   }
   int status = 0;
-  TEST_ASSERT(waitpid(CHILD, &status, 0) == CHILD);
+  TEST_ASSERT(waitpid(child, &status, 0) == child);
   TEST_ASSERT(WIFEXITED(status));
   TEST_ASSERT(WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == FATAL_EXIT);
   return WEXITSTATUS(status) == FATAL_EXIT;
@@ -67,9 +67,9 @@ bool EndsFatally(Func&& func)
 
 void TestIndexedResourceRegistry()
 {
-  TEST_ASSERT(g_global_indexed_registry.Count() == 0U);
-  TEST_ASSERT(!g_global_indexed_registry.IsClaimed(0U));
-  TEST_ASSERT(!g_global_indexed_registry.IsClaimed(99U));
+  TEST_ASSERT(global_indexed_registry.Count() == 0U);
+  TEST_ASSERT(!global_indexed_registry.IsClaimed(0U));
+  TEST_ASSERT(!global_indexed_registry.IsClaimed(99U));
 
   LibXR::IndexedResourceRegistry<3U> reg{};
   reg.Claim(0U, LibXR::ResourceMode::EXCLUSIVE);
@@ -97,8 +97,8 @@ void TestIndexedResourceRegistry()
 
 void TestSharedIrqTable()
 {
-  TEST_ASSERT(g_global_shared_irq.Count() == 0U);
-  TEST_ASSERT(!g_global_shared_irq.DispatchAt(0U));
+  TEST_ASSERT(global_shared_irq.Count() == 0U);
+  TEST_ASSERT(!global_shared_irq.DispatchAt(0U));
 
   LibXR::SharedIrqTable<3U> table{};
   ResetTrace();
@@ -117,9 +117,9 @@ void TestSharedIrqTable()
 
   // 广播分发（跳过未置位的槽 2） / Broadcast Dispatch() skips empty slot 2.
   table.Dispatch();
-  TEST_ASSERT(g_trace.count == 2U);
-  TEST_ASSERT(g_trace.ids[0] == 0);
-  TEST_ASSERT(g_trace.ids[1] == 1);
+  TEST_ASSERT(trace.count == 2U);
+  TEST_ASSERT(trace.ids[0] == 0);
+  TEST_ASSERT(trace.ids[1] == 1);
 
   // O(1) DispatchAt 直取（命中/未注册空槽/越界槽） / O(1) DispatchAt hit, empty, OOB.
   ResetTrace();
@@ -127,16 +127,16 @@ void TestSharedIrqTable()
   TEST_ASSERT(!table.DispatchAt(3U));
   TEST_ASSERT(table.DispatchAt(1U));
   TEST_ASSERT(table.DispatchAt(0U));
-  TEST_ASSERT(g_trace.count == 2U);
-  TEST_ASSERT(g_trace.ids[0] == 1);
-  TEST_ASSERT(g_trace.ids[1] == 0);
+  TEST_ASSERT(trace.count == 2U);
+  TEST_ASSERT(trace.ids[0] == 1);
+  TEST_ASSERT(trace.ids[1] == 0);
 
   // 向不同空闲槽位注册同一回调合法，并分别占有独立槽位 /
   // Distinct empty slots may register the same handler cleanly.
   table.RegisterAt(2U, &AltHandler);
   TEST_ASSERT(table.Count() == 3U);
   TEST_ASSERT(table.DispatchAt(2U));
-  TEST_ASSERT(g_trace.alt_count == 1);
+  TEST_ASSERT(trace.alt_count == 1);
 
   // 同槽冲突替换与越界槽位均触发 REQUIRE / Conflicts and out-of-range slots fail fatally.
   TEST_ASSERT(EndsFatally([&]() { table.RegisterAt(0U, &AltHandler); }));

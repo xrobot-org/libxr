@@ -7,20 +7,20 @@
 namespace
 {
 
-int g_ext_bootloader_calls = 0;
-int g_ext_app_calls = 0;
-std::uintptr_t g_last_app_addr = 0U;
-int g_ext_app_return = 0;
+int ext_bootloader_calls = 0;
+int ext_app_calls = 0;
+std::uintptr_t last_app_addr = 0U;
+int ext_app_return = 0;
 
 }  // namespace
 
-extern "C" void libxr_jump_to_bootloader(void) { g_ext_bootloader_calls++; }
+extern "C" void libxr_jump_to_bootloader(void) { ext_bootloader_calls++; }
 
 extern "C" int libxr_jump_to_app(std::uintptr_t addr)
 {
-  g_ext_app_calls++;
-  g_last_app_addr = addr;
-  return g_ext_app_return;
+  ext_app_calls++;
+  last_app_addr = addr;
+  return ext_app_return;
 }
 
 int main()
@@ -39,19 +39,18 @@ int main()
     TEST_ASSERT(command != nullptr);
 
     TEST_ASSERT(power_test::Run(*command, "bootloader") == 0);
-    TEST_ASSERT(g_ext_bootloader_calls == 1 && power.resets == 1 &&
-                power.bootloaders == 0);
+    TEST_ASSERT(ext_bootloader_calls == 1 && power.resets == 1 && power.bootloaders == 0);
 
-    g_ext_app_return = 0;
+    ext_app_return = 0;
     TEST_ASSERT(power_test::Run(*command, "app") == 0);
-    TEST_ASSERT(g_ext_app_calls == 1 && g_last_app_addr == 0x80020004U);
+    TEST_ASSERT(ext_app_calls == 1 && last_app_addr == 0x80020004U);
     TEST_ASSERT(power.apps == 0 && power.resets == 1);
 
-    g_ext_app_return = -1;
+    ext_app_return = -1;
     power_test::ExpectCmd(*command, "app", -1, "power app failed\r\n");
-    TEST_ASSERT(g_ext_app_calls == 2 && power.resets == 1);
+    TEST_ASSERT(ext_app_calls == 2 && power.resets == 1);
     TEST_ASSERT(power.JumpToApp(0U) == LibXR::ErrorCode::ARG_ERR);
-    TEST_ASSERT(g_ext_app_calls == 2);
+    TEST_ASSERT(ext_app_calls == 2);
   }
 
   // 2. Subclass with platform support: external hooks take precedence over platform
@@ -60,13 +59,11 @@ int main()
     power_test::MockPower power(true, true, 0x08040000U);
     power_test::FixedGPIO high(true);
     power.CheckBootloaderPin(high, true);
-    TEST_ASSERT(g_ext_bootloader_calls == 2 && power.resets == 1 &&
-                power.bootloaders == 0);
+    TEST_ASSERT(ext_bootloader_calls == 2 && power.resets == 1 && power.bootloaders == 0);
 
-    g_ext_app_return = 0;
+    ext_app_return = 0;
     TEST_ASSERT(power.JumpToApp(0x08040000U) == LibXR::ErrorCode::OK);
-    TEST_ASSERT(g_ext_app_calls == 3 && g_last_app_addr == 0x08040000U &&
-                power.apps == 0);
+    TEST_ASSERT(ext_app_calls == 3 && last_app_addr == 0x08040000U && power.apps == 0);
   }
 
   return 0;

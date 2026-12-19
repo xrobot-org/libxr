@@ -569,12 +569,12 @@ CAN::Type DecodeType(canid_t id)
 // 把任意长度向上取到 CAN FD 合法长度 / Round a length up to a valid CAN FD length.
 constexpr uint8_t WireLength(uint8_t len)
 {
-  constexpr uint8_t kCanonical[] = {12, 16, 20, 24, 32, 48, 64};
+  constexpr uint8_t CANONICAL[] = {12, 16, 20, 24, 32, 48, 64};
   if (len <= CAN_MAX_DLEN)
   {
     return len;
   }
-  for (uint8_t size : kCanonical)
+  for (uint8_t size : CANONICAL)
   {
     if (len <= size)
     {

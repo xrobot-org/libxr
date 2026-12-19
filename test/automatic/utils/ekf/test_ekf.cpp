@@ -27,22 +27,22 @@ namespace
 {
 constexpr int EXIT_EIGEN_ASSERT = 42;
 constexpr int EXIT_CTOR_ASSERT = 43;
-bool g_expect_eigen_assert_exit = false;
-bool g_expect_ctor_assert_exit = false;
+bool expect_eigen_assert_exit = false;
+bool expect_ctor_assert_exit = false;
 }  // namespace
 
 #undef eigen_assert
-#define eigen_assert(x)               \
-  do                                  \
-  {                                   \
-    if (!(x))                         \
-    {                                 \
-      if (g_expect_eigen_assert_exit) \
-      {                               \
-        _exit(EXIT_EIGEN_ASSERT);     \
-      }                               \
-      TEST_ASSERT(x);                 \
-    }                                 \
+#define eigen_assert(x)             \
+  do                                \
+  {                                 \
+    if (!(x))                       \
+    {                               \
+      if (expect_eigen_assert_exit) \
+      {                             \
+        _exit(EXIT_EIGEN_ASSERT);   \
+      }                             \
+      TEST_ASSERT(x);               \
+    }                               \
   } while (0)
 #else
 #undef eigen_assert
@@ -63,7 +63,7 @@ extern "C" void libxr_fatal_error(const char*, uint32_t, bool) { std::abort(); }
 extern "C" void libxr_fatal_error_and_print(const char*, uint32_t, bool)
 {
 #if defined(LIBXR_SYSTEM_POSIX_HOST)
-  if (g_expect_ctor_assert_exit)
+  if (expect_ctor_assert_exit)
   {
     _exit(EXIT_CTOR_ASSERT);
   }
@@ -115,14 +115,14 @@ constexpr Scalar StrictTol()
 template <typename Scalar>
 Scalar WrapAngle(Scalar angle)
 {
-  constexpr Scalar kPi = static_cast<Scalar>(LibXR::PI);
-  constexpr Scalar kTwoPi = static_cast<Scalar>(LibXR::TWO_PI);
-  Scalar wrapped = std::fmod(angle + kPi, kTwoPi);
+  constexpr Scalar PI = static_cast<Scalar>(LibXR::PI);
+  constexpr Scalar TWO_PI = static_cast<Scalar>(LibXR::TWO_PI);
+  Scalar wrapped = std::fmod(angle + PI, TWO_PI);
   if (wrapped < static_cast<Scalar>(0))
   {
-    wrapped += kTwoPi;
+    wrapped += TWO_PI;
   }
-  return wrapped - kPi;
+  return wrapped - PI;
 }
 
 struct WrapFirstComponentAdd
@@ -462,17 +462,17 @@ void TestNonlinearModelsAndCustomStateOps()
   using Cov1 = typename WrappedFilter::template MeasCovariance<1>;
 
   const Scalar tol = TestTol<Scalar>();
-  constexpr Scalar kPi = static_cast<Scalar>(LibXR::PI);
+  constexpr Scalar PI = static_cast<Scalar>(LibXR::PI);
 
   // 1) UpdateWithResidual 跨 +-pi 分支切割 / UpdateWithResidual across +-pi cut.
   {
     Vec2 x0;
-    x0 << kPi - static_cast<Scalar>(0.05), static_cast<Scalar>(0.0);
+    x0 << PI - static_cast<Scalar>(0.05), static_cast<Scalar>(0.0);
     const Mat2 p0 = Mat2::Identity() * static_cast<Scalar>(0.5);
     WrappedFilter ekf(x0, p0);
 
     Meas1 z;
-    z << -kPi + static_cast<Scalar>(0.15);
+    z << -PI + static_cast<Scalar>(0.15);
     Obs1 H;
     H << static_cast<Scalar>(1.0), static_cast<Scalar>(0.0);
     Cov1 R;
@@ -494,7 +494,7 @@ void TestNonlinearModelsAndCustomStateOps()
     TEST_ASSERT(std::abs(static_cast<double>(diag.innovation(0)) - 0.2) <=
                 static_cast<double>(tol));
     TEST_ASSERT(std::abs(static_cast<double>(ekf.GetState()(0)) -
-                         static_cast<double>(-kPi + static_cast<Scalar>(0.05))) <=
+                         static_cast<double>(-PI + static_cast<Scalar>(0.05))) <=
                 static_cast<double>(tol));
   }
 
@@ -588,8 +588,8 @@ void TestAnalyticalNisAndGatingBoundaries()
 
   // 独立参考计算精确 S 与 NIS / Independent reference computation of S and NIS.
   const Cov5 S_ref = H * ekf.GetCovariance() * H.transpose() + R;
-  const Meas5 s_inv_y = S_ref.ldlt().solve(y_target);
-  const Scalar expected_nis = y_target.dot(s_inv_y);
+  const Meas5 innovation_solve = S_ref.ldlt().solve(y_target);
+  const Scalar expected_nis = y_target.dot(innovation_solve);
 
   // 1) 非法负阈值 / NaN / +Inf 不修改状态、协方差和旧诊断 / Invalid gate thresholds.
   {
@@ -1034,7 +1034,7 @@ void ExpectChildExitCode(void (*fn)(), int expected_code)
 
 void TriggerDynamicEigenAllocation()
 {
-  g_expect_eigen_assert_exit = true;
+  expect_eigen_assert_exit = true;
   NoMallocGuard guard;
   Eigen::VectorXd dynamic_vec(4);
   dynamic_vec.setOnes();
@@ -1046,7 +1046,7 @@ void TriggerDynamicEigenAllocation()
 void TriggerNonFiniteCtorAssert()
 {
   using Filter = LibXR::EKF<2, double>;
-  g_expect_ctor_assert_exit = true;
+  expect_ctor_assert_exit = true;
   typename Filter::StateVector bad_x = Filter::StateVector::Zero();
   bad_x(0) = std::numeric_limits<double>::quiet_NaN();
   Filter ekf(bad_x, Filter::StateCovariance::Identity());

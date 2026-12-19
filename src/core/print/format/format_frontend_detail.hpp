@@ -24,37 +24,40 @@ namespace LibXR::Print::Detail::FormatFrontend
  */
 enum class Error : uint8_t
 {
-  None,            ///< 成功 / success
-  NumberOverflow,  ///< 索引、宽度或精度超出目标字段容量
-                   ///< index / width / precision does not fit its target field
-  FloatPrecisionLimitExceeded,  ///< 浮点精度超出当前配置的前端上限
-                                ///< float precision exceeds the configured frontend limit
-  UnexpectedEnd,   ///< 字段尚未结束时源串已结束 / source ended in the middle of one field
-  EmbeddedNul,     ///< 终止字节之前出现嵌入式 NUL / embedded NUL before the terminator
-  UnmatchedBrace,  ///< 花括号未正确配对 / unmatched { or }
-  MixedIndexing,  ///< 混用了自动索引与手动索引 / automatic and manual indexing were mixed
-  ManualIndexingDisabled,  ///< 显式 {0}/{1} 参数索引已被配置关闭
-                           ///< explicit {0}/{1} argument indexing is disabled by
-                           ///< configuration
-  DynamicField,            ///< 不支持宽度或精度中的嵌套替换字段
-                           ///< nested replacement field in width / precision is
-                           ///< unsupported
-  InvalidArgumentIndex,    ///< 字段开头不是合法的十进制参数索引
-                           ///< field head is not a valid decimal argument index
-  InvalidSpecifier,        ///< format-spec 语法非法 / malformed format-spec grammar
-  InvalidPresentation,     ///< 不支持的展示类型字符
-                           ///< unsupported presentation type character
-  MissingArgument,         ///< 引用的参数索引超出实参数量
-                           ///< referenced argument index is out of range
-  ArgumentTypeMismatch,    ///< 格式选项与选中的参数类型不兼容
+  NONE,             ///< 成功 / success
+  NUMBER_OVERFLOW,  ///< 索引、宽度或精度超出目标字段容量
+                    ///< index / width / precision does not fit its target field
+  FLOAT_PRECISION_LIMIT_EXCEEDED,  ///< 浮点精度超出当前配置的前端上限
+                                   ///< float precision exceeds the configured frontend
+                                   ///< limit
+  UNEXPECTED_END,  ///< 字段尚未结束时源串已结束 / source ended in the middle of one field
+  EMBEDDED_NUL,    ///< 终止字节之前出现嵌入式 NUL / embedded NUL before the terminator
+  UNMATCHED_BRACE,  ///< 花括号未正确配对 / unmatched { or }
+  MIXED_INDEXING,   ///< 混用了自动索引与手动索引 / automatic and manual indexing were
+                    ///< mixed
+  MANUAL_INDEXING_DISABLED,  ///< 显式 {0}/{1} 参数索引已被配置关闭
+                             ///< explicit {0}/{1} argument indexing is disabled by
+                             ///< configuration
+  DYNAMIC_FIELD,             ///< 不支持宽度或精度中的嵌套替换字段
+                             ///< nested replacement field in width / precision is
+                             ///< unsupported
+  INVALID_ARGUMENT_INDEX,    ///< 字段开头不是合法的十进制参数索引
+                             ///< field head is not a valid decimal argument index
+  INVALID_SPECIFIER,         ///< format-spec 语法非法 / malformed format-spec grammar
+  INVALID_PRESENTATION,      ///< 不支持的展示类型字符
+                             ///< unsupported presentation type character
+  MISSING_ARGUMENT,          ///< 引用的参数索引超出实参数量
+                             ///< referenced argument index is out of range
+  ARGUMENT_TYPE_MISMATCH,    ///< 格式选项与选中的参数类型不兼容
                            ///< format options are incompatible with the selected argument
                            ///< type
-  UnsupportedArgumentType,  ///< 当前前端不支持该 C++ 参数类型
-                            ///< C++ argument type is not supported by this frontend
-  TextOffsetOverflow,       ///< 文本池偏移超出 uint16_t
-                            ///< referenced text offset no longer fits in uint16_t
-  TextSizeOverflow,         ///< 文本长度超出 uint16_t
-                            ///< referenced text size no longer fits in uint16_t
+  UNSUPPORTED_ARGUMENT_TYPE,  ///< 当前前端不支持该 C++ 参数类型
+                              ///< C++ argument type is not supported by this frontend
+  TEXT_OFFSET_OVERFLOW,       ///< 文本池偏移超出 uint16_t
+                              ///< referenced text offset no longer fits in uint16_t
+  TEXT_SIZE_OVERFLOW,         ///< 文本长度超出 uint16_t
+                              ///< referenced text size no longer fits in uint16_t
+
 };
 
 /**
@@ -63,10 +66,10 @@ enum class Error : uint8_t
  */
 enum class Align : uint8_t
 {
-  None,    ///< 默认对齐 / default alignment
-  Left,    ///< 左对齐 / '<'
-  Right,   ///< 右对齐 / '>'
-  Center,  ///< 居中对齐 / '^'
+  NONE,    ///< 默认对齐 / default alignment
+  LEFT,    ///< 左对齐 / '<'
+  RIGHT,   ///< 右对齐 / '>'
+  CENTER,  ///< 居中对齐 / '^'
 };
 
 /**
@@ -76,7 +79,7 @@ enum class Align : uint8_t
 struct ParsedField
 {
   size_t arg_index = 0;       ///< 选中的源参数索引 / selected source argument index
-  Align align = Align::None;  ///< 已解析对齐方式 / parsed alignment
+  Align align = Align::NONE;  ///< 已解析对齐方式 / parsed alignment
   char fill = ' ';            ///< 已解析填充字符 / parsed fill character
   bool force_sign = false;    ///< 已解析正号选项 / parsed plus-sign option
   bool space_sign = false;    ///< 已解析空格符号选项 / parsed space-sign option
@@ -96,16 +99,16 @@ struct ParsedField
  */
 enum class ArgumentKind : uint8_t
 {
-  Unsupported,  ///< 不支持的 C++ 参数类型 / unsupported C++ argument type
-  Bool,         ///< bool
-  Character,    ///< 精确 char / exact char
-  Signed,       ///< 有符号整数 / signed integer
-  Unsigned,     ///< 无符号整数 / unsigned integer
-  String,       ///< 字符串类 / string-like
-  Pointer,      ///< 指针类 / pointer-like
-  Float32,      ///< float
-  Float64,      ///< double
-  LongDouble,   ///< long double
+  UNSUPPORTED,  ///< 不支持的 C++ 参数类型 / unsupported C++ argument type
+  BOOL,         ///< bool
+  CHARACTER,    ///< 精确 char / exact char
+  SIGNED,       ///< 有符号整数 / signed integer
+  UNSIGNED,     ///< 无符号整数 / unsigned integer
+  STRING,       ///< 字符串类 / string-like
+  POINTER,      ///< 指针类 / pointer-like
+  FLOAT32,      ///< float
+  FLOAT64,      ///< double
+  LONG_DOUBLE,  ///< long double
 };
 
 /**
@@ -115,7 +118,7 @@ enum class ArgumentKind : uint8_t
 struct ArgumentSummary
 {
   ArgumentKind kind =
-      ArgumentKind::Unsupported;  ///< 前端侧参数类别 / frontend-side argument category
+      ArgumentKind::UNSUPPORTED;  ///< 前端侧参数类别 / frontend-side argument category
   bool uses_64bit_storage =
       false;  ///< 整数是否必须走 64 位存储 / whether integer storage must be 64-bit
 };
@@ -126,7 +129,7 @@ struct ArgumentSummary
  */
 struct ResolvedField
 {
-  Error error = Error::None;  ///< 字段解析结果 / field-resolution result
+  Error error = Error::NONE;  ///< 字段解析结果 / field-resolution result
   FormatField field{};        ///< 解析后的共享字段 / resolved shared field
 };
 
@@ -162,8 +165,8 @@ template <Text Source>
  * this binding
  * @param visitor 接收文本片段与最终 `FormatField` 记录的 visitor / Visitor receiving text
  * spans and final `FormatField` records
- * @return 首个源级错误或字段解析错误；成功时返回 `Error::None` / Returns the first
- * source-level or field-resolution error; returns `Error::None` on success
+ * @return 首个源级错误或字段解析错误；成功时返回 `Error::NONE` / Returns the first
+ * source-level or field-resolution error; returns `Error::NONE` on success
  */
 template <Text Source, typename... Args>
 [[nodiscard]] consteval Error WalkSourceAsFormatFields(auto& visitor)
@@ -180,7 +183,7 @@ template <Text Source, typename... Args>
     [[nodiscard]] consteval Error Field(const ParsedField& parsed)
     {
       auto resolved = ArgumentResolution::ResolveField<Args...>(parsed);
-      if (resolved.error != Error::None)
+      if (resolved.error != Error::NONE)
       {
         return resolved.error;
       }
@@ -224,8 +227,8 @@ class Compiler
    * frontend and emit text spans plus final `FormatField` records
    * @param visitor 接收文本片段与最终字段记录的 visitor / Visitor receiving text spans
    * and final field records
-   * @return 首个源级错误或字段解析错误；成功时返回 `Error::None` / Returns the first
-   * source-level or field-resolution error; returns `Error::None` on success
+   * @return 首个源级错误或字段解析错误；成功时返回 `Error::NONE` / Returns the first
+   * source-level or field-resolution error; returns `Error::NONE` on success
    */
   [[nodiscard]] static consteval ErrorType Walk(auto& visitor)
   {

@@ -35,29 +35,28 @@ namespace LibXR
 {
 namespace Detail
 {
-inline std::atomic<uint64_t> g_linux_shm_fork_epoch{1ULL};
+inline std::atomic<uint64_t> linux_shm_fork_epoch{1ULL};
 
 inline bool RegisterLinuxShmForkEpochHook()
 {
   static std::once_flag once;
   static bool hook_registered = false;
-  std::call_once(once,
-                 []()
-                 {
-                   hook_registered =
-                       (pthread_atfork(nullptr, nullptr,
-                                       []()
-                                       {
-                                         g_linux_shm_fork_epoch.fetch_add(
-                                             1ULL, std::memory_order_relaxed);
-                                       }) == 0);
-                 });
+  std::call_once(
+      once,
+      []()
+      {
+        hook_registered =
+            (pthread_atfork(
+                 nullptr, nullptr, []()
+                 { linux_shm_fork_epoch.fetch_add(1ULL, std::memory_order_relaxed); }) ==
+             0);
+      });
   return hook_registered;
 }
 
 inline uint64_t CurrentLinuxShmForkEpoch()
 {
-  return g_linux_shm_fork_epoch.load(std::memory_order_relaxed);
+  return linux_shm_fork_epoch.load(std::memory_order_relaxed);
 }
 }  // namespace Detail
 

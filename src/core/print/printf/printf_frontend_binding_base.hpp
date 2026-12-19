@@ -32,11 +32,11 @@ namespace FieldSelection
 {
   switch (type)
   {
-    case ValueKind::Unsigned:
-    case ValueKind::Binary:
-    case ValueKind::Octal:
-    case ValueKind::HexLower:
-    case ValueKind::HexUpper:
+    case ValueKind::UNSIGNED:
+    case ValueKind::BINARY:
+    case ValueKind::OCTAL:
+    case ValueKind::HEX_LOWER:
+    case ValueKind::HEX_UPPER:
       return true;
     default:
       return false;
@@ -52,7 +52,7 @@ namespace FieldSelection
  */
 [[nodiscard]] consteval SpecifierDescriptor LookupSpecifier(char token)
 {
-  for (const auto& descriptor : specifiers)
+  for (const auto& descriptor : SPECIFIERS)
   {
     if (descriptor.token == token)
     {
@@ -75,23 +75,23 @@ namespace FieldSelection
 {
   switch (gate)
   {
-    case FeatureGate::Integer:
-      return Config::enable_integer;
-    case FeatureGate::IntegerBase8_16:
-      return Config::enable_integer_base8_16;
-    case FeatureGate::Pointer:
-      return Config::enable_pointer;
-    case FeatureGate::Text:
-      return Config::enable_text;
-    case FeatureGate::FloatFixed:
-      return Config::enable_float_fixed &&
-             (length != Length::LongDouble || Config::enable_float_long_double);
-    case FeatureGate::FloatScientific:
-      return Config::enable_float_scientific &&
-             (length != Length::LongDouble || Config::enable_float_long_double);
-    case FeatureGate::FloatGeneral:
-      return Config::enable_float_general &&
-             (length != Length::LongDouble || Config::enable_float_long_double);
+    case FeatureGate::INTEGER:
+      return Config::ENABLE_INTEGER;
+    case FeatureGate::INTEGER_BASE8_16:
+      return Config::ENABLE_INTEGER_BASE8_16;
+    case FeatureGate::POINTER:
+      return Config::ENABLE_POINTER;
+    case FeatureGate::TEXT:
+      return Config::ENABLE_TEXT;
+    case FeatureGate::FLOAT_FIXED:
+      return Config::ENABLE_FLOAT_FIXED &&
+             (length != Length::LONG_DOUBLE || Config::ENABLE_FLOAT_LONG_DOUBLE);
+    case FeatureGate::FLOAT_SCIENTIFIC:
+      return Config::ENABLE_FLOAT_SCIENTIFIC &&
+             (length != Length::LONG_DOUBLE || Config::ENABLE_FLOAT_LONG_DOUBLE);
+    case FeatureGate::FLOAT_GENERAL:
+      return Config::ENABLE_FLOAT_GENERAL &&
+             (length != Length::LONG_DOUBLE || Config::ENABLE_FLOAT_LONG_DOUBLE);
   }
 
   return false;
@@ -110,12 +110,12 @@ namespace FieldSelection
 {
   switch (policy)
   {
-    case LengthPolicy::Integer:
-      return length != Length::LongDouble;
-    case LengthPolicy::NoneOnly:
-      return length == Length::Default;
-    case LengthPolicy::Float:
-      return length == Length::Default || length == Length::LongDouble;
+    case LengthPolicy::INTEGER:
+      return length != Length::LONG_DOUBLE;
+    case LengthPolicy::NONE_ONLY:
+      return length == Length::DEFAULT;
+    case LengthPolicy::FLOAT:
+      return length == Length::DEFAULT || length == Length::LONG_DOUBLE;
   }
 
   return false;
@@ -129,7 +129,7 @@ namespace FieldSelection
  * @return 返回选中的编译期参数匹配规则 / Returns the selected compile-time argument rule
  */
 [[nodiscard]] constexpr FormatArgumentRule RuleFromTable(
-    const std::array<FormatArgumentRule, length_rule_count>& rules, Length length)
+    const std::array<FormatArgumentRule, LENGTH_RULE_COUNT>& rules, Length length)
 {
   return rules[LengthIndex(length)];
 }
@@ -146,25 +146,25 @@ namespace FieldSelection
 {
   switch (rule)
   {
-    case FormatArgumentRule::SignedLong:
+    case FormatArgumentRule::SIGNED_LONG:
       return sizeof(long) > sizeof(int32_t);
-    case FormatArgumentRule::SignedLongLong:
+    case FormatArgumentRule::SIGNED_LONG_LONG:
       return sizeof(long long) > sizeof(int32_t);
-    case FormatArgumentRule::SignedIntMax:
+    case FormatArgumentRule::SIGNED_INT_MAX:
       return sizeof(intmax_t) > sizeof(int32_t);
-    case FormatArgumentRule::SignedSize:
+    case FormatArgumentRule::SIGNED_SIZE:
       return sizeof(std::make_signed_t<size_t>) > sizeof(int32_t);
-    case FormatArgumentRule::SignedPtrDiff:
+    case FormatArgumentRule::SIGNED_PTR_DIFF:
       return sizeof(ptrdiff_t) > sizeof(int32_t);
-    case FormatArgumentRule::UnsignedLong:
+    case FormatArgumentRule::UNSIGNED_LONG:
       return sizeof(unsigned long) > sizeof(uint32_t);
-    case FormatArgumentRule::UnsignedLongLong:
+    case FormatArgumentRule::UNSIGNED_LONG_LONG:
       return sizeof(unsigned long long) > sizeof(uint32_t);
-    case FormatArgumentRule::UnsignedIntMax:
+    case FormatArgumentRule::UNSIGNED_INT_MAX:
       return sizeof(uintmax_t) > sizeof(uint32_t);
-    case FormatArgumentRule::UnsignedSize:
+    case FormatArgumentRule::UNSIGNED_SIZE:
       return sizeof(size_t) > sizeof(uint32_t);
-    case FormatArgumentRule::UnsignedPtrDiff:
+    case FormatArgumentRule::UNSIGNED_PTR_DIFF:
       return sizeof(std::make_unsigned_t<ptrdiff_t>) > sizeof(uint32_t);
     default:
       return false;
@@ -180,7 +180,7 @@ namespace FieldSelection
  */
 [[nodiscard]] constexpr bool UsesDoubleFloatStorage()
 {
-  return Config::enable_float_double;
+  return Config::ENABLE_FLOAT_DOUBLE;
 }
 }  // namespace FieldSelection
 }  // namespace SourceSyntax

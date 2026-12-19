@@ -218,26 +218,26 @@ static constexpr std::uint8_t JTAG_SEQUENCE_TDO =
 
 /// 从 transfer request 字节提取 A[3:2]（2-bit）。
 /// Extract A[3:2] from transfer request (2-bit).
-static inline constexpr std::uint8_t req_addr2b(std::uint8_t req)
+static inline constexpr std::uint8_t ReqAddr2b(std::uint8_t req)
 {
   return static_cast<std::uint8_t>(((req & DAP_TRANSFER_A2) ? 1u : 0u) |
                                    ((req & DAP_TRANSFER_A3) ? 2u : 0u));
 }
 
 /// 判断是否为 AP 访问 / Check if request targets AP.
-static inline constexpr bool req_is_ap(std::uint8_t req)
+static inline constexpr bool ReqIsAp(std::uint8_t req)
 {
   return (req & DAP_TRANSFER_APNDP) != 0u;
 }
 
 /// 判断是否为读操作 / Check if request is read (RnW=1).
-static inline constexpr bool req_is_read(std::uint8_t req)
+static inline constexpr bool ReqIsRead(std::uint8_t req)
 {
   return (req & DAP_TRANSFER_RNW) != 0u;
 }
 
 /// 判断是否需要 timestamp / Check if request needs timestamp.
-static inline constexpr bool req_need_timestamp(std::uint8_t req)
+static inline constexpr bool ReqNeedTimestamp(std::uint8_t req)
 {
   return (req & DAP_TRANSFER_TIMESTAMP) != 0u;
 }

@@ -17,7 +17,7 @@
 #include "timer.hpp"
 #include "webasm_timebase.hpp"
 
-static constexpr size_t webasm_stdio_queue_bytes = 4096;
+static constexpr size_t WEBASM_STDIO_QUEUE_BYTES = 4096;
 
 namespace
 {
@@ -97,11 +97,11 @@ void LibXR::PlatformInit()
         });
   };
 
-  LibXR::STDIO::write_ = new LibXR::WritePort(32, webasm_stdio_queue_bytes);
+  LibXR::STDIO::write_ = new LibXR::WritePort(32, WEBASM_STDIO_QUEUE_BYTES);
 
   *LibXR::STDIO::write_ = write_fun;
 
-  LibXR::STDIO::read_ = new LibXR::ReadPort(webasm_stdio_queue_bytes);
+  LibXR::STDIO::read_ = new LibXR::ReadPort(WEBASM_STDIO_QUEUE_BYTES);
 }
 
 void LibXR::Timer::RefreshTimerInIdle()

@@ -46,21 +46,21 @@ const HistoryLine& HistoryFromNewest(int index_from_newest)
  * @brief  执行换行操作
  *         Performs a line feed operation
  *
- * @note 具体输出 `\r\n`、`\n` 还是 `\r` 由构造时选定的 `MODE` 决定。
- *       The actual emitted line ending is selected by the `MODE` chosen at
+ * @note 具体输出 `\r\n`、`\n` 还是 `\r` 由构造时选定的 `mode_` 决定。
+ *       The actual emitted line ending is selected by the `mode_` chosen at
  *       construction time.
  */
 void LineFeed()
 {
-  if (MODE == Mode::CRLF)
+  if (mode_ == Mode::CRLF)
   {
     write_stream_ << ConstRawData("\r\n");
   }
-  else if (MODE == Mode::LF)
+  else if (mode_ == Mode::LF)
   {
     write_stream_ << ConstRawData('\n');
   }
-  else if (MODE == Mode::CR)
+  else if (mode_ == Mode::CR)
   {
     write_stream_ << ConstRawData('\r');
   }

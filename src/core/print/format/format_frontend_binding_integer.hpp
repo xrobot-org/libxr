@@ -23,58 +23,58 @@ namespace ArgumentResolution
                                                           bool signed_decimal,
                                                           bool uses_64bit_storage)
 {
-  if (!Config::enable_integer)
+  if (!Config::ENABLE_INTEGER)
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
-  if (uses_64bit_storage && !Config::enable_integer_64bit)
+  if (uses_64bit_storage && !Config::ENABLE_INTEGER_64BIT)
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
 
   if (parsed.has_precision)
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
 
   if (parsed.presentation == 'c')
   {
     if (parsed.alternate || HasSignOption(parsed) || parsed.zero_pad)
     {
-      return ResolvedField{.error = Error::ArgumentTypeMismatch};
+      return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
     }
     return ResolvedField{
-        .field = MakeField(parsed, FormatType::Character, FormatPackKind::Character)};
+        .field = MakeField(parsed, FormatType::CHARACTER, FormatPackKind::CHARACTER)};
   }
 
   if (IsDefaultOr(parsed.presentation, 'd'))
   {
     if (parsed.alternate)
     {
-      return ResolvedField{.error = Error::ArgumentTypeMismatch};
+      return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
     }
     if (!signed_decimal && HasSignOption(parsed))
     {
-      return ResolvedField{.error = Error::ArgumentTypeMismatch};
+      return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
     }
 
     if (signed_decimal)
     {
       return ResolvedField{
           .field = MakeField(
-              parsed, uses_64bit_storage ? FormatType::Signed64 : FormatType::Signed32,
+              parsed, uses_64bit_storage ? FormatType::SIGNED64 : FormatType::SIGNED32,
               uses_64bit_storage ? FormatPackKind::I64 : FormatPackKind::I32)};
     }
 
     return ResolvedField{
         .field = MakeField(
-            parsed, uses_64bit_storage ? FormatType::Unsigned64 : FormatType::Unsigned32,
+            parsed, uses_64bit_storage ? FormatType::UNSIGNED64 : FormatType::UNSIGNED32,
             uses_64bit_storage ? FormatPackKind::U64 : FormatPackKind::U32)};
   }
 
-  if (!Config::enable_integer_base8_16 || HasSignOption(parsed))
+  if (!Config::ENABLE_INTEGER_BASE8_16 || HasSignOption(parsed))
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
 
   switch (parsed.presentation)
@@ -82,32 +82,32 @@ namespace ArgumentResolution
     case 'b':
       return ResolvedField{
           .field = MakeField(
-              parsed, uses_64bit_storage ? FormatType::Binary64 : FormatType::Binary32,
+              parsed, uses_64bit_storage ? FormatType::BINARY64 : FormatType::BINARY32,
               uses_64bit_storage ? FormatPackKind::U64 : FormatPackKind::U32)};
     case 'B':
       return ResolvedField{
           .field = MakeField(
-              parsed, uses_64bit_storage ? FormatType::Binary64 : FormatType::Binary32,
+              parsed, uses_64bit_storage ? FormatType::BINARY64 : FormatType::BINARY32,
               uses_64bit_storage ? FormatPackKind::U64 : FormatPackKind::U32, true)};
     case 'o':
       return ResolvedField{
           .field = MakeField(
-              parsed, uses_64bit_storage ? FormatType::Octal64 : FormatType::Octal32,
+              parsed, uses_64bit_storage ? FormatType::OCTAL64 : FormatType::OCTAL32,
               uses_64bit_storage ? FormatPackKind::U64 : FormatPackKind::U32)};
     case 'x':
       return ResolvedField{
           .field = MakeField(
               parsed,
-              uses_64bit_storage ? FormatType::HexLower64 : FormatType::HexLower32,
+              uses_64bit_storage ? FormatType::HEX_LOWER64 : FormatType::HEX_LOWER32,
               uses_64bit_storage ? FormatPackKind::U64 : FormatPackKind::U32)};
     case 'X':
       return ResolvedField{
           .field = MakeField(
               parsed,
-              uses_64bit_storage ? FormatType::HexUpper64 : FormatType::HexUpper32,
+              uses_64bit_storage ? FormatType::HEX_UPPER64 : FormatType::HEX_UPPER32,
               uses_64bit_storage ? FormatPackKind::U64 : FormatPackKind::U32, true)};
     default:
-      return ResolvedField{.error = Error::ArgumentTypeMismatch};
+      return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
 }
 
@@ -122,7 +122,7 @@ namespace ArgumentResolution
 {
   if (parsed.presentation == 0)
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
   return ResolveIntegerField(parsed, false, false);
 }
@@ -138,26 +138,26 @@ namespace ArgumentResolution
 {
   if (parsed.presentation != 0 && parsed.presentation != 'c')
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
   if (parsed.alternate || HasSignOption(parsed) || parsed.zero_pad ||
       parsed.has_precision)
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
-  if (!Config::enable_text)
+  if (!Config::ENABLE_TEXT)
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
 
   ParsedField adjusted = parsed;
-  if (adjusted.align == Align::None)
+  if (adjusted.align == Align::NONE)
   {
-    adjusted.align = Align::Left;
+    adjusted.align = Align::LEFT;
   }
 
   return ResolvedField{
-      .field = MakeField(adjusted, FormatType::Character, FormatPackKind::Character)};
+      .field = MakeField(adjusted, FormatType::CHARACTER, FormatPackKind::CHARACTER)};
 }
 
 /**
@@ -171,25 +171,25 @@ namespace ArgumentResolution
 {
   if (parsed.presentation != 0 && parsed.presentation != 's')
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
   if (parsed.alternate || HasSignOption(parsed) || parsed.zero_pad)
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
-  if (!Config::enable_text)
+  if (!Config::ENABLE_TEXT)
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
 
   ParsedField adjusted = parsed;
-  if (adjusted.align == Align::None)
+  if (adjusted.align == Align::NONE)
   {
-    adjusted.align = Align::Left;
+    adjusted.align = Align::LEFT;
   }
 
   return ResolvedField{
-      .field = MakeField(adjusted, FormatType::String, FormatPackKind::StringView)};
+      .field = MakeField(adjusted, FormatType::STRING, FormatPackKind::STRING_VIEW)};
 }
 
 /**
@@ -203,19 +203,19 @@ namespace ArgumentResolution
 {
   if (parsed.presentation != 0 && parsed.presentation != 'p')
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
   if (parsed.alternate || HasSignOption(parsed) || parsed.zero_pad ||
       parsed.has_precision)
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
-  if (!Config::enable_pointer)
+  if (!Config::ENABLE_POINTER)
   {
-    return ResolvedField{.error = Error::ArgumentTypeMismatch};
+    return ResolvedField{.error = Error::ARGUMENT_TYPE_MISMATCH};
   }
 
   return ResolvedField{
-      .field = MakeField(parsed, FormatType::Pointer, FormatPackKind::Pointer)};
+      .field = MakeField(parsed, FormatType::POINTER, FormatPackKind::POINTER)};
 }
 }  // namespace ArgumentResolution

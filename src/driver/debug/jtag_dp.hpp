@@ -52,10 +52,10 @@ class JtagDp final
   ErrorCode DpRead(uint8_t addr2b, uint32_t& val, JtagProtocol::Ack& ack)
   {
     JtagProtocol::Response resp;
-    const ErrorCode EC = Transfer(JtagProtocol::MakeDpRequest(true, addr2b, 0u), resp);
+    const ErrorCode ec = Transfer(JtagProtocol::MakeDpRequest(true, addr2b, 0u), resp);
     ack = resp.ack;
     val = resp.rdata;
-    return EC;
+    return ec;
   }
 
   /**
@@ -68,9 +68,9 @@ class JtagDp final
   ErrorCode DpWrite(uint8_t addr2b, uint32_t val, JtagProtocol::Ack& ack)
   {
     JtagProtocol::Response resp;
-    const ErrorCode EC = Transfer(JtagProtocol::MakeDpRequest(false, addr2b, val), resp);
+    const ErrorCode ec = Transfer(JtagProtocol::MakeDpRequest(false, addr2b, val), resp);
     ack = resp.ack;
-    return EC;
+    return ec;
   }
 
   /**
@@ -84,22 +84,22 @@ class JtagDp final
   ErrorCode DpReadTxn(uint8_t addr2b, uint32_t& val, JtagProtocol::Ack& ack)
   {
     JtagProtocol::Response resp;
-    ErrorCode EC = Transfer(JtagProtocol::MakeDpRequest(true, addr2b, 0u), resp);
+    ErrorCode ec = Transfer(JtagProtocol::MakeDpRequest(true, addr2b, 0u), resp);
     ack = resp.ack;
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
     if (resp.ack != JtagProtocol::Ack::OK)
     {
       return ErrorCode::OK;
     }
     // 读为管线化：第二次读取 RDBUFF 拿到结果
-    EC = Transfer(JtagProtocol::MakeDpRequest(true, 3u, 0u), resp);
+    ec = Transfer(JtagProtocol::MakeDpRequest(true, 3u, 0u), resp);
     ack = resp.ack;
-    if (EC != ErrorCode::OK || resp.ack != JtagProtocol::Ack::OK)
+    if (ec != ErrorCode::OK || resp.ack != JtagProtocol::Ack::OK)
     {
-      return EC;
+      return ec;
     }
     val = resp.rdata;
 
@@ -145,22 +145,22 @@ class JtagDp final
   ErrorCode ApReadTxn(uint8_t addr2b, uint32_t& val, JtagProtocol::Ack& ack)
   {
     JtagProtocol::Response resp;
-    ErrorCode EC = Transfer(JtagProtocol::MakeApRequest(true, addr2b, 0u), resp);
+    ErrorCode ec = Transfer(JtagProtocol::MakeApRequest(true, addr2b, 0u), resp);
     ack = resp.ack;
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
     if (resp.ack != JtagProtocol::Ack::OK)
     {
       return ErrorCode::OK;
     }
     // AP 读同样是 posted：读 RDBUFF 获取实际数据
-    EC = Transfer(JtagProtocol::MakeDpRequest(true, 3u, 0u), resp);
+    ec = Transfer(JtagProtocol::MakeDpRequest(true, 3u, 0u), resp);
     ack = resp.ack;
-    if (EC != ErrorCode::OK || resp.ack != JtagProtocol::Ack::OK)
+    if (ec != ErrorCode::OK || resp.ack != JtagProtocol::Ack::OK)
     {
-      return EC;
+      return ec;
     }
     val = resp.rdata;
     return ErrorCode::OK;
@@ -176,9 +176,9 @@ class JtagDp final
   ErrorCode ApWriteTxn(uint8_t addr2b, uint32_t val, JtagProtocol::Ack& ack)
   {
     JtagProtocol::Response resp;
-    const ErrorCode EC = Transfer(JtagProtocol::MakeApRequest(false, addr2b, val), resp);
+    const ErrorCode ec = Transfer(JtagProtocol::MakeApRequest(false, addr2b, val), resp);
     ack = resp.ack;
-    return EC;
+    return ec;
   }
 
   /**
@@ -201,17 +201,17 @@ class JtagDp final
    */
   ErrorCode ReadIdCodeWithIr(uint32_t ir, uint32_t& idcode)
   {
-    const ErrorCode EC = SelectIr(ir);
-    if (EC != ErrorCode::OK)
+    const ErrorCode ec = SelectIr(ir);
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
 
     uint64_t out_dr = 0u;
-    const ErrorCode EC2 = ShiftValueThroughChain(0u, 32u, out_dr);
-    if (EC2 != ErrorCode::OK)
+    const ErrorCode e_c2 = ShiftValueThroughChain(0u, 32u, out_dr);
+    if (e_c2 != ErrorCode::OK)
     {
-      return EC2;
+      return e_c2;
     }
     idcode = static_cast<uint32_t>(out_dr & 0xFFFF'FFFFu);
     return ErrorCode::OK;
@@ -227,21 +227,21 @@ class JtagDp final
    */
   ErrorCode WriteAbort(uint32_t data, JtagProtocol::Ack& ack)
   {
-    const ErrorCode EC = SelectIr(JtagProtocol::JTAG_IR_ABORT);
-    if (EC != ErrorCode::OK)
+    const ErrorCode ec = SelectIr(JtagProtocol::JTAG_IR_ABORT);
+    if (ec != ErrorCode::OK)
     {
       ack = JtagProtocol::Ack::PROTOCOL;
-      return EC;
+      return ec;
     }
 
     uint64_t out_dr = 0u;
-    const ErrorCode EC2 = ShiftValueThroughChain(
+    const ErrorCode e_c2 = ShiftValueThroughChain(
         JtagProtocol::PackDpDr(JtagProtocol::MakeDpRequest(false, 0u, data)),
         JtagProtocol::JTAG_DP_DR_LEN, out_dr);
-    if (EC2 != ErrorCode::OK)
+    if (e_c2 != ErrorCode::OK)
     {
       ack = JtagProtocol::Ack::PROTOCOL;
-      return EC2;
+      return e_c2;
     }
 
     (void)out_dr;
@@ -262,22 +262,22 @@ class JtagDp final
    */
   ErrorCode Transfer(const JtagProtocol::Request& req, JtagProtocol::Response& resp)
   {
-    const ErrorCode EC =
+    const ErrorCode ec =
         SelectIr(req.port == JtagProtocol::Port::AP ? JtagProtocol::JTAG_IR_APACC
                                                     : JtagProtocol::JTAG_IR_DPACC);
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
       resp.ack = JtagProtocol::Ack::PROTOCOL;
-      return EC;
+      return ec;
     }
 
     uint64_t out_dr = 0u;
-    const ErrorCode EC2 = ShiftValueThroughChain(JtagProtocol::PackDpDr(req),
-                                                 JtagProtocol::JTAG_DP_DR_LEN, out_dr);
-    if (EC2 != ErrorCode::OK)
+    const ErrorCode e_c2 = ShiftValueThroughChain(JtagProtocol::PackDpDr(req),
+                                                  JtagProtocol::JTAG_DP_DR_LEN, out_dr);
+    if (e_c2 != ErrorCode::OK)
     {
       resp.ack = JtagProtocol::Ack::PROTOCOL;
-      return EC2;
+      return e_c2;
     }
 
     JtagProtocol::UnpackDpDr(out_dr, resp);
@@ -372,13 +372,13 @@ class JtagDp final
     PutOnes(buf, 0u, pre);
     PutBits(buf, pre, ir, ir_bits);
     PutOnes(buf, pre + ir_bits, post);
-    const ErrorCode EC = jtag_.ShiftIR(total_bits, buf, nullptr);
-    if (EC == ErrorCode::OK)
+    const ErrorCode ec = jtag_.ShiftIR(total_bits, buf, nullptr);
+    if (ec == ErrorCode::OK)
     {
       current_ir_ = ir;
       current_ir_valid_ = true;
     }
-    return EC;
+    return ec;
   }
 
   ErrorCode ShiftValueThroughChain(uint64_t in_value, uint32_t value_bits,
@@ -398,10 +398,10 @@ class JtagDp final
     PutBits64(tx, pre, in_value, value_bits);
     PutOnes(tx, pre + value_bits, post);
 
-    const ErrorCode EC = jtag_.ShiftDR(total_bits, tx, rx);
-    if (EC != ErrorCode::OK)
+    const ErrorCode ec = jtag_.ShiftDR(total_bits, tx, rx);
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
 
     out_value = GetBits64(rx, pre, value_bits);

@@ -199,11 +199,11 @@ class Swd
   ErrorCode DpRead(SwdProtocol::DpReadReg reg, uint32_t& val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC = Transfer(SwdProtocol::MakeDpReadRequest(reg), resp);
-    if (EC != ErrorCode::OK)
+    const ErrorCode ec = Transfer(SwdProtocol::MakeDpReadRequest(reg), resp);
+    if (ec != ErrorCode::OK)
     {
       ack = SwdProtocol::Ack::PROTOCOL;
-      return EC;
+      return ec;
     }
 
     ack = resp.ack;
@@ -227,11 +227,11 @@ class Swd
   ErrorCode DpWrite(SwdProtocol::DpWriteReg reg, uint32_t val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC = Transfer(SwdProtocol::MakeDpWriteRequest(reg, val), resp);
-    if (EC != ErrorCode::OK)
+    const ErrorCode ec = Transfer(SwdProtocol::MakeDpWriteRequest(reg, val), resp);
+    if (ec != ErrorCode::OK)
     {
       ack = SwdProtocol::Ack::PROTOCOL;
-      return EC;
+      return ec;
     }
 
     ack = resp.ack;
@@ -248,12 +248,12 @@ class Swd
   ErrorCode DpReadTxn(SwdProtocol::DpReadReg reg, uint32_t& val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC = TransferWithRetry(SwdProtocol::MakeDpReadRequest(reg), resp);
+    const ErrorCode ec = TransferWithRetry(SwdProtocol::MakeDpReadRequest(reg), resp);
     ack = resp.ack;
 
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
 
     if (resp.ack != SwdProtocol::Ack::OK || !resp.parity_ok)
@@ -275,13 +275,13 @@ class Swd
   ErrorCode DpWriteTxn(SwdProtocol::DpWriteReg reg, uint32_t val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC =
+    const ErrorCode ec =
         TransferWithRetry(SwdProtocol::MakeDpWriteRequest(reg, val), resp);
     ack = resp.ack;
 
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
 
     return (resp.ack == SwdProtocol::Ack::OK) ? ErrorCode::OK : ErrorCode::FAILED;
@@ -304,12 +304,12 @@ class Swd
   ErrorCode ApReadTxn(uint8_t addr2b, uint32_t& val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC = TransferWithRetry(SwdProtocol::MakeApReadRequest(addr2b), resp);
+    const ErrorCode ec = TransferWithRetry(SwdProtocol::MakeApReadRequest(addr2b), resp);
     ack = resp.ack;
 
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
     if (resp.ack != SwdProtocol::Ack::OK)
     {
@@ -336,12 +336,12 @@ class Swd
   ErrorCode ApReadPostedTxn(uint8_t addr2b, uint32_t& posted_val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC = TransferWithRetry(SwdProtocol::MakeApReadRequest(addr2b), resp);
+    const ErrorCode ec = TransferWithRetry(SwdProtocol::MakeApReadRequest(addr2b), resp);
     ack = resp.ack;
 
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
     if (resp.ack != SwdProtocol::Ack::OK || !resp.parity_ok)
     {
@@ -373,13 +373,13 @@ class Swd
   ErrorCode ApWriteTxn(uint8_t addr2b, uint32_t val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC =
+    const ErrorCode ec =
         TransferWithRetry(SwdProtocol::MakeApWriteRequest(addr2b, val), resp);
     ack = resp.ack;
 
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
 
     return (resp.ack == SwdProtocol::Ack::OK) ? ErrorCode::OK : ErrorCode::FAILED;
@@ -437,13 +437,13 @@ class Swd
       return ErrorCode::OK;
     }
 
-    const ErrorCode EC = DpWriteTxn(SwdProtocol::DpWriteReg::SELECT, select, ack);
-    if (EC == ErrorCode::OK && ack == SwdProtocol::Ack::OK)
+    const ErrorCode ec = DpWriteTxn(SwdProtocol::DpWriteReg::SELECT, select, ack);
+    if (ec == ErrorCode::OK && ack == SwdProtocol::Ack::OK)
     {
       select_cache_ = select;
       select_valid_ = true;
     }
-    return EC;
+    return ec;
   }
 
  public:
@@ -506,10 +506,10 @@ class Swd
   ErrorCode ClearStickyErrors()
   {
     SwdProtocol::Ack ack = SwdProtocol::Ack::NO_ACK;
-    const uint32_t FLAGS =
+    const uint32_t flags =
         SwdProtocol::DP_ABORT_STKCMPCLR | SwdProtocol::DP_ABORT_STKERRCLR |
         SwdProtocol::DP_ABORT_WDERRCLR | SwdProtocol::DP_ABORT_ORUNERRCLR;
-    return DpWrite(SwdProtocol::DpWriteReg::ABORT, FLAGS, ack);
+    return DpWrite(SwdProtocol::DpWriteReg::ABORT, flags, ack);
   }
 
  private:

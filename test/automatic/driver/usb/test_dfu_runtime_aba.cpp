@@ -11,12 +11,12 @@
 
 namespace
 {
-uint32_t g_now = 100U;
-void (*g_on_now)(void* ctx) = nullptr;
-void* g_on_now_ctx = nullptr;
-unsigned g_jumps = 0U;
+uint32_t now = 100U;
+void (*on_now)(void* ctx) = nullptr;
+void* on_now_ctx = nullptr;
+unsigned jumps = 0U;
 
-void OnJump(void*) { ++g_jumps; }
+void OnJump(void*) { ++jumps; }
 
 constexpr uint8_t DETACH = 0x00U;
 constexpr uint8_t GETSTATUS = 0x03U;
@@ -43,7 +43,7 @@ void InjectCancelAndLongDetach(void* raw_ctx)
 {
   // 单次触发：模拟 Process() 读到旧代币后，owner 取消并重挂 5000 ms DETACH。
   // One-shot hook: runs right after Process() reads old generation and deadline.
-  g_on_now = nullptr;
+  on_now = nullptr;
   auto* ctx = static_cast<AbaContext*>(raw_ctx);
 
   ctx->rt->UnbindEndpoints(*ctx->pool, false);
@@ -79,9 +79,9 @@ uint8_t ReadDfuState(ProbeDfuRuntime& rt)
 
 void TestDeterministicAbaAndGetStatus()
 {
-  g_now = 100U;
-  g_on_now = nullptr;
-  g_jumps = 0U;
+  now = 100U;
+  on_now = nullptr;
+  jumps = 0U;
 
   LibXR::USB::EndpointPool pool;
   ProbeDfuRuntime rt(&OnJump, nullptr, 5U);
@@ -94,14 +94,14 @@ void TestDeterministicAbaAndGetStatus()
 
   // 到期前（now=102，deadline=105）GETSTATUS 报剩余 3 ms，到期后（110）报 0 ms。
   // Before expiry (102) GETSTATUS reports 3 ms remaining; after expiry (110) 0 ms.
-  g_now = 102U;
+  now = 102U;
   uint8_t state = 0U;
   TEST_ASSERT(ReadPollTimeout(rt, state) == 3U &&
               state == static_cast<uint8_t>(LibXR::USB::DFUState::APP_DETACH));
   rt.Process();
-  TEST_ASSERT(g_jumps == 0U);
+  TEST_ASSERT(jumps == 0U);
 
-  g_now = 110U;
+  now = 110U;
   TEST_ASSERT(ReadPollTimeout(rt, state) == 0U &&
               state == static_cast<uint8_t>(LibXR::USB::DFUState::APP_DETACH));
 
@@ -109,41 +109,41 @@ void TestDeterministicAbaAndGetStatus()
   // 基线使用二值 WAITING 时 CAS 会误成功并立即跳转；带奇数代数令牌时 CAS 必须失败。
   // Inject cancel + DETACH(5000 ms) between Process() reads and CAS.
   AbaContext ctx{&rt, &pool};
-  g_on_now_ctx = &ctx;
-  g_on_now = &InjectCancelAndLongDetach;
+  on_now_ctx = &ctx;
+  on_now = &InjectCancelAndLongDetach;
 
   rt.Process();
-  TEST_ASSERT(g_jumps == 0U);
+  TEST_ASSERT(jumps == 0U);
   TEST_ASSERT(ReadDfuState(rt) == static_cast<uint8_t>(LibXR::USB::DFUState::APP_DETACH));
   TEST_ASSERT(ReadPollTimeout(rt, state) == 5000U);
 
-  g_now = 5109U;
+  now = 5109U;
   TEST_ASSERT(ReadPollTimeout(rt, state) == 1U);
   rt.Process();
-  TEST_ASSERT(g_jumps == 0U);
+  TEST_ASSERT(jumps == 0U);
 
-  g_now = 5110U;
+  now = 5110U;
   TEST_ASSERT(ReadPollTimeout(rt, state) == 0U);
   rt.Process();
-  TEST_ASSERT(g_jumps == 1U);
+  TEST_ASSERT(jumps == 1U);
   rt.Process();
-  TEST_ASSERT(g_jumps == 1U);
+  TEST_ASSERT(jumps == 1U);
 }
 
 }  // namespace
 
 LibXR::MillisecondTimestamp LibXR::Timebase::GetMilliseconds()
 {
-  if (g_on_now != nullptr)
+  if (on_now != nullptr)
   {
-    g_on_now(g_on_now_ctx);
+    on_now(on_now_ctx);
   }
-  return g_now;
+  return now;
 }
 
 LibXR::MicrosecondTimestamp LibXR::Timebase::GetMicroseconds()
 {
-  return static_cast<uint64_t>(g_now) * 1000U;
+  return static_cast<uint64_t>(now) * 1000U;
 }
 
 extern "C" void libxr_fatal_error(const char* file, uint32_t line, bool)

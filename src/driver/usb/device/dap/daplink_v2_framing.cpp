@@ -51,8 +51,8 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
     return false;
   }
 
-  const uint8_t CMD = req[0];
-  switch (CMD)
+  const uint8_t cmd = req[0];
+  switch (cmd)
   {
     case DapToU8(DapLinkV2Def::CommandId::INFO):
     case DapToU8(DapLinkV2Def::CommandId::CONNECT):
@@ -85,14 +85,14 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
       {
         return false;
       }
-      const uint32_t BIT_COUNT = (req[1] == 0u) ? 256u : static_cast<uint32_t>(req[1]);
-      const uint32_t BYTE_COUNT = (BIT_COUNT + 7u) / 8u;
-      const uint32_t NEED = 2u + BYTE_COUNT;
-      if (NEED > avail)
+      const uint32_t bit_count = (req[1] == 0u) ? 256u : static_cast<uint32_t>(req[1]);
+      const uint32_t byte_count = (bit_count + 7u) / 8u;
+      const uint32_t need = 2u + byte_count;
+      if (need > avail)
       {
         return false;
       }
-      cmd_len = static_cast<uint16_t>(NEED);
+      cmd_len = static_cast<uint16_t>(need);
       return true;
     }
     case DapToU8(DapLinkV2Def::CommandId::SWD_SEQUENCE):
@@ -101,29 +101,29 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
       {
         return false;
       }
-      const uint8_t SEQ_CNT = req[1];
+      const uint8_t seq_cnt = req[1];
       uint32_t off = 2u;
-      for (uint32_t i = 0u; i < SEQ_CNT; ++i)
+      for (uint32_t i = 0u; i < seq_cnt; ++i)
       {
         if (off >= avail)
         {
           return false;
         }
-        const uint8_t INFO = req[off++];
-        uint32_t cycles = static_cast<uint32_t>(INFO & 0x3Fu);
+        const uint8_t info = req[off++];
+        uint32_t cycles = static_cast<uint32_t>(info & 0x3Fu);
         if (cycles == 0u)
         {
           cycles = 64u;
         }
-        const bool MODE_IN = ((INFO & 0x80u) != 0u);
-        const uint32_t BYTES = (cycles + 7u) / 8u;
-        if (!MODE_IN)
+        const bool mode_in = ((info & 0x80u) != 0u);
+        const uint32_t bytes = (cycles + 7u) / 8u;
+        if (!mode_in)
         {
-          if (off + BYTES > avail)
+          if (off + bytes > avail)
           {
             return false;
           }
-          off += BYTES;
+          off += bytes;
         }
       }
       cmd_len = static_cast<uint16_t>(off);
@@ -135,12 +135,12 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
       {
         return false;
       }
-      const uint32_t NEED = 2u + static_cast<uint32_t>(req[1]);
-      if (NEED > avail)
+      const uint32_t need = 2u + static_cast<uint32_t>(req[1]);
+      if (need > avail)
       {
         return false;
       }
-      cmd_len = static_cast<uint16_t>(NEED);
+      cmd_len = static_cast<uint16_t>(need);
       return true;
     }
     case DapToU8(DapLinkV2Def::CommandId::JTAG_SEQUENCE):
@@ -149,26 +149,26 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
       {
         return false;
       }
-      const uint8_t SEQ_CNT = req[1];
+      const uint8_t seq_cnt = req[1];
       uint32_t off = 2u;
-      for (uint32_t i = 0u; i < SEQ_CNT; ++i)
+      for (uint32_t i = 0u; i < seq_cnt; ++i)
       {
         if (off >= avail)
         {
           return false;
         }
-        const uint8_t INFO = req[off++];
-        uint32_t cycles = static_cast<uint32_t>(INFO & 0x3Fu);
+        const uint8_t info = req[off++];
+        uint32_t cycles = static_cast<uint32_t>(info & 0x3Fu);
         if (cycles == 0u)
         {
           cycles = 64u;
         }
-        const uint32_t BYTES = (cycles + 7u) / 8u;
-        if (off + BYTES > avail)
+        const uint32_t bytes = (cycles + 7u) / 8u;
+        if (off + bytes > avail)
         {
           return false;
         }
-        off += BYTES;
+        off += bytes;
       }
       cmd_len = static_cast<uint16_t>(off);
       return true;
@@ -179,18 +179,18 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
       {
         return false;
       }
-      const uint8_t COUNT = req[2];
+      const uint8_t count = req[2];
       uint32_t off = 3u;
-      for (uint32_t i = 0u; i < COUNT; ++i)
+      for (uint32_t i = 0u; i < count; ++i)
       {
         if (off >= avail)
         {
           return false;
         }
-        const uint8_t RQ = req[off++];
-        const bool RNW = DapLinkV2Def::req_is_read(RQ);
-        const bool MATCH_VALUE = ((RQ & DapLinkV2Def::DAP_TRANSFER_MATCH_VALUE) != 0u);
-        if (!RNW || MATCH_VALUE)
+        const uint8_t rq = req[off++];
+        const bool rnw = DapLinkV2Def::ReqIsRead(rq);
+        const bool match_value = ((rq & DapLinkV2Def::DAP_TRANSFER_MATCH_VALUE) != 0u);
+        if (!rnw || match_value)
         {
           if (off + 4u > avail)
           {
@@ -209,9 +209,9 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
         return false;
       }
       const uint16_t count = LoadU16Le(&req[2]);
-      const bool RNW = DapLinkV2Def::req_is_read(req[4]);
+      const bool rnw = DapLinkV2Def::ReqIsRead(req[4]);
       uint32_t need = 5u;
-      if (!RNW)
+      if (!rnw)
       {
         need += static_cast<uint32_t>(count) * 4u;
       }
@@ -227,7 +227,7 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
     case DapToU8(DapLinkV2Def::CommandId::EXECUTE_COMMANDS):
       return false;
     default:
-      if (!IsVendorDapCommand(CMD) || command_length_hook_ == nullptr)
+      if (!IsVendorDapCommand(cmd) || command_length_hook_ == nullptr)
       {
         return false;
       }
@@ -296,9 +296,9 @@ bool DapLinkV2Framing::ValidateInlineCommands(const uint8_t* req, uint16_t req_l
     return false;
   }
 
-  const uint8_t NUM = req[1];
+  const uint8_t num = req[1];
   uint16_t req_off = 2u;
-  for (uint32_t i = 0u; i < NUM; ++i)
+  for (uint32_t i = 0u; i < num; ++i)
   {
     if (req_off >= req_len)
     {
@@ -397,18 +397,18 @@ ErrorCode DapLinkV2Framing::BuildInfoStringResponse(uint8_t cmd, const char* str
     out_len = 2u;
     return ErrorCode::OK;
   }
-  const size_t N_WITH_NUL = std::strlen(str) + 1u;
-  const size_t MAX_PAYLOAD = std::min<size_t>(resp_cap - 2u, 255u);
-  if (MAX_PAYLOAD == 0u)
+  const size_t n_with_nul = std::strlen(str) + 1u;
+  const size_t max_payload = std::min<size_t>(resp_cap - 2u, 255u);
+  if (max_payload == 0u)
   {
     out_len = 2u;
     return ErrorCode::OK;
   }
-  const size_t COPY_N = (N_WITH_NUL > MAX_PAYLOAD) ? MAX_PAYLOAD : N_WITH_NUL;
-  Memory::FastCopy(&resp[2], str, COPY_N);
-  resp[2 + COPY_N - 1] = 0x00u;
-  resp[1] = static_cast<uint8_t>(COPY_N);
-  out_len = static_cast<uint16_t>(2u + COPY_N);
+  const size_t copy_n = (n_with_nul > max_payload) ? max_payload : n_with_nul;
+  Memory::FastCopy(&resp[2], str, copy_n);
+  resp[2 + copy_n - 1] = 0x00u;
+  resp[1] = static_cast<uint8_t>(copy_n);
+  out_len = static_cast<uint16_t>(2u + copy_n);
   return ErrorCode::OK;
 }
 
@@ -527,8 +527,8 @@ void DapLinkV2Framing::UpdateSwjShadowAfterSeq(DapSwjPinState& pins, uint32_t bi
   bool last_swdio = false;
   if (bit_count != 0u)
   {
-    const uint32_t LAST_I = bit_count - 1u;
-    last_swdio = (((data[LAST_I / 8u] >> (LAST_I & 7u)) & 0x01u) != 0u);
+    const uint32_t last_i = bit_count - 1u;
+    last_swdio = (((data[last_i / 8u] >> (last_i & 7u)) & 0x01u) != 0u);
   }
   if (last_swdio)
   {
@@ -617,26 +617,26 @@ ErrorCode DapLinkV2Framing::HandleSWJPins(DapSwjPinState& pins, const uint8_t* r
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t PIN_OUT = req[1];
-  const uint8_t PIN_SEL = req[2];
+  const uint8_t pin_out = req[1];
+  const uint8_t pin_sel = req[2];
   const uint32_t wait_us = LoadU32Le(&req[3]);
 
-  pins.shadow = static_cast<uint8_t>((pins.shadow & static_cast<uint8_t>(~PIN_SEL)) |
-                                     (PIN_OUT & PIN_SEL));
+  pins.shadow = static_cast<uint8_t>((pins.shadow & static_cast<uint8_t>(~pin_sel)) |
+                                     (pin_out & pin_sel));
 
-  if ((PIN_SEL & DapLinkV2Def::DAP_SWJ_NRESET) != 0u)
+  if ((pin_sel & DapLinkV2Def::DAP_SWJ_NRESET) != 0u)
   {
-    const bool LEVEL_HIGH = ((PIN_OUT & DapLinkV2Def::DAP_SWJ_NRESET) != 0u);
-    DriveReset(pins, LEVEL_HIGH);
+    const bool level_high = ((pin_out & DapLinkV2Def::DAP_SWJ_NRESET) != 0u);
+    DriveReset(pins, level_high);
   }
 
-  const uint8_t EXPECT = static_cast<uint8_t>(PIN_OUT & PIN_SEL);
+  const uint8_t expect = static_cast<uint8_t>(pin_out & pin_sel);
   uint8_t pin_in = ReadSwjPins(pins);
-  if (wait_us != 0u && PIN_SEL != 0u)
+  if (wait_us != 0u && pin_sel != 0u)
   {
-    const uint64_t START = LibXR::Timebase::GetMicroseconds();
-    while ((pin_in & PIN_SEL) != EXPECT &&
-           (static_cast<uint64_t>(LibXR::Timebase::GetMicroseconds()) - START) < wait_us)
+    const uint64_t start = LibXR::Timebase::GetMicroseconds();
+    while ((pin_in & pin_sel) != expect &&
+           (static_cast<uint64_t>(LibXR::Timebase::GetMicroseconds()) - start) < wait_us)
     {
       pin_in = ReadSwjPins(pins);
     }

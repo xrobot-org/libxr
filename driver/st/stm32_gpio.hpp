@@ -262,23 +262,23 @@ class STM32GPIO final : public GPIO
 
 #if XR_STM32_GPIO_PORT_EXTI
 #ifdef GPIOD
-  static constexpr std::size_t kPortCount =
+  static constexpr std::size_t PORT_COUNT =
       4U;  ///< 支持 Port EXTI 映射的 GPIO 端口数 / Number of GPIO ports mapped for port
            ///< EXTI.
 #elif defined(GPIOC)
-  static constexpr std::size_t kPortCount =
+  static constexpr std::size_t PORT_COUNT =
       3U;  ///< 支持 Port EXTI 映射的 GPIO 端口数 / Number of GPIO ports mapped for port
            ///< EXTI.
 #elif defined(GPIOB)
-  static constexpr std::size_t kPortCount =
+  static constexpr std::size_t PORT_COUNT =
       2U;  ///< 支持 Port EXTI 映射的 GPIO 端口数 / Number of GPIO ports mapped for port
            ///< EXTI.
 #else
-  static constexpr std::size_t kPortCount =
+  static constexpr std::size_t PORT_COUNT =
       1U;  ///< 支持 Port EXTI 映射的 GPIO 端口数 / Number of GPIO ports mapped for port
            ///< EXTI.
 #endif
-  static STM32GPIO* map[kPortCount]
+  static STM32GPIO* map[PORT_COUNT]
                        [16];  ///< 按端口与 EXTI 线路号索引的 GPIO 实例表 / GPIO instance
                               ///< map indexed by port and EXTI line. NOLINT
 #else

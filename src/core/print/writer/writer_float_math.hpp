@@ -145,9 +145,9 @@ Writer::DecimalScale<Float> Writer::NormalizeDecimal(Float value)
 
   int binary_exponent = 0;
   std::frexp(value, &binary_exponent);
-  constexpr Float log10_of_2 = static_cast<Float>(0.30102999566398119521373889472449L);
+  constexpr Float LOG10_OF_2 = static_cast<Float>(0.30102999566398119521373889472449L);
   normalized.exponent =
-      static_cast<int>(static_cast<Float>(binary_exponent - 1) * log10_of_2);
+      static_cast<int>(static_cast<Float>(binary_exponent - 1) * LOG10_OF_2);
   normalized.scale = Power10<Float>(normalized.exponent);
 
   Float scaled = value / normalized.scale;

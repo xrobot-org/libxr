@@ -45,7 +45,7 @@ namespace LibXR::Print
  * - runtime argument metadata
  * - the runtime executor profile
  *
- * Then it packs those scratch buffers into the final exact-size result.
+ * Then it packs those SCRATCH buffers into the final exact-size result.
  */
 template <typename Frontend>
 class FormatCompiler
@@ -77,9 +77,9 @@ class FormatCompiler
     ArgumentListData
         arg_info{};  ///< 按参数顺序排列的参数元信息 / ordered argument metadata
     FormatProfile profile =
-        FormatProfile::None;  ///< 编译期执行器配置 / compile-time executor profile
+        FormatProfile::NONE;  ///< 编译期执行器配置 / compile-time executor profile
     Error compile_error =
-        Error::None;  ///< 首个编译期失败原因 / first compile-time failure, if any
+        Error::NONE;  ///< 首个编译期失败原因 / first compile-time failure, if any
   };
 
   template <size_t BlobBytes, size_t ArgCount>
@@ -89,24 +89,24 @@ class FormatCompiler
    * @brief 超过该长度后，字面文本会从内嵌模式切换为 TextRef / Maximum inline literal size
    * before the backend spills to TextRef.
    */
-  static constexpr size_t inline_text_limit = 2 * sizeof(size_t) - 1;
+  static constexpr size_t INLINE_TEXT_LIMIT = 2 * sizeof(size_t) - 1;
 
   // 基于原始源串给单遍构建器预留的保守上界：
   // - 普通文本最坏可膨胀为每字节 3 个码流字节（TextInline）
   // - 值记录最坏约为每字节 2 个码流字节（如 %x -> 4 字节）
   // - 因此 3 * SourceSize() + 1 足以覆盖临时记录流与最终结束标记。
-  // Conservative single-pass scratch bounds derived from the original source:
+  // Conservative single-pass SCRATCH bounds derived from the original source:
   // - literal text can cost up to 3 code bytes per source byte (TextInline)
   // - value records cost at most 2 code bytes per source byte (%x -> 4 bytes)
   // - therefore 3 * SourceSize() + 1 safely covers the temporary record stream
   //   plus the final End marker.
-  static constexpr size_t max_code_bytes = 3 * Frontend::SourceSize() + 1;
-  static constexpr size_t max_text_pool_bytes = Frontend::SourceSize();
-  static constexpr size_t max_arg_count = Frontend::SourceSize();
-  static constexpr uint8_t unspecified_precision = std::numeric_limits<uint8_t>::max();
+  static constexpr size_t MAX_CODE_BYTES = 3 * Frontend::SourceSize() + 1;
+  static constexpr size_t MAX_TEXT_POOL_BYTES = Frontend::SourceSize();
+  static constexpr size_t MAX_ARG_COUNT = Frontend::SourceSize();
+  static constexpr uint8_t UNSPECIFIED_PRECISION = std::numeric_limits<uint8_t>::max();
 
   /**
-   * @brief 向临时或最终字节缓冲区追加一个原始字节 / Append one raw byte into a scratch or
+   * @brief 向临时或最终字节缓冲区追加一个原始字节 / Append one raw byte into a SCRATCH or
    * final byte buffer
    * @param data 目标字节缓冲区 / Target byte buffer
    * @param out 当前写位置；会前进一个字节 / Current write position; advanced by one byte
@@ -119,7 +119,7 @@ class FormatCompiler
 
   /**
    * @brief 向临时或最终字节缓冲区追加一个按本机字节序编码的 POD 值 / Append one
-   * native-endian POD value into a scratch or final byte buffer
+   * native-endian POD value into a SCRATCH or final byte buffer
    * @tparam T 待编码的 POD 类型 / POD type to encode
    * @param data 目标字节缓冲区 / Target byte buffer
    * @param out 当前写位置；会前进 `sizeof(T)` / Current write position; advanced by
@@ -138,7 +138,7 @@ class FormatCompiler
 
   /**
    * @brief 从临时字节缓冲区读取一个按本机字节序编码的 POD 值 / Read one native-endian POD
-   * value from a scratch byte buffer
+   * value from a SCRATCH byte buffer
    * @tparam T 待读取的 POD 类型 / POD type to decode
    * @param data 源字节缓冲区 / Source byte buffer
    * @param pos 当前读取位置；会前进 `sizeof(T)` / Current read position; advanced by
@@ -180,27 +180,27 @@ class FormatCompiler
   {
     switch (op)
     {
-      case FormatOp::U32Dec:
-      case FormatOp::U32ZeroPadWidth:
-      case FormatOp::I32Dec:
-      case FormatOp::U32Binary:
-      case FormatOp::U32Octal:
-      case FormatOp::U32HexLower:
-      case FormatOp::U32HexUpper:
-        return FormatProfile::NarrowInt;
-      case FormatOp::StringRaw:
-      case FormatOp::CharacterRaw:
-        return FormatProfile::TextArg;
-      case FormatOp::GenericField:
-        return FormatProfile::None;
-      case FormatOp::TextInline:
-      case FormatOp::TextRef:
-      case FormatOp::TextSpace:
-      case FormatOp::End:
-        return FormatProfile::None;
+      case FormatOp::U32_DEC:
+      case FormatOp::U32_ZERO_PAD_WIDTH:
+      case FormatOp::I32_DEC:
+      case FormatOp::U32_BINARY:
+      case FormatOp::U32_OCTAL:
+      case FormatOp::U32_HEX_LOWER:
+      case FormatOp::U32_HEX_UPPER:
+        return FormatProfile::NARROW_INT;
+      case FormatOp::STRING_RAW:
+      case FormatOp::CHARACTER_RAW:
+        return FormatProfile::TEXT_ARG;
+      case FormatOp::GENERIC_FIELD:
+        return FormatProfile::NONE;
+      case FormatOp::TEXT_INLINE:
+      case FormatOp::TEXT_REF:
+      case FormatOp::TEXT_SPACE:
+      case FormatOp::END:
+        return FormatProfile::NONE;
     }
 
-    return FormatProfile::None;
+    return FormatProfile::NONE;
   }
 
   /**
@@ -212,62 +212,62 @@ class FormatCompiler
     const bool raw_integer_field = IsRawIntegerField(field);
     const bool raw_text_field = IsRawTextField(field);
 
-    if (raw_integer_field && field.type == FormatType::Signed32 &&
+    if (raw_integer_field && field.type == FormatType::SIGNED32 &&
         field.pack == FormatPackKind::I32)
     {
-      return FormatOp::I32Dec;
+      return FormatOp::I32_DEC;
     }
 
-    if (field.type == FormatType::Unsigned32 && field.pack == FormatPackKind::U32 &&
+    if (field.type == FormatType::UNSIGNED32 && field.pack == FormatPackKind::U32 &&
         raw_integer_field)
     {
-      return FormatOp::U32Dec;
+      return FormatOp::U32_DEC;
     }
 
-    if (raw_integer_field && field.type == FormatType::Binary32 &&
+    if (raw_integer_field && field.type == FormatType::BINARY32 &&
         field.pack == FormatPackKind::U32)
     {
-      return FormatOp::U32Binary;
+      return FormatOp::U32_BINARY;
     }
 
-    if (raw_integer_field && field.type == FormatType::Octal32 &&
+    if (raw_integer_field && field.type == FormatType::OCTAL32 &&
         field.pack == FormatPackKind::U32)
     {
-      return FormatOp::U32Octal;
+      return FormatOp::U32_OCTAL;
     }
 
-    if (raw_integer_field && field.type == FormatType::HexLower32 &&
+    if (raw_integer_field && field.type == FormatType::HEX_LOWER32 &&
         field.pack == FormatPackKind::U32)
     {
-      return FormatOp::U32HexLower;
+      return FormatOp::U32_HEX_LOWER;
     }
 
-    if (raw_integer_field && field.type == FormatType::HexUpper32 &&
+    if (raw_integer_field && field.type == FormatType::HEX_UPPER32 &&
         field.pack == FormatPackKind::U32)
     {
-      return FormatOp::U32HexUpper;
+      return FormatOp::U32_HEX_UPPER;
     }
 
-    if (raw_text_field && field.type == FormatType::Character &&
-        field.pack == FormatPackKind::Character)
+    if (raw_text_field && field.type == FormatType::CHARACTER &&
+        field.pack == FormatPackKind::CHARACTER)
     {
-      return FormatOp::CharacterRaw;
+      return FormatOp::CHARACTER_RAW;
     }
 
-    if (raw_text_field && field.type == FormatType::String &&
-        field.pack == FormatPackKind::StringView)
+    if (raw_text_field && field.type == FormatType::STRING &&
+        field.pack == FormatPackKind::STRING_VIEW)
     {
-      return FormatOp::StringRaw;
+      return FormatOp::STRING_RAW;
     }
 
-    if (field.type == FormatType::Unsigned32 && field.pack == FormatPackKind::U32 &&
-        field.flags == static_cast<uint8_t>(FormatFlag::ZeroPad) && field.fill == ' ' &&
-        field.width != 0 && field.precision == unspecified_precision)
+    if (field.type == FormatType::UNSIGNED32 && field.pack == FormatPackKind::U32 &&
+        field.flags == static_cast<uint8_t>(FormatFlag::ZERO_PAD) && field.fill == ' ' &&
+        field.width != 0 && field.precision == UNSPECIFIED_PRECISION)
     {
-      return FormatOp::U32ZeroPadWidth;
+      return FormatOp::U32_ZERO_PAD_WIDTH;
     }
 
-    return FormatOp::GenericField;
+    return FormatOp::GENERIC_FIELD;
   }
 
   /**
@@ -277,7 +277,7 @@ class FormatCompiler
   [[nodiscard]] static consteval bool IsRawIntegerField(const FormatField& field)
   {
     return field.flags == 0 && field.fill == ' ' && field.width == 0 &&
-           field.precision == unspecified_precision;
+           field.precision == UNSPECIFIED_PRECISION;
   }
 
   /**
@@ -287,78 +287,78 @@ class FormatCompiler
   [[nodiscard]] static consteval bool IsRawTextField(const FormatField& field)
   {
     return (field.flags == 0 ||
-            field.flags == static_cast<uint8_t>(FormatFlag::LeftAlign)) &&
+            field.flags == static_cast<uint8_t>(FormatFlag::LEFT_ALIGN)) &&
            field.fill == ' ' && field.width == 0 &&
-           field.precision == unspecified_precision;
+           field.precision == UNSPECIFIED_PRECISION;
   }
 
   /**
-   * @brief 由前端文本/字段事件直接喂给的单遍临时构建器 / One-pass scratch builder fed
+   * @brief 由前端文本/字段事件直接喂给的单遍临时构建器 / One-pass SCRATCH builder fed
    * directly by frontend text/field events.
    */
   struct ScratchBuilder
   {
-    std::array<uint8_t, max_code_bytes>
+    std::array<uint8_t, MAX_CODE_BYTES>
         code_scratch{};  ///< 临时记录流，不含最终 End
                          ///< temporary record stream without final End
-    std::array<uint8_t, max_text_pool_bytes>
+    std::array<uint8_t, MAX_TEXT_POOL_BYTES>
         text_scratch{};  ///< 临时尾部文本池 / temporary trailing text pool
-    std::array<FormatArgumentInfo, max_arg_count>
+    std::array<FormatArgumentInfo, MAX_ARG_COUNT>
         arg_scratch{};  ///< 临时参数元信息表 / temporary ordered argument metadata
 
     size_t code_bytes =
-        0;  ///< 临时记录流字节数，不含 End / scratch record-stream bytes, excluding End
-    size_t text_pool_bytes = 0;  ///< 临时文本池字节数 / scratch text-pool bytes
+        0;  ///< 临时记录流字节数，不含 End / SCRATCH record-stream bytes, excluding End
+    size_t text_pool_bytes = 0;  ///< 临时文本池字节数 / SCRATCH text-pool bytes
     size_t arg_count = 0;        ///< 运行期参数个数 / consumed runtime arguments
-    FormatProfile profile = FormatProfile::None;  ///< 需要的运行期执行器配置
+    FormatProfile profile = FormatProfile::NONE;  ///< 需要的运行期执行器配置
                                                   ///< required runtime executor profile
-    Error frontend_error = Error::None;  ///< 首个前端失败原因 / first frontend failure
+    Error frontend_error = Error::NONE;  ///< 首个前端失败原因 / first frontend failure
 
     /**
      * @brief 将单个字面文本片段追加到临时缓冲区 / Appends one literal-text span into
-     * the scratch buffers.
+     * the SCRATCH buffers.
      * @param offset 文本在 `Frontend::SourceData()` 中的偏移。
      *        Text offset inside `Frontend::SourceData()`.
      * @param text_size 文本字节数 / Text byte count.
-     * @return 成功返回 `Error::None`；写入临时缓冲区失败时返回对应错误。
-     *         Returns the first source-to-scratch conversion error, or `Error::None` on
+     * @return 成功返回 `Error::NONE`；写入临时缓冲区失败时返回对应错误。
+     *         Returns the first source-to-SCRATCH conversion error, or `Error::NONE` on
      *         success.
      */
     [[nodiscard]] consteval Error Text(size_t offset, size_t text_size)
     {
       if (text_size == 0)
       {
-        return Error::None;
+        return Error::NONE;
       }
 
       if (text_size == 1 && Frontend::SourceData()[offset] == ' ')
       {
-        EmitByte(code_scratch, code_bytes, static_cast<uint8_t>(FormatOp::TextSpace));
-        return Error::None;
+        EmitByte(code_scratch, code_bytes, static_cast<uint8_t>(FormatOp::TEXT_SPACE));
+        return Error::NONE;
       }
 
-      if (text_size <= inline_text_limit)
+      if (text_size <= INLINE_TEXT_LIMIT)
       {
-        EmitByte(code_scratch, code_bytes, static_cast<uint8_t>(FormatOp::TextInline));
+        EmitByte(code_scratch, code_bytes, static_cast<uint8_t>(FormatOp::TEXT_INLINE));
         for (size_t i = 0; i < text_size; ++i)
         {
           EmitByte(code_scratch, code_bytes,
                    static_cast<uint8_t>(Frontend::SourceData()[offset + i]));
         }
         EmitByte(code_scratch, code_bytes, 0);
-        return Error::None;
+        return Error::NONE;
       }
 
       if (text_pool_bytes > std::numeric_limits<uint16_t>::max())
       {
-        return Error::TextOffsetOverflow;
+        return Error::TEXT_OFFSET_OVERFLOW;
       }
       if (text_size > std::numeric_limits<uint16_t>::max())
       {
-        return Error::TextSizeOverflow;
+        return Error::TEXT_SIZE_OVERFLOW;
       }
 
-      EmitByte(code_scratch, code_bytes, static_cast<uint8_t>(FormatOp::TextRef));
+      EmitByte(code_scratch, code_bytes, static_cast<uint8_t>(FormatOp::TEXT_REF));
       EmitNative(code_scratch, code_bytes, static_cast<uint16_t>(text_pool_bytes));
       EmitNative(code_scratch, code_bytes, static_cast<uint16_t>(text_size));
 
@@ -368,12 +368,12 @@ class FormatCompiler
             static_cast<uint8_t>(Frontend::SourceData()[offset + i]);
       }
 
-      return Error::None;
+      return Error::NONE;
     }
 
     /**
      * @brief 将一个值字段追加到临时字节流和临时参数表中 / Appends one value field into
-     * the scratch byte stream and scratch argument table.
+     * the SCRATCH byte stream and SCRATCH argument table.
      * @param field 前端产出的共享字段记录 / Shared field record produced by the frontend.
      * @return 返回字段追加结果 / Returns the field append result.
      */
@@ -384,40 +384,40 @@ class FormatCompiler
 
       switch (op)
       {
-        case FormatOp::U32Dec:
-        case FormatOp::I32Dec:
-        case FormatOp::U32Binary:
-        case FormatOp::U32Octal:
-        case FormatOp::U32HexLower:
-        case FormatOp::U32HexUpper:
-        case FormatOp::StringRaw:
-        case FormatOp::CharacterRaw:
+        case FormatOp::U32_DEC:
+        case FormatOp::I32_DEC:
+        case FormatOp::U32_BINARY:
+        case FormatOp::U32_OCTAL:
+        case FormatOp::U32_HEX_LOWER:
+        case FormatOp::U32_HEX_UPPER:
+        case FormatOp::STRING_RAW:
+        case FormatOp::CHARACTER_RAW:
           break;
-        case FormatOp::U32ZeroPadWidth:
+        case FormatOp::U32_ZERO_PAD_WIDTH:
           EmitByte(code_scratch, code_bytes, field.width);
           break;
-        case FormatOp::GenericField:
+        case FormatOp::GENERIC_FIELD:
           EmitByte(code_scratch, code_bytes, static_cast<uint8_t>(field.type));
           EmitByte(code_scratch, code_bytes, field.flags);
           EmitByte(code_scratch, code_bytes, static_cast<uint8_t>(field.fill));
           EmitByte(code_scratch, code_bytes, field.width);
           EmitByte(code_scratch, code_bytes, field.precision);
           break;
-        case FormatOp::TextInline:
-        case FormatOp::TextRef:
-        case FormatOp::TextSpace:
-        case FormatOp::End:
+        case FormatOp::TEXT_INLINE:
+        case FormatOp::TEXT_REF:
+        case FormatOp::TEXT_SPACE:
+        case FormatOp::END:
           break;
       }
 
-      profile |=
-          op == FormatOp::GenericField ? GenericProfileFor(field.type) : ProfileForOp(op);
+      profile |= op == FormatOp::GENERIC_FIELD ? GenericProfileFor(field.type)
+                                               : ProfileForOp(op);
 
       arg_scratch[arg_count++] = FormatArgumentInfo{
           .pack = field.pack,
           .rule = field.rule,
       };
-      return Error::None;
+      return Error::NONE;
     }
 
     /**
@@ -437,12 +437,12 @@ class FormatCompiler
     }
 
     /**
-     * @brief 把临时缓冲打包成最终精确尺寸的编译格式 / Packs the scratch buffers into
+     * @brief 把临时缓冲打包成最终精确尺寸的编译格式 / Packs the SCRATCH buffers into
      * the final exact-size compiled format.
      *
      * TextRef 记录在临时阶段保存的是相对文本池起点的偏移；收尾阶段会把它们重定位为
      * 指向最终 codes 字节块尾部文本池的绝对偏移。
-     * TextRef records store temporary offsets relative to the text scratch pool.
+     * TextRef records store temporary offsets relative to the text SCRATCH pool.
      * Finalization rebases those offsets so they point at the trailing text pool
      * inside the final codes byte block.
      * @tparam CodeBytes 含 `End` 在内的最终记录流字节数。
@@ -464,7 +464,7 @@ class FormatCompiler
         auto op = static_cast<FormatOp>(code_scratch[scratch_in++]);
         EmitByte(result.codes, code_out, static_cast<uint8_t>(op));
 
-        if (op == FormatOp::TextInline)
+        if (op == FormatOp::TEXT_INLINE)
         {
           while (true)
           {
@@ -484,14 +484,14 @@ class FormatCompiler
           continue;
         }
 
-        if (op == FormatOp::TextRef)
+        if (op == FormatOp::TEXT_REF)
         {
           auto relative_offset = ReadNative<uint16_t>(code_scratch, scratch_in);
           auto text_size = ReadNative<uint16_t>(code_scratch, scratch_in);
           size_t absolute_offset = CodeBytes + relative_offset;
           if (absolute_offset > std::numeric_limits<uint16_t>::max())
           {
-            result.compile_error = Error::TextOffsetOverflow;
+            result.compile_error = Error::TEXT_OFFSET_OVERFLOW;
             return result;
           }
           EmitNative(result.codes, code_out, static_cast<uint16_t>(absolute_offset));
@@ -505,7 +505,7 @@ class FormatCompiler
           continue;
         }
 
-        if (op == FormatOp::GenericField)
+        if (op == FormatOp::GENERIC_FIELD)
         {
           for (size_t i = 0; i < payload_bytes; ++i)
           {
@@ -514,7 +514,7 @@ class FormatCompiler
         }
       }
 
-      EmitByte(result.codes, code_out, static_cast<uint8_t>(FormatOp::End));
+      EmitByte(result.codes, code_out, static_cast<uint8_t>(FormatOp::END));
 
       for (size_t i = 0; i < text_pool_bytes; ++i)
       {
@@ -543,21 +543,21 @@ class FormatCompiler
    */
   [[nodiscard]] static consteval auto Compile()
   {
-    constexpr auto scratch = []() consteval
+    constexpr auto SCRATCH = []() consteval
     {
       ScratchBuilder builder{};
       builder.frontend_error = Frontend::Walk(builder);
       return builder;
     }();
 
-    if constexpr (scratch.frontend_error != Error::None)
+    if constexpr (SCRATCH.frontend_error != Error::NONE)
     {
-      return Failed(scratch.frontend_error);
+      return Failed(SCRATCH.frontend_error);
     }
     else
     {
-      return scratch.template Finish<scratch.FinalCodeBytes(), scratch.FinalBlobBytes(),
-                                     scratch.arg_count>();
+      return SCRATCH.template Finish<SCRATCH.FinalCodeBytes(), SCRATCH.FinalBlobBytes(),
+                                     SCRATCH.arg_count>();
     }
   }
 };

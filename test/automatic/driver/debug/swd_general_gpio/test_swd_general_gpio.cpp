@@ -40,9 +40,9 @@ struct ClockedPin : public RecordingPin
   std::vector<bool> sampled;     ///< 各上升沿的 SWDIO 电平 / SWDIO at each rising edge.
   void Write(bool value) override
   {
-    const bool RISING = value && !level;
+    const bool rising = value && !level;
     RecordingPin::Write(value);
-    if (RISING && data != nullptr)
+    if (rising && data != nullptr)
     {
       sampled.push_back(data->level);
     }
@@ -210,41 +210,41 @@ void TestDelayLoopsNearestStepSweep()
   constexpr uint32_t A10 = 160u;
   constexpr uint32_t C10 = 110u;
   constexpr Debug::SwdGpioTiming T{8.8f, 16.0f, 11.0f};
-  const uint64_t TARGET = static_cast<uint64_t>(CPU) * 10u;
+  const uint64_t target = static_cast<uint64_t>(CPU) * 10u;
   auto cost = [&](uint32_t n) -> uint64_t { return A10 + uint64_t{B10} * n; };
   auto err = [&](uint64_t c, uint32_t hz) -> uint64_t
   {
-    const uint64_t X = c * hz;
-    return X > TARGET ? X - TARGET : TARGET - X;
+    const uint64_t x = c * hz;
+    return x > target ? x - target : target - x;
   };
   for (uint32_t hz = 50'000u; hz <= 20'000'000u; hz += 25'000u)
   {
-    const uint32_t N = T.DelayLoops(CPU, hz);
-    const bool FAST_OK = uint64_t{C10} * hz >= TARGET;
-    TEST_ASSERT((N == 0u) == FAST_OK);
-    if (N == 0u)
+    const uint32_t n = T.DelayLoops(CPU, hz);
+    const bool fast_ok = uint64_t{C10} * hz >= target;
+    TEST_ASSERT((n == 0u) == fast_ok);
+    if (n == 0u)
     {
       continue;
     }
-    const uint64_t E = err(cost(N), hz);
-    for (const uint32_t OTHER : {N - 1u, N + 1u})
+    const uint64_t e = err(cost(n), hz);
+    for (const uint32_t other : {n - 1u, n + 1u})
     {
-      if (OTHER == 0u)
+      if (other == 0u)
       {
         continue;
       }
-      const uint64_t OE = err(cost(OTHER), hz);
-      TEST_ASSERT(E <= OE);
-      if (E == OE)
+      const uint64_t oe = err(cost(other), hz);
+      TEST_ASSERT(e <= oe);
+      if (e == oe)
       {
-        TEST_ASSERT(cost(N) > cost(OTHER));
+        TEST_ASSERT(cost(n) > cost(other));
       }
     }
-    if (N >= 2u)
+    if (n >= 2u)
     {
       // |a + b·N − 目标| <= b / 2，两边都乘以 hz 和 10。
       // |a + b·N - target| <= b / 2, all scaled by hz and by 10.
-      TEST_ASSERT(2u * E <= uint64_t{B10} * hz);
+      TEST_ASSERT(2u * e <= uint64_t{B10} * hz);
     }
   }
 }
@@ -310,14 +310,14 @@ void TestDelayedPathUsesTheTimebaseClass()
   DelayedGpio swd(swclk, swdio, CPU, T);
 
   TEST_ASSERT(swd.SetClockHz(1'000'000u) == ErrorCode::OK);
-  const uint32_t LOOPS = T.DelayLoops(CPU, 1'000'000u);
-  TEST_ASSERT(LOOPS >= 1u);
+  const uint32_t loops = T.DelayLoops(CPU, 1'000'000u);
+  TEST_ASSERT(loops >= 1u);
   RecordingTimebase::calls = 0;
   swclk.sampled.clear();
   swd.IdleClocks(4);
   TEST_ASSERT(swclk.sampled.size() == 4);
   TEST_ASSERT(RecordingTimebase::calls == 8u);
-  TEST_ASSERT(RecordingTimebase::last_loops == LOOPS);
+  TEST_ASSERT(RecordingTimebase::last_loops == loops);
 
   // 10 MHz 的请求走无延时路径 / A 10 MHz request takes the path without delay.
   TEST_ASSERT(swd.SetClockHz(10'000'000u) == ErrorCode::OK);

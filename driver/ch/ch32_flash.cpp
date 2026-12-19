@@ -31,12 +31,12 @@ struct CH32FlashHotPaths
   CH32FlashWritePageFn write_page = nullptr;
 };
 
-constexpr size_t routine_align = 16u;
-constexpr size_t ch32_flash_erase_hot_path_size = 0x78u;
-constexpr size_t ch32_flash_write_hot_loop_size = 0xD2u;
-constexpr size_t ch32_flash_write_page_size = 0x13Cu;
+constexpr size_t ROUTINE_ALIGN = 16u;
+constexpr size_t CH32_FLASH_ERASE_HOT_PATH_SIZE = 0x78u;
+constexpr size_t CH32_FLASH_WRITE_HOT_LOOP_SIZE = 0xD2u;
+constexpr size_t CH32_FLASH_WRITE_PAGE_SIZE = 0x13Cu;
 
-static CH32FlashHotPaths g_ch32_flash_hot_paths;
+static CH32FlashHotPaths ch32_flash_hot_paths;
 static void InitHotPathsOnce();
 
 /** @brief 扇区表的结束地址 / End address of the sector table */
@@ -78,7 +78,7 @@ uint32_t SecondToLastSector(const FlashRegion* regions, size_t region_count)
 }  // namespace
 
 // 访问时钟切半
-static void flash_set_access_clock_half_sysclk(void)
+static void FlashSetAccessClockHalfSysclk(void)
 {
   FLASH_Unlock();              // Unlock FPEC/CTL.
   FLASH->CTLR &= ~(1u << 25);  // SCKMOD=0 => SYSCLK/2.
@@ -86,14 +86,14 @@ static void flash_set_access_clock_half_sysclk(void)
 }
 
 // 访问时钟还原
-static void flash_set_access_clock_sysclk(void)
+static void FlashSetAccessClockSysclk(void)
 {
   FLASH_Unlock();
   FLASH->CTLR |= (1u << 25);  // SCKMOD=1 => access clock = SYSCLK.
   FLASH_Lock();
 }
 
-static inline void flash_exit_enhanced_read_if_enabled()
+static inline void FlashExitEnhancedReadIfEnabled()
 {
   if (FLASH->STATR & (1u << 7))
   {  // EHMODS=1?
@@ -104,7 +104,7 @@ static inline void flash_exit_enhanced_read_if_enabled()
   }
 }
 
-static inline void flash_fast_unlock()
+static inline void FlashFastUnlock()
 {
   FLASH_Unlock();  // Regular unlock sequence (KEYR).
   // Fast-mode unlock sequence (MODEKEYR KEY1/KEY2).
@@ -112,14 +112,14 @@ static inline void flash_fast_unlock()
   FLASH->MODEKEYR = 0xCDEF89ABu;
 }
 
-static inline void flash_fast_lock()
+static inline void FlashFastLock()
 {
   FLASH_Unlock();
   FLASH->CTLR |= (1u << 15);  // FLOCK=1.
   FLASH_Lock();
 }
 
-static inline void flash_clear_flags_once()
+static inline void FlashClearFlagsOnce()
 {
 #ifdef FLASH_FLAG_BSY
   FLASH_ClearFlag(FLASH_FLAG_BSY | FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);
@@ -157,15 +157,15 @@ class FlashAccessSession
   FlashAccessSession()
   {
     irq_state_ = libxr_ch32_interrupt_save_and_disable();
-    flash_exit_enhanced_read_if_enabled();
-    flash_set_access_clock_half_sysclk();
+    FlashExitEnhancedReadIfEnabled();
+    FlashSetAccessClockHalfSysclk();
     hpre_ = RCC->CFGR0 & RCC_HPRE;
     if (SystemCoreClock > 120000000U)
     {
       RCC->CFGR0 = (RCC->CFGR0 & ~RCC_HPRE) | RCC_HPRE_DIV2;
     }
-    flash_fast_unlock();
-    flash_clear_flags_once();
+    FlashFastUnlock();
+    FlashClearFlagsOnce();
   }
 
   /**
@@ -174,9 +174,9 @@ class FlashAccessSession
    */
   ~FlashAccessSession()
   {
-    flash_fast_lock();
+    FlashFastLock();
     RCC->CFGR0 = (RCC->CFGR0 & ~RCC_HPRE) | hpre_;
-    flash_set_access_clock_sysclk();
+    FlashSetAccessClockSysclk();
     libxr_ch32_interrupt_restore(irq_state_);
   }
 
@@ -190,7 +190,7 @@ class FlashAccessSession
   uint32_t irq_state_;  ///< 进入前的中断使能状态 / Saved IRQ mask on entry
 };
 
-inline void CH32Flash::ClearFlashFlagsOnce() { flash_clear_flags_once(); }
+inline void CH32Flash::ClearFlashFlagsOnce() { FlashClearFlagsOnce(); }
 
 CH32Flash::CH32Flash(const FlashRegion* regions, size_t region_count,
                      uint32_t start_address)
@@ -227,7 +227,7 @@ ErrorCode CH32Flash::Erase(size_t offset, size_t size)
     return ErrorCode::OUT_OF_RANGE;
   }
   const uint32_t END_ADDR = START_ADDR + static_cast<uint32_t>(size);
-  const auto erase_hot_path = g_ch32_flash_hot_paths.erase;
+  const auto erase_hot_path = ch32_flash_hot_paths.erase;
   DEV_ASSERT(erase_hot_path != nullptr);
   FlashAccessSession session;
 
@@ -269,9 +269,9 @@ extern "C" LIBXR_NOINLINE ErrorCode CH32FlashWriteHotPath(uint32_t start_addr,
                                                           uint32_t end_addr,
                                                           const uint8_t* src)
 {
-  const auto write_hot_loop = g_ch32_flash_hot_paths.write_halfword;
-  const auto write_page = g_ch32_flash_hot_paths.write_page;
-  constexpr uint32_t page_size = 256u;
+  const auto write_hot_loop = ch32_flash_hot_paths.write_halfword;
+  const auto write_page = ch32_flash_hot_paths.write_page;
+  constexpr uint32_t PAGE_SIZE = 256u;
   DEV_ASSERT(write_hot_loop != nullptr && write_page != nullptr);
   FlashAccessSession session;
   ErrorCode ec = ErrorCode::OK;
@@ -284,8 +284,8 @@ extern "C" LIBXR_NOINLINE ErrorCode CH32FlashWriteHotPath(uint32_t start_addr,
   // 1) unaligned head halfword loop
   // 2) fully aligned 256-byte page program loop
   // 3) unaligned tail halfword loop
-  const uint32_t aligned_begin = (start_addr + page_size - 1u) & ~(page_size - 1u);
-  const uint32_t aligned_end = end_addr & ~(page_size - 1u);
+  const uint32_t aligned_begin = (start_addr + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
+  const uint32_t aligned_end = end_addr & ~(PAGE_SIZE - 1u);
 
   const uint32_t head_end = (aligned_begin < end_addr) ? aligned_begin : end_addr;
   if (start_addr < head_end)
@@ -333,7 +333,7 @@ namespace
 // `.S` remains in the tree as a readable source/reference for future toolchain
 // refreshes, but runtime no longer depends on reassembling and memcpy-ing it.
 // clang-format off
-alignas(routine_align) static uint8_t g_ch32_flash_erase_hot[ch32_flash_erase_hot_path_size] = {
+alignas(ROUTINE_ALIGN) static uint8_t ch32_flash_erase_hot[CH32_FLASH_ERASE_HOT_PATH_SIZE] = {
     0x63, 0x79, 0xb5, 0x04, 0x01, 0x76, 0x7d, 0x16, 0xb7, 0x26, 0x02, 0x40, 0x37, 0x08,
     0x02, 0x00, 0x93, 0x08, 0x00, 0x02, 0x9c, 0x4a, 0x37, 0x47, 0x0f, 0x00, 0x13, 0x07,
     0x17, 0x24, 0xb3, 0xe7, 0x07, 0x01, 0x9c, 0xca, 0xc8, 0xca, 0x9c, 0x4a, 0x93, 0xe7,
@@ -344,7 +344,7 @@ alignas(routine_align) static uint8_t g_ch32_flash_erase_hot[ch32_flash_erase_ho
     0x82, 0x80, 0x9c, 0x4a, 0x01, 0x77, 0x7d, 0x17, 0xf9, 0x8f, 0x9c, 0xca, 0x93, 0x07,
     0x00, 0x03, 0xdc, 0xc6, 0x71, 0x55, 0x82, 0x80};
 
-alignas(routine_align) static uint8_t g_ch32_flash_write_hot[ch32_flash_write_hot_loop_size] = {
+alignas(ROUTINE_ALIGN) static uint8_t ch32_flash_write_hot[CH32_FLASH_WRITE_HOT_LOOP_SIZE] = {
     0x13, 0x78, 0xe5, 0xff, 0x13, 0x8e, 0x15, 0x00, 0xb3, 0x07, 0xa8, 0x40, 0xc9, 0x7e,
     0x13, 0x7e, 0xee, 0xff, 0x33, 0x03, 0xf6, 0x00, 0x93, 0x68, 0x15, 0x00, 0x93, 0x8e,
     0x7e, 0xcc, 0xb7, 0x26, 0x02, 0x40, 0x13, 0x0f, 0x00, 0x02, 0x63, 0x72, 0xc8, 0x09,
@@ -361,7 +361,7 @@ alignas(routine_align) static uint8_t g_ch32_flash_write_hot[ch32_flash_write_ho
     0x3e, 0x86, 0x41, 0xbf, 0x9c, 0x4a, 0x51, 0x55, 0xf9, 0x9b, 0x9c, 0xca, 0x82, 0x80,
     0x93, 0x07, 0x00, 0x03, 0xdc, 0xc6, 0x71, 0x55, 0x82, 0x80, 0x69, 0x55, 0x82, 0x80};
 
-alignas(routine_align) static uint8_t g_ch32_flash_write_page[ch32_flash_write_page_size] = {
+alignas(ROUTINE_ALIGN) static uint8_t ch32_flash_write_page[CH32_FLASH_WRITE_PAGE_SIZE] = {
     0x63, 0x77, 0xb5, 0x12, 0x13, 0x0e, 0x06, 0x10, 0xb7, 0x28, 0x02, 0x40, 0xc1, 0x6e,
     0x83, 0xa7, 0x08, 0x01, 0x37, 0x47, 0x0f, 0x00, 0x13, 0x07, 0x17, 0x24, 0xb3, 0xe7,
     0xd7, 0x01, 0x23, 0xa8, 0xf8, 0x00, 0x11, 0xa0, 0x79, 0xcf, 0x83, 0xa7, 0xc8, 0x00,
@@ -400,30 +400,30 @@ static void InitHotPathsOnce()
   // These blobs are treated as fixed runtime artifacts. If any byte count
   // drifts, the corresponding function pointer cast below becomes invalid
   // immediately.
-  static_assert(sizeof(g_ch32_flash_erase_hot) == ch32_flash_erase_hot_path_size);
-  static_assert(sizeof(g_ch32_flash_write_hot) == ch32_flash_write_hot_loop_size);
-  static_assert(sizeof(g_ch32_flash_write_page) == ch32_flash_write_page_size);
+  static_assert(sizeof(ch32_flash_erase_hot) == CH32_FLASH_ERASE_HOT_PATH_SIZE);
+  static_assert(sizeof(ch32_flash_write_hot) == CH32_FLASH_WRITE_HOT_LOOP_SIZE);
+  static_assert(sizeof(ch32_flash_write_page) == CH32_FLASH_WRITE_PAGE_SIZE);
 
   // 这些 blob 实际驻留在可写 SRAM 数组里，因此在发布函数指针前
   // 需要先做一次指令缓存刷新。
   // The blobs live in writable SRAM arrays, so flush the instruction cache once
   // before publishing the function pointers.
   __builtin___clear_cache(
-      reinterpret_cast<char*>(g_ch32_flash_erase_hot),
-      reinterpret_cast<char*>(g_ch32_flash_erase_hot + sizeof(g_ch32_flash_erase_hot)));
+      reinterpret_cast<char*>(ch32_flash_erase_hot),
+      reinterpret_cast<char*>(ch32_flash_erase_hot + sizeof(ch32_flash_erase_hot)));
   __builtin___clear_cache(
-      reinterpret_cast<char*>(g_ch32_flash_write_hot),
-      reinterpret_cast<char*>(g_ch32_flash_write_hot + sizeof(g_ch32_flash_write_hot)));
+      reinterpret_cast<char*>(ch32_flash_write_hot),
+      reinterpret_cast<char*>(ch32_flash_write_hot + sizeof(ch32_flash_write_hot)));
   __builtin___clear_cache(
-      reinterpret_cast<char*>(g_ch32_flash_write_page),
-      reinterpret_cast<char*>(g_ch32_flash_write_page + sizeof(g_ch32_flash_write_page)));
+      reinterpret_cast<char*>(ch32_flash_write_page),
+      reinterpret_cast<char*>(ch32_flash_write_page + sizeof(ch32_flash_write_page)));
 
-  g_ch32_flash_hot_paths.erase =
-      reinterpret_cast<CH32FlashEraseHotPathFn>(g_ch32_flash_erase_hot);
-  g_ch32_flash_hot_paths.write_halfword =
-      reinterpret_cast<CH32FlashWriteHotLoopFn>(g_ch32_flash_write_hot);
-  g_ch32_flash_hot_paths.write_page =
-      reinterpret_cast<CH32FlashWritePageFn>(g_ch32_flash_write_page);
+  ch32_flash_hot_paths.erase =
+      reinterpret_cast<CH32FlashEraseHotPathFn>(ch32_flash_erase_hot);
+  ch32_flash_hot_paths.write_halfword =
+      reinterpret_cast<CH32FlashWriteHotLoopFn>(ch32_flash_write_hot);
+  ch32_flash_hot_paths.write_page =
+      reinterpret_cast<CH32FlashWritePageFn>(ch32_flash_write_page);
   inited = true;
 }
 }  // namespace

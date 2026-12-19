@@ -113,7 +113,6 @@ class JtagGeneralGPIO final : public Jtag
   {
     if (hz == 0u)
     {
-      clock_hz_ = 0u;
       half_period_ns_ = 0u;
       half_period_loops_ = 0u;
       return ErrorCode::OK;
@@ -128,8 +127,6 @@ class JtagGeneralGPIO final : public Jtag
       hz = MAX_HZ;
     }
 
-    clock_hz_ = hz;
-
     half_period_ns_ = (NS_PER_SEC + (2u * hz) - 1u) / (2u * hz);
 
     if (loops_per_us_ == 0u)
@@ -138,17 +135,17 @@ class JtagGeneralGPIO final : public Jtag
       return ErrorCode::OK;
     }
 
-    const uint64_t LOOPS_SCALED =
+    const uint64_t loops_scaled =
         static_cast<uint64_t>(loops_per_us_) * static_cast<uint64_t>(half_period_ns_);
-    if (LOOPS_SCALED < LOOPS_SCALE)
+    if (loops_scaled < LOOPS_SCALE)
     {
       half_period_loops_ = 0u;
     }
     else
     {
-      const uint64_t LOOPS_CEIL = (LOOPS_SCALED + CEIL_BIAS) / LOOPS_SCALE;
+      // 构造时限制了乘积与偏置之和 / The constructor bounds the product plus bias.
       half_period_loops_ =
-          (LOOPS_CEIL > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(LOOPS_CEIL);
+          static_cast<uint32_t>((loops_scaled + CEIL_BIAS) / LOOPS_SCALE);
     }
 
     return ErrorCode::OK;
@@ -221,10 +218,10 @@ class JtagGeneralGPIO final : public Jtag
       return ErrorCode::OK;
     }
 
-    const ErrorCode EC = GotoState(TapState::SHIFT_IR);
-    if (EC != ErrorCode::OK)
+    const ErrorCode ec = GotoState(TapState::SHIFT_IR);
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
 
     ShiftBits(bits, in_lsb_first, out_lsb_first);
@@ -242,10 +239,10 @@ class JtagGeneralGPIO final : public Jtag
       return ErrorCode::OK;
     }
 
-    const ErrorCode EC = GotoState(TapState::SHIFT_DR);
-    if (EC != ErrorCode::OK)
+    const ErrorCode ec = GotoState(TapState::SHIFT_DR);
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
 
     ShiftBits(bits, in_lsb_first, out_lsb_first);
@@ -277,17 +274,17 @@ class JtagGeneralGPIO final : public Jtag
 
     if (tdo_lsb_first != nullptr)
     {
-      const uint32_t BYTES = (cycles + 7u) / 8u;
-      Memory::FastSet(tdo_lsb_first, 0, BYTES);
+      const uint32_t bytes = (cycles + 7u) / 8u;
+      Memory::FastSet(tdo_lsb_first, 0, bytes);
     }
 
     for (uint32_t i = 0; i < cycles; ++i)
     {
-      const bool TDI_VAL = (tdi_lsb_first == nullptr)
+      const bool tdi_val = (tdi_lsb_first == nullptr)
                                ? false
                                : (((tdi_lsb_first[i / 8u] >> (i & 7u)) & 0x1u) != 0u);
       bool tdo_bit = false;
-      ClockCycle(tms, TDI_VAL, tdo_lsb_first ? &tdo_bit : nullptr);
+      ClockCycle(tms, tdi_val, tdo_lsb_first ? &tdo_bit : nullptr);
 
       if (tdo_lsb_first != nullptr && tdo_bit)
       {
@@ -298,8 +295,8 @@ class JtagGeneralGPIO final : public Jtag
 
     // 固定 TMS 下 IEEE 1149.1 状态机最多 5 拍到达稳态。
     // Under fixed TMS the IEEE 1149.1 FSM reaches its steady state in at most 5 clocks.
-    const uint32_t STEPS = (cycles < 5u) ? cycles : 5u;
-    for (uint32_t i = 0; i < STEPS; ++i)
+    const uint32_t steps = (cycles < 5u) ? cycles : 5u;
+    for (uint32_t i = 0; i < steps; ++i)
     {
       current_state_ = NextTapState(current_state_, tms);
     }
@@ -343,8 +340,8 @@ class JtagGeneralGPIO final : public Jtag
   {
     for (uint32_t i = 0; i < len; ++i)
     {
-      const bool TMS_VAL = (seq[i] != 0u);
-      ClockCycle(TMS_VAL, false, nullptr);
+      const bool tms_val = (seq[i] != 0u);
+      ClockCycle(tms_val, false, nullptr);
     }
   }
 
@@ -389,8 +386,8 @@ class JtagGeneralGPIO final : public Jtag
   {
     if (out_lsb_first != nullptr && bits != 0u)
     {
-      const uint32_t BYTES = (bits + 7u) / 8u;
-      Memory::FastSet(out_lsb_first, 0, BYTES);
+      const uint32_t bytes = (bits + 7u) / 8u;
+      Memory::FastSet(out_lsb_first, 0, bytes);
     }
 
     if (bits == 0u)
@@ -403,17 +400,17 @@ class JtagGeneralGPIO final : public Jtag
       (void)Sequence(bits - 1u, false, in_lsb_first, out_lsb_first);
     }
 
-    const uint32_t LAST = bits - 1u;
-    const bool LAST_TDI = (in_lsb_first == nullptr)
+    const uint32_t last = bits - 1u;
+    const bool last_tdi = (in_lsb_first == nullptr)
                               ? false
-                              : (((in_lsb_first[LAST / 8u] >> (LAST & 7u)) & 0x1u) != 0u);
+                              : (((in_lsb_first[last / 8u] >> (last & 7u)) & 0x1u) != 0u);
     bool last_tdo = false;
-    ClockCycle(true, LAST_TDI, out_lsb_first ? &last_tdo : nullptr);
+    ClockCycle(true, last_tdi, out_lsb_first ? &last_tdo : nullptr);
 
     if (out_lsb_first != nullptr && last_tdo)
     {
-      out_lsb_first[LAST / 8u] =
-          static_cast<uint8_t>(out_lsb_first[LAST / 8u] | (1u << (LAST & 7u)));
+      out_lsb_first[last / 8u] =
+          static_cast<uint8_t>(out_lsb_first[last / 8u] | (1u << (last & 7u)));
     }
   }
 
@@ -508,7 +505,6 @@ class JtagGeneralGPIO final : public Jtag
   TdiGpioType& tdi_;  ///< TDI GPIO / GPIO for TDI.
   TdoGpioType& tdo_;  ///< TDO GPIO / GPIO for TDO.
 
-  uint32_t clock_hz_ = 0u;  ///< 当前 TCK 频率（Hz） / Current TCK frequency (Hz).
   /// 每微秒的延时循环次数 / Delay-loop iterations per microsecond.
   uint32_t loops_per_us_ = 0u;
   uint32_t half_period_ns_ = 0u;  ///< 半周期（ns） / Half period (ns).

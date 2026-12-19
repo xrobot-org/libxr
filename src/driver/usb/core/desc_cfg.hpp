@@ -228,11 +228,11 @@ class ConfigDescriptor
    * @brief 构造函数 / Constructor
    *
    * @param buffer_size 配置描述符缓冲区大小 / Configuration descriptor buffer size
-   * @param bmAttributes 配置属性 / bmAttributes
-   * @param bMaxPower 最大电流（单位 2mA）/ Max power (2mA units)
+   * @param bm_attributes 配置属性 / bmAttributes
+   * @param b_max_power 最大电流（单位 2mA）/ Max power (2mA units)
    */
-  explicit ConfigDescriptor(size_t buffer_size, uint8_t bmAttributes = CFG_BUS_POWERED,
-                            uint8_t bMaxPower = 50);
+  explicit ConfigDescriptor(size_t buffer_size, uint8_t bm_attributes = CFG_BUS_POWERED,
+                            uint8_t b_max_power = 50);
 
   ConfigDescriptor(const ConfigDescriptor&) = delete;
   ConfigDescriptor& operator=(const ConfigDescriptor&) = delete;

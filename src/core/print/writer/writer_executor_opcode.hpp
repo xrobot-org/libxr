@@ -31,7 +31,7 @@ ErrorCode Writer::Executor<Sink>::Run()
   while (true)
   {
     auto op = codes_.ReadOp();
-    if (op == FormatOp::End)
+    if (op == FormatOp::END)
     {
       return ErrorCode::OK;
     }
@@ -59,80 +59,80 @@ ErrorCode Writer::Executor<Sink>::DispatchOp(FormatOp op)
 {
   switch (op)
   {
-    case FormatOp::TextInline:
+    case FormatOp::TEXT_INLINE:
       return WriteRaw(codes_.ReadInlineText());
-    case FormatOp::TextRef:
+    case FormatOp::TEXT_REF:
       return WriteRaw(codes_.ReadTextRef());
-    case FormatOp::TextSpace:
+    case FormatOp::TEXT_SPACE:
       return WriteRaw(" ");
-    case FormatOp::U32Dec:
-      if constexpr (!HasProfile(Profile, FormatProfile::NarrowInt) ||
-                    !Config::enable_integer)
+    case FormatOp::U32_DEC:
+      if constexpr (!HasProfile(Profile, FormatProfile::NARROW_INT) ||
+                    !Config::ENABLE_INTEGER)
       {
         return ErrorCode::STATE_ERR;
       }
       return WriteU32Dec(args_.Read<uint32_t>());
-    case FormatOp::I32Dec:
-      if constexpr (!HasProfile(Profile, FormatProfile::NarrowInt) ||
-                    !Config::enable_integer)
+    case FormatOp::I32_DEC:
+      if constexpr (!HasProfile(Profile, FormatProfile::NARROW_INT) ||
+                    !Config::ENABLE_INTEGER)
       {
         return ErrorCode::STATE_ERR;
       }
       return WriteI32Dec(args_.Read<int32_t>());
-    case FormatOp::U32ZeroPadWidth:
-      if constexpr (!HasProfile(Profile, FormatProfile::NarrowInt) ||
-                    !Config::enable_integer)
+    case FormatOp::U32_ZERO_PAD_WIDTH:
+      if constexpr (!HasProfile(Profile, FormatProfile::NARROW_INT) ||
+                    !Config::ENABLE_INTEGER)
       {
         return ErrorCode::STATE_ERR;
       }
       return WriteU32ZeroPadWidth(codes_.Read<uint8_t>(), args_.Read<uint32_t>());
-    case FormatOp::U32Binary:
-      if constexpr (!HasProfile(Profile, FormatProfile::NarrowInt) ||
-                    !Config::enable_integer || !Config::enable_integer_base8_16)
+    case FormatOp::U32_BINARY:
+      if constexpr (!HasProfile(Profile, FormatProfile::NARROW_INT) ||
+                    !Config::ENABLE_INTEGER || !Config::ENABLE_INTEGER_BASE8_16)
       {
         return ErrorCode::STATE_ERR;
       }
       return WriteU32Base<2>(args_.Read<uint32_t>());
-    case FormatOp::U32Octal:
-      if constexpr (!HasProfile(Profile, FormatProfile::NarrowInt) ||
-                    !Config::enable_integer || !Config::enable_integer_base8_16)
+    case FormatOp::U32_OCTAL:
+      if constexpr (!HasProfile(Profile, FormatProfile::NARROW_INT) ||
+                    !Config::ENABLE_INTEGER || !Config::ENABLE_INTEGER_BASE8_16)
       {
         return ErrorCode::STATE_ERR;
       }
       return WriteU32Base<8>(args_.Read<uint32_t>());
-    case FormatOp::U32HexLower:
-      if constexpr (!HasProfile(Profile, FormatProfile::NarrowInt) ||
-                    !Config::enable_integer || !Config::enable_integer_base8_16)
+    case FormatOp::U32_HEX_LOWER:
+      if constexpr (!HasProfile(Profile, FormatProfile::NARROW_INT) ||
+                    !Config::ENABLE_INTEGER || !Config::ENABLE_INTEGER_BASE8_16)
       {
         return ErrorCode::STATE_ERR;
       }
       return WriteU32Base<16>(args_.Read<uint32_t>());
-    case FormatOp::U32HexUpper:
-      if constexpr (!HasProfile(Profile, FormatProfile::NarrowInt) ||
-                    !Config::enable_integer || !Config::enable_integer_base8_16)
+    case FormatOp::U32_HEX_UPPER:
+      if constexpr (!HasProfile(Profile, FormatProfile::NARROW_INT) ||
+                    !Config::ENABLE_INTEGER || !Config::ENABLE_INTEGER_BASE8_16)
       {
         return ErrorCode::STATE_ERR;
       }
       return WriteU32Base<16, true>(args_.Read<uint32_t>());
-    case FormatOp::StringRaw:
-      if constexpr (!HasProfile(Profile, FormatProfile::TextArg) || !Config::enable_text)
+    case FormatOp::STRING_RAW:
+      if constexpr (!HasProfile(Profile, FormatProfile::TEXT_ARG) || !Config::ENABLE_TEXT)
       {
         return ErrorCode::STATE_ERR;
       }
       return WriteStringRaw(args_.Read<std::string_view>());
-    case FormatOp::CharacterRaw:
-      if constexpr (!HasProfile(Profile, FormatProfile::TextArg) || !Config::enable_text)
+    case FormatOp::CHARACTER_RAW:
+      if constexpr (!HasProfile(Profile, FormatProfile::TEXT_ARG) || !Config::ENABLE_TEXT)
       {
         return ErrorCode::STATE_ERR;
       }
       return WriteCharacterRaw(args_.Read<char>());
-    case FormatOp::GenericField:
-      if constexpr (!HasProfile(Profile, FormatProfile::Generic))
+    case FormatOp::GENERIC_FIELD:
+      if constexpr (!HasProfile(Profile, FormatProfile::GENERIC))
       {
         return ErrorCode::STATE_ERR;
       }
       return DispatchGenericField<Profile>(codes_.ReadFormatType());
-    case FormatOp::End:
+    case FormatOp::END:
     default:
       return ErrorCode::STATE_ERR;
   }

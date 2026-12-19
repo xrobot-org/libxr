@@ -234,7 +234,7 @@ void TestReaderSlotSurvivesTwoFurtherStores()
 
 void TestConcurrentPublicationStress()
 {
-  constexpr uint32_t publication_count = 100000U;
+  constexpr uint32_t PUBLICATION_COUNT = 100000U;
   LibXR::LatestSnapshot<Snapshot> snapshot(MakeSnapshot(0U));
   std::atomic<uint32_t> start{0U};
   std::atomic<uint32_t> producer_done{0U};
@@ -246,7 +246,7 @@ void TestConcurrentPublicationStress()
       {
         TEST_ASSERT(
             WaitUntil([&] { return start.load(std::memory_order_acquire) != 0U; }));
-        for (uint32_t sequence = 1U; sequence <= publication_count; ++sequence)
+        for (uint32_t sequence = 1U; sequence <= PUBLICATION_COUNT; ++sequence)
         {
           snapshot.Store(MakeSnapshot(sequence));
         }
@@ -273,7 +273,7 @@ void TestConcurrentPublicationStress()
                 last_seen.store(previous, std::memory_order_release);
               }
               return producer_done.load(std::memory_order_acquire) != 0U &&
-                     previous == publication_count;
+                     previous == PUBLICATION_COUNT;
             });
         if (!completed)
         {
@@ -285,12 +285,12 @@ void TestConcurrentPublicationStress()
   consumer.join();
 
   TEST_ASSERT(failures.load(std::memory_order_acquire) == 0U);
-  TEST_ASSERT(last_seen.load(std::memory_order_acquire) == publication_count);
+  TEST_ASSERT(last_seen.load(std::memory_order_acquire) == PUBLICATION_COUNT);
 
   Snapshot final_output{};
   TEST_ASSERT(!snapshot.LoadLatest(final_output));
   TEST_ASSERT(IsValid(final_output));
-  TEST_ASSERT(final_output.sequence == publication_count);
+  TEST_ASSERT(final_output.sequence == PUBLICATION_COUNT);
 }
 
 }  // namespace

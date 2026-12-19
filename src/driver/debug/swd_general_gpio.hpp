@@ -110,22 +110,22 @@ class SwdGpioTiming
     // 都乘以 hz 比较，避免周期取整。误差 = |每周期周期数 × hz − f_cpu|。
     // Compare after multiplying by hz, so the period is never rounded. The error is
     // |cycles per period x hz - f_cpu|.
-    const uint64_t TARGET = static_cast<uint64_t>(cpu_hz) * FIXED_ONE;
-    const uint64_t REQ_HZ = hz;
-    if (static_cast<uint64_t>(fast_) * REQ_HZ >= TARGET)
+    const uint64_t target = static_cast<uint64_t>(cpu_hz) * FIXED_ONE;
+    const uint64_t req_hz = hz;
+    if (static_cast<uint64_t>(fast_) * req_hz >= target)
     {
       return 0u;
     }
 
-    const uint64_t A = intercept_;
-    const uint64_t B = (step_ == 0u) ? 1u : step_;
+    const uint64_t a = intercept_;
+    const uint64_t b = (step_ == 0u) ? 1u : step_;
 
     // 最接近的 N 是 floor((目标 − a) / b) 或它加 1（至少为 1）。
     // The closest N is floor((target - a) / b) or one more (at least 1).
     uint64_t lo = 1u;
-    if (TARGET > A * REQ_HZ)
+    if (target > a * req_hz)
     {
-      lo = (TARGET - A * REQ_HZ) / (B * REQ_HZ);
+      lo = (target - a * req_hz) / (b * req_hz);
       if (lo < 1u)
       {
         lo = 1u;
@@ -133,10 +133,10 @@ class SwdGpioTiming
     }
 
     uint64_t best_n = lo;
-    const uint64_t LO_ERR = AbsDiff((A + B * lo) * REQ_HZ, TARGET);
-    const uint64_t NEXT_ERR = AbsDiff((A + B * (lo + 1u)) * REQ_HZ, TARGET);
+    const uint64_t lo_err = AbsDiff((a + b * lo) * req_hz, target);
+    const uint64_t next_err = AbsDiff((a + b * (lo + 1u)) * req_hz, target);
     // 一样近时取较慢的一档 / On a tie take the slower step.
-    if (NEXT_ERR <= LO_ERR)
+    if (next_err <= lo_err)
     {
       best_n = lo + 1u;
     }
@@ -263,7 +263,6 @@ class SwdGeneralGPIO final : public Swd
   {
     if (hz == 0u)
     {
-      clock_hz_ = 0u;
       half_period_loops_ = 0u;
       return ErrorCode::OK;
     }
@@ -277,7 +276,6 @@ class SwdGeneralGPIO final : public Swd
       hz = MAX_HZ;
     }
 
-    clock_hz_ = hz;
     half_period_loops_ = timing_.DelayLoops(cpu_hz_, hz);
     return ErrorCode::OK;
   }
@@ -389,8 +387,8 @@ class SwdGeneralGPIO final : public Swd
       return ErrorCode::ARG_ERR;
     }
 
-    const uint32_t BYTES = (cycles + 7u) / 8u;
-    Memory::FastSet(out_lsb_first, 0, BYTES);
+    const uint32_t bytes = (cycles + 7u) / 8u;
+    Memory::FastSet(out_lsb_first, 0, bytes);
 
     if (Delayed())
     {
@@ -438,14 +436,14 @@ class SwdGeneralGPIO final : public Swd
   {
     if (swdio_mode_ != SwdioMode::DRIVE)
     {
-      const ErrorCode EC =
+      const ErrorCode ec =
           swdio_.SetConfig({(IO_DRIVE_MODE == SwdIoDriveMode::OPEN_DRAIN)
                                 ? SwdioGpioType::Direction::OUTPUT_OPEN_DRAIN
                                 : SwdioGpioType::Direction::OUTPUT_PUSH_PULL,
                             SwdioGpioType::Pull::NONE});
-      if (EC != ErrorCode::OK)
+      if (ec != ErrorCode::OK)
       {
-        return EC;
+        return ec;
       }
     }
 
@@ -464,11 +462,11 @@ class SwdGeneralGPIO final : public Swd
       // 总线空闲电平始终有明确定义。
       // Sampling should always leave SWDIO as a pulled-up input so the line has a
       // defined idle level before the target actively drives ACK/data.
-      const ErrorCode EC =
+      const ErrorCode ec =
           swdio_.SetConfig({SwdioGpioType::Direction::INPUT, SwdioGpioType::Pull::UP});
-      if (EC != ErrorCode::OK)
+      if (ec != ErrorCode::OK)
       {
-        return EC;
+        return ec;
       }
     }
 
@@ -543,10 +541,10 @@ class SwdGeneralGPIO final : public Swd
   {
     swclk_.Write(false);
     DelayHalf<DELAYED>();
-    const bool BIT = swdio_.Read();
+    const bool bit = swdio_.Read();
     swclk_.Write(true);
     DelayHalf<DELAYED>();
-    return BIT;
+    return bit;
   }
 
   /// 读一个字节，LSB 在先 / Reads one byte, LSB first.
@@ -624,8 +622,8 @@ class SwdGeneralGPIO final : public Swd
 
     for (uint32_t i = 0; i < cycles; ++i)
     {
-      const bool BIT = (((data_lsb_first[i / 8u] >> (i & 7u)) & 0x01u) != 0u);
-      swdio_.Write(BIT);
+      const bool bit = (((data_lsb_first[i / 8u] >> (i & 7u)) & 0x01u) != 0u);
+      swdio_.Write(bit);
 
       // 匹配 DAP_Transfer 请求路径：每个 bit 只产生一个完整低-高时钟周期，
       // 不在每 bit 末尾额外插入无定时低脉冲。
@@ -671,10 +669,10 @@ class SwdGeneralGPIO final : public Swd
     resp.rdata = 0u;
     resp.parity_ok = true;
 
-    const uint8_t REQUEST_BYTE = SwdProtocol::EncodeRequest(req);
+    const uint8_t request_byte = SwdProtocol::EncodeRequest(req);
 
     (void)SetSwdioDriveMode();
-    WriteByteLSB<DELAYED>(REQUEST_BYTE);
+    WriteByteLSB<DELAYED>(request_byte);
 
     (void)SetSwdioSampleMode();
     // 转向：主机到目标 / Turnaround, host to target.
@@ -709,13 +707,13 @@ class SwdGeneralGPIO final : public Swd
       uint32_t data = 0u;
       for (uint32_t byte = 0; byte < 4u; ++byte)
       {
-        const uint32_t B = ReadByteLSB<DELAYED>();
-        data |= (B << (8u * byte));
+        const uint32_t b = ReadByteLSB<DELAYED>();
+        data |= (b << (8u * byte));
       }
 
-      const bool PARITY_BIT = ReadBitAndClock<DELAYED>();
+      const bool parity_bit = ReadBitAndClock<DELAYED>();
       resp.rdata = data;
-      resp.parity_ok = (static_cast<uint8_t>(PARITY_BIT) == Parity32(data));
+      resp.parity_ok = (static_cast<uint8_t>(parity_bit) == Parity32(data));
 
       // 转向：目标到主机，主机重新驱动 SWDIO 为高。
       // Turnaround, target to host; the host drives SWDIO high again.
@@ -733,15 +731,15 @@ class SwdGeneralGPIO final : public Swd
 
       // 写数据：32 位，LSB 在先，再加一位校验。
       // Write data: 32 bits, LSB first, then one parity bit.
-      const uint32_t DATA = req.wdata;
+      const uint32_t data = req.wdata;
       for (uint32_t byte = 0; byte < 4u; ++byte)
       {
-        const uint8_t B = static_cast<uint8_t>((DATA >> (8u * byte)) & 0xFFu);
-        WriteByteLSB<DELAYED>(B);
+        const uint8_t b = static_cast<uint8_t>((data >> (8u * byte)) & 0xFFu);
+        WriteByteLSB<DELAYED>(b);
       }
 
-      const bool PARITY_BIT = (Parity32(DATA) & 0x1u) != 0u;
-      WriteBit<DELAYED>(PARITY_BIT);
+      const bool parity_bit = (Parity32(data) & 0x1u) != 0u;
+      WriteBit<DELAYED>(parity_bit);
 
       // 写数据相之后 SWDIO 保持低电平再补几个时钟，让目标完成（可能是 posted 的）写入，
       // 否则同一批次里紧随 AP 写的下一个请求会在错误的相位采到 ACK。
@@ -766,8 +764,7 @@ class SwdGeneralGPIO final : public Swd
       500'000u;  ///< 默认 SWCLK 频率（Hz） / Default SWCLK frequency (Hz).
   static constexpr uint32_t LINE_RESET_CYCLES =
       64u;  ///< 线复位时钟周期数 / Line reset clock cycles.
-  static constexpr uint32_t BYTE_BITS = 8u;  ///< 每字节比特数 / Bits per byte.
-  static constexpr uint32_t ACK_BITS = 3u;   ///< ACK 比特数 / ACK bits.
+  static constexpr uint32_t ACK_BITS = 3u;  ///< ACK 比特数 / ACK bits.
   static constexpr uint32_t WRITE_TRAILING_IDLE_CLOCKS =
       3u;  ///< 写数据相后的空闲时钟数 / Idle clocks after a write data phase.
 
@@ -778,8 +775,6 @@ class SwdGeneralGPIO final : public Swd
 
   SwclkGpioType& swclk_;  ///< SWCLK GPIO / GPIO for SWCLK.
   SwdioGpioType& swdio_;  ///< SWDIO GPIO / GPIO for SWDIO.
-
-  uint32_t clock_hz_ = 0u;  ///< 当前 SWCLK 频率（Hz） / Current SWCLK frequency (Hz).
 
   uint32_t cpu_hz_ = 0u;  ///< CPU 主频（Hz） / CPU clock (Hz).
   SwdGpioTiming timing_;  ///< 时序参数 / Timing parameters.

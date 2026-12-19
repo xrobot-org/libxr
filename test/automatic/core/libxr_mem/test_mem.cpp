@@ -17,7 +17,7 @@
 #include "test.hpp"
 #include "test_assert.hpp"
 
-static int sign(int v) { return (v > 0) - (v < 0); }
+static int Sign(int v) { return (v > 0) - (v < 0); }
 
 void test_memory()
 {
@@ -79,11 +79,11 @@ void test_memory()
       dst2[i] = 0xCC;
     }
 
-    const size_t OFF_DST = 1;
-    const size_t OFF_SRC = 3;
-    const size_t LEN = 73;  // 非 4/8 对齐长度
-    LibXR::Memory::FastCopy(dst2 + OFF_DST, src2 + OFF_SRC, LEN);
-    TEST_ASSERT(std::memcmp(dst2 + OFF_DST, src2 + OFF_SRC, LEN) == 0);
+    const size_t off_dst = 1;
+    const size_t off_src = 3;
+    const size_t len = 73;  // 非 4/8 对齐长度
+    LibXR::Memory::FastCopy(dst2 + off_dst, src2 + off_src, len);
+    TEST_ASSERT(std::memcmp(dst2 + off_dst, src2 + off_src, len) == 0);
 
     // 小尺寸/多种长度覆盖（包含 1..65）
     for (size_t n = 1; n <= 65; ++n)
@@ -160,21 +160,21 @@ void test_memory()
     b[0] = static_cast<uint8_t>(b[0] + 1);
     int r1 = LibXR::Memory::FastCmp(a, b, sizeof(a));
     int m1 = std::memcmp(a, b, sizeof(a));
-    TEST_ASSERT(sign(r1) == sign(m1));
+    TEST_ASSERT(Sign(r1) == Sign(m1));
     b[0] = a[0];
 
     // 中间差异
     b[37] = static_cast<uint8_t>(b[37] - 1);
     int r2 = LibXR::Memory::FastCmp(a, b, sizeof(a));
     int m2 = std::memcmp(a, b, sizeof(a));
-    TEST_ASSERT(sign(r2) == sign(m2));
+    TEST_ASSERT(Sign(r2) == Sign(m2));
     b[37] = a[37];
 
     // 末尾差异
     b[95] = static_cast<uint8_t>(b[95] + 5);
     int r3 = LibXR::Memory::FastCmp(a, b, sizeof(a));
     int m3 = std::memcmp(a, b, sizeof(a));
-    TEST_ASSERT(sign(r3) == sign(m3));
+    TEST_ASSERT(Sign(r3) == Sign(m3));
     b[95] = a[95];
 
     // size = 0：应视为相等（对齐 memcmp 语义）
@@ -192,11 +192,11 @@ void test_memory()
     // 制造一个差异
     d[19] ^= 0x01;
 
-    const size_t OFF1 = 1;
-    const size_t OFF2 = 3;
-    const size_t N = 64;
-    int r4 = LibXR::Memory::FastCmp(c + OFF1, d + OFF2, N);
-    int m4 = std::memcmp(c + OFF1, d + OFF2, N);
-    TEST_ASSERT(sign(r4) == sign(m4));
+    const size_t of_f1 = 1;
+    const size_t of_f2 = 3;
+    const size_t n = 64;
+    int r4 = LibXR::Memory::FastCmp(c + of_f1, d + of_f2, n);
+    int m4 = std::memcmp(c + of_f1, d + of_f2, n);
+    TEST_ASSERT(Sign(r4) == Sign(m4));
   }
 }

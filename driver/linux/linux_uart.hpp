@@ -237,13 +237,13 @@ class LinuxUART : public UART
    */
   std::string GetByPathForTTY(const std::string& tty_name)
   {
-    const std::string BASE = "/dev/serial/by-path";
-    if (strncmp(tty_name.c_str(), BASE.c_str(), BASE.length()) == 0 ||
-        !std::filesystem::exists(BASE))
+    const std::string base = "/dev/serial/by-path";
+    if (strncmp(tty_name.c_str(), base.c_str(), base.length()) == 0 ||
+        !std::filesystem::exists(base))
     {
       return tty_name;
     }
-    for (const auto& entry : std::filesystem::directory_iterator(BASE))
+    for (const auto& entry : std::filesystem::directory_iterator(base))
     {
       std::error_code ec;
       const auto full = std::filesystem::canonical(entry.path(), ec);

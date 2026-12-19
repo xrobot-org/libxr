@@ -21,10 +21,10 @@ DescriptorStrings::DescriptorStrings(
 DescriptorStrings::DescriptorStrings(
     const std::initializer_list<const LanguagePack*>& lang_list, const uint8_t* uid,
     size_t uid_len, size_t min_string_bytes)
-    : LANG_NUM(CheckedLangCount(lang_list)),
-      header_(new uint16_t[LANG_NUM + 1]),
+    : lang_num_(CheckedLangCount(lang_list)),
+      header_(new uint16_t[lang_num_ + 1]),
       land_id_(header_ + 1),
-      string_list_(new const LanguagePack*[LANG_NUM])
+      string_list_(new const LanguagePack*[lang_num_])
 {
   REQUIRE(uid != nullptr || uid_len == 0U);
   REQUIRE(min_string_bytes <= MAX_DESCRIPTOR_BYTES - 2U);
@@ -40,7 +40,7 @@ DescriptorStrings::DescriptorStrings(
   }
   const size_t extra_serial_utf16 = uid != nullptr ? uid_len * 4U : 0U;
 
-  for (size_t i = 0; i < LANG_NUM; i++)
+  for (size_t i = 0; i < lang_num_; i++)
   {
     const LanguagePack* pack = *lang;
     REQUIRE(pack != nullptr);
@@ -79,7 +79,7 @@ DescriptorStrings::DescriptorStrings(
 
   const size_t stored_uid_len = (uid != nullptr) ? uid_len : 0U;
   REQUIRE(max_str_len <= MAX_DESCRIPTOR_BYTES - 2U);
-  *header_ = (static_cast<uint16_t>(LANG_NUM * 2 + 2)) | (0x03 << 8);
+  *header_ = (static_cast<uint16_t>(lang_num_ * 2 + 2)) | (0x03 << 8);
   auto* raw_buf = new uint8_t[max_str_len + 2U + stored_uid_len];
   buffer_.addr_ = raw_buf;
   buffer_.size_ = max_str_len + 2U;
@@ -109,7 +109,7 @@ LibXR::ErrorCode DescriptorStrings::GenerateString(Index index, uint16_t lang)
   }
 
   int ans = -1;
-  for (size_t i = 0; i < LANG_NUM; ++i)
+  for (size_t i = 0; i < lang_num_; ++i)
   {
     if (land_id_[i] == lang)
     {
@@ -184,14 +184,14 @@ LibXR::RawData DescriptorStrings::GetData()
 
 LibXR::RawData DescriptorStrings::GetLangIDData()
 {
-  return RawData{header_, (LANG_NUM + 1) * sizeof(uint16_t)};
+  return RawData{header_, (lang_num_ + 1) * sizeof(uint16_t)};
 }
 
 bool DescriptorStrings::HasLanguage(uint16_t lang) const
 {
   // 接口字符串与内建字符串表共用同一套语言门控。
   // Interface strings follow the same language gating as the built-in string table.
-  for (size_t i = 0; i < LANG_NUM; ++i)
+  for (size_t i = 0; i < lang_num_; ++i)
   {
     if (land_id_[i] == lang)
     {

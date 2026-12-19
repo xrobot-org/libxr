@@ -567,50 +567,6 @@ class EulerAngle
   /// Converts to a quaternion using the ZYX order by default.
   Eigen::Quaternion<Scalar> ToQuaternion() const { return ToQuaternionZYX(); }
 
-#if 0
-  Eigen::Quaternion<Scalar> ToQuaternionXYZ() const {
-    Eigen::AngleAxisd rollAngle(Roll(), Eigen::Vector3d::UnitX());
-    Eigen::AngleAxisd pitchAngle(Pitch(), Eigen::Vector3d::UnitY());
-    Eigen::AngleAxisd yawAngle(Yaw(), Eigen::Vector3d::UnitZ());
-    return rollAngle * pitchAngle * yawAngle;
-  }
-
-  Eigen::Quaternion<Scalar> ToQuaternionXZY() const {
-    Eigen::AngleAxisd rollAngle(Roll(), Eigen::Vector3d::UnitX());
-    Eigen::AngleAxisd yawAngle(Yaw(), Eigen::Vector3d::UnitZ());
-    Eigen::AngleAxisd pitchAngle(Pitch(), Eigen::Vector3d::UnitY());
-    return rollAngle * yawAngle * pitchAngle;
-  }
-
-  Eigen::Quaternion<Scalar> ToQuaternionYXZ() const {
-    Eigen::AngleAxisd pitchAngle(Pitch(), Eigen::Vector3d::UnitY());
-    Eigen::AngleAxisd rollAngle(Roll(), Eigen::Vector3d::UnitX());
-    Eigen::AngleAxisd yawAngle(Yaw(), Eigen::Vector3d::UnitZ());
-    return pitchAngle * rollAngle * yawAngle;
-  }
-
-  Eigen::Quaternion<Scalar> ToQuaternionYZX() const {
-    Eigen::AngleAxisd pitchAngle(Pitch(), Eigen::Vector3d::UnitY());
-    Eigen::AngleAxisd yawAngle(Yaw(), Eigen::Vector3d::UnitZ());
-    Eigen::AngleAxisd rollAngle(Roll(), Eigen::Vector3d::UnitX());
-    return pitchAngle * yawAngle * rollAngle;
-  }
-
-  Eigen::Quaternion<Scalar> ToQuaternionZXY() const {
-    Eigen::AngleAxisd yawAngle(Yaw(), Eigen::Vector3d::UnitZ());
-    Eigen::AngleAxisd rollAngle(Roll(), Eigen::Vector3d::UnitX());
-    Eigen::AngleAxisd pitchAngle(Pitch(), Eigen::Vector3d::UnitY());
-    return yawAngle * rollAngle * pitchAngle;
-  }
-
-  Eigen::Quaternion<Scalar> ToQuaternionZYX() const {
-    Eigen::AngleAxisd yawAngle(Yaw(), Eigen::Vector3d::UnitZ());
-    Eigen::AngleAxisd pitchAngle(Pitch(), Eigen::Vector3d::UnitY());
-    Eigen::AngleAxisd rollAngle(Roll(), Eigen::Vector3d::UnitX());
-    return yawAngle * pitchAngle * rollAngle;
-  }
-#endif
-
   /// @brief 按 XYZ 顺序转换为四元数。
   /// Converts to a quaternion using the XYZ order.
   Eigen::Quaternion<Scalar> ToQuaternionXYZ() const

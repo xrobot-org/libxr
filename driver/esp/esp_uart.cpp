@@ -57,18 +57,18 @@ bool IsBaudrateRepresentable(uint32_t baudrate, uint32_t source_clock_hz)
 #if defined(UART_SCLK_DIV_NUM_V) || defined(PCR_UART0_SCLK_DIV_NUM_V) || \
     defined(HP_SYS_CLKRST_REG_UART0_SCLK_DIV_NUM_V)
 #if defined(UART_SCLK_DIV_NUM_V)
-  constexpr uint32_t max_source_divider = UART_SCLK_DIV_NUM_V + 1U;
+  constexpr uint32_t MAX_SOURCE_DIVIDER = UART_SCLK_DIV_NUM_V + 1U;
 #elif defined(PCR_UART0_SCLK_DIV_NUM_V)
-  constexpr uint32_t max_source_divider = PCR_UART0_SCLK_DIV_NUM_V + 1U;
+  constexpr uint32_t MAX_SOURCE_DIVIDER = PCR_UART0_SCLK_DIV_NUM_V + 1U;
 #else
-  constexpr uint32_t max_source_divider = HP_SYS_CLKRST_REG_UART0_SCLK_DIV_NUM_V + 1U;
+  constexpr uint32_t MAX_SOURCE_DIVIDER = HP_SYS_CLKRST_REG_UART0_SCLK_DIV_NUM_V + 1U;
 #endif
 
   const uint64_t max_uart_divider = UART_CLKDIV_V;
   const uint64_t denominator = max_uart_divider * baudrate;
   const uint64_t source_divider =
       (static_cast<uint64_t>(source_clock_hz) + denominator - 1U) / denominator;
-  if ((source_divider == 0U) || (source_divider > max_source_divider))
+  if ((source_divider == 0U) || (source_divider > MAX_SOURCE_DIVIDER))
   {
     return false;
   }

@@ -25,7 +25,7 @@ static LibXR::LinuxTimebase libxr_linux_timebase;
 // The STDIO threads never exit, so the semaphores stay valid during process exit.
 static LibXR::Semaphore& stdo_sem = *new LibXR::Semaphore();
 static LibXR::Semaphore& stdi_space_sem = *new LibXR::Semaphore();
-static constexpr size_t host_stdio_queue_bytes = 4096;
+static constexpr size_t HOST_STDIO_QUEUE_BYTES = 4096;
 
 namespace
 {
@@ -50,7 +50,7 @@ class StdioReadPort final : public LibXR::ReadPort
 
 void StdiThread(LibXR::ReadPort* read_port)
 {
-  static uint8_t read_buff[host_stdio_queue_bytes];
+  static uint8_t read_buff[HOST_STDIO_QUEUE_BYTES];
 
   if (!isatty(STDIN_FILENO))
   {
@@ -174,11 +174,11 @@ void LibXR::PlatformInit(uint32_t timer_pri, uint32_t timer_stack_depth)
 
   (void)LibXR::STDIO::EnsureWriteMutex();
 
-  LibXR::STDIO::write_ = new LibXR::WritePort(32, host_stdio_queue_bytes);
+  LibXR::STDIO::write_ = new LibXR::WritePort(32, HOST_STDIO_QUEUE_BYTES);
 
   *LibXR::STDIO::write_ = write_fun;
 
-  LibXR::STDIO::read_ = new StdioReadPort(host_stdio_queue_bytes, stdi_space_sem);
+  LibXR::STDIO::read_ = new StdioReadPort(HOST_STDIO_QUEUE_BYTES, stdi_space_sem);
 
   struct termios tty = {};
   if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &tty) == 0)

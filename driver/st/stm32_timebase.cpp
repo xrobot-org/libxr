@@ -10,7 +10,7 @@ enum class STM32TimebaseBackend : uint8_t
   TIMER = 1,
 };
 
-STM32TimebaseBackend g_backend = STM32TimebaseBackend::SYSTICK;
+STM32TimebaseBackend backend = STM32TimebaseBackend::SYSTICK;
 
 MicrosecondTimestamp GetSysTickMicroseconds()
 {
@@ -79,13 +79,13 @@ MicrosecondTimestamp GetTimerMicroseconds(TIM_HandleTypeDef* htim)
 STM32Timebase::STM32Timebase()
 {
   ConfigureWrapRange(static_cast<uint64_t>(UINT32_MAX) * 1000ULL + 999ULL, UINT32_MAX);
-  g_backend = STM32TimebaseBackend::SYSTICK;
+  backend = STM32TimebaseBackend::SYSTICK;
   SetReady();
 }
 
 MicrosecondTimestamp Timebase::GetMicroseconds()
 {
-  switch (g_backend)
+  switch (backend)
   {
     case STM32TimebaseBackend::SYSTICK:
       return GetSysTickMicroseconds();
@@ -111,7 +111,7 @@ STM32TimerTimebase::STM32TimerTimebase(TIM_HandleTypeDef* timer)
 
   htim = timer;
   ConfigureWrapRange(static_cast<uint64_t>(UINT32_MAX) * 1000ULL + 999ULL, UINT32_MAX);
-  g_backend = STM32TimebaseBackend::TIMER;
+  backend = STM32TimebaseBackend::TIMER;
   SetReady();
 }
 

@@ -15,7 +15,7 @@ struct SourceAnalysis
                          ///< source-ordered argument references
   size_t required_argument_count =
       0;  ///< 调用点至少需要的参数个数 / minimum call-site argument count
-  Error error = Error::None;  ///< 首个仅源串解析错误 / first source-only parse error
+  Error error = Error::NONE;  ///< 首个仅源串解析错误 / first source-only parse error
 };
 
 /**
@@ -28,24 +28,24 @@ template <size_t MaxFieldCount>
 struct SourceAnalysisScratch
 {
   std::array<size_t, MaxFieldCount> order{};  ///< 按字段顺序记录参数索引的临时缓冲区
-                                              ///< conservative field-order scratch buffer
+                                              ///< conservative field-order SCRATCH buffer
   size_t field_count = 0;  ///< 已解析的替换字段数量 / parsed replacement-field count
   size_t required_argument_count =
       0;  ///< 调用点至少需要的参数个数 / minimum call-site argument count
-  Error error = Error::None;  ///< 首个解析错误 / first parse error
+  Error error = Error::NONE;  ///< 首个解析错误 / first parse error
 
   /**
    * @brief 访问字面文本片段（仅统计分析阶段为空操作） / Visit a literal text span
    *        (no-op during source analysis)
-   * @return 始终返回 `Error::None` / Always returns `Error::None`
+   * @return 始终返回 `Error::NONE` / Always returns `Error::NONE`
    */
-  [[nodiscard]] consteval Error Text(size_t, size_t) const { return Error::None; }
+  [[nodiscard]] consteval Error Text(size_t, size_t) const { return Error::NONE; }
 
   /**
    * @brief 记录一个已解析字段的参数引用顺序 / Record the argument reference order of a
    *        parsed field
    * @param field 已解析的格式字段 / Parsed format field
-   * @return 始终返回 `Error::None` / Always returns `Error::None`
+   * @return 始终返回 `Error::NONE` / Always returns `Error::NONE`
    */
   [[nodiscard]] consteval Error Field(const ParsedField& field)
   {
@@ -55,7 +55,7 @@ struct SourceAnalysisScratch
     {
       required_argument_count = used_argument_count;
     }
-    return Error::None;
+    return Error::NONE;
   }
 };
 
@@ -67,14 +67,14 @@ struct SourceAnalysisScratch
  * @param source 当前待解析的 brace 源字符串 / Brace source string to walk
  * @param visitor 接收文本片段与已解析字段的 visitor / Visitor receiving text spans and
  * parsed fields
- * @return 首个源级解析错误；成功时返回 `Error::None` / Returns the first source-level
- * parse error, or `Error::None` on success
+ * @return 首个源级解析错误；成功时返回 `Error::NONE` / Returns the first source-level
+ * parse error, or `Error::NONE` on success
  */
 [[nodiscard]] consteval Error WalkSource(std::string_view source, auto& visitor)
 {
   if (HasEmbeddedNul(source))
   {
-    return Error::EmbeddedNul;
+    return Error::EMBEDDED_NUL;
   }
 
   size_t pos = 0;
@@ -88,12 +88,12 @@ struct SourceAnalysisScratch
       if (pos + 1 < source.size() && source[pos + 1] == '{')
       {
         auto error = visitor.Text(text_begin, pos - text_begin);
-        if (error != Error::None)
+        if (error != Error::NONE)
         {
           return error;
         }
         error = visitor.Text(pos, 1);
-        if (error != Error::None)
+        if (error != Error::NONE)
         {
           return error;
         }
@@ -103,20 +103,20 @@ struct SourceAnalysisScratch
       }
 
       auto error = visitor.Text(text_begin, pos - text_begin);
-      if (error != Error::None)
+      if (error != Error::NONE)
       {
         return error;
       }
 
       ParsedField field{};
       error = ParseField(source, pos, indexing, field);
-      if (error != Error::None)
+      if (error != Error::NONE)
       {
         return error;
       }
 
       error = visitor.Field(field);
-      if (error != Error::None)
+      if (error != Error::NONE)
       {
         return error;
       }
@@ -130,12 +130,12 @@ struct SourceAnalysisScratch
       if (pos + 1 < source.size() && source[pos + 1] == '}')
       {
         auto error = visitor.Text(text_begin, pos - text_begin);
-        if (error != Error::None)
+        if (error != Error::NONE)
         {
           return error;
         }
         error = visitor.Text(pos, 1);
-        if (error != Error::None)
+        if (error != Error::NONE)
         {
           return error;
         }
@@ -144,7 +144,7 @@ struct SourceAnalysisScratch
         continue;
       }
 
-      return Error::UnmatchedBrace;
+      return Error::UNMATCHED_BRACE;
     }
 
     ++pos;
@@ -165,19 +165,19 @@ struct SourceAnalysisScratch
 template <Text Source>
 [[nodiscard]] consteval auto Analyze()
 {
-  constexpr auto scratch = []() consteval
+  constexpr auto SCRATCH = []() consteval
   {
     SourceAnalysisScratch<Source.Size()> visitor{};
     visitor.error = WalkSource(std::string_view(Source.Data(), Source.Size()), visitor);
     return visitor;
   }();
 
-  SourceAnalysis<scratch.field_count> result{};
-  result.required_argument_count = scratch.required_argument_count;
-  result.error = scratch.error;
-  for (size_t i = 0; i < scratch.field_count; ++i)
+  SourceAnalysis<SCRATCH.field_count> result{};
+  result.required_argument_count = SCRATCH.required_argument_count;
+  result.error = SCRATCH.error;
+  for (size_t i = 0; i < SCRATCH.field_count; ++i)
   {
-    result.argument_order[i] = scratch.order[i];
+    result.argument_order[i] = SCRATCH.order[i];
   }
   return result;
 }

@@ -20,7 +20,7 @@ HPMGPIO::PortIrqRouteState HPMGPIO::port_irq_route_map[HPMGPIO::PORT_COUNT] = {}
 namespace
 {
 // Serialize shared per-port IRQ routing updates against task/ISR races on the local core.
-std::atomic_flag g_hpm_gpio_irq_route_lock = ATOMIC_FLAG_INIT;
+std::atomic_flag hpm_gpio_irq_route_lock = ATOMIC_FLAG_INIT;
 
 bool HPM_GPIO_IsFastController(GPIO_Type* gpio)
 {
@@ -38,14 +38,14 @@ class HPMGPIOIrqRouteGuard
   HPMGPIOIrqRouteGuard()
       : irq_state_(disable_global_irq(CSR_MSTATUS_MIE_MASK) & CSR_MSTATUS_MIE_MASK)
   {
-    while (g_hpm_gpio_irq_route_lock.test_and_set(std::memory_order_acquire))
+    while (hpm_gpio_irq_route_lock.test_and_set(std::memory_order_acquire))
     {
     }
   }
 
   ~HPMGPIOIrqRouteGuard()
   {
-    g_hpm_gpio_irq_route_lock.clear(std::memory_order_release);
+    hpm_gpio_irq_route_lock.clear(std::memory_order_release);
     restore_global_irq(irq_state_);
   }
 

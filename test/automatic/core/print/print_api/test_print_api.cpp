@@ -17,9 +17,9 @@ void TestPrintApiWrappers()
   // Sink wrappers: object-based and literal-template entry points share the same sink
   // contract.
   {
-    constexpr LibXR::Format<"x={:+05d} {:#x} {}"> format{};
+    constexpr LibXR::Format<"x={:+05d} {:#x} {}"> FORMAT{};
     StringSink sink;
-    auto ec = LibXR::Print::FormatTo(sink, format, 7, 42U, "ok");
+    auto ec = LibXR::Print::FormatTo(sink, FORMAT, 7, 42U, "ok");
     if (ec != LibXR::ErrorCode::OK || sink.buffer != "x=+0007 0x2a ok")
     {
       Fail("format sink wrapper mismatch");
@@ -27,9 +27,9 @@ void TestPrintApiWrappers()
   }
 
   {
-    constexpr auto format = LibXR::Print::Printf::Build<"%+05d %#x %s">();
+    constexpr auto FORMAT = LibXR::Print::Printf::Build<"%+05d %#x %s">();
     StringSink sink;
-    auto ec = LibXR::Print::FormatTo(sink, format, 7, 42U, "ok");
+    auto ec = LibXR::Print::FormatTo(sink, FORMAT, 7, 42U, "ok");
     if (ec != LibXR::ErrorCode::OK || sink.buffer != "+0007 0x2a ok")
     {
       Fail("printf sink wrapper mismatch");
@@ -58,10 +58,10 @@ void TestPrintApiWrappers()
   // Bounded buffers: return full logical length while writing only what fits as a C
   // string.
   {
-    constexpr LibXR::Format<"x={:+05d} {:#x} {}"> format{};
+    constexpr LibXR::Format<"x={:+05d} {:#x} {}"> FORMAT{};
     char buffer[32] = {};
     int written =
-        LibXR::Print::FormatIntoBuffer(buffer, sizeof(buffer), format, 7, 42U, "ok");
+        LibXR::Print::FormatIntoBuffer(buffer, sizeof(buffer), FORMAT, 7, 42U, "ok");
     if (std::string_view(buffer) != "x=+0007 0x2a ok" ||
         written != static_cast<int>(std::strlen("x=+0007 0x2a ok")))
     {
@@ -70,10 +70,10 @@ void TestPrintApiWrappers()
   }
 
   {
-    constexpr auto format = LibXR::Print::Printf::Build<"%d %s">();
+    constexpr auto FORMAT = LibXR::Print::Printf::Build<"%d %s">();
     char buffer[6] = {};
     int written =
-        LibXR::Print::FormatIntoBuffer(buffer, sizeof(buffer), format, 123, "xy");
+        LibXR::Print::FormatIntoBuffer(buffer, sizeof(buffer), FORMAT, 123, "xy");
     if (std::string_view(buffer) != "123 x" ||
         written != static_cast<int>(std::strlen("123 xy")))
     {
@@ -107,9 +107,9 @@ void TestPrintApiWrappers()
   // Capacity edges: zero-capacity, single-byte, and null-counting modes must not
   // over-write.
   {
-    constexpr LibXR::Format<"{} {}"> format{};
+    constexpr LibXR::Format<"{} {}"> FORMAT{};
     char buffer[8] = {'x', 'x', 'x', 'x', 'x', 'x', 'x', '\0'};
-    int written = LibXR::Print::FormatIntoBuffer(buffer, 0, format, 123, "xy");
+    int written = LibXR::Print::FormatIntoBuffer(buffer, 0, FORMAT, 123, "xy");
     if (written != static_cast<int>(std::strlen("123 xy")) || buffer[0] != 'x')
     {
       Fail("format zero-capacity buffer mismatch");
@@ -126,8 +126,8 @@ void TestPrintApiWrappers()
   }
 
   {
-    constexpr LibXR::Format<"{} {}"> format{};
-    int written = LibXR::Print::FormatIntoBuffer(nullptr, 0, format, 123, "xy");
+    constexpr LibXR::Format<"{} {}"> FORMAT{};
+    int written = LibXR::Print::FormatIntoBuffer(nullptr, 0, FORMAT, 123, "xy");
     if (written != static_cast<int>(std::strlen("123 xy")))
     {
       Fail("format null counting buffer mismatch");
@@ -138,9 +138,9 @@ void TestPrintApiWrappers()
   // `SNPrintf` wrappers preserve snprintf-style return values and truncated visible
   // content.
   {
-    constexpr LibXR::Format<"{} {}"> format{};
+    constexpr LibXR::Format<"{} {}"> FORMAT{};
     char buffer[6] = {};
-    int written = LibXR::Print::SNPrintf(buffer, sizeof(buffer), format, 123, "xy");
+    int written = LibXR::Print::SNPrintf(buffer, sizeof(buffer), FORMAT, 123, "xy");
     if (written != static_cast<int>(std::strlen("123 xy")) ||
         std::string_view(buffer) != "123 x")
     {
@@ -162,9 +162,9 @@ void TestPrintApiWrappers()
   // Error propagation: sink and runtime-format failures are surfaced and buffers are
   // cleared.
   {
-    constexpr LibXR::Format<"hello {}"> format{};
+    constexpr LibXR::Format<"hello {}"> FORMAT{};
     LimitedSink sink{.limit = 6};
-    auto ec = LibXR::Print::FormatTo(sink, format, "xy");
+    auto ec = LibXR::Print::FormatTo(sink, FORMAT, "xy");
     if (ec != LibXR::ErrorCode::NO_BUFF || sink.buffer != "hello ")
     {
       Fail("format sink error propagation mismatch");
@@ -202,9 +202,9 @@ void TestPrintApiWrappers()
   // 空输出：成功写入空字符串时返回 0，buffer 仍保持 NUL 开头。
   // Empty output returns zero and leaves the buffer NUL-terminated at the first byte.
   {
-    constexpr LibXR::Format<""> format{};
+    constexpr LibXR::Format<""> FORMAT{};
     char buffer[4] = {'x', 'x', 'x', '\0'};
-    int written = LibXR::Print::FormatIntoBuffer(buffer, sizeof(buffer), format);
+    int written = LibXR::Print::FormatIntoBuffer(buffer, sizeof(buffer), FORMAT);
     if (written != 0 || buffer[0] != '\0')
     {
       Fail("format bounded buffer empty output mismatch");

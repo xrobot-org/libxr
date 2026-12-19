@@ -97,7 +97,7 @@ class Terminal
    * @param current_dir 当前目录，默认根目录 / Current directory; defaults to the root.
    * @param read_port 读端口，默认标准输入 / Read port; defaults to standard input.
    * @param write_port 写端口，默认标准输出 / Write port; defaults to standard output.
-   * @param MODE 换行模式，默认 CRLF / Line ending mode; defaults to CRLF.
+   * @param mode 换行模式，默认 CRLF / Line ending mode; defaults to CRLF.
    * @pre 绑定 `STDIO::write_` 时若在任务上下文中将通过 `write_mutex_` 同步发布；在
    *      调度启动前（如 ThreadX
    * `tx_application_define()`）不可阻塞加锁时则回退为无锁绑定。 When binding
@@ -108,9 +108,9 @@ class Terminal
    */
   Terminal(LibXR::RamFS& ramfs, RamFS::Dir* current_dir = nullptr,
            ReadPort* read_port = STDIO::read_, WritePort* write_port = STDIO::write_,
-           Mode MODE = Mode::CRLF)
+           Mode mode = Mode::CRLF)
       : read_status_(ReadOperation::OperationPollingStatus::READY),
-        MODE(MODE),
+        mode_(mode),
         read_port_(read_port),
         write_port_(write_port),
         write_stream_(write_port_, WriteOperation()),
@@ -168,7 +168,7 @@ class Terminal
   /// 读完成方发布、轮询入口读取的状态 / Read completion status used by the polling entry.
   std::atomic<ReadOperation::OperationPollingStatus> read_status_;
 
-  const Mode MODE;                  ///< 终端换行模式 / Terminal line feed mode
+  const Mode mode_;                 ///< 终端换行模式 / Terminal line feed mode
   ReadPort* read_port_;             ///< 读取端口 / Read port
   WritePort* write_port_;           ///< 写入端口 / Write port
   WritePort::Stream write_stream_;  ///< 写入流 / Write stream

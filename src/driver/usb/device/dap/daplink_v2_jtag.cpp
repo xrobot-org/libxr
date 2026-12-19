@@ -443,19 +443,19 @@ ErrorCode DapLinkV2Jtag::RunSwjSequence(uint32_t bit_count, const uint8_t* data)
   uint32_t bit_idx = 0u;
   while (bit_idx < bit_count)
   {
-    const bool TMS_BIT = (((data[bit_idx / 8u] >> (bit_idx & 7u)) & 0x01u) != 0u);
+    const bool tms_bit = (((data[bit_idx / 8u] >> (bit_idx & 7u)) & 0x01u) != 0u);
     uint32_t run = 1u;
     while ((bit_idx + run) < bit_count)
     {
-      const uint32_t NEXT_I = bit_idx + run;
-      const bool NEXT_BIT = (((data[NEXT_I / 8u] >> (NEXT_I & 7u)) & 0x01u) != 0u);
-      if (NEXT_BIT != TMS_BIT)
+      const uint32_t next_i = bit_idx + run;
+      const bool next_bit = (((data[next_i / 8u] >> (next_i & 7u)) & 0x01u) != 0u);
+      if (next_bit != tms_bit)
       {
         break;
       }
       ++run;
     }
-    const ErrorCode ec = jtag_->Sequence(run, TMS_BIT, nullptr, nullptr);
+    const ErrorCode ec = jtag_->Sequence(run, tms_bit, nullptr, nullptr);
     if (ec != ErrorCode::OK)
     {
       return ec;
@@ -490,11 +490,11 @@ ErrorCode DapLinkV2Jtag::HandleSequence(const uint8_t* req, uint16_t req_len,
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t SEQ_CNT = req[1];
+  const uint8_t seq_cnt = req[1];
   uint16_t req_off = 2u;
   uint16_t resp_off = 2u;
 
-  for (uint32_t s = 0; s < SEQ_CNT; ++s)
+  for (uint32_t s = 0; s < seq_cnt; ++s)
   {
     if (req_off >= req_len)
     {
@@ -503,24 +503,24 @@ ErrorCode DapLinkV2Jtag::HandleSequence(const uint8_t* req, uint16_t req_len,
       return ErrorCode::ARG_ERR;
     }
 
-    const uint8_t INFO = req[req_off++];
-    uint32_t cycles = static_cast<uint32_t>(INFO & 0x3Fu);
+    const uint8_t info = req[req_off++];
+    uint32_t cycles = static_cast<uint32_t>(info & 0x3Fu);
     if (cycles == 0u)
     {
       cycles = 64u;
     }
 
-    const bool TMS = ((INFO & Debug::JtagProtocol::JTAG_SEQUENCE_TMS) != 0u);
-    const bool CAPTURE = ((INFO & Debug::JtagProtocol::JTAG_SEQUENCE_TDO) != 0u);
-    const uint16_t BYTES = static_cast<uint16_t>((cycles + 7u) / 8u);
+    const bool tms = ((info & Debug::JtagProtocol::JTAG_SEQUENCE_TMS) != 0u);
+    const bool capture = ((info & Debug::JtagProtocol::JTAG_SEQUENCE_TDO) != 0u);
+    const uint16_t bytes = static_cast<uint16_t>((cycles + 7u) / 8u);
 
-    if (req_off + BYTES > req_len)
+    if (req_off + bytes > req_len)
     {
       resp[1] = DAP_ERROR_STATUS;
       out_len = 2u;
       return ErrorCode::ARG_ERR;
     }
-    if (CAPTURE && (resp_off + BYTES > resp_cap))
+    if (capture && (resp_off + bytes > resp_cap))
     {
       resp[1] = DAP_ERROR_STATUS;
       out_len = 2u;
@@ -528,13 +528,13 @@ ErrorCode DapLinkV2Jtag::HandleSequence(const uint8_t* req, uint16_t req_len,
     }
 
     const uint8_t* data = &req[req_off];
-    uint8_t* out = CAPTURE ? &resp[resp_off] : nullptr;
-    if (CAPTURE)
+    uint8_t* out = capture ? &resp[resp_off] : nullptr;
+    if (capture)
     {
-      Memory::FastSet(out, 0, BYTES);
+      Memory::FastSet(out, 0, bytes);
     }
 
-    const ErrorCode ec = jtag_->Sequence(cycles, TMS, data, out);
+    const ErrorCode ec = jtag_->Sequence(cycles, tms, data, out);
     if (ec != ErrorCode::OK)
     {
       resp[1] = DAP_ERROR_STATUS;
@@ -542,10 +542,10 @@ ErrorCode DapLinkV2Jtag::HandleSequence(const uint8_t* req, uint16_t req_len,
       return ErrorCode::OK;
     }
 
-    req_off = static_cast<uint16_t>(req_off + BYTES);
-    if (CAPTURE)
+    req_off = static_cast<uint16_t>(req_off + bytes);
+    if (capture)
     {
-      resp_off = static_cast<uint16_t>(resp_off + BYTES);
+      resp_off = static_cast<uint16_t>(resp_off + bytes);
     }
   }
 
@@ -702,13 +702,13 @@ ErrorCode DapLinkV2Jtag::HandleWriteAbort(const std::atomic<uint32_t>& abort_sta
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t TAP_INDEX = req[1];
-  if (TAP_INDEX >= jtag_chain_.count)
+  const uint8_t tap_index = req[1];
+  if (tap_index >= jtag_chain_.count)
   {
     return ErrorCode::OK;
   }
 
-  jtag_chain_.index = TAP_INDEX;
+  jtag_chain_.index = tap_index;
   Debug::JtagProtocol::UpdateChainCache(jtag_chain_);
 
   if (IsAbortRequested(abort_state))
@@ -749,25 +749,25 @@ ErrorCode DapLinkV2Jtag::HandleTransfer(const DapLinkV2Def::TransferConfig& tran
     return ErrorCode::OK;
   }
 
-  const uint8_t TAP_INDEX = req[1];
-  if (TAP_INDEX >= jtag_chain_.count)
+  const uint8_t tap_index = req[1];
+  if (tap_index >= jtag_chain_.count)
   {
     resp[2] = DapLinkV2Def::DAP_TRANSFER_ERROR;
     out_len = 3u;
     return ErrorCode::OK;
   }
 
-  jtag_chain_.index = TAP_INDEX;
+  jtag_chain_.index = tap_index;
   Debug::JtagProtocol::UpdateChainCache(jtag_chain_);
   Debug::JtagDp dp(*jtag_, &jtag_chain_);
 
   JtagTxnEnv env{*jtag_, dp, transfer_cfg, abort_state};
   JtagTransferCtx ctx{resp, resp_cap};
-  const uint8_t COUNT = req[2];
+  const uint8_t count = req[2];
   uint16_t req_off = 3u;
 
   bool aborted = false;
-  for (uint32_t i = 0; i < COUNT; ++i)
+  for (uint32_t i = 0; i < count; ++i)
   {
     if (IsAbortRequested(abort_state))
     {
@@ -781,33 +781,33 @@ ErrorCode DapLinkV2Jtag::HandleTransfer(const DapLinkV2Def::TransferConfig& tran
       break;
     }
 
-    const uint8_t RQ = req[req_off++];
-    const bool AP = DapLinkV2Def::req_is_ap(RQ);
-    const bool RNW = DapLinkV2Def::req_is_read(RQ);
-    const uint8_t ADDR2B = DapLinkV2Def::req_addr2b(RQ);
-    const bool TS = DapLinkV2Def::req_need_timestamp(RQ);
-    const bool MATCH_VALUE = ((RQ & DapLinkV2Def::DAP_TRANSFER_MATCH_VALUE) != 0u);
-    const bool MATCH_MASK = ((RQ & DapLinkV2Def::DAP_TRANSFER_MATCH_MASK) != 0u);
+    const uint8_t rq = req[req_off++];
+    const bool ap = DapLinkV2Def::ReqIsAp(rq);
+    const bool rnw = DapLinkV2Def::ReqIsRead(rq);
+    const uint8_t addr2b = DapLinkV2Def::ReqAddr2b(rq);
+    const bool ts = DapLinkV2Def::ReqNeedTimestamp(rq);
+    const bool is_match_value = ((rq & DapLinkV2Def::DAP_TRANSFER_MATCH_VALUE) != 0u);
+    const bool is_match_mask = ((rq & DapLinkV2Def::DAP_TRANSFER_MATCH_MASK) != 0u);
 
-    if (TS && (MATCH_VALUE || MATCH_MASK))
+    if (ts && (is_match_value || is_match_mask))
     {
       ctx.response_value = DapLinkV2Def::DAP_TRANSFER_ERROR;
       break;
     }
 
     bool ok = false;
-    if (!RNW)
+    if (!rnw)
     {
-      ok = ctx.ProcessWrite(env, match_mask, req, req_len, req_off, AP, ADDR2B, TS,
-                            MATCH_MASK);
+      ok = ctx.ProcessWrite(env, match_mask, req, req_len, req_off, ap, addr2b, ts,
+                            is_match_mask);
     }
-    else if (MATCH_VALUE)
+    else if (is_match_value)
     {
-      ok = ctx.ProcessMatchValue(env, match_mask, req, req_len, req_off, AP, ADDR2B);
+      ok = ctx.ProcessMatchValue(env, match_mask, req, req_len, req_off, ap, addr2b);
     }
     else
     {
-      ok = ctx.ProcessRead(env, AP, ADDR2B, TS);
+      ok = ctx.ProcessRead(env, ap, addr2b, ts);
     }
     if (!ok)
     {
@@ -830,10 +830,10 @@ ErrorCode DapLinkV2Jtag::HandleTransfer(const DapLinkV2Def::TransferConfig& tran
                                                   DapLinkV2Def::DAP_TRANSFER_MISMATCH));
   if (ctx.pending_ap_write && check_tail)
   {
-    const uint8_t PRIOR_RESPONSE = ctx.response_value;
+    const uint8_t prior_response = ctx.response_value;
     if (ctx.CheckPostedApWriteIfPending(env) || ctx.aborted)
     {
-      ctx.response_value = PRIOR_RESPONSE;
+      ctx.response_value = prior_response;
     }
   }
 
@@ -866,22 +866,22 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
     return ErrorCode::OK;
   }
 
-  const uint8_t TAP_INDEX = req[1];
-  if (TAP_INDEX >= jtag_chain_.count)
+  const uint8_t tap_index = req[1];
+  if (tap_index >= jtag_chain_.count)
   {
     resp[3] = DapLinkV2Def::DAP_TRANSFER_ERROR;
     return ErrorCode::OK;
   }
 
-  jtag_chain_.index = TAP_INDEX;
+  jtag_chain_.index = tap_index;
   Debug::JtagProtocol::UpdateChainCache(jtag_chain_);
 
   const uint16_t count = LoadU16Le(&req[2]);
-  const uint8_t DAP_RQ = req[4];
+  const uint8_t dap_rq = req[4];
 
-  if ((DAP_RQ & (DapLinkV2Def::DAP_TRANSFER_MATCH_VALUE |
+  if ((dap_rq & (DapLinkV2Def::DAP_TRANSFER_MATCH_VALUE |
                  DapLinkV2Def::DAP_TRANSFER_MATCH_MASK)) != 0u ||
-      DapLinkV2Def::req_need_timestamp(DAP_RQ))
+      DapLinkV2Def::ReqNeedTimestamp(dap_rq))
   {
     resp[3] = DapLinkV2Def::DAP_TRANSFER_ERROR;
     return ErrorCode::NOT_SUPPORT;
@@ -897,16 +897,16 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
   Debug::JtagDp dp(*jtag_, &jtag_chain_);
   JtagTxnEnv env{*jtag_, dp, transfer_cfg, abort_state};
 
-  const bool AP = DapLinkV2Def::req_is_ap(DAP_RQ);
-  const bool RNW = DapLinkV2Def::req_is_read(DAP_RQ);
-  const uint8_t ADDR2B = DapLinkV2Def::req_addr2b(DAP_RQ);
+  const bool ap = DapLinkV2Def::ReqIsAp(dap_rq);
+  const bool rnw = DapLinkV2Def::ReqIsRead(dap_rq);
+  const uint8_t addr2b = DapLinkV2Def::ReqAddr2b(dap_rq);
 
   uint16_t done = 0u;
   uint8_t xresp = 0u;
   uint16_t req_off = 5u;
   uint16_t resp_off = 4u;
 
-  if (!RNW)
+  if (!rnw)
   {
     bool aborted = false;
     for (uint32_t i = 0; i < count; ++i)
@@ -926,8 +926,8 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
       req_off = static_cast<uint16_t>(req_off + 4u);
 
       Debug::JtagProtocol::Ack ack = Debug::JtagProtocol::Ack::PROTOCOL;
-      const ErrorCode ec = AP ? env.ApWriteRetry(ADDR2B, wdata, ack)
-                              : env.DpWriteRetry(ADDR2B, wdata, ack);
+      const ErrorCode ec = ap ? env.ApWriteRetry(addr2b, wdata, ack)
+                              : env.DpWriteRetry(addr2b, wdata, ack);
       if (!EvalJtagOutcome(abort_state, ack, ec, xresp, aborted))
       {
         break;
@@ -939,7 +939,7 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
     {
       aborted = true;
     }
-    if (!aborted && AP && xresp == DapLinkV2Def::DAP_TRANSFER_OK && done > 0u)
+    if (!aborted && ap && xresp == DapLinkV2Def::DAP_TRANSFER_OK && done > 0u)
     {
       Debug::JtagProtocol::Ack ack = Debug::JtagProtocol::Ack::PROTOCOL;
       const ErrorCode ec = env.CheckPostedApWrite(ack);
@@ -969,7 +969,7 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
     Debug::JtagProtocol::Ack ack = Debug::JtagProtocol::Ack::PROTOCOL;
     uint32_t rdata = 0u;
     const ErrorCode ec =
-        AP ? env.ApReadRetry(ADDR2B, rdata, ack) : env.DpReadRetry(ADDR2B, rdata, ack);
+        ap ? env.ApReadRetry(addr2b, rdata, ack) : env.DpReadRetry(addr2b, rdata, ack);
     if (!EvalJtagOutcome(abort_state, ack, ec, xresp, read_aborted))
     {
       break;

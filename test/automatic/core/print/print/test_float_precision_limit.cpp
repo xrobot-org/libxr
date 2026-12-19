@@ -30,13 +30,13 @@
 #include "print_config_probe.hpp"
 
 using LibXR::Print::Printf;
-using LibXR::Print::Config::max_float_integer_digits;
-using LibXR::Print::Config::max_float_precision;
+using LibXR::Print::Config::MAX_FLOAT_INTEGER_DIGITS;
+using LibXR::Print::Config::MAX_FLOAT_PRECISION;
 using LibXR::Print::Detail::FormatFrontend::Error;
 using namespace LibXRPrintConfigTest;
 
-static_assert(max_float_precision == 2);
-static_assert(max_float_integer_digits == 5);
+static_assert(MAX_FLOAT_PRECISION == 2);
+static_assert(MAX_FLOAT_INTEGER_DIGITS == 5);
 
 // Brace 前端：0..2 位精度可用，3 位精度被配置上限拒绝。
 // Brace frontend: precision 0..2 is accepted; precision 3 exceeds the configured limit.
@@ -48,19 +48,22 @@ static_assert(!LibXR::Format<"{:.3f}">::Matches<float>());
 static_assert(!LibXR::Format<"{:.3e}">::Matches<double>());
 static_assert(!LibXR::Format<"{:.3g}">::Matches<double>());
 static_assert(FormatCompileError<"{:.3f}", float>() ==
-              Error::FloatPrecisionLimitExceeded);
+              Error::FLOAT_PRECISION_LIMIT_EXCEEDED);
 static_assert(FormatCompileError<"{:.3e}", double>() ==
-              Error::FloatPrecisionLimitExceeded);
+              Error::FLOAT_PRECISION_LIMIT_EXCEEDED);
 static_assert(FormatCompileError<"{:.3g}", double>() ==
-              Error::FloatPrecisionLimitExceeded);
+              Error::FLOAT_PRECISION_LIMIT_EXCEEDED);
 
 // Printf 前端：同一上限应在 printf source analysis 中得到相同错误类别。
 // Printf frontend: the same limit should surface as the corresponding source-analysis
 // error.
-static_assert(PrintfSourceError<"%.0f">() == Printf::Error::None);
-static_assert(PrintfSourceError<"%.2f">() == Printf::Error::None);
-static_assert(PrintfSourceError<"%.2e">() == Printf::Error::None);
-static_assert(PrintfSourceError<"%.2g">() == Printf::Error::None);
-static_assert(PrintfSourceError<"%.3f">() == Printf::Error::FloatPrecisionLimitExceeded);
-static_assert(PrintfSourceError<"%.3e">() == Printf::Error::FloatPrecisionLimitExceeded);
-static_assert(PrintfSourceError<"%.3g">() == Printf::Error::FloatPrecisionLimitExceeded);
+static_assert(PrintfSourceError<"%.0f">() == Printf::Error::NONE);
+static_assert(PrintfSourceError<"%.2f">() == Printf::Error::NONE);
+static_assert(PrintfSourceError<"%.2e">() == Printf::Error::NONE);
+static_assert(PrintfSourceError<"%.2g">() == Printf::Error::NONE);
+static_assert(PrintfSourceError<"%.3f">() ==
+              Printf::Error::FLOAT_PRECISION_LIMIT_EXCEEDED);
+static_assert(PrintfSourceError<"%.3e">() ==
+              Printf::Error::FLOAT_PRECISION_LIMIT_EXCEEDED);
+static_assert(PrintfSourceError<"%.3g">() ==
+              Printf::Error::FLOAT_PRECISION_LIMIT_EXCEEDED);

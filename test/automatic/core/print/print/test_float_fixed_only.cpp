@@ -29,11 +29,11 @@
 
 using LibXR::Print::FormatPackKind;
 using LibXR::Print::Printf;
-using LibXR::Print::Config::enable_float_double;
+using LibXR::Print::Config::ENABLE_FLOAT_DOUBLE;
 using LibXR::Print::Detail::FormatFrontend::Error;
 using namespace LibXRPrintConfigTest;
 
-static_assert(!enable_float_double);
+static_assert(!ENABLE_FLOAT_DOUBLE);
 
 // Brace 前端：fixed 可用，scientific/general/long double 被 profile 拒绝。
 // Brace frontend: fixed is accepted; scientific/general/long double are rejected.
@@ -43,17 +43,18 @@ static_assert(LibXR::Format<"{:.2F}">::Matches<double>());
 static_assert(!LibXR::Format<"{:.2e}">::Matches<float>());
 static_assert(!LibXR::Format<"{:g}">::Matches<double>());
 static_assert(!LibXR::Format<"{:.2f}">::Matches<long double>());
-static_assert(FormatCompileError<"{:.2e}", float>() == Error::ArgumentTypeMismatch);
-static_assert(FormatCompileError<"{:g}", double>() == Error::ArgumentTypeMismatch);
-static_assert(FormatCompileError<"{:.2f}", long double>() == Error::ArgumentTypeMismatch);
+static_assert(FormatCompileError<"{:.2e}", float>() == Error::ARGUMENT_TYPE_MISMATCH);
+static_assert(FormatCompileError<"{:g}", double>() == Error::ARGUMENT_TYPE_MISMATCH);
+static_assert(FormatCompileError<"{:.2f}", long double>() ==
+              Error::ARGUMENT_TYPE_MISMATCH);
 
 // Printf 前端：fixed 说明符存在，其它浮点族在 source analysis 阶段不可用。
 // Printf frontend: fixed specifiers exist; other float families are unavailable.
-static_assert(PrintfSourceError<"%f">() == Printf::Error::None);
-static_assert(PrintfSourceError<"%F">() == Printf::Error::None);
-static_assert(PrintfSourceError<"%e">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%g">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%Lf">() == Printf::Error::InvalidSpecifier);
+static_assert(PrintfSourceError<"%f">() == Printf::Error::NONE);
+static_assert(PrintfSourceError<"%F">() == Printf::Error::NONE);
+static_assert(PrintfSourceError<"%e">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%g">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%Lf">() == Printf::Error::INVALID_SPECIFIER);
 static_assert(Printf::Matches<"%f", float>());
 static_assert(Printf::Matches<"%f", double>());
 

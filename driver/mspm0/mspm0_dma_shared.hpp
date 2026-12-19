@@ -22,7 +22,7 @@ static_assert(DMA_SYS_N_DMA_CHANNEL > 0U, "MSPM0 DMA channel count must be non-z
  * without mutexes or software spinlocks so concurrent peripheral constructors
  * (`MSPM0SPI`/`MSPM0UART`/`MSPM0I2C`) claim channels safely across tasks.
  */
-constinit inline IndexedResourceRegistry<DMA_SYS_N_DMA_CHANNEL> g_dma_channels{};
+constinit inline IndexedResourceRegistry<DMA_SYS_N_DMA_CHANNEL> dma_channels{};
 
 /**
  * @brief 独占登记一个 MSPM0 DMA 通道，越界或已被占用时致命失败 /
@@ -34,7 +34,7 @@ constinit inline IndexedResourceRegistry<DMA_SYS_N_DMA_CHANNEL> g_dma_channels{}
 inline void ClaimChannel(uint8_t channel)
 {
   REQUIRE(channel < DMA_SYS_N_DMA_CHANNEL);
-  g_dma_channels.Claim(static_cast<uint32_t>(channel), ResourceMode::EXCLUSIVE);
+  dma_channels.Claim(static_cast<uint32_t>(channel), ResourceMode::EXCLUSIVE);
 }
 
 }  // namespace LibXR::MSPM0DmaShared

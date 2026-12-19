@@ -87,8 +87,8 @@ void test_pipe_basic()
   ReadPort& r = pipe.GetReadPort();
   WritePort& w = pipe.GetWritePort();
 
-  static const uint8_t TX[] = {0xDE, 0xAD, 0xBE, 0xEF, 0x42};
-  uint8_t rx[sizeof(TX)] = {0};
+  static const uint8_t tx[] = {0xDE, 0xAD, 0xBE, 0xEF, 0x42};
+  uint8_t rx[sizeof(tx)] = {0};
 
   ReadOperation rop;
   WriteOperation wop;
@@ -96,10 +96,10 @@ void test_pipe_basic()
   ErrorCode ec = r(RawData{rx, sizeof(rx)}, rop);
   TEST_ASSERT(ec == ErrorCode::OK);
 
-  ec = w(ConstRawData{TX, sizeof(TX)}, wop);
+  ec = w(ConstRawData{tx, sizeof(tx)}, wop);
   TEST_ASSERT(ec == ErrorCode::OK);
 
-  TEST_ASSERT(std::memcmp(rx, TX, sizeof(TX)) == 0);
+  TEST_ASSERT(std::memcmp(rx, tx, sizeof(tx)) == 0);
 }
 
 void test_pipe_write_then_read()
@@ -110,19 +110,19 @@ void test_pipe_write_then_read()
   ReadPort& r = pipe.GetReadPort();
   WritePort& w = pipe.GetWritePort();
 
-  static const uint8_t TX[] = {1, 2, 3, 4, 5, 6, 7};
-  uint8_t rx[sizeof(TX)] = {0};
+  static const uint8_t tx[] = {1, 2, 3, 4, 5, 6, 7};
+  uint8_t rx[sizeof(tx)] = {0};
 
   ReadOperation rop;
   WriteOperation wop;
 
-  ErrorCode ec = w(ConstRawData{TX, sizeof(TX)}, wop);
+  ErrorCode ec = w(ConstRawData{tx, sizeof(tx)}, wop);
   TEST_ASSERT(ec == ErrorCode::OK);
 
   ec = r(RawData{rx, sizeof(rx)}, rop);
   TEST_ASSERT(ec == ErrorCode::OK);
 
-  TEST_ASSERT(std::memcmp(rx, TX, sizeof(TX)) == 0);
+  TEST_ASSERT(std::memcmp(rx, tx, sizeof(tx)) == 0);
 }
 
 void test_pipe_chunked_rw()
@@ -135,9 +135,9 @@ void test_pipe_chunked_rw()
   ReadPort& r = pipe.GetReadPort();
   WritePort& w = pipe.GetWritePort();
 
-  static const uint8_t TX1[] = {'H', 'e', 'l'};
-  static const uint8_t TX2[] = {'l', 'o', ' ', 'X', 'R'};
-  uint8_t rx[sizeof(TX1) + sizeof(TX2)] = {0};
+  static const uint8_t t_x1[] = {'H', 'e', 'l'};
+  static const uint8_t t_x2[] = {'l', 'o', ' ', 'X', 'R'};
+  uint8_t rx[sizeof(t_x1) + sizeof(t_x2)] = {0};
 
   ReadOperation rop;
   WriteOperation w1;
@@ -146,13 +146,13 @@ void test_pipe_chunked_rw()
   ErrorCode ec = r(RawData{rx, sizeof(rx)}, rop);
   TEST_ASSERT(ec == ErrorCode::OK);
 
-  ec = w(ConstRawData{TX1, sizeof(TX1)}, w1);
+  ec = w(ConstRawData{t_x1, sizeof(t_x1)}, w1);
   TEST_ASSERT(ec == ErrorCode::OK);
-  ec = w(ConstRawData{TX2, sizeof(TX2)}, w2);
+  ec = w(ConstRawData{t_x2, sizeof(t_x2)}, w2);
   TEST_ASSERT(ec == ErrorCode::OK);
 
-  static const uint8_t EXPECT[] = {'H', 'e', 'l', 'l', 'o', ' ', 'X', 'R'};
-  TEST_ASSERT(std::memcmp(rx, EXPECT, sizeof(EXPECT)) == 0);
+  static const uint8_t expect[] = {'H', 'e', 'l', 'l', 'o', ' ', 'X', 'R'};
+  TEST_ASSERT(std::memcmp(rx, expect, sizeof(expect)) == 0);
 }
 
 void test_pipe_stream_api()
@@ -173,14 +173,14 @@ void test_pipe_stream_api()
   TEST_ASSERT(ec == ErrorCode::OK);
 
   WritePort::Stream ws(&w, wop);
-  static const uint8_t A[] = {0xAA, 0xBB, 0xCC};
-  static const uint8_t B[] = {0x11, 0x22, 0x33, 0x44, 0x55};
-  ws << ConstRawData{A, sizeof(A)} << ConstRawData{B, sizeof(B)};
+  static const uint8_t a[] = {0xAA, 0xBB, 0xCC};
+  static const uint8_t b[] = {0x11, 0x22, 0x33, 0x44, 0x55};
+  ws << ConstRawData{a, sizeof(a)} << ConstRawData{b, sizeof(b)};
   ec = ws.Commit();
   TEST_ASSERT(ec == ErrorCode::OK);
 
-  static const uint8_t EXPECT[] = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33, 0x44, 0x55};
-  TEST_ASSERT(std::memcmp(rx, EXPECT, sizeof(EXPECT)) == 0);
+  static const uint8_t expect[] = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33, 0x44, 0x55};
+  TEST_ASSERT(std::memcmp(rx, expect, sizeof(expect)) == 0);
 }
 
 void test_pipe_stream_block_immediate_path()
@@ -200,15 +200,15 @@ void test_pipe_stream_block_immediate_path()
   Semaphore sem;
   WriteOperation wop(sem, 100);
   WritePort::Stream ws(&w, wop);
-  static const uint8_t A[] = {0x21, 0x22, 0x23};
-  static const uint8_t B[] = {0x31, 0x32, 0x33, 0x34, 0x35};
-  ws << ConstRawData{A, sizeof(A)} << ConstRawData{B, sizeof(B)};
+  static const uint8_t a[] = {0x21, 0x22, 0x23};
+  static const uint8_t b[] = {0x31, 0x32, 0x33, 0x34, 0x35};
+  ws << ConstRawData{a, sizeof(a)} << ConstRawData{b, sizeof(b)};
 
   auto ec = ws.Commit();
   TEST_ASSERT(ec == ErrorCode::OK);
 
-  static const uint8_t EXPECT[] = {0x21, 0x22, 0x23, 0x31, 0x32, 0x33, 0x34, 0x35};
-  TEST_ASSERT(std::memcmp(rx, EXPECT, sizeof(EXPECT)) == 0);
+  static const uint8_t expect[] = {0x21, 0x22, 0x23, 0x31, 0x32, 0x33, 0x34, 0x35};
+  TEST_ASSERT(std::memcmp(rx, expect, sizeof(expect)) == 0);
   TEST_ASSERT(sem.Value() == 0);
 }
 
@@ -222,25 +222,25 @@ void test_pipe_stream_commit_releases_lock_for_next_stream()
   ReadPort& r = pipe.GetReadPort();
   WritePort& w = pipe.GetWritePort();
 
-  static const uint8_t A[] = {0x10, 0x11, 0x12};
-  static const uint8_t B[] = {0x20, 0x21, 0x22, 0x23};
-  uint8_t rx[sizeof(A) + sizeof(B)] = {0};
+  static const uint8_t a[] = {0x10, 0x11, 0x12};
+  static const uint8_t b[] = {0x20, 0x21, 0x22, 0x23};
+  uint8_t rx[sizeof(a) + sizeof(b)] = {0};
 
   ReadOperation rop;
   TEST_ASSERT(r(RawData{rx, sizeof(rx)}, rop) == ErrorCode::OK);
 
   WriteOperation op1;
   WritePort::Stream ws1(&w, op1);
-  ws1 << ConstRawData{A, sizeof(A)};
+  ws1 << ConstRawData{a, sizeof(a)};
   TEST_ASSERT(ws1.Commit() == ErrorCode::OK);
 
   WriteOperation op2;
   WritePort::Stream ws2(&w, op2);
-  ws2 << ConstRawData{B, sizeof(B)};
+  ws2 << ConstRawData{b, sizeof(b)};
   TEST_ASSERT(ws2.Commit() == ErrorCode::OK);
 
-  static const uint8_t EXPECT[] = {0x10, 0x11, 0x12, 0x20, 0x21, 0x22, 0x23};
-  TEST_ASSERT(std::memcmp(rx, EXPECT, sizeof(EXPECT)) == 0);
+  static const uint8_t expect[] = {0x10, 0x11, 0x12, 0x20, 0x21, 0x22, 0x23};
+  TEST_ASSERT(std::memcmp(rx, expect, sizeof(expect)) == 0);
 }
 
 void test_pipe_stream_commit_allows_persistent_and_external_streams()
@@ -254,29 +254,29 @@ void test_pipe_stream_commit_allows_persistent_and_external_streams()
   ReadPort& r = pipe.GetReadPort();
   WritePort& w = pipe.GetWritePort();
 
-  static const uint8_t A[] = {'T', '1'};
-  static const uint8_t B[] = {'E', 'X', 'T'};
-  static const uint8_t C[] = {'T', '2', '!'};
-  uint8_t rx[sizeof(A) + sizeof(B) + sizeof(C)] = {0};
+  static const uint8_t a[] = {'T', '1'};
+  static const uint8_t b[] = {'E', 'X', 'T'};
+  static const uint8_t c[] = {'T', '2', '!'};
+  uint8_t rx[sizeof(a) + sizeof(b) + sizeof(c)] = {0};
 
   ReadOperation rop;
   TEST_ASSERT(r(RawData{rx, sizeof(rx)}, rop) == ErrorCode::OK);
 
   WriteOperation owner_op;
   WritePort::Stream owner(&w, owner_op);
-  owner << ConstRawData{A, sizeof(A)};
+  owner << ConstRawData{a, sizeof(a)};
   TEST_ASSERT(owner.Commit() == ErrorCode::OK);
 
   WriteOperation external_op;
   WritePort::Stream external(&w, external_op);
-  external << ConstRawData{B, sizeof(B)};
+  external << ConstRawData{b, sizeof(b)};
   TEST_ASSERT(external.Commit() == ErrorCode::OK);
 
-  owner << ConstRawData{C, sizeof(C)};
+  owner << ConstRawData{c, sizeof(c)};
   TEST_ASSERT(owner.Commit() == ErrorCode::OK);
 
-  static const uint8_t EXPECT[] = {'T', '1', 'E', 'X', 'T', 'T', '2', '!'};
-  TEST_ASSERT(std::memcmp(rx, EXPECT, sizeof(EXPECT)) == 0);
+  static const uint8_t expect[] = {'T', '1', 'E', 'X', 'T', 'T', '2', '!'};
+  TEST_ASSERT(std::memcmp(rx, expect, sizeof(expect)) == 0);
 }
 
 void test_pipe_mode_matrix()

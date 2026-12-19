@@ -18,7 +18,7 @@
 
 namespace
 {
-constinit LibXR::LockFreeList g_constinit_list{};
+constinit LibXR::LockFreeList constinit_list{};
 
 struct TaggedNode : public LibXR::LockFreeList::BaseNode
 {
@@ -42,7 +42,7 @@ void TestBasicTraversalAndFind()
 {
   static_assert(noexcept(LibXR::LockFreeList{}));
   static_assert(sizeof(LibXR::LockFreeList::BaseNode) == sizeof(void*));
-  TEST_ASSERT(g_constinit_list.Size() == 0);
+  TEST_ASSERT(constinit_list.Size() == 0);
 
   LibXR::LockFreeList::Node<int> node1(10);
   LibXR::LockFreeList::Node<int> node2(20);

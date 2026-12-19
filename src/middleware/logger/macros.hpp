@@ -11,13 +11,13 @@
 /**
  * @brief 显式指定 logger 使用 brace 风格前端 / Explicitly force the logger brace frontend
  */
-#define XR_FMT(fmt) LibXR::Detail::LoggerLiteral::Frontend::Format, fmt
+#define XR_FMT(fmt) LibXR::Detail::LoggerLiteral::Frontend::FORMAT, fmt
 
 /**
  * @brief 显式指定 logger 使用 printf 风格前端 / Explicitly force the logger printf
  * frontend
  */
-#define XR_PRINTF(fmt) LibXR::Detail::LoggerLiteral::Frontend::Printf, fmt
+#define XR_PRINTF(fmt) LibXR::Detail::LoggerLiteral::Frontend::PRINTF, fmt
 
 #if LIBXR_LOG_LEVEL >= 4
 /**

@@ -20,14 +20,14 @@
 #include "test_assert.hpp"
 
 static_assert(LibXR::Detail::LoggerLiteral::SelectFrontend<
-                  LibXR::Detail::LoggerLiteral::Frontend::Auto, "brace {}", int>() ==
-              LibXR::Detail::LoggerLiteral::Frontend::Format);
+                  LibXR::Detail::LoggerLiteral::Frontend::AUTO, "brace {}", int>() ==
+              LibXR::Detail::LoggerLiteral::Frontend::FORMAT);
 static_assert(LibXR::Detail::LoggerLiteral::SelectFrontend<
-                  LibXR::Detail::LoggerLiteral::Frontend::Auto, "printf %d", int>() ==
-              LibXR::Detail::LoggerLiteral::Frontend::Printf);
+                  LibXR::Detail::LoggerLiteral::Frontend::AUTO, "printf %d", int>() ==
+              LibXR::Detail::LoggerLiteral::Frontend::PRINTF);
 static_assert(LibXR::Detail::LoggerLiteral::SelectFrontend<
-                  LibXR::Detail::LoggerLiteral::Frontend::Printf, "forced %d", int>() ==
-              LibXR::Detail::LoggerLiteral::Frontend::Printf);
+                  LibXR::Detail::LoggerLiteral::Frontend::PRINTF, "forced %d", int>() ==
+              LibXR::Detail::LoggerLiteral::Frontend::PRINTF);
 
 namespace
 {

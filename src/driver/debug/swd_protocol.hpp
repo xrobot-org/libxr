@@ -176,13 +176,13 @@ constexpr Request MakeApWriteRequest(uint8_t addr2b, uint32_t wdata)
  */
 constexpr uint8_t EncodeRequest(const Request& req)
 {
-  const uint8_t APNDP = (req.port == Port::AP) ? 1u : 0u;
-  const uint8_t RNW = req.rnw ? 1u : 0u;
-  const uint8_t A2 = req.addr2b & 0x1u;
-  const uint8_t A3 = (req.addr2b >> 1) & 0x1u;
-  const uint8_t PARITY = (APNDP ^ RNW ^ A2 ^ A3) & 0x1u;
-  return static_cast<uint8_t>(0x01u | (APNDP << 1) | (RNW << 2) | (A2 << 3) | (A3 << 4) |
-                              (PARITY << 5) | (0u << 6) | (1u << 7));
+  const uint8_t apndp = (req.port == Port::AP) ? 1u : 0u;
+  const uint8_t rnw = req.rnw ? 1u : 0u;
+  const uint8_t a2 = req.addr2b & 0x1u;
+  const uint8_t a3 = (req.addr2b >> 1) & 0x1u;
+  const uint8_t parity = (apndp ^ rnw ^ a2 ^ a3) & 0x1u;
+  return static_cast<uint8_t>(0x01u | (apndp << 1) | (rnw << 2) | (a2 << 3) | (a3 << 4) |
+                              (parity << 5) | (0u << 6) | (1u << 7));
 }
 
 /**

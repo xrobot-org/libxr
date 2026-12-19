@@ -132,7 +132,7 @@ static inline uint32_t ReadPortSyscfgIoIerMask(T* syscfg, GPIO_TypeDef* port)
 #endif
 
 #if XR_STM32_GPIO_PORT_EXTI
-STM32GPIO* STM32GPIO::map[STM32GPIO::kPortCount][16] = {{nullptr}};
+STM32GPIO* STM32GPIO::map[STM32GPIO::PORT_COUNT][16] = {{nullptr}};
 
 static inline std::size_t STM32_GPIO_PortToIndex(GPIO_TypeDef* port)
 {
@@ -161,7 +161,7 @@ static inline std::size_t STM32_GPIO_PortToIndex(GPIO_TypeDef* port)
   }
 #endif
   static_cast<void>(port);
-  return STM32GPIO::kPortCount;
+  return STM32GPIO::PORT_COUNT;
 }
 #else
 STM32GPIO* STM32GPIO::map[16] = {nullptr};
@@ -182,7 +182,7 @@ STM32GPIO::STM32GPIO(GPIO_TypeDef* port, uint16_t pin, IRQn_Type irq)
   {
 #if XR_STM32_GPIO_PORT_EXTI
     const std::size_t PORT_IDX = STM32_GPIO_PortToIndex(port);
-    ASSERT(PORT_IDX < kPortCount);
+    ASSERT(PORT_IDX < PORT_COUNT);
     map[PORT_IDX][STM32_GPIO_PinToLine(pin)] = this;
 #else
     map[STM32_GPIO_PinToLine(pin)] = this;
@@ -282,7 +282,7 @@ void STM32GPIO::InitInterruptPin(GPIO_InitTypeDef* gpio_init)
 static void STM32_GPIO_EXTI_Dispatch(GPIO_TypeDef* port, uint16_t pin)
 {
   const std::size_t PORT_IDX = STM32_GPIO_PortToIndex(port);
-  if (PORT_IDX >= STM32GPIO::kPortCount)
+  if (PORT_IDX >= STM32GPIO::PORT_COUNT)
   {
     return;
   }

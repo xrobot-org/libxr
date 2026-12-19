@@ -229,7 +229,7 @@ template <size_t WorkerCount>
 void RunSameSlotReleaseChecks()
 {
   using Pool = LibXR::ObjectPool<Payload>;
-  constexpr size_t rounds = 64;
+  constexpr size_t ROUNDS = 64;
   Pool pool(2);
   Pool::Handle held_slot;
   TEST_ASSERT(pool.Acquire(held_slot) == LibXR::ErrorCode::OK);
@@ -243,7 +243,7 @@ void RunSameSlotReleaseChecks()
     workers[i] = std::thread(
         [&, i]()
         {
-          for (size_t round = 0; round < rounds; ++round)
+          for (size_t round = 0; round < ROUNDS; ++round)
           {
             start.arrive_and_wait();
             readers[i].Reset();
@@ -252,7 +252,7 @@ void RunSameSlotReleaseChecks()
         });
   }
 
-  for (size_t round = 0; round < rounds; ++round)
+  for (size_t round = 0; round < ROUNDS; ++round)
   {
     Pool::Handle owner;
     TEST_ASSERT(pool.Acquire(owner) == LibXR::ErrorCode::OK);
@@ -289,12 +289,12 @@ void RunSameSlotReleaseChecks()
 void RunConcurrentReturnChecks()
 {
   using Pool = LibXR::ObjectPool<Payload>;
-  constexpr size_t count = 8;
-  Pool pool(count);
-  std::array<Pool::ConstHandle, count> first;
-  std::array<Pool::ConstHandle, count> second;
-  std::array<Pool::Handle, count> reacquired;
-  for (size_t i = 0; i < count; ++i)
+  constexpr size_t COUNT = 8;
+  Pool pool(COUNT);
+  std::array<Pool::ConstHandle, COUNT> first;
+  std::array<Pool::ConstHandle, COUNT> second;
+  std::array<Pool::Handle, COUNT> reacquired;
+  for (size_t i = 0; i < COUNT; ++i)
   {
     Pool::Handle owner;
     TEST_ASSERT(pool.Acquire(owner) == LibXR::ErrorCode::OK);
@@ -309,21 +309,21 @@ void RunConcurrentReturnChecks()
   std::thread worker1(
       [&]()
       {
-        for (size_t i = 1; i < count; i += 2) first[i].Reset();
+        for (size_t i = 1; i < COUNT; i += 2) first[i].Reset();
         phase.arrive_and_wait();
-        for (size_t i = 0; i < count; i += 2) first[i].Reset();
+        for (size_t i = 0; i < COUNT; i += 2) first[i].Reset();
       });
   std::thread worker2(
       [&]()
       {
-        for (size_t i = 0; i < count; i += 2) second[i].Reset();
+        for (size_t i = 0; i < COUNT; i += 2) second[i].Reset();
         phase.arrive_and_wait();
-        for (size_t i = 1; i < count; i += 2) second[i].Reset();
+        for (size_t i = 1; i < COUNT; i += 2) second[i].Reset();
       });
-  std::array<bool, count> seen{};
+  std::array<bool, COUNT> seen{};
   size_t acquired = 0;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (acquired < count && std::chrono::steady_clock::now() < deadline)
+  while (acquired < COUNT && std::chrono::steady_clock::now() < deadline)
   {
     const auto result = pool.Acquire(reacquired[acquired]);
     if (result == LibXR::ErrorCode::EMPTY)
@@ -333,13 +333,13 @@ void RunConcurrentReturnChecks()
     }
     TEST_ASSERT(result == LibXR::ErrorCode::OK);
     const auto index = reacquired[acquired].Index();
-    TEST_ASSERT(index < count && !seen[index]);
+    TEST_ASSERT(index < COUNT && !seen[index]);
     TEST_ASSERT(reacquired[acquired]->value == static_cast<int>(index));
     seen[index] = true;
     reacquired[acquired]->value = static_cast<int>(index + 1000U);
     ++acquired;
   }
-  TEST_ASSERT(acquired == count);
+  TEST_ASSERT(acquired == COUNT);
   worker1.join();
   worker2.join();
   TEST_ASSERT(pool.EmptySize() == 0U);
@@ -348,7 +348,7 @@ void RunConcurrentReturnChecks()
     TEST_ASSERT(handle->value == static_cast<int>(handle.Index() + 1000U));
     handle.Reset();
   }
-  TEST_ASSERT(pool.EmptySize() == count);
+  TEST_ASSERT(pool.EmptySize() == COUNT);
 }
 struct StressPayload
 {
@@ -362,10 +362,10 @@ struct StressPayload
 void RunAcquireReleaseStress()
 {
   using Pool = LibXR::ObjectPool<StressPayload>;
-  constexpr size_t slot_count = 3;
-  constexpr size_t worker_count = 4;
-  constexpr size_t mailbox_depth = 4;
-  constexpr uint64_t rounds = 20000;
+  constexpr size_t SLOT_COUNT = 3;
+  constexpr size_t WORKER_COUNT = 4;
+  constexpr size_t MAILBOX_DEPTH = 4;
+  constexpr uint64_t ROUNDS = 20000;
 
   struct Mail
   {
@@ -375,16 +375,16 @@ void RunAcquireReleaseStress()
 
   struct Mailbox
   {
-    std::array<Mail, mailbox_depth> cells;
+    std::array<Mail, MAILBOX_DEPTH> cells;
     std::atomic<size_t> head{0};
     std::atomic<size_t> tail{0};
   };
 
-  Pool pool(slot_count);
-  std::array<Mailbox, worker_count> mailboxes;
+  Pool pool(SLOT_COUNT);
+  std::array<Mailbox, WORKER_COUNT> mailboxes;
   std::atomic<bool> stop{false};
   std::atomic<uint64_t> payload_errors{0};
-  std::array<std::thread, worker_count> workers;
+  std::array<std::thread, WORKER_COUNT> workers;
 
   auto check = [&](const Mail& mail)
   {
@@ -396,7 +396,7 @@ void RunAcquireReleaseStress()
     }
   };
 
-  for (size_t i = 0; i < worker_count; ++i)
+  for (size_t i = 0; i < WORKER_COUNT; ++i)
   {
     workers[i] = std::thread(
         [&, i]()
@@ -426,7 +426,7 @@ void RunAcquireReleaseStress()
               std::this_thread::yield();
               continue;
             }
-            Mail mail = std::move(box.cells[head % mailbox_depth]);
+            Mail mail = std::move(box.cells[head % MAILBOX_DEPTH]);
             box.head.store(head + 1U, std::memory_order_release);
             check(mail);
             // Keep up to two copies and release them in rotating order.
@@ -443,7 +443,7 @@ void RunAcquireReleaseStress()
 
   uint64_t sequence = 0;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-  while (sequence < rounds && std::chrono::steady_clock::now() < deadline)
+  while (sequence < ROUNDS && std::chrono::steady_clock::now() < deadline)
   {
     Pool::Handle writer;
     if (pool.Acquire(writer) != LibXR::ErrorCode::OK)
@@ -455,7 +455,7 @@ void RunAcquireReleaseStress()
     writer->sequence = sequence;
     for (uint64_t& word : writer->words) word = sequence;
     Pool::ConstHandle frame = std::move(writer);
-    for (size_t i = 0; i < worker_count; ++i)
+    for (size_t i = 0; i < WORKER_COUNT; ++i)
     {
       if ((sequence + i) % 2U != 0U)
       {
@@ -463,32 +463,32 @@ void RunAcquireReleaseStress()
       }
       Mailbox& box = mailboxes[i];
       const size_t tail = box.tail.load(std::memory_order_relaxed);
-      if (tail - box.head.load(std::memory_order_acquire) == mailbox_depth)
+      if (tail - box.head.load(std::memory_order_acquire) == MAILBOX_DEPTH)
       {
         continue;
       }
-      box.cells[tail % mailbox_depth] = Mail{frame, sequence};
+      box.cells[tail % MAILBOX_DEPTH] = Mail{frame, sequence};
       box.tail.store(tail + 1U, std::memory_order_release);
     }
   }
   stop.store(true, std::memory_order_release);
   for (auto& worker : workers) worker.join();
 
-  TEST_ASSERT(sequence == rounds);
+  TEST_ASSERT(sequence == ROUNDS);
   TEST_ASSERT(payload_errors.load() == 0U);
   for (auto& box : mailboxes)
   {
     for (auto& mail : box.cells) TEST_ASSERT(!mail.frame.Valid());
   }
-  TEST_ASSERT(pool.EmptySize() == slot_count);
+  TEST_ASSERT(pool.EmptySize() == SLOT_COUNT);
 
   // Every slot must be acquirable exactly once after the run.
-  std::array<Pool::Handle, slot_count> all;
-  std::array<bool, slot_count> seen{};
+  std::array<Pool::Handle, SLOT_COUNT> all;
+  std::array<bool, SLOT_COUNT> seen{};
   for (auto& handle : all)
   {
     TEST_ASSERT(pool.Acquire(handle) == LibXR::ErrorCode::OK);
-    TEST_ASSERT(handle.Index() < slot_count && !seen[handle.Index()]);
+    TEST_ASSERT(handle.Index() < SLOT_COUNT && !seen[handle.Index()]);
     seen[handle.Index()] = true;
   }
   Pool::Handle extra;

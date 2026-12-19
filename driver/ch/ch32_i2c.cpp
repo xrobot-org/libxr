@@ -21,7 +21,7 @@ constexpr uint32_t CH32_I2C_ERROR_FLAGS =
     ((I2C_FLAG_BERR & 0xFFFFu) | (I2C_FLAG_ARLO & 0xFFFFu) | (I2C_FLAG_AF & 0xFFFFu) |
      (I2C_FLAG_OVR & 0xFFFFu) | (I2C_FLAG_PECERR & 0xFFFFu) |
      (I2C_FLAG_TIMEOUT & 0xFFFFu) | (I2C_FLAG_SMBALERT & 0xFFFFu));
-constexpr uint32_t kMinAsyncTimeoutMs = 20U;
+constexpr uint32_t MIN_ASYNC_TIMEOUT_MS = 20U;
 
 class Ch32IrqGuard
 {
@@ -49,7 +49,7 @@ uint32_t ComputeAsyncTimeoutMs(uint32_t wire_bytes, uint32_t scl_hz)
   const uint64_t rate = (scl_hz == 0U) ? 100000ULL : static_cast<uint64_t>(scl_hz);
   const uint64_t transfer_ms =
       (9000ULL * static_cast<uint64_t>(wire_bytes) + rate - 1ULL) / rate;
-  const uint64_t total_ms = transfer_ms + static_cast<uint64_t>(kMinAsyncTimeoutMs);
+  const uint64_t total_ms = transfer_ms + static_cast<uint64_t>(MIN_ASYNC_TIMEOUT_MS);
   return static_cast<uint32_t>(
       total_ms > static_cast<uint64_t>(DriverAsyncCondition::MAX_WAIT_MS)
           ? DriverAsyncCondition::MAX_WAIT_MS
@@ -63,7 +63,7 @@ uint32_t ReadNowMs()
 
 }  // namespace
 
-static inline void ch32_i2c_enable_clocks(ch32_i2c_id_t id, bool enable_dma)
+static inline void Ch32I2CEnableClocks(ch32_i2c_id_t id, bool enable_dma)
 {
   RCC_APB1PeriphClockCmd(CH32_I2C_RCC_PERIPH_MAP[id], ENABLE);
   if (enable_dma)
@@ -99,7 +99,7 @@ CH32I2C::CH32I2C(ch32_i2c_id_t id, RawData dma_buff, GPIO_TypeDef* scl_port,
   map_[id_] = this;
 
   // Clock configuration.
-  ch32_i2c_enable_clocks(id_, enable_dma_);
+  Ch32I2CEnableClocks(id_, enable_dma_);
 
   // GPIO configuration (I2C alternate-function open-drain).
   {
@@ -815,17 +815,17 @@ void CH32I2C::ServiceInterrupt(bool from_event)
         }
 
         const uint32_t sr1 = instance_->STAR1;
-        constexpr uint32_t kFlagSb = I2C_FLAG_SB & 0xFFFFu;
-        constexpr uint32_t kFlagAddr = I2C_FLAG_ADDR & 0xFFFFu;
-        constexpr uint32_t kFlagAdd10 = I2C_FLAG_ADD10 & 0xFFFFu;
-        constexpr uint32_t kFlagBtf = I2C_FLAG_BTF & 0xFFFFu;
-        constexpr uint32_t kFlagTxe = I2C_FLAG_TXE & 0xFFFFu;
-        constexpr uint32_t kFlagRxne = I2C_FLAG_RXNE & 0xFFFFu;
+        constexpr uint32_t FLAG_SB = I2C_FLAG_SB & 0xFFFFu;
+        constexpr uint32_t FLAG_ADDR = I2C_FLAG_ADDR & 0xFFFFu;
+        constexpr uint32_t FLAG_ADD10 = I2C_FLAG_ADD10 & 0xFFFFu;
+        constexpr uint32_t FLAG_BTF = I2C_FLAG_BTF & 0xFFFFu;
+        constexpr uint32_t FLAG_TXE = I2C_FLAG_TXE & 0xFFFFu;
+        constexpr uint32_t FLAG_RXNE = I2C_FLAG_RXNE & 0xFFFFu;
 
         switch (async_state_)
         {
           case AsyncState::START_TX:
-            if ((sr1 & kFlagSb) != 0U)
+            if ((sr1 & FLAG_SB) != 0U)
             {
               // Write DATAR (clearing SB) before re-enabling I2C_IT_EVT so a
               // higher-priority EV ISR cannot preempt on stale SB and mask EVT again.
@@ -853,7 +853,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
             break;
 
           case AsyncState::ADDR10_WR:
-            if ((sr1 & kFlagAdd10) != 0U)
+            if ((sr1 & FLAG_ADD10) != 0U)
             {
               async_state_ = AsyncState::ADDR_TX;
               I2C_SendData(instance_, static_cast<uint8_t>(async_slave_addr_ & 0xFFU));
@@ -868,7 +868,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
             break;
 
           case AsyncState::ADDR_TX:
-            if ((sr1 & kFlagAddr) != 0U)
+            if ((sr1 & FLAG_ADDR) != 0U)
             {
               ClearAddrFlag();
               if (async_tx_total_ > 0U)
@@ -907,7 +907,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
           case AsyncState::TX_IT:
             if (HasMoreTxBytes())
             {
-              if ((sr1 & kFlagTxe) != 0U)
+              if ((sr1 & FLAG_TXE) != 0U)
               {
                 uint8_t byte = 0U;
                 if (NextTxByte(byte))
@@ -918,7 +918,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
               I2C_ITConfig(instance_, I2C_IT_EVT, ENABLE);
               I2C_ITConfig(instance_, I2C_IT_BUF, HasMoreTxBytes() ? ENABLE : DISABLE);
             }
-            else if ((sr1 & kFlagBtf) != 0U)
+            else if ((sr1 & FLAG_BTF) != 0U)
             {
               if (read_)
               {
@@ -947,7 +947,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
             break;
 
           case AsyncState::START_RX:
-            if ((sr1 & kFlagSb) != 0U)
+            if ((sr1 & FLAG_SB) != 0U)
             {
               const uint8_t header =
                   ten_bit_addr_
@@ -966,7 +966,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
             break;
 
           case AsyncState::ADDR_RX:
-            if ((sr1 & kFlagAddr) != 0U)
+            if ((sr1 & FLAG_ADDR) != 0U)
             {
               if (enable_dma_ && async_data_len_ >= 2U)
               {
@@ -1036,7 +1036,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
                              : ErrorCode::FAILED;
                 RecoverAfterImmediateFailure(true);
               }
-              else if ((post_sr1 & kFlagBtf) != 0U)
+              else if ((post_sr1 & FLAG_BTF) != 0U)
               {
                 if (read_)
                 {
@@ -1069,7 +1069,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
             break;
 
           case AsyncState::TX_WAIT_BTF:
-            if ((sr1 & kFlagBtf) != 0U)
+            if ((sr1 & FLAG_BTF) != 0U)
             {
               if (read_)
               {
@@ -1118,7 +1118,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
             auto* dst = static_cast<uint8_t*>(read_buff_.addr_);
             if (rem == 1U)
             {
-              if ((sr1 & kFlagRxne) != 0U)
+              if ((sr1 & FLAG_RXNE) != 0U)
               {
                 const uint8_t b = I2C_ReceiveData(instance_);
                 if (dst != nullptr && async_rx_idx_ < read_buff_.size_)
@@ -1140,7 +1140,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
             }
             else if (rem == 2U)
             {
-              if ((sr1 & kFlagBtf) != 0U)
+              if ((sr1 & FLAG_BTF) != 0U)
               {
                 I2C_ITConfig(instance_, static_cast<uint16_t>(I2C_IT_EVT | I2C_IT_BUF),
                              DISABLE);
@@ -1169,7 +1169,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
             }
             else if (rem == 3U)
             {
-              if ((sr1 & kFlagBtf) != 0U)
+              if ((sr1 & FLAG_BTF) != 0U)
               {
                 I2C_AcknowledgeConfig(instance_, DISABLE);
                 const uint8_t b = I2C_ReceiveData(instance_);
@@ -1184,7 +1184,7 @@ void CH32I2C::ServiceInterrupt(bool from_event)
             }
             else if (rem >= 4U)
             {
-              if ((sr1 & kFlagRxne) != 0U)
+              if ((sr1 & FLAG_RXNE) != 0U)
               {
                 const uint8_t b = I2C_ReceiveData(instance_);
                 if (dst != nullptr && async_rx_idx_ < read_buff_.size_)

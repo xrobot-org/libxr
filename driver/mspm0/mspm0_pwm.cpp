@@ -28,7 +28,7 @@ struct TimerClockCacheEntry
   uint16_t tolerance = 0U;
 };
 
-constinit TimerClockCacheEntry g_timer_clock_cache[MAX_CACHED_TIMERS];
+constinit TimerClockCacheEntry timer_clock_cache[MAX_CACHED_TIMERS];
 
 class PrimaskGuard
 {
@@ -56,11 +56,11 @@ uint32_t LookupTimerSourceClockLocked(GPTIMER_Regs* timer)
 {
   for (size_t i = 0U; i < MAX_CACHED_TIMERS; ++i)
   {
-    if (g_timer_clock_cache[i].timer == timer)
+    if (timer_clock_cache[i].timer == timer)
     {
-      return g_timer_clock_cache[i].source_clock;
+      return timer_clock_cache[i].source_clock;
     }
-    if (g_timer_clock_cache[i].timer == nullptr)
+    if (timer_clock_cache[i].timer == nullptr)
     {
       break;
     }
@@ -73,29 +73,29 @@ CacheRecordResult RecordTimerSourceClockLocked(GPTIMER_Regs* timer, uint32_t sou
 {
   for (size_t i = 0U; i < MAX_CACHED_TIMERS; ++i)
   {
-    if (g_timer_clock_cache[i].timer == timer)
+    if (timer_clock_cache[i].timer == timer)
     {
-      const uint32_t cached = g_timer_clock_cache[i].source_clock;
+      const uint32_t cached = timer_clock_cache[i].source_clock;
       const uint32_t diff =
           (cached > source_clock) ? (cached - source_clock) : (source_clock - cached);
-      const uint16_t allowed = (g_timer_clock_cache[i].tolerance > tolerance)
-                                   ? g_timer_clock_cache[i].tolerance
+      const uint16_t allowed = (timer_clock_cache[i].tolerance > tolerance)
+                                   ? timer_clock_cache[i].tolerance
                                    : tolerance;
       if (diff > allowed)
       {
         return CacheRecordResult::CLOCK_MISMATCH;
       }
-      if (source_clock > cached && tolerance < g_timer_clock_cache[i].tolerance)
+      if (source_clock > cached && tolerance < timer_clock_cache[i].tolerance)
       {
-        g_timer_clock_cache[i].source_clock = source_clock;
+        timer_clock_cache[i].source_clock = source_clock;
       }
       return CacheRecordResult::OK;
     }
-    if (g_timer_clock_cache[i].timer == nullptr)
+    if (timer_clock_cache[i].timer == nullptr)
     {
-      g_timer_clock_cache[i].timer = timer;
-      g_timer_clock_cache[i].source_clock = source_clock;
-      g_timer_clock_cache[i].tolerance = tolerance;
+      timer_clock_cache[i].timer = timer;
+      timer_clock_cache[i].source_clock = source_clock;
+      timer_clock_cache[i].tolerance = tolerance;
       return CacheRecordResult::OK;
     }
   }

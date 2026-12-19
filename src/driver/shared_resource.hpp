@@ -71,11 +71,11 @@ class IndexedResourceRegistry
   void Claim(uint32_t index, ResourceMode mode)
   {
     REQUIRE(index < static_cast<uint32_t>(Capacity));
-    const uint32_t DESIRED =
+    const uint32_t desired =
         (mode == ResourceMode::EXCLUSIVE) ? STATE_EXCLUSIVE : STATE_SHARED;
     uint32_t expected = STATE_UNCLAIMED;
     if (states_[index].compare_exchange_strong(
-            expected, DESIRED, std::memory_order_acq_rel, std::memory_order_acquire))
+            expected, desired, std::memory_order_acq_rel, std::memory_order_acquire))
     {
       return;
     }
@@ -217,12 +217,12 @@ class SharedIrqTable
     uint32_t mask = active_mask_.load(std::memory_order_acquire);
     while (mask != 0U)
     {
-      const uint32_t SLOT = static_cast<uint32_t>(std::countr_zero(mask));
+      const uint32_t slot = static_cast<uint32_t>(std::countr_zero(mask));
       mask &= (mask - 1U);
-      const Handler FN = handlers_[SLOT].load(std::memory_order_acquire);
-      if (FN != nullptr)
+      const Handler fn = handlers_[slot].load(std::memory_order_acquire);
+      if (fn != nullptr)
       {
-        FN();
+        fn();
       }
     }
   }
@@ -247,13 +247,13 @@ class SharedIrqTable
       return false;
     }
 
-    const Handler FN = handlers_[slot].load(std::memory_order_acquire);
-    if (FN == nullptr)
+    const Handler fn = handlers_[slot].load(std::memory_order_acquire);
+    if (fn == nullptr)
     {
       return false;
     }
 
-    FN();
+    fn();
     return true;
   }
 

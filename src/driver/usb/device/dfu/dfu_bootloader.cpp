@@ -496,7 +496,7 @@ bool DfuBootloaderBackend::ComputeImageCrc32(size_t image_size, uint32_t& crc32_
     }
     for (size_t i = 0; i < chunk; ++i)
     {
-      crc = LibXR::CRC32::tab_[(crc ^ crc_buffer_[i]) & 0xFFU] ^ (crc >> 8U);
+      crc = LibXR::CRC32::TABLE[(crc ^ crc_buffer_[i]) & 0xFFU] ^ (crc >> 8U);
     }
     offset += chunk;
   }

@@ -20,30 +20,30 @@ class Format
 {
  private:
   using SourceError = Print::Detail::FormatFrontend::Error;
-  inline static constexpr auto source_analysis =
+  inline static constexpr auto SOURCE_ANALYSIS =
       Print::Detail::FormatFrontend::Analyze<Source>();
 
-  static_assert(source_analysis.error != SourceError::NumberOverflow,
+  static_assert(SOURCE_ANALYSIS.error != SourceError::NUMBER_OVERFLOW,
                 "LibXR::Format: index, width, or precision is too large");
-  static_assert(source_analysis.error != SourceError::UnexpectedEnd,
+  static_assert(SOURCE_ANALYSIS.error != SourceError::UNEXPECTED_END,
                 "LibXR::Format: unexpected end of format string");
   static_assert(
-      source_analysis.error != SourceError::EmbeddedNul,
+      SOURCE_ANALYSIS.error != SourceError::EMBEDDED_NUL,
       "LibXR::Format: embedded NUL bytes are not supported in the format literal");
-  static_assert(source_analysis.error != SourceError::UnmatchedBrace,
+  static_assert(SOURCE_ANALYSIS.error != SourceError::UNMATCHED_BRACE,
                 "LibXR::Format: unmatched brace in format string");
-  static_assert(source_analysis.error != SourceError::MixedIndexing,
+  static_assert(SOURCE_ANALYSIS.error != SourceError::MIXED_INDEXING,
                 "LibXR::Format: automatic and manual argument indexing cannot be mixed");
   static_assert(
-      source_analysis.error != SourceError::ManualIndexingDisabled,
+      SOURCE_ANALYSIS.error != SourceError::MANUAL_INDEXING_DISABLED,
       "LibXR::Format: explicit argument indexing is disabled in the current profile");
-  static_assert(source_analysis.error != SourceError::DynamicField,
+  static_assert(SOURCE_ANALYSIS.error != SourceError::DYNAMIC_FIELD,
                 "LibXR::Format: dynamic width and precision are not supported");
-  static_assert(source_analysis.error != SourceError::InvalidArgumentIndex,
+  static_assert(SOURCE_ANALYSIS.error != SourceError::INVALID_ARGUMENT_INDEX,
                 "LibXR::Format: invalid argument index");
-  static_assert(source_analysis.error != SourceError::InvalidSpecifier,
+  static_assert(SOURCE_ANALYSIS.error != SourceError::INVALID_SPECIFIER,
                 "LibXR::Format: invalid format specifier");
-  static_assert(source_analysis.error != SourceError::InvalidPresentation,
+  static_assert(SOURCE_ANALYSIS.error != SourceError::INVALID_PRESENTATION,
                 "LibXR::Format: invalid presentation type");
 
  public:
@@ -73,47 +73,47 @@ class Format
   {
    private:
     using Frontend = Compiler<Args...>;
-    inline static constexpr auto result = Print::FormatCompiler<Frontend>::Compile();
+    inline static constexpr auto RESULT = Print::FormatCompiler<Frontend>::Compile();
 
-    static_assert(source_analysis.error != SourceError::None ||
-                      sizeof...(Args) == source_analysis.required_argument_count,
+    static_assert(SOURCE_ANALYSIS.error != SourceError::NONE ||
+                      sizeof...(Args) == SOURCE_ANALYSIS.required_argument_count,
                   "LibXR::Format: call-site argument count does not match the "
                   "referenced replacement fields");
-    static_assert(result.compile_error != Error::NumberOverflow,
+    static_assert(RESULT.compile_error != Error::NUMBER_OVERFLOW,
                   "LibXR::Format: index, width, or precision is too large");
-    static_assert(result.compile_error != Error::FloatPrecisionLimitExceeded,
+    static_assert(RESULT.compile_error != Error::FLOAT_PRECISION_LIMIT_EXCEEDED,
                   "LibXR::Format: float precision exceeds the configured print limit");
-    static_assert(result.compile_error != Error::UnexpectedEnd,
+    static_assert(RESULT.compile_error != Error::UNEXPECTED_END,
                   "LibXR::Format: unexpected end of format string");
     static_assert(
-        result.compile_error != Error::EmbeddedNul,
+        RESULT.compile_error != Error::EMBEDDED_NUL,
         "LibXR::Format: embedded NUL bytes are not supported in the format literal");
-    static_assert(result.compile_error != Error::UnmatchedBrace,
+    static_assert(RESULT.compile_error != Error::UNMATCHED_BRACE,
                   "LibXR::Format: unmatched brace in format string");
     static_assert(
-        result.compile_error != Error::MixedIndexing,
+        RESULT.compile_error != Error::MIXED_INDEXING,
         "LibXR::Format: automatic and manual argument indexing cannot be mixed");
     static_assert(
-        result.compile_error != Error::ManualIndexingDisabled,
+        RESULT.compile_error != Error::MANUAL_INDEXING_DISABLED,
         "LibXR::Format: explicit argument indexing is disabled in the current profile");
-    static_assert(result.compile_error != Error::DynamicField,
+    static_assert(RESULT.compile_error != Error::DYNAMIC_FIELD,
                   "LibXR::Format: dynamic width and precision are not supported");
-    static_assert(result.compile_error != Error::InvalidArgumentIndex,
+    static_assert(RESULT.compile_error != Error::INVALID_ARGUMENT_INDEX,
                   "LibXR::Format: invalid argument index");
-    static_assert(result.compile_error != Error::InvalidSpecifier,
+    static_assert(RESULT.compile_error != Error::INVALID_SPECIFIER,
                   "LibXR::Format: invalid format specifier");
-    static_assert(result.compile_error != Error::InvalidPresentation,
+    static_assert(RESULT.compile_error != Error::INVALID_PRESENTATION,
                   "LibXR::Format: invalid presentation type");
-    static_assert(result.compile_error != Error::MissingArgument,
+    static_assert(RESULT.compile_error != Error::MISSING_ARGUMENT,
                   "LibXR::Format: referenced argument index is out of range");
     static_assert(
-        result.compile_error != Error::ArgumentTypeMismatch,
+        RESULT.compile_error != Error::ARGUMENT_TYPE_MISMATCH,
         "LibXR::Format: format options are incompatible with the selected argument type");
-    static_assert(result.compile_error != Error::UnsupportedArgumentType,
+    static_assert(RESULT.compile_error != Error::UNSUPPORTED_ARGUMENT_TYPE,
                   "LibXR::Format: unsupported C++ argument type");
-    static_assert(result.compile_error != Error::TextOffsetOverflow,
+    static_assert(RESULT.compile_error != Error::TEXT_OFFSET_OVERFLOW,
                   "LibXR::Format: text pool offset is too large");
-    static_assert(result.compile_error != Error::TextSizeOverflow,
+    static_assert(RESULT.compile_error != Error::TEXT_SIZE_OVERFLOW,
                   "LibXR::Format: text span is too large");
 
    public:
@@ -121,18 +121,18 @@ class Format
      * @brief 返回运行期 writer 最终会执行的字节流 / Returns the final byte stream that
      * the runtime writer will execute.
      */
-    inline static constexpr auto codes = result.codes;
+    inline static constexpr auto codes = RESULT.codes;
     /**
      * @brief 返回当前格式需要哪些 writer 分支的编译期摘要 / Returns the compile-time
      * summary of which writer branches this format needs.
      */
-    inline static constexpr Print::FormatProfile profile = result.profile;
+    inline static constexpr Print::FormatProfile profile = RESULT.profile;
 
     /**
      * @brief 返回运行期参数打包时要按字段顺序读取的参数列表 / Returns the field-ordered
      * argument list the runtime packer will follow.
      */
-    [[nodiscard]] static constexpr auto ArgumentList() { return result.arg_info; }
+    [[nodiscard]] static constexpr auto ArgumentList() { return RESULT.arg_info; }
 
     /**
      * @brief 返回每个字段对应的是第几个源参数 / Returns, for each field, which source
@@ -140,7 +140,7 @@ class Format
      */
     [[nodiscard]] static constexpr auto ArgumentOrder()
     {
-      return source_analysis.argument_order;
+      return SOURCE_ANALYSIS.argument_order;
     }
 
     /**
@@ -179,7 +179,7 @@ class Format
    */
   [[nodiscard]] static constexpr size_t ArgumentCount()
   {
-    return source_analysis.required_argument_count;
+    return SOURCE_ANALYSIS.required_argument_count;
   }
 
   /**
@@ -192,14 +192,14 @@ class Format
   template <typename... Args>
   [[nodiscard]] static consteval bool Matches()
   {
-    if constexpr (sizeof...(Args) != source_analysis.required_argument_count)
+    if constexpr (sizeof...(Args) != SOURCE_ANALYSIS.required_argument_count)
     {
       return false;
     }
     else
     {
       using Frontend = Compiler<std::remove_cvref_t<Args>...>;
-      return Print::FormatCompiler<Frontend>::Compile().compile_error == Error::None;
+      return Print::FormatCompiler<Frontend>::Compile().compile_error == Error::NONE;
     }
   }
 

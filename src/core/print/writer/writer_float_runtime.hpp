@@ -16,15 +16,15 @@ constexpr bool Writer::UsesFloatTextBackend(FormatType type)
 {
   switch (type)
   {
-    case FormatType::FloatScientific:
-    case FormatType::DoubleScientific:
-    case FormatType::LongDoubleScientific:
-    case FormatType::FloatGeneral:
-    case FormatType::DoubleGeneral:
-    case FormatType::LongDoubleGeneral:
-    case FormatType::FloatFixed:
-    case FormatType::DoubleFixed:
-    case FormatType::LongDoubleFixed:
+    case FormatType::FLOAT_SCIENTIFIC:
+    case FormatType::DOUBLE_SCIENTIFIC:
+    case FormatType::LONG_DOUBLE_SCIENTIFIC:
+    case FormatType::FLOAT_GENERAL:
+    case FormatType::DOUBLE_GENERAL:
+    case FormatType::LONG_DOUBLE_GENERAL:
+    case FormatType::FLOAT_FIXED:
+    case FormatType::DOUBLE_FIXED:
+    case FormatType::LONG_DOUBLE_FIXED:
       return true;
     default:
       return false;
@@ -42,24 +42,24 @@ constexpr bool Writer::FloatEnabled(FormatType type)
 {
   switch (type)
   {
-    case FormatType::FloatFixed:
-      return Config::enable_float_fixed;
-    case FormatType::FloatScientific:
-      return Config::enable_float_scientific;
-    case FormatType::FloatGeneral:
-      return Config::enable_float_general;
-    case FormatType::DoubleFixed:
-      return Config::enable_float_double && Config::enable_float_fixed;
-    case FormatType::DoubleScientific:
-      return Config::enable_float_double && Config::enable_float_scientific;
-    case FormatType::DoubleGeneral:
-      return Config::enable_float_double && Config::enable_float_general;
-    case FormatType::LongDoubleFixed:
-      return Config::enable_float_long_double && Config::enable_float_fixed;
-    case FormatType::LongDoubleScientific:
-      return Config::enable_float_long_double && Config::enable_float_scientific;
-    case FormatType::LongDoubleGeneral:
-      return Config::enable_float_long_double && Config::enable_float_general;
+    case FormatType::FLOAT_FIXED:
+      return Config::ENABLE_FLOAT_FIXED;
+    case FormatType::FLOAT_SCIENTIFIC:
+      return Config::ENABLE_FLOAT_SCIENTIFIC;
+    case FormatType::FLOAT_GENERAL:
+      return Config::ENABLE_FLOAT_GENERAL;
+    case FormatType::DOUBLE_FIXED:
+      return Config::ENABLE_FLOAT_DOUBLE && Config::ENABLE_FLOAT_FIXED;
+    case FormatType::DOUBLE_SCIENTIFIC:
+      return Config::ENABLE_FLOAT_DOUBLE && Config::ENABLE_FLOAT_SCIENTIFIC;
+    case FormatType::DOUBLE_GENERAL:
+      return Config::ENABLE_FLOAT_DOUBLE && Config::ENABLE_FLOAT_GENERAL;
+    case FormatType::LONG_DOUBLE_FIXED:
+      return Config::ENABLE_FLOAT_LONG_DOUBLE && Config::ENABLE_FLOAT_FIXED;
+    case FormatType::LONG_DOUBLE_SCIENTIFIC:
+      return Config::ENABLE_FLOAT_LONG_DOUBLE && Config::ENABLE_FLOAT_SCIENTIFIC;
+    case FormatType::LONG_DOUBLE_GENERAL:
+      return Config::ENABLE_FLOAT_LONG_DOUBLE && Config::ENABLE_FLOAT_GENERAL;
     default:
       return false;
   }
@@ -72,7 +72,7 @@ constexpr bool Writer::FloatEnabled(FormatType type)
  */
 constexpr uint8_t Writer::DefaultFloatPrecision()
 {
-  return Config::max_float_precision < 6 ? Config::max_float_precision : 6;
+  return Config::MAX_FLOAT_PRECISION < 6 ? Config::MAX_FLOAT_PRECISION : 6;
 }
 
 /**
@@ -102,13 +102,13 @@ bool Writer::ExceedsFixedIntegerDigits(Float value, uint8_t precision)
   }
   if (rounded == 0)
   {
-    return 1 > Config::max_float_integer_digits;
+    return 1 > Config::MAX_FLOAT_INTEGER_DIGITS;
   }
 
   auto normalized = NormalizeDecimal(rounded);
   size_t integer_digits =
       (normalized.exponent >= 0) ? static_cast<size_t>(normalized.exponent) + 1U : 1U;
-  return integer_digits > Config::max_float_integer_digits;
+  return integer_digits > Config::MAX_FLOAT_INTEGER_DIGITS;
 }
 
 /**

@@ -133,8 +133,8 @@ class WebUsbBosCapability final : public LibXR::USB::BosCapability
       return false;
     }
 
-    const size_t URL_BODY_LEN = std::strlen(url_body);
-    if (URL_BODY_LEN == 0u || URL_BODY_LEN > 252u)
+    const size_t url_body_len = std::strlen(url_body);
+    if (url_body_len == 0u || url_body_len > 252u)
     {
       // URL descriptor 的总长度由 1 字节表示，且包含前 3 字节头部。
       // The URL descriptor length is stored in one byte and includes the
@@ -144,12 +144,12 @@ class WebUsbBosCapability final : public LibXR::USB::BosCapability
       return false;
     }
 
-    url_descriptor_storage_[0] = static_cast<uint8_t>(URL_BODY_LEN + 3u);
+    url_descriptor_storage_[0] = static_cast<uint8_t>(url_body_len + 3u);
     url_descriptor_storage_[1] = WEBUSB_URL_DESCRIPTOR_TYPE;
     url_descriptor_storage_[2] = scheme;
-    LibXR::Memory::FastCopy(url_descriptor_storage_ + 3u, url_body, URL_BODY_LEN);
+    LibXR::Memory::FastCopy(url_descriptor_storage_ + 3u, url_body, url_body_len);
 
-    url_descriptor_.size_ = URL_BODY_LEN + 3u;
+    url_descriptor_.size_ = url_body_len + 3u;
     enabled_ = true;
     platform_cap_.iLandingPage = WEBUSB_LANDING_PAGE_INDEX;
     return true;
@@ -186,17 +186,17 @@ class WebUsbBosCapability final : public LibXR::USB::BosCapability
       return ErrorCode::ARG_ERR;
     }
 
-    const uint8_t BM = setup->bmRequestType;
+    const uint8_t bm = setup->bmRequestType;
 
-    if ((BM & 0x60u) != 0x40u)
+    if ((bm & 0x60u) != 0x40u)
     {
       return ErrorCode::NOT_SUPPORT;
     }
-    if ((BM & 0x1Fu) != 0x00u)
+    if ((bm & 0x1Fu) != 0x00u)
     {
       return ErrorCode::NOT_SUPPORT;
     }
-    if ((BM & 0x80u) == 0u)
+    if ((bm & 0x80u) == 0u)
     {
       return ErrorCode::NOT_SUPPORT;
     }

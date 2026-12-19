@@ -37,20 +37,20 @@ using namespace LibXRPrintConfigTest;
 static_assert(!LibXR::Format<"{}">::Matches<int>());
 static_assert(!LibXR::Format<"{:c}">::Matches<char>());
 static_assert(!LibXR::Format<"{:s}">::Matches<const char*>());
-static_assert(FormatCompileError<"{}", int>() == Error::ArgumentTypeMismatch);
-static_assert(FormatCompileError<"{:c}", char>() == Error::ArgumentTypeMismatch);
-static_assert(FormatCompileError<"{:s}", const char*>() == Error::ArgumentTypeMismatch);
+static_assert(FormatCompileError<"{}", int>() == Error::ARGUMENT_TYPE_MISMATCH);
+static_assert(FormatCompileError<"{:c}", char>() == Error::ARGUMENT_TYPE_MISMATCH);
+static_assert(FormatCompileError<"{:s}", const char*>() == Error::ARGUMENT_TYPE_MISMATCH);
 
 // Printf 前端：对应说明符在 source analysis 阶段不可用。
 // Printf frontend: matching specifiers are unavailable during source analysis.
-static_assert(PrintfSourceError<"%d">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%c">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%s">() == Printf::Error::InvalidSpecifier);
+static_assert(PrintfSourceError<"%d">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%c">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%s">() == Printf::Error::INVALID_SPECIFIER);
 
 // 非目标格式继续可用，防止把 include/配置失效误判成门控正确。
 // Untargeted formats remain accepted to avoid mistaking a broken profile for correct
 // gating.
 static_assert(LibXR::Format<"{:p}">::Matches<const void*>());
 static_assert(LibXR::Format<"{:.1f}">::Matches<float>());
-static_assert(PrintfSourceError<"%p">() == Printf::Error::None);
-static_assert(PrintfSourceError<"%.1f">() == Printf::Error::None);
+static_assert(PrintfSourceError<"%p">() == Printf::Error::NONE);
+static_assert(PrintfSourceError<"%.1f">() == Printf::Error::NONE);

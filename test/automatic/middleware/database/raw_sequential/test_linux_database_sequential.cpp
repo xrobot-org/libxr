@@ -323,7 +323,12 @@ void TestDatabaseSequentialLongNameRequires()
 
 void TestDatabaseSequentialOversizedBufferRequires()
 {
-  class CountingFlash : public Flash
+  struct CountingFlashStorage
+  {
+    std::array<uint8_t, 3U * 512U> area_{};
+  };
+
+  class CountingFlash : private CountingFlashStorage, public Flash
   {
    public:
     CountingFlash() : Flash(512U, 8U, RawData(area_.data(), area_.size()))
@@ -348,8 +353,6 @@ void TestDatabaseSequentialOversizedBufferRequires()
       _exit(2);
       return ErrorCode::FAILED;
     }
-
-    std::array<uint8_t, 3U * 512U> area_{};
   };
 
   auto check = [](size_t buffer_size)

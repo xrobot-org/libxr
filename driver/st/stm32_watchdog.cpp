@@ -9,19 +9,19 @@ using namespace LibXR;
 namespace
 {
 #if defined(IWDG_SR_WVU)
-constexpr uint32_t kIwdgWvUpdateFlag = IWDG_SR_WVU;
+constexpr uint32_t IWDG_WV_UPDATE_FLAG = IWDG_SR_WVU;
 #else
-constexpr uint32_t kIwdgWvUpdateFlag = 0U;
+constexpr uint32_t IWDG_WV_UPDATE_FLAG = 0U;
 #endif
 
 #if defined(IWDG_SR_EWU)
-constexpr uint32_t kIwdgEwUpdateFlag = IWDG_SR_EWU;
+constexpr uint32_t IWDG_EW_UPDATE_FLAG = IWDG_SR_EWU;
 #else
-constexpr uint32_t kIwdgEwUpdateFlag = 0U;
+constexpr uint32_t IWDG_EW_UPDATE_FLAG = 0U;
 #endif
 
-constexpr uint32_t kIwdgUpdateFlags =
-    IWDG_SR_RVU | IWDG_SR_PVU | kIwdgWvUpdateFlag | kIwdgEwUpdateFlag;
+constexpr uint32_t IWDG_UPDATE_FLAGS =
+    IWDG_SR_RVU | IWDG_SR_PVU | IWDG_WV_UPDATE_FLAG | IWDG_EW_UPDATE_FLAG;
 }  // namespace
 
 STM32Watchdog::STM32Watchdog(IWDG_HandleTypeDef* hiwdg, uint32_t timeout_ms,
@@ -106,9 +106,9 @@ ErrorCode STM32Watchdog::SetConfig(const Configuration& config)
 
 ErrorCode STM32Watchdog::Feed()
 {
-  const bool sr_busy = (hiwdg_->Instance->SR & kIwdgUpdateFlags) != 0U;
+  const bool sr_busy = (hiwdg_->Instance->SR & IWDG_UPDATE_FLAGS) != 0U;
 
-  if (sync_stage_ != SyncStage::kIdle)
+  if (sync_stage_ != SyncStage::IDLE)
   {
     if (HAL_IWDG_Refresh(hiwdg_) != HAL_OK)
     {
@@ -121,19 +121,19 @@ ErrorCode STM32Watchdog::Feed()
 
     switch (sync_stage_)
     {
-      case SyncStage::kWaitRlr:
+      case SyncStage::WAIT_RLR:
         // 本次刷新已在旧 PR 下装载扩大的 RLR；进入写 PR 阶段避免 KR=0x5555 干扰刷新。
         // This refresh loaded the widened RLR at old_pr; move to writing PR next.
-        sync_stage_ = SyncStage::kWritePr;
+        sync_stage_ = SyncStage::WRITE_PR;
         return ErrorCode::OK;
 
-      case SyncStage::kWritePr:
+      case SyncStage::WRITE_PR:
         IWDG_ENABLE_WRITE_ACCESS(hiwdg_);
         hiwdg_->Instance->PR = syncing_cfg_.prescaler;
-        sync_stage_ = SyncStage::kWaitCommit;
+        sync_stage_ = SyncStage::WAIT_COMMIT;
         return ErrorCode::OK;
 
-      case SyncStage::kWaitCommit:
+      case SyncStage::WAIT_COMMIT:
       {
         hiwdg_->Init.Prescaler = syncing_cfg_.prescaler;
         hiwdg_->Init.Reload = syncing_cfg_.reload;
@@ -145,12 +145,12 @@ ErrorCode STM32Watchdog::Feed()
           auto_feed_interval_ms = pending_.feed_ms;
         }
         applied_gen_ = syncing_gen_;
-        sync_stage_ = SyncStage::kIdle;
+        sync_stage_ = SyncStage::IDLE;
         return ErrorCode::OK;
       }
 
       default:
-        sync_stage_ = SyncStage::kIdle;
+        sync_stage_ = SyncStage::IDLE;
         return ErrorCode::OK;
     }
   }
@@ -184,13 +184,13 @@ ErrorCode STM32Watchdog::Feed()
   if (snap.prescaler < hiwdg_->Init.Prescaler && snap.reload > hiwdg_->Init.Reload)
   {
     hiwdg_->Instance->RLR = snap.reload;
-    sync_stage_ = SyncStage::kWaitRlr;
+    sync_stage_ = SyncStage::WAIT_RLR;
   }
   else
   {
     hiwdg_->Instance->PR = snap.prescaler;
     hiwdg_->Instance->RLR = snap.reload;
-    sync_stage_ = SyncStage::kWaitCommit;
+    sync_stage_ = SyncStage::WAIT_COMMIT;
   }
 
   {

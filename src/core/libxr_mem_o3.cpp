@@ -249,11 +249,11 @@ LIBXR_ALWAYS_INLINE void FastCopyImpl(void* dst, const void* src, size_t size)
     const uint8_t* s = static_cast<const uint8_t*>(src);
 
     const uintptr_t d_offset = reinterpret_cast<uintptr_t>(d) & (WORD_BYTES - 1U);
-    const uintptr_t s_offset = reinterpret_cast<uintptr_t>(s) & (WORD_BYTES - 1U);
+    const uintptr_t source_offset = reinterpret_cast<uintptr_t>(s) & (WORD_BYTES - 1U);
 
     // 源与目的对齐偏移相同时，先补齐前导字节再做字宽突发拷贝。
     // When source and destination share alignment offset, align then burst-copy.
-    if (d_offset == s_offset)
+    if (d_offset == source_offset)
     {
       if (d_offset != 0U)
       {
@@ -429,12 +429,13 @@ void LibXR::Memory::FastMove(void* dst, const void* src, size_t size)
       // Backward-overlap move: consume from the tail first so we never overwrite
       // bytes that still need to be read from the source window.
       uintptr_t d_end_offset = reinterpret_cast<uintptr_t>(d + size) & (WORD_SIZE - 1U);
-      uintptr_t s_end_offset = reinterpret_cast<uintptr_t>(s + size) & (WORD_SIZE - 1U);
+      uintptr_t source_end_offset =
+          reinterpret_cast<uintptr_t>(s + size) & (WORD_SIZE - 1U);
 
       d += size;
       s += size;
 
-      if (d_end_offset == s_end_offset)
+      if (d_end_offset == source_end_offset)
       {
         // Once both ends share the same alignment, we can peel the unaligned tail
         // bytes and then switch to wide backward copies safely.
@@ -538,9 +539,9 @@ void LibXR::Memory::FastMove(void* dst, const void* src, size_t size)
     // Forward-overlap move: valid only when destination starts before source, so
     // consuming from the head cannot destroy unread source bytes.
     uintptr_t d_offset = reinterpret_cast<uintptr_t>(d) & (WORD_SIZE - 1U);
-    uintptr_t s_offset = reinterpret_cast<uintptr_t>(s) & (WORD_SIZE - 1U);
+    uintptr_t source_offset = reinterpret_cast<uintptr_t>(s) & (WORD_SIZE - 1U);
 
-    if (d_offset == s_offset)
+    if (d_offset == source_offset)
     {
       // Same-alignment forward overlap can reuse the same "align head, then burst"
       // strategy as FastCopy because source bytes are always read before they are

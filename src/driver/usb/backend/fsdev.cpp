@@ -707,13 +707,13 @@ ErrorCode FSDevEndpoint::ClearStallHardware(bool in_isr)
 
 const FSDevPool::EndpointOps& FSDevPool::SingleOps()
 {
-  static const EndpointOps OPS = {
+  static const EndpointOps ops = {
       &CreateSingleEndpoint,
       &FSDevEndpoint::CompleteFromCore,
       nullptr,
       nullptr,
   };
-  return OPS;
+  return ops;
 }
 
 FSDevPool::FSDevPool(FSDevDevice& device, const MemoryMap& memory_map,
@@ -1431,8 +1431,8 @@ bool FSDevDevice::HoldStatusWindow()
     // 等时端点没有 NAK，双缓冲只容得下一帧的延迟：结束等待，owner 进来处理。
     // An isochronous endpoint has no NAK and its double buffer tolerates one frame of
     // delay only: the wait ends and the owner comes in.
-    if (num < MAX_EPS && ((in_[num] != nullptr && in_[num]->iso_) ||
-                          (out_[num] != nullptr && out_[num]->iso_)))
+    if ((in_[num] != nullptr && in_[num]->iso_) ||
+        (out_[num] != nullptr && out_[num]->iso_))
     {
       status_window_ = false;
       return false;

@@ -271,6 +271,41 @@ class CheckArchitectureTests(unittest.TestCase):
             {("no-ifdef-single-core", "src/core/bad_sc.hpp", "LIBXR_SINGLE_CORE"): 7},
         )
 
+    def test_rule8_no_forbidden_naming(self) -> None:
+        self.write(
+            "src/core/good.hpp",
+            "#pragma once\n"
+            "// kOldComment g_comment\n"
+            'const char* s = "kString s_string";\n'
+            "constexpr uint32_t MAX_HZ = 100;\n"
+            "int kHz = 1;\n",
+        )
+        self.write(
+            "src/core/bad.hpp",
+            "#pragma once\n"
+            "constexpr int kBadConst = 1;\n"
+            "constexpr int kSplit\\\nConst = 2;\n"
+            "int g_global = 0;\n",
+        )
+        self.write(
+            "test/bad_test.cpp",
+            "int s_local = 0;\n"
+            "int m_field = 0;\n"
+            "int g_\\\nsplit = 0;\n"
+            "void f() { g_error_free(); }\n",
+        )
+        self.assertEqual(
+            self.keys(),
+            {
+                ("no-forbidden-naming", "src/core/bad.hpp", "g_global"): 1,
+                ("no-forbidden-naming", "src/core/bad.hpp", "kBadConst"): 1,
+                ("no-forbidden-naming", "src/core/bad.hpp", "kSplitConst"): 1,
+                ("no-forbidden-naming", "test/bad_test.cpp", "g_split"): 1,
+                ("no-forbidden-naming", "test/bad_test.cpp", "m_field"): 1,
+                ("no-forbidden-naming", "test/bad_test.cpp", "s_local"): 1,
+            },
+        )
+
     def test_unified_ratchet_and_scc_new_edge(self) -> None:
         self.write("src/core/a.hpp", '#ifndef A_H\n#define A_H\n#include "b.hpp"\n#endif\n')
         self.write("src/core/b.hpp", '#ifndef B_H\n#define B_H\n#include "a.hpp"\n#endif\n')

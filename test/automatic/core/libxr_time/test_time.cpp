@@ -33,8 +33,8 @@ void test_time()
   TEST_ASSERT(static_cast<uint64_t>(us_elapsed) == 250);
   TEST_ASSERT(us_elapsed.ToMicrosecond() == 250);
   TEST_ASSERT(us_elapsed.ToMillisecond() == 0);
-  TEST_ASSERT(equal(us_elapsed.ToSecond(), 0.00025));
-  TEST_ASSERT(equal(us_elapsed.ToSecondf(), 0.00025f));
+  TEST_ASSERT(Equal(us_elapsed.ToSecond(), 0.00025));
+  TEST_ASSERT(Equal(us_elapsed.ToSecondf(), 0.00025f));
 
   LibXR::Detail::ConfigureTimebaseWrapRange(999, 999);
   const auto us_wrap = LibXR::MicrosecondTimestamp(3) - LibXR::MicrosecondTimestamp(998);
@@ -47,8 +47,8 @@ void test_time()
   TEST_ASSERT(static_cast<uint32_t>(ms_elapsed) == 1500);
   TEST_ASSERT(ms_elapsed.ToMillisecond() == 1500);
   TEST_ASSERT(ms_elapsed.ToMicrosecond() == 1500000);
-  TEST_ASSERT(equal(ms_elapsed.ToSecond(), 1.5));
-  TEST_ASSERT(equal(ms_elapsed.ToSecondf(), 1.5f));
+  TEST_ASSERT(Equal(ms_elapsed.ToSecond(), 1.5));
+  TEST_ASSERT(Equal(ms_elapsed.ToSecondf(), 1.5f));
 
   LibXR::Detail::ConfigureTimebaseWrapRange(UINT64_MAX, 99);
   const auto ms_wrap = LibXR::MillisecondTimestamp(2) - LibXR::MillisecondTimestamp(98);

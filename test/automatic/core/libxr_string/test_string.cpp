@@ -19,21 +19,21 @@
 #include "test_assert.hpp"
 
 template <typename T>
-constexpr bool accepts_uint32_reformat =
+constexpr bool ACCEPTS_UINT32_REFORMAT =
     requires(LibXR::RuntimeStringView<"stamp_{}", std::uint32_t>& view, T value) {
       view.Reformat(value);
     };
 
 template <typename T>
-constexpr bool accepts_uint_reprintf =
+constexpr bool ACCEPTS_UINT_REPRINTF =
     requires(LibXR::RuntimeStringView<"stamp_%u", unsigned int>& view, T value) {
       view.Reprintf(value);
     };
 
-static_assert(accepts_uint32_reformat<std::uint32_t>);
-static_assert(!accepts_uint32_reformat<std::uint64_t>);
-static_assert(accepts_uint_reprintf<unsigned int>);
-static_assert(!accepts_uint_reprintf<std::uint64_t>);
+static_assert(ACCEPTS_UINT32_REFORMAT<std::uint32_t>);
+static_assert(!ACCEPTS_UINT32_REFORMAT<std::uint64_t>);
+static_assert(ACCEPTS_UINT_REPRINTF<unsigned int>);
+static_assert(!ACCEPTS_UINT_REPRINTF<std::uint64_t>);
 static_assert(std::is_move_constructible_v<LibXR::RuntimeStringView<>>);
 static_assert(!std::is_move_assignable_v<LibXR::RuntimeStringView<>>);
 

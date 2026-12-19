@@ -12,7 +12,7 @@
  * @param pos 当前解析位置，成功时推进到已解析标志之后 / Current parse position; advanced
  * past parsed flags
  * @param conversion 当前正在填充的转换项 / Conversion being filled
- * @return 成功返回 `Error::None`；遇到非法标志时返回对应错误 / Returns `Error::None` on
+ * @return 成功返回 `Error::NONE`；遇到非法标志时返回对应错误 / Returns `Error::NONE` on
  * success, or the first invalid flag error
  */
 [[nodiscard]] consteval Error ParseFlags(std::string_view source, size_t& pos,
@@ -32,9 +32,9 @@
         conversion.space_sign = true;
         break;
       case '#':
-        if (!Config::enable_alternate)
+        if (!Config::ENABLE_ALTERNATE)
         {
-          return Error::InvalidSpecifier;
+          return Error::INVALID_SPECIFIER;
         }
         conversion.alternate = true;
         break;
@@ -42,12 +42,12 @@
         conversion.zero_pad = true;
         break;
       default:
-        return Error::None;
+        return Error::NONE;
     }
     ++pos;
   }
 
-  return Error::None;
+  return Error::NONE;
 }
 
 /**
@@ -56,20 +56,20 @@
  * @param pos 当前解析位置，成功时推进到宽度片段之后 / Current parse position; advanced
  * past the width fragment on success
  * @param conversion 当前正在填充的转换项 / Conversion being filled
- * @return 成功返回 `Error::None`；动态宽度或非法宽度时返回对应错误 / Returns
- * `Error::None` on success, or the first dynamic-field or invalid-width error
+ * @return 成功返回 `Error::NONE`；动态宽度或非法宽度时返回对应错误 / Returns
+ * `Error::NONE` on success, or the first dynamic-field or invalid-width error
  */
 [[nodiscard]] consteval Error ParseWidth(std::string_view source, size_t& pos,
                                          Conversion& conversion)
 {
   if (pos < source.size() && source[pos] == '*')
   {
-    return Error::DynamicField;
+    return Error::DYNAMIC_FIELD;
   }
 
-  if (!Config::enable_width && pos < source.size() && IsDigit(source[pos]))
+  if (!Config::ENABLE_WIDTH && pos < source.size() && IsDigit(source[pos]))
   {
-    return Error::InvalidSpecifier;
+    return Error::INVALID_SPECIFIER;
   }
 
   return ParseByte(source, pos, std::numeric_limits<uint8_t>::max(), conversion.width);
@@ -81,7 +81,7 @@
  * @param pos 当前解析位置，成功时推进到精度片段之后 / Current parse position; advanced
  * past the precision fragment on success
  * @param conversion 当前正在填充的转换项 / Conversion being filled
- * @return 成功返回 `Error::None`；精度相关错误时返回对应错误 / Returns `Error::None` on
+ * @return 成功返回 `Error::NONE`；精度相关错误时返回对应错误 / Returns `Error::NONE` on
  * success, or the first precision-related error
  */
 [[nodiscard]] consteval Error ParsePrecision(std::string_view source, size_t& pos,
@@ -89,18 +89,18 @@
 {
   if (pos >= source.size() || source[pos] != '.')
   {
-    return Error::None;
+    return Error::NONE;
   }
 
-  if (!Config::enable_precision)
+  if (!Config::ENABLE_PRECISION)
   {
-    return Error::InvalidSpecifier;
+    return Error::INVALID_SPECIFIER;
   }
 
   ++pos;
   if (pos < source.size() && source[pos] == '*')
   {
-    return Error::DynamicField;
+    return Error::DYNAMIC_FIELD;
   }
 
   if (pos < source.size() && IsDigit(source[pos]))
@@ -113,7 +113,7 @@
 
   conversion.has_precision = true;
   conversion.precision = 0;
-  return Error::None;
+  return Error::NONE;
 }
 
 /**
@@ -134,10 +134,10 @@ consteval void ParseLength(std::string_view source, size_t& pos, Conversion& con
   if (token == 'h' || token == 'l')
   {
     ++pos;
-    conversion.length = (token == 'h') ? Length::Short : Length::Long;
+    conversion.length = (token == 'h') ? Length::SHORT : Length::LONG;
     if (pos < source.size() && source[pos] == token)
     {
-      conversion.length = (token == 'h') ? Length::Char : Length::LongLong;
+      conversion.length = (token == 'h') ? Length::CHAR : Length::LONG_LONG;
       ++pos;
     }
     return;
@@ -146,19 +146,19 @@ consteval void ParseLength(std::string_view source, size_t& pos, Conversion& con
   switch (token)
   {
     case 'j':
-      conversion.length = Length::IntMax;
+      conversion.length = Length::INTMAX;
       ++pos;
       return;
     case 'z':
-      conversion.length = Length::Size;
+      conversion.length = Length::SIZE;
       ++pos;
       return;
     case 't':
-      conversion.length = Length::PtrDiff;
+      conversion.length = Length::PTR_DIFF;
       ++pos;
       return;
     case 'L':
-      conversion.length = Length::LongDouble;
+      conversion.length = Length::LONG_DOUBLE;
       ++pos;
       return;
     default:
@@ -173,35 +173,35 @@ consteval void ParseLength(std::string_view source, size_t& pos, Conversion& con
  * @param pos 当前解析位置，成功时推进到说明符之后 / Current parse position; advanced past
  * the specifier on success
  * @param conversion 当前正在填充的转换项 / Conversion being filled
- * @return 成功返回 `Error::None`；说明符、长度或功能开关不合法时返回对应错误 / Returns
- * `Error::None` on success, or the first specifier, length, or gate error
+ * @return 成功返回 `Error::NONE`；说明符、长度或功能开关不合法时返回对应错误 / Returns
+ * `Error::NONE` on success, or the first specifier, length, or gate error
  */
 [[nodiscard]] consteval Error ParseSpecifier(std::string_view source, size_t& pos,
                                              Conversion& conversion)
 {
   if (pos >= source.size())
   {
-    return Error::UnexpectedEnd;
+    return Error::UNEXPECTED_END;
   }
 
   auto descriptor = FieldSelection::LookupSpecifier(source[pos]);
-  if (descriptor.type == ValueKind::None)
+  if (descriptor.type == ValueKind::NONE)
   {
-    return Error::InvalidSpecifier;
+    return Error::INVALID_SPECIFIER;
   }
   if (!FieldSelection::LengthAllowed(descriptor.length_policy, conversion.length))
   {
-    return Error::InvalidLength;
+    return Error::INVALID_LENGTH;
   }
   if (!FieldSelection::TypeEnabled(descriptor.gate, conversion.length))
   {
-    return Error::InvalidSpecifier;
+    return Error::INVALID_SPECIFIER;
   }
 
   conversion.type = descriptor.type;
   conversion.upper_case = conversion.upper_case || descriptor.upper_case;
   ++pos;
-  return Error::None;
+  return Error::NONE;
 }
 
 /**
@@ -212,7 +212,7 @@ consteval void ParseLength(std::string_view source, size_t& pos, Conversion& con
  * position; must point at `%` on entry and lands after the conversion on success
  * @param indexing 源级索引模式跟踪状态 / Source-level indexing mode tracker
  * @param conversion 输出转换项结果 / Conversion result output
- * @return 成功返回 `Error::None`；解析或校验失败时返回对应错误 / Returns `Error::None` on
+ * @return 成功返回 `Error::NONE`；解析或校验失败时返回对应错误 / Returns `Error::NONE` on
  * success, or the first parse or validation failure
  */
 [[nodiscard]] consteval Error Parse(std::string_view source, size_t& pos,
@@ -221,42 +221,42 @@ consteval void ParseLength(std::string_view source, size_t& pos, Conversion& con
   ++pos;
   if (pos >= source.size())
   {
-    return Error::UnexpectedEnd;
+    return Error::UNEXPECTED_END;
   }
 
   auto error = ParseArgumentIndex(source, pos, indexing, conversion);
-  if (error != Error::None)
+  if (error != Error::NONE)
   {
     return error;
   }
 
   error = ParseFlags(source, pos, conversion);
-  if (error != Error::None)
+  if (error != Error::NONE)
   {
     return error;
   }
 
   error = ParseWidth(source, pos, conversion);
-  if (error != Error::None)
+  if (error != Error::NONE)
   {
     return error;
   }
 
   error = ParsePrecision(source, pos, conversion);
-  if (error != Error::None)
+  if (error != Error::NONE)
   {
     return error;
   }
 
   ParseLength(source, pos, conversion);
   error = ParseSpecifier(source, pos, conversion);
-  if (error != Error::None)
+  if (error != Error::NONE)
   {
     return error;
   }
 
   error = FieldSelection::ValidateConversion(conversion);
-  if (error != Error::None)
+  if (error != Error::NONE)
   {
     return error;
   }
@@ -265,12 +265,12 @@ consteval void ParseLength(std::string_view source, size_t& pos, Conversion& con
   {
     if (indexing.uses_positional)
     {
-      return Error::MixedIndexing;
+      return Error::MIXED_INDEXING;
     }
 
     indexing.uses_sequential = true;
     conversion.arg_index = indexing.next_index++;
   }
 
-  return Error::None;
+  return Error::NONE;
 }

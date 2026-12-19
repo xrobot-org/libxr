@@ -87,17 +87,18 @@ void FinishPendingWrite(WriteFinishContext ctx)
   ctx.done->Post();
 }
 
-void StartReadQueueCompleter(LibXR::Thread& thread, LibXR::ReadPort& port,
-                             LibXR::Semaphore& done, const uint8_t* data, size_t size,
-                             const char* name)
+inline void StartReadQueueCompleter(LibXR::Thread& thread, LibXR::ReadPort& port,
+                                    LibXR::Semaphore& done, const uint8_t* data,
+                                    size_t size, const char* name)
 {
   thread.Create(ReadQueueCompletionContext{&port, &done, data, size},
                 CompletePendingReadFromQueue, name, 1024,
                 LibXR::Thread::Priority::MEDIUM);
 }
 
-void StartWriteFinisher(LibXR::Thread& thread, LibXR::WritePort& port,
-                        LibXR::Semaphore& done, LibXR::ErrorCode result, const char* name)
+inline void StartWriteFinisher(LibXR::Thread& thread, LibXR::WritePort& port,
+                               LibXR::Semaphore& done, LibXR::ErrorCode result,
+                               const char* name)
 {
   thread.Create(WriteFinishContext{&port, &done, result}, FinishPendingWrite, name, 1024,
                 LibXR::Thread::Priority::MEDIUM);

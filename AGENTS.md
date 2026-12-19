@@ -12,8 +12,15 @@ LibXR 是由 C++20 实现的嵌入式软件框架，运行于 Linux、RTOS 和�
 
 ## 命名与格式
 
-- `src/` 下的代码遵循 `PascalCase`（类型、方法、自由函数）、`snake_case`（局部变量、参数、带尾部 `_` 的数据成员）和全大写（宏、错误码、枚举值）命名样式，版式以根目录 `.clang-format` 为准。
-- `driver/` 和 `system/` 包含厂商或平台代码，不要求遵循 `src/` 的命名规则。
+- 以下规则适用于 `src/`、`driver/`、`system/` 和 `test/` 下所有 LibXR 自有代码，版式以根目录 `.clang-format` 为准。
+- 类型、方法和自由函数使用 `PascalCase`，包括内部辅助函数。
+- 局部变量、参数、文件作用域静态变量和全局变量使用 `snake_case`；运行期 `const` 局部变量和 `const` 数据成员同样遵循变量/成员命名（分别使用 `snake_case` / `snake_case_`）。类的数据成员使用带尾部 `_` 的 `snake_case`。
+- 宏、编译期常量（`constexpr` 或用于常量表达式的全局/命名空间常量）、错误码和枚举值使用 `UPPER_SNAKE_CASE`。LibXR 自有符号禁止使用 `kCamelCase` 以及 `g_`、`s_`、`m_` 匈牙利前缀。
+- 第三方、厂商 SDK 及操作系统符号沿用原名，例如 GLib 的 `g_error_free`、POSIX 类型 `pollfd`/`termios` 和 HAL、ESP-IDF、HPM、TI、WCH、FreeRTOS、ThreadX API。
+- C ABI、链接器和中断向量符号沿用原名，例如 `extern "C"` 接口、`__wrap_*`、`__real_*`、`libxr_*` 和 `__atomic_*`。
+- STL 协议和类型特征沿用其惯例，例如 `begin`、`end`、`type`、`is_*`、`has_*`、`*_v` 和 `dependent_false_v`。数学矩阵符号（如 `EKF` 的 `P_`/`F`/`Q`/`H`/`R`、`Transform`/`Inertia` 的 `R`）与物理单位（如 `kHz`、`kB`、`kV`）沿用标准写法。
+- `test/` 测试套件入口函数沿用 `test_*`。
+- 为向后兼容保留已公开的底层 C/硬件映射入口，例如 CH32 的 `ch32_dma_get_channel`、`ch32_dma_get_id`、`ch32_dma_register_callback`、`ch32_get_gpio_periph`、`ch32_*_get_id`、`ch32_*_get_instance_id`、`register_usb_*_irq` 和 `register_can1_*`，以及 STM32 的 `stm32_uart_get_id` 和 `stm32_uart_get_irq`。
 
 ## 代码与构建约定
 

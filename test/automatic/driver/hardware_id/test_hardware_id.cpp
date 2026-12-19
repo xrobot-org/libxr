@@ -23,7 +23,7 @@
 namespace
 {
 
-constexpr auto kTestLangPack = LibXR::USB::DescriptorStrings::MakeLanguagePack(
+constexpr auto TEST_LANG_PACK = LibXR::USB::DescriptorStrings::MakeLanguagePack(
     LibXR::USB::DescriptorStrings::Language::EN_US, "XRobot", "HardwareIDTest", "XR-");
 
 void CheckCoreValueSemantics()
@@ -87,43 +87,43 @@ void CheckLinuxMachineIdParser()
 {
   uint8_t out[16]{};
 
-  const char* kValidNl = "0123456789abcdefABCDEF0123456789\n";
-  TEST_ASSERT(LibXR::LinuxHardwareID::ParseMachineIdHex(kValidNl, 33U, out));
+  const char* valid_nl = "0123456789abcdefABCDEF0123456789\n";
+  TEST_ASSERT(LibXR::LinuxHardwareID::ParseMachineIdHex(valid_nl, 33U, out));
   TEST_ASSERT(out[0] == 0x01U && out[7] == 0xEFU && out[8] == 0xABU && out[15] == 0x89U);
 
-  const char* kValidRaw = "0123456789abcdefABCDEF0123456789";
-  TEST_ASSERT(LibXR::LinuxHardwareID::ParseMachineIdHex(kValidRaw, 32U, out));
+  const char* valid_raw = "0123456789abcdefABCDEF0123456789";
+  TEST_ASSERT(LibXR::LinuxHardwareID::ParseMachineIdHex(valid_raw, 32U, out));
 
-  const char* kValidCrlf = "0123456789abcdefABCDEF0123456789\r\n";
-  TEST_ASSERT(LibXR::LinuxHardwareID::ParseMachineIdHex(kValidCrlf, 34U, out));
+  const char* valid_crlf = "0123456789abcdefABCDEF0123456789\r\n";
+  TEST_ASSERT(LibXR::LinuxHardwareID::ParseMachineIdHex(valid_crlf, 34U, out));
 
-  const char* kAllZero = "00000000000000000000000000000000\n";
+  const char* all_zero = "00000000000000000000000000000000\n";
   std::memset(out, 0xA5U, sizeof(out));
-  TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(kAllZero, 33U, out));
+  TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(all_zero, 33U, out));
   for (uint8_t b : out)
   {
     TEST_ASSERT(b == 0xA5U);
   }
 
-  const char* kUninit = "uninitialized\n";
-  TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(kUninit, 14U, out));
+  const char* uninit = "uninitialized\n";
+  TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(uninit, 14U, out));
 
-  const char* kTrailingGarbage = "0123456789abcdefABCDEF0123456789x\n";
-  TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(kTrailingGarbage, 34U, out));
+  const char* trailing_garbage = "0123456789abcdefABCDEF0123456789x\n";
+  TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(trailing_garbage, 34U, out));
 
-  const char* kMultiLine = "0123456789abcdefABCDEF0123456789\n0\n";
-  TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(kMultiLine, 35U, out));
+  const char* multi_line = "0123456789abcdefABCDEF0123456789\n0\n";
+  TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(multi_line, 35U, out));
 
-  const char* kBadHex = "0123456789abcdefABCDEF012345678g\n";
+  const char* bad_hex = "0123456789abcdefABCDEF012345678g\n";
   std::memset(out, 0xA5U, sizeof(out));
-  TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(kBadHex, 33U, out));
+  TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(bad_hex, 33U, out));
   for (uint8_t b : out)
   {
     TEST_ASSERT(b == 0xA5U);
   }
 
   TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(nullptr, 32U, out));
-  TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(kValidRaw, 32U, nullptr));
+  TEST_ASSERT(!LibXR::LinuxHardwareID::ParseMachineIdHex(valid_raw, 32U, nullptr));
 
   LibXR::LinuxHardwareID live_id;
   if (!live_id.Empty())
@@ -144,7 +144,7 @@ void CheckUsbUidCopyLifetime()
     LibXR::HardwareID temp_id(LibXR::ConstRawData{uid_bytes, sizeof(uid_bytes)});
     const auto raw = temp_id.Data();
     strings = new (storage) LibXR::USB::DescriptorStrings(
-        {&kTestLangPack}, static_cast<const uint8_t*>(raw.addr_), raw.size_);
+        {&TEST_LANG_PACK}, static_cast<const uint8_t*>(raw.addr_), raw.size_);
 
     // 在构造之后立即覆写栈上临时对象并离开作用域
     // Clobber the source HardwareID immediately after construction and leave scope

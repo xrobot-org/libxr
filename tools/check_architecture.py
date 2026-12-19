@@ -2,7 +2,7 @@
 """LibXR 零编译 Tier-1 静态架构边界检查器。
 Zero-build Tier-1 static architecture boundary checker for LibXR.
 
-实现架构规范（Route B）中的 7 条确定性静态阻断检查，并采用按 (rule, path, target)
+实现架构规范（Route B）中的 8 条确定性静态阻断检查，并采用按 (rule, path, target)
 计数的统一棘轮基线（tools/architecture_baseline.json）：
 1. no-umbrella-include: 生产代码（src/、driver/、system/）禁止直接 #include "libxr.hpp"；
 2. no-vendor-sdk-in-system: system/* 禁止直接包含已登记的厂商芯片 SDK 头文件；
@@ -11,6 +11,7 @@ Zero-build Tier-1 static architecture boundary checker for LibXR.
 5. no-heavy-stl-in-mcu: MCU 生产文件及非纯宿主分支禁止包含 <stdexcept>/<iostream>/<sstream>/<regex>；
 6. include-dag: 强制无条件头文件有向无环图（layer-no-driver、structure-no-mutex、no-src-include-cycle）；
 7. no-ifdef-single-core: 禁止独立的 LIBXR_SINGLE_CORE 存在性判断分支（#ifdef/#elifdef/#elifndef/纯 defined(LIBXR_SINGLE_CORE)）。
+8. no-forbidden-naming: 禁止 LibXR 自有代码使用 kCamelCase（物理单位除外）与 g_/s_/m_ 匈牙利前缀（第三方/厂商符号除外）。
 """
 
 from __future__ import annotations
@@ -118,6 +119,42 @@ FLASH_MIDDLEWARE_FILES = frozenset(
     }
 )
 ALLOWED_SYSTEM_DRIVER_HEADERS = frozenset({"src/driver/timebase.hpp"})
+
+FORBIDDEN_KCAMEL_RE = re.compile(r"\bk[A-Z][A-Za-z0-9_]*\b")
+FORBIDDEN_HUNGARIAN_RE = re.compile(r"\b[gsm]_[a-z][a-z0-9_]*\b")
+EXEMPT_KCAMEL_UNITS = frozenset(
+    {"kHz", "kB", "kV", "kW", "kWh", "kPa", "kOhm", "kBit", "kBps", "kSps", "kM", "kN"}
+)
+EXEMPT_VENDOR_HUNGARIAN = frozenset(
+    {
+        "g_error_free",
+        "g_clear_error",
+        "g_object_unref",
+        "g_strfreev",
+        "g_free",
+        "g_strdup",
+        "g_ptr_array_unref",
+        "g_ptr_array_index",
+        "g_bytes_get_data",
+        "g_bytes_unref",
+        "g_variant_unref",
+        "g_variant_get",
+        "g_variant_new",
+        "g_main_loop_run",
+        "g_main_loop_quit",
+        "g_main_loop_new",
+        "g_main_loop_unref",
+        "g_main_context_unref",
+        "g_signal_connect",
+        "g_source_remove",
+        "g_idle_add",
+        "g_timeout_add",
+        "g_async_initable_new_async",
+        "g_file_get_contents",
+        "g_list_free",
+        "g_slist_free",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -673,9 +710,44 @@ def tarjan_scc(nodes: set[str], edges: dict[str, set[str]]) -> list[list[str]]:
     return sccs
 
 
+def _scan_forbidden_naming(
+    rel_path: str, raw_code_only: str, findings: list[Finding]
+) -> None:
+    """在合并反斜杠续行后的逻辑行上扫描禁用命名。
+    Scan forbidden naming patterns on backslash-continuation-joined logical lines.
+    """
+    for lineno, line in join_logical_lines(raw_code_only):
+        for m_kcamel in FORBIDDEN_KCAMEL_RE.finditer(line):
+            ident = m_kcamel.group(0)
+            if ident in EXEMPT_KCAMEL_UNITS:
+                continue
+            findings.append(
+                Finding(
+                    rule="no-forbidden-naming",
+                    path=rel_path,
+                    target=ident,
+                    line=lineno,
+                    detail=line.strip(),
+                )
+            )
+        for m_hung in FORBIDDEN_HUNGARIAN_RE.finditer(line):
+            ident = m_hung.group(0)
+            if ident in EXEMPT_VENDOR_HUNGARIAN:
+                continue
+            findings.append(
+                Finding(
+                    rule="no-forbidden-naming",
+                    path=rel_path,
+                    target=ident,
+                    line=lineno,
+                    detail=line.strip(),
+                )
+            )
+
+
 def analyze_repository(repo_root: Path) -> list[Finding]:
-    """对仓库执行全套 7 条 Tier-1 静态架构边界检查并返回全部命中项。
-    Run all 7 Tier-1 static architecture boundary checks on repo_root and return all findings.
+    """对仓库执行全套 8 条 Tier-1 静态架构边界检查并返回全部命中项。
+    Run all 8 Tier-1 static architecture boundary checks on repo_root and return all findings.
     """
     prod_files = discover_production_files(repo_root)
     headers, by_basename = build_header_index(prod_files)
@@ -735,6 +807,9 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
                     detail=_line_snippet(code_only, m_alias.start()),
                 )
             )
+
+        # Rule 8: ban kCamelCase and g_/s_/m_ Hungarian prefixes in LibXR code
+        _scan_forbidden_naming(rel_path, raw_code_only, findings)
 
         # Preprocessor state stack: list of (is_guard, may_true_on_mcu, remaining_may_true_on_mcu)
         cond_stack: list[tuple[bool, bool, bool]] = []
@@ -892,6 +967,20 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
                             detail=f"SCC({len(scc)} files): {src} -> {dst}",
                         )
                     )
+
+    # Rule 8 also covers C/C++ files under test/ (without touching include-DAG rules)
+    test_root = repo_root / "test"
+    if test_root.is_dir():
+        for dirpath, dirnames, filenames in os.walk(test_root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != "build")
+            for fname in sorted(filenames):
+                if not fname.endswith(SOURCE_EXTS):
+                    continue
+                full_path = Path(dirpath) / fname
+                rel_path = full_path.relative_to(repo_root).as_posix()
+                text = full_path.read_text(encoding="utf-8", errors="replace")
+                _, raw_code_only = strip_c_comments(text)
+                _scan_forbidden_naming(rel_path, raw_code_only, findings)
 
     findings.sort(key=lambda f: (f.rule, f.path, f.target, f.line))
     return findings

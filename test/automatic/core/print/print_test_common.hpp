@@ -48,13 +48,13 @@ template <typename Format>
     }
 
     const size_t payload_bytes = LibXR::Print::FormatOpPayloadBytes(current);
-    if (current == LibXR::Print::FormatOp::TextInline)
+    if (current == LibXR::Print::FormatOp::TEXT_INLINE)
     {
       while (pos < codes.size() && codes[pos++] != 0)
       {
       }
     }
-    else if (current == LibXR::Print::FormatOp::End)
+    else if (current == LibXR::Print::FormatOp::END)
     {
       return false;
     }
@@ -62,15 +62,15 @@ template <typename Format>
     {
       pos += payload_bytes;
     }
-    else if (current != LibXR::Print::FormatOp::TextSpace &&
-             current != LibXR::Print::FormatOp::U32Dec &&
-             current != LibXR::Print::FormatOp::I32Dec &&
-             current != LibXR::Print::FormatOp::U32Binary &&
-             current != LibXR::Print::FormatOp::U32Octal &&
-             current != LibXR::Print::FormatOp::U32HexLower &&
-             current != LibXR::Print::FormatOp::U32HexUpper &&
-             current != LibXR::Print::FormatOp::StringRaw &&
-             current != LibXR::Print::FormatOp::CharacterRaw)
+    else if (current != LibXR::Print::FormatOp::TEXT_SPACE &&
+             current != LibXR::Print::FormatOp::U32_DEC &&
+             current != LibXR::Print::FormatOp::I32_DEC &&
+             current != LibXR::Print::FormatOp::U32_BINARY &&
+             current != LibXR::Print::FormatOp::U32_OCTAL &&
+             current != LibXR::Print::FormatOp::U32_HEX_LOWER &&
+             current != LibXR::Print::FormatOp::U32_HEX_UPPER &&
+             current != LibXR::Print::FormatOp::STRING_RAW &&
+             current != LibXR::Print::FormatOp::CHARACTER_RAW)
     {
       return false;
     }
@@ -99,108 +99,109 @@ using FormatGenericFloatFormat = LibXR::Format<"{:5.2f}">::Compiled<float>;
 // Trimming boundary: raw integer/text fields must not use GenericField.
 // Otherwise the default float-enabled profile retains float dispatch.
 static_assert(
-    !HasProfileBit<PrintfRawIntegerFormat>(LibXR::Print::FormatProfile::Generic));
+    !HasProfileBit<PrintfRawIntegerFormat>(LibXR::Print::FormatProfile::GENERIC));
 static_assert(
-    HasProfileBit<PrintfRawIntegerFormat>(LibXR::Print::FormatProfile::NarrowInt));
-static_assert(HasOp<PrintfRawIntegerFormat>(LibXR::Print::FormatOp::I32Dec));
-static_assert(HasOp<PrintfRawIntegerFormat>(LibXR::Print::FormatOp::U32Dec));
-static_assert(HasOp<PrintfRawIntegerFormat>(LibXR::Print::FormatOp::U32Binary));
-static_assert(HasOp<PrintfRawIntegerFormat>(LibXR::Print::FormatOp::U32Octal));
-static_assert(HasOp<PrintfRawIntegerFormat>(LibXR::Print::FormatOp::U32HexLower));
-static_assert(HasOp<PrintfRawIntegerFormat>(LibXR::Print::FormatOp::U32HexUpper));
+    HasProfileBit<PrintfRawIntegerFormat>(LibXR::Print::FormatProfile::NARROW_INT));
+static_assert(HasOp<PrintfRawIntegerFormat>(LibXR::Print::FormatOp::I32_DEC));
+static_assert(HasOp<PrintfRawIntegerFormat>(LibXR::Print::FormatOp::U32_DEC));
+static_assert(HasOp<PrintfRawIntegerFormat>(LibXR::Print::FormatOp::U32_BINARY));
+static_assert(HasOp<PrintfRawIntegerFormat>(LibXR::Print::FormatOp::U32_OCTAL));
+static_assert(HasOp<PrintfRawIntegerFormat>(LibXR::Print::FormatOp::U32_HEX_LOWER));
+static_assert(HasOp<PrintfRawIntegerFormat>(LibXR::Print::FormatOp::U32_HEX_UPPER));
 
-static_assert(!HasProfileBit<PrintfIntTextFormat>(LibXR::Print::FormatProfile::Generic));
-static_assert(HasProfileBit<PrintfIntTextFormat>(LibXR::Print::FormatProfile::NarrowInt));
-static_assert(HasProfileBit<PrintfIntTextFormat>(LibXR::Print::FormatProfile::TextArg));
-static_assert(HasOp<PrintfIntTextFormat>(LibXR::Print::FormatOp::I32Dec));
-static_assert(HasOp<PrintfIntTextFormat>(LibXR::Print::FormatOp::U32HexLower));
-static_assert(HasOp<PrintfIntTextFormat>(LibXR::Print::FormatOp::StringRaw));
-static_assert(HasOp<PrintfIntTextFormat>(LibXR::Print::FormatOp::CharacterRaw));
+static_assert(!HasProfileBit<PrintfIntTextFormat>(LibXR::Print::FormatProfile::GENERIC));
+static_assert(
+    HasProfileBit<PrintfIntTextFormat>(LibXR::Print::FormatProfile::NARROW_INT));
+static_assert(HasProfileBit<PrintfIntTextFormat>(LibXR::Print::FormatProfile::TEXT_ARG));
+static_assert(HasOp<PrintfIntTextFormat>(LibXR::Print::FormatOp::I32_DEC));
+static_assert(HasOp<PrintfIntTextFormat>(LibXR::Print::FormatOp::U32_HEX_LOWER));
+static_assert(HasOp<PrintfIntTextFormat>(LibXR::Print::FormatOp::STRING_RAW));
+static_assert(HasOp<PrintfIntTextFormat>(LibXR::Print::FormatOp::CHARACTER_RAW));
 
 static_assert(
-    !HasProfileBit<FormatRawIntegerFormat>(LibXR::Print::FormatProfile::Generic));
+    !HasProfileBit<FormatRawIntegerFormat>(LibXR::Print::FormatProfile::GENERIC));
 static_assert(
-    HasProfileBit<FormatRawIntegerFormat>(LibXR::Print::FormatProfile::NarrowInt));
+    HasProfileBit<FormatRawIntegerFormat>(LibXR::Print::FormatProfile::NARROW_INT));
 static_assert(
-    HasProfileBit<FormatRawIntegerFormat>(LibXR::Print::FormatProfile::TextArg));
-static_assert(HasOp<FormatRawIntegerFormat>(LibXR::Print::FormatOp::I32Dec));
-static_assert(HasOp<FormatRawIntegerFormat>(LibXR::Print::FormatOp::U32HexLower));
-static_assert(HasOp<FormatRawIntegerFormat>(LibXR::Print::FormatOp::CharacterRaw));
+    HasProfileBit<FormatRawIntegerFormat>(LibXR::Print::FormatProfile::TEXT_ARG));
+static_assert(HasOp<FormatRawIntegerFormat>(LibXR::Print::FormatOp::I32_DEC));
+static_assert(HasOp<FormatRawIntegerFormat>(LibXR::Print::FormatOp::U32_HEX_LOWER));
+static_assert(HasOp<FormatRawIntegerFormat>(LibXR::Print::FormatOp::CHARACTER_RAW));
 
 static_assert(HasProfileBit<FormatGenericIntegerFormat>(
-    LibXR::Print::FormatProfile::GenericSigned32));
+    LibXR::Print::FormatProfile::GENERIC_SIGNED32));
 static_assert(!HasProfileBit<FormatGenericIntegerFormat>(
-    LibXR::Print::FormatProfile::GenericString));
+    LibXR::Print::FormatProfile::GENERIC_STRING));
 static_assert(!HasProfileBit<FormatGenericIntegerFormat>(
-    LibXR::Print::FormatProfile::GenericFloatFixed));
+    LibXR::Print::FormatProfile::GENERIC_FLOAT_FIXED));
 static_assert(
-    HasProfileBit<FormatGenericTextFormat>(LibXR::Print::FormatProfile::GenericString));
+    HasProfileBit<FormatGenericTextFormat>(LibXR::Print::FormatProfile::GENERIC_STRING));
 static_assert(!HasProfileBit<FormatGenericTextFormat>(
-    LibXR::Print::FormatProfile::GenericSigned32));
+    LibXR::Print::FormatProfile::GENERIC_SIGNED32));
 static_assert(!HasProfileBit<FormatGenericTextFormat>(
-    LibXR::Print::FormatProfile::GenericFloatFixed));
+    LibXR::Print::FormatProfile::GENERIC_FLOAT_FIXED));
 static_assert(HasProfileBit<FormatGenericFloatFormat>(
-    LibXR::Print::FormatProfile::GenericFloatFixed));
+    LibXR::Print::FormatProfile::GENERIC_FLOAT_FIXED));
 static_assert(!HasProfileBit<FormatGenericFloatFormat>(
-    LibXR::Print::FormatProfile::GenericSigned32));
-static_assert(
-    !HasProfileBit<FormatGenericFloatFormat>(LibXR::Print::FormatProfile::GenericString));
+    LibXR::Print::FormatProfile::GENERIC_SIGNED32));
+static_assert(!HasProfileBit<FormatGenericFloatFormat>(
+    LibXR::Print::FormatProfile::GENERIC_STRING));
 }  // namespace LibXRPrintTest::CompileProfile
 
 using LoggerFrontend = LibXR::Detail::LoggerLiteral::Frontend;
 using LoggerResolution = LibXR::Detail::LoggerLiteral::Resolution;
 
-static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto,
+static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO,
                                                             "logger {}", int>() ==
-              LoggerResolution::Format);
-static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto,
+              LoggerResolution::FORMAT);
+static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO,
                                                             "logger %d", int>() ==
-              LoggerResolution::Printf);
-static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto,
+              LoggerResolution::PRINTF);
+static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO,
                                                             "value=%u", unsigned>() ==
-              LoggerResolution::Printf);
+              LoggerResolution::PRINTF);
 static_assert(
-    LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto, "{{}}">() ==
-    LoggerResolution::Format);
+    LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO, "{{}}">() ==
+    LoggerResolution::FORMAT);
 static_assert(
-    LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto, "%%">() ==
-    LoggerResolution::Printf);
+    LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO, "%%">() ==
+    LoggerResolution::PRINTF);
 static_assert(
-    LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto, "plain text">() ==
-    LoggerResolution::Format);
-static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto,
+    LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO, "plain text">() ==
+    LoggerResolution::FORMAT);
+static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO,
                                                             "plain text", int>() ==
-              LoggerResolution::None);
-static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto,
+              LoggerResolution::NONE);
+static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO,
                                                             "logger {}", int, int>() ==
-              LoggerResolution::None);
+              LoggerResolution::NONE);
 #if LIBXR_PRINT_INTEGER_ENABLE_64BIT
 static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<
-                  LoggerFrontend::Auto, "frame=%llu", unsigned long long>() ==
-              LoggerResolution::Printf);
+                  LoggerFrontend::AUTO, "frame=%llu", unsigned long long>() ==
+              LoggerResolution::PRINTF);
 #else
 static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<
-                  LoggerFrontend::Auto, "frame=%llu", unsigned long long>() ==
-              LoggerResolution::None);
+                  LoggerFrontend::AUTO, "frame=%llu", unsigned long long>() ==
+              LoggerResolution::NONE);
 #endif
 static_assert(
-    LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto, "{} %d", int>() ==
-    LoggerResolution::Ambiguous);
-static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto, "%s {}",
+    LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO, "{} %d", int>() ==
+    LoggerResolution::AMBIGUOUS);
+static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO, "%s {}",
                                                             const char*>() ==
-              LoggerResolution::Ambiguous);
-static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto,
+              LoggerResolution::AMBIGUOUS);
+static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO,
                                                             "{0}%1$d", int>() ==
-              LoggerResolution::Ambiguous);
+              LoggerResolution::AMBIGUOUS);
 static_assert(
-    LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto, "{%">() ==
-    LoggerResolution::None);
+    LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO, "{%">() ==
+    LoggerResolution::NONE);
 static_assert(
-    LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto, "{%d}", int>() ==
-    LoggerResolution::Printf);
-static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::Auto,
+    LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO, "{%d}", int>() ==
+    LoggerResolution::PRINTF);
+static_assert(LibXR::Detail::LoggerLiteral::ResolveFrontend<LoggerFrontend::AUTO,
                                                             "{123abc} %d", int>() ==
-              LoggerResolution::Printf);
+              LoggerResolution::PRINTF);
 
 namespace LibXRPrintTest
 {
@@ -242,13 +243,13 @@ struct BrokenGenericFormat
   [[nodiscard]] static constexpr auto Codes()
   {
     return std::to_array<uint8_t>({
-        static_cast<uint8_t>(LibXR::Print::FormatOp::GenericField),
-        static_cast<uint8_t>(LibXR::Print::FormatType::End),
+        static_cast<uint8_t>(LibXR::Print::FormatOp::GENERIC_FIELD),
+        static_cast<uint8_t>(LibXR::Print::FormatType::END),
         0,
         static_cast<uint8_t>(' '),
         0,
         0xFF,
-        static_cast<uint8_t>(LibXR::Print::FormatOp::End),
+        static_cast<uint8_t>(LibXR::Print::FormatOp::END),
     });
   }
 
@@ -261,7 +262,7 @@ struct BrokenGenericFormat
 
   [[nodiscard]] static constexpr LibXR::Print::FormatProfile Profile()
   {
-    return LibXR::Print::FormatProfile::Generic;
+    return LibXR::Print::FormatProfile::GENERIC;
   }
 };
 
@@ -276,7 +277,7 @@ struct PrefixThenBrokenFormat
   [[nodiscard]] static constexpr auto Codes()
   {
     return std::to_array<uint8_t>({
-        static_cast<uint8_t>(LibXR::Print::FormatOp::TextInline),
+        static_cast<uint8_t>(LibXR::Print::FormatOp::TEXT_INLINE),
         static_cast<uint8_t>('h'),
         static_cast<uint8_t>('e'),
         static_cast<uint8_t>('l'),
@@ -284,13 +285,13 @@ struct PrefixThenBrokenFormat
         static_cast<uint8_t>('o'),
         static_cast<uint8_t>(' '),
         0,
-        static_cast<uint8_t>(LibXR::Print::FormatOp::GenericField),
-        static_cast<uint8_t>(LibXR::Print::FormatType::End),
+        static_cast<uint8_t>(LibXR::Print::FormatOp::GENERIC_FIELD),
+        static_cast<uint8_t>(LibXR::Print::FormatType::END),
         0,
         static_cast<uint8_t>(' '),
         0,
         0xFF,
-        static_cast<uint8_t>(LibXR::Print::FormatOp::End),
+        static_cast<uint8_t>(LibXR::Print::FormatOp::END),
     });
   }
 
@@ -303,7 +304,7 @@ struct PrefixThenBrokenFormat
 
   [[nodiscard]] static constexpr LibXR::Print::FormatProfile Profile()
   {
-    return LibXR::Print::FormatProfile::Generic;
+    return LibXR::Print::FormatProfile::GENERIC;
   }
 };
 
@@ -327,8 +328,8 @@ bool SameAsSnprintf(Args... args)
   }
 
   StringSink sink;
-  constexpr auto format = LibXR::Print::Printf::Build<Source>();
-  auto ec = LibXR::Print::Write(sink, format, args...);
+  constexpr auto FORMAT = LibXR::Print::Printf::Build<Source>();
+  auto ec = LibXR::Print::Write(sink, FORMAT, args...);
   if (ec != LibXR::ErrorCode::OK)
   {
     return false;
@@ -342,8 +343,8 @@ template <LibXR::Print::Text Source, typename... Args>
 bool SameFormatAsExpected(std::string_view expected, Args&&... args)
 {
   StringSink sink;
-  constexpr LibXR::Format<Source> format{};
-  auto ec = format.WriteTo(sink, std::forward<Args>(args)...);
+  constexpr LibXR::Format<Source> FORMAT{};
+  auto ec = FORMAT.WriteTo(sink, std::forward<Args>(args)...);
   if (ec != LibXR::ErrorCode::OK)
   {
     return false;
@@ -356,8 +357,8 @@ template <LibXR::Print::Text Source, typename... Args>
 bool SamePrintfAsExpected(std::string_view expected, Args&&... args)
 {
   StringSink sink;
-  constexpr auto format = LibXR::Print::Printf::Build<Source>();
-  auto ec = LibXR::Print::Write(sink, format, std::forward<Args>(args)...);
+  constexpr auto FORMAT = LibXR::Print::Printf::Build<Source>();
+  auto ec = LibXR::Print::Write(sink, FORMAT, std::forward<Args>(args)...);
   if (ec != LibXR::ErrorCode::OK)
   {
     return false;
@@ -381,9 +382,9 @@ template <typename UInt>
 std::string UnsignedBaseText(UInt value, uint8_t base, bool upper_case = false)
 {
   static_assert(std::is_unsigned_v<UInt>);
-  constexpr char lower_digits[] = "0123456789abcdef";
-  constexpr char upper_digits[] = "0123456789ABCDEF";
-  const char* digits = upper_case ? upper_digits : lower_digits;
+  constexpr char LOWER_DIGITS[] = "0123456789abcdef";
+  constexpr char UPPER_DIGITS[] = "0123456789ABCDEF";
+  const char* digits = upper_case ? UPPER_DIGITS : LOWER_DIGITS;
 
   if (value == 0)
   {
