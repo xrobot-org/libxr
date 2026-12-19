@@ -50,6 +50,19 @@ size_t CountSubstring(std::string_view text, std::string_view needle)
   return count;
 }
 
+// Finish the final one-byte read without starting another polling cycle.
+void FinishPendingRead(LibXR::Pipe& input, LibXR::Terminal<>& terminal)
+{
+  using Status = LibXR::ReadOperation::OperationPollingStatus;
+  if (terminal.read_status_ == Status::RUNNING)
+  {
+    LibXR::WriteOperation op;
+    TEST_ASSERT(input.GetWritePort()(LibXR::ConstRawData{" ", 1u}, op) ==
+                LibXR::ErrorCode::OK);
+    TEST_ASSERT(terminal.read_status_ == Status::DONE);
+  }
+}
+
 struct TerminalFixture
 {
   LibXR::RamFS ramfs;
@@ -63,6 +76,8 @@ struct TerminalFixture
         terminal(ramfs, nullptr, &input.GetReadPort(), &output.GetWritePort())
   {
   }
+
+  ~TerminalFixture() { FinishPendingRead(input, terminal); }
 
   void RunUntilIdle()
   {

@@ -2,9 +2,15 @@
 
 using namespace LibXR;
 
-WritePort::Stream::Stream(WritePort* port, WriteOperation op) : port_(port), op_(op)
+WritePort::Stream::Stream(WritePort* port, WriteOperation op) : Stream(port, op, true) {}
+
+WritePort::Stream::Stream(WritePort* port, WriteOperation op, bool auto_acquire)
+    : port_(port), op_(op)
 {
-  UNUSED(Acquire());
+  if (auto_acquire)
+  {
+    UNUSED(Acquire());
+  }
 }
 
 WritePort::Stream::~Stream()

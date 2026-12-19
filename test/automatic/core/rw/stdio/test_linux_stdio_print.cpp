@@ -56,6 +56,23 @@ inline int Fail(const char* message)
 
 void TestStdioPrintWrappers()
 {
+  // Empty fields consume no capacity and must not discard later text.
+  {
+    LibXR::Pipe pipe(16);
+    LibXR::Mutex mutex;
+    StdioWriteScope scope(pipe.GetWritePort(), mutex);
+    const char* blank = "";
+    int written = LibXR::STDIO::Print<"{}a{}b">(blank, blank);
+    char rx[2] = {};
+    LibXR::ReadOperation op;
+    if (written != 2 ||
+        pipe.GetReadPort()(LibXR::RawData{rx, sizeof(rx)}, op) != LibXR::ErrorCode::OK ||
+        std::memcmp(rx, "ab", sizeof(rx)) != 0)
+    {
+      Fail("empty field discarded the following text");
+    }
+  }
+
   // STDIO::Print 直接使用全局写端口。
   // Format direct: `STDIO::Print` writes directly to global `write_`.
   {

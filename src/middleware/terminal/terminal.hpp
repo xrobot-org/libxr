@@ -24,7 +24,8 @@ namespace LibXR
  *         Maximum input line length in characters. Further characters are neither
  *         echoed nor stored; on Enter a truncation notice is printed and the kept part
  *         is executed as usual.
- * @tparam MAX_ARG_NUMBER 最大参数数量 / Maximum argument count.
+ * @tparam MAX_ARG_NUMBER 参数上限，含命令名。超限拒绝执行。
+ *         Argument limit including the command name. Excess arguments reject the command.
  * @tparam MAX_HISTORY_NUMBER 最大历史记录数量 / Maximum history entry count.
  */
 template <size_t READ_BUFF_SIZE = 32, size_t MAX_LINE_SIZE = READ_BUFF_SIZE,
@@ -79,7 +80,48 @@ class Terminal
     return nullptr;
   }
 
+  // 满批次立即提交。后端无法继续接收时不在 Timer 上等待。
+  // Submit full batches immediately. Never wait for backend space in the timer.
+  void WriteOutput(ConstRawData data)
+  {
+    const auto* next = static_cast<const uint8_t*>(data.addr_);
+    size_t remaining = data.size_;
+    while (remaining != 0U && write_stream_.Acquire() == ErrorCode::OK)
+    {
+      const size_t space = write_stream_.EmptySize();
+      const size_t count = remaining < space ? remaining : space;
+      if (count == 0U || write_stream_.Write(ConstRawData(next, count)) != ErrorCode::OK)
+      {
+        break;
+      }
+      next += count;
+      remaining -= count;
+      if (count == space && write_stream_.Commit() != ErrorCode::OK)
+      {
+        break;
+      }
+    }
+    if (remaining != 0U)
+    {
+      dropped_output_bytes_.fetch_add(static_cast<uint32_t>(remaining),
+                                      std::memory_order_relaxed);
+    }
+  }
+
+  std::atomic<uint32_t> dropped_output_bytes_{0U};
+
  public:
+  /**
+   * @brief 终端未能加入写队列的字节数，不含后端丢弃或命令自行写入的内容。
+   *        Terminal bytes rejected before enqueue, excluding backend drops and
+   *        writes made separately by commands.
+   * @return 累计字节数，按 32 位回绕 / Cumulative byte count modulo 2^32.
+   */
+  [[nodiscard]] uint32_t GetDroppedOutputBytes() const
+  {
+    return dropped_output_bytes_.load(std::memory_order_relaxed);
+  }
+
   /**
    * @brief 终端换行模式 / Terminal line ending mode.
    */
@@ -113,7 +155,7 @@ class Terminal
         MODE(MODE),
         read_port_(read_port),
         write_port_(write_port),
-        write_stream_(write_port_, WriteOperation()),
+        write_stream_(write_port_, WriteOperation(), false),
         ramfs_(ramfs),
         current_dir_(current_dir ? current_dir : &ramfs_.root_)
   {
