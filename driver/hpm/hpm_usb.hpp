@@ -162,20 +162,19 @@ class HPMUSBController : public USB::EndpointPool
    */
   bool FlushAll();
 
+  /// 初始化或软复位后恢复控制器寄存器与 EP0 dQH 能力字 / Initialize or restore
+  /// controller registers and EP0 dQH capabilities after soft reset
+  void InitControllerRegs();
+
   /// 未结束的停止的检查周期（us）/ Check period of pending stops (us)
   static constexpr uint32_t POLL_US = 100U;
-  /**
-   * @brief 启动控制器自带的 GPTIMER0（重复，POLL_US）/ Start the controller's own
-   *        GPTIMER0 (repeating, POLL_US)
-   * @note 第一个停止转为未结束时调用；它的中断就是本控制器的中断，owner 在里面推进停止。
-   *       挂起时没有 SOF，只有它的中断。
-   *       Called when the first stop becomes pending; its interrupt is this
-   *       controller's, in which the owner advances the stops. While suspended there is
-   *       no SOF and its interrupt is the only one.
-   */
+  /// 按 pending_stops_ / pending_appends_ / reset_flush_pending_ 启停 GPTIMER0 /
+  /// Start or stop GPTIMER0 according to pending work flags
+  void SyncPollTimer();
+  /// 启动控制器自带的 GPTIMER0（重复，POLL_US）/ Start the controller's own
+  /// GPTIMER0 (repeating, POLL_US)
   void StartPollTimer();
-  /// 停止 GPTIMER0 并清 TI0；最后一个停止结束时调用 / Stop GPTIMER0 and clear TI0;
-  /// called when the last stop ends
+  /// 停止 GPTIMER0 并清 TI0 / Stop GPTIMER0 and clear TI0
   void StopPollTimer();
 
   /// 本对象的队列头表；2048 字节对齐（ENDPTLISTADDR）/ This object's dQH list; 2048-byte
@@ -192,9 +191,17 @@ class HPMUSBController : public USB::EndpointPool
    *       up to TD_POOL (construction fails beyond it).
    */
   TransferDescriptor td_[TD_POOL] = {};
-  uint8_t td_used_ = 0U;  ///< 已取走的 dTD 个数；仅构造 / dTDs taken; construction only
-  USB_Type* const regs_;  ///< 寄存器块；构造时写 / Register block
-  const uint32_t irq_;    ///< 中断号；Mask/Unmask/Pend 读 / Interrupt number
+  uint8_t td_used_ = 0U;   ///< 已取走的 dTD 个数；仅构造 / dTDs taken; construction only
+  USB_Type* const regs_;   ///< 寄存器块；构造时写 / Register block
+  const uint32_t irq_;     ///< 中断号；Mask/Unmask/Pend 读 / Interrupt number
+  const bool high_speed_;  ///< 以高速枚举 / Enumerate at high speed
+  /// HaltController 软复位亦失败时的锁存故障（硬件复位前拒绝重连）/ Latched when
+  /// halt and soft reset both fail; blocks reconnect until hardware reset
+  bool controller_fault_ = false;
+  /// 轮询定时器是否在运行 / Whether GPTIMER0 polling is running
+  bool poll_running_ = false;
+  /// 总线复位 FLUSH 重试进行中 / Bus-reset FlushAll retry pending
+  bool reset_flush_pending_ = false;
   /// IN 端点对象，下标为端点号；构造时写，之后只读 / IN endpoint objects by number;
   /// written at construction, read-only afterwards
   HPMUSBEndpoint* in_[MAX_ENDPOINTS] = {};
@@ -203,6 +210,8 @@ class HPMUSBController : public USB::EndpointPool
   HPMUSBEndpoint* out_[MAX_ENDPOINTS] = {};
   /// 停止未结束的端点数；仅 owner / Endpoints whose stop is pending; owner only
   uint8_t pending_stops_ = 0U;
+  /// ATDTW 失败待恢复的追加端点数；仅 owner / Endpoints with deferred append recovery
+  uint8_t pending_appends_ = 0U;
 
  private:
   friend class HPMUSBEndpoint;
@@ -341,13 +350,18 @@ class HPMUSBDevice : public HPMUSBController,
   void SetAddress(uint8_t address, AddressStage stage) override;
   /**
    * @brief 断开、静止，再接上总线 / Detach, quiesce and attach again
-   * @note 返回后硬件上没有任何请求，之后每个 StopHardware 立即返回 ABORTED。只做前半段
-   *       （HaltController、detach_.OnHalted(true)），不等待；断开保持 RESET_DETACH_MS
-   *       由 detach_ 按节拍计时，到点后 owner 接上，主机才会复位总线。
-   *       Afterwards no request is on the hardware, and every later StopHardware returns
-   *       ABORTED at once. First half only (HaltController, detach_.OnHalted(true)), no
-   *       wait; the detach lasts RESET_DETACH_MS, counted on the tick by detach_, and the
-   *       owner attaches once it has passed, so that the host resets the bus.
+   * @note HaltController() 成功时硬件上没有任何请求，之后每个 StopHardware 立即返回
+   *       ABORTED；若停机失败则锁存 controller_fault_ 并保持断开至硬复位，未停稳的端点
+   *       保留 stop_failed_（直驱 DMA 槽继续钉住）。只做前半段（HaltController、
+   *       detach_.OnHalted(true)），不等待；断开保持 RESET_DETACH_MS 由 detach_ 按节拍
+   *       计时，到点后 owner 接上，主机才会复位总线。
+   *       When HaltController() succeeds, StopHardware() returns ABORTED at once; if
+   *       halting fails, controller_fault_ is latched and the controller stays detached
+   *       until hardware reset while failed endpoints keep stop_failed_ (keeping
+   *       direct-DMA slots pinned). First half only (HaltController,
+   *       detach_.OnHalted(true)), no wait; the detach lasts RESET_DETACH_MS, counted on
+   *       the tick by detach_, and the owner attaches once it has passed, so that the
+   *       host resets the bus.
    */
   void ResetController(bool in_isr) override;
   /// @}
@@ -359,16 +373,22 @@ class HPMUSBDevice : public HPMUSBController,
   /**
    * @brief 断开总线，让硬件不再为任何端点工作，作废未结束的停止 / Detach, make the
    *        hardware stop working for every endpoint and void the pending stops
-   * @note StopController 和 ResetController 共用。
-   *       Shared by StopController and ResetController.
+   * @note StopController 和 ResetController 共用；若 FlushAll 失败则尝试 USBCMD.RST
+   *       软复位并重配寄存器，仍失败则锁存 controller_fault_。
+   *       Shared by StopController and ResetController; falls back to USBCMD.RST soft
+   *       reset on FlushAll failure and latches controller_fault_ if reset fails.
+   * @return 控制器已停稳 / true if hardware quiesced
    */
-  void HaltController();
+  bool HaltController();
   /// 清状态、打开中断源、接上总线；调用者：StartController、ResetController、
   /// ServiceHardware（到点的接上）/ Clear the status, enable the interrupt sources and
   /// attach; callers: StartController, ResetController, ServiceHardware (a due attach)
   void Attach();
   /// 总线复位的收尾（URI）/ Wind-up of a bus reset (URI)
   void OnUsbReset(bool in_isr);
+  /// FlushAll 成功后完成总线复位的端口与端点清理 / Complete bus-reset port/endpoint
+  /// cleanup once FlushAll succeeds
+  void FinishResetSetup(bool in_isr);
   /**
    * @brief 按 dTD 令牌报告硬件上有请求的各端点的完成，同号先 IN 后 OUT / Report the
    *        completions of every endpoint with requests on the hardware by the dTD tokens,
@@ -391,14 +411,14 @@ class HPMUSBDevice : public HPMUSBController,
   /**
    * @brief 总线复位时当场结束所有未结束的停止 / End every pending stop now at a bus
    *        reset
-   * @note 复位期间总线上没有包，FlushAll 由芯片定上限；仍不成功的报 TIMEOUT。
-   *       No packet is on the bus during a reset, so FlushAll is bounded by the chip; a
-   *       stop that still fails is reported as TIMEOUT.
+   * @param flushed FlushAll 是否已经成功 / Whether FlushAll already succeeded
    */
-  void FinishPendingStops(bool in_isr);
+  void FinishPendingStops(bool in_isr, bool flushed);
   /// 推进未结束的停止：查 FLUSH、按时间重发或报 TIMEOUT / Advance pending stops: check
   /// the FLUSH, flush again or report TIMEOUT by time
   void AdvanceStops(bool in_isr);
+  /// 推进 ATDTW 失败的追加重装 / Advance deferred append primes whose ATDTW failed
+  void AdvanceAppends(bool in_isr);
 
   /**
    * @brief 最短断开时间 / Minimum detach time
@@ -418,8 +438,13 @@ class HPMUSBDevice : public HPMUSBController,
   USB::DetachTimer detach_{*this, RESET_DETACH_MS};
   /// URI 之后还没有报告复位 / A URI was seen and the reset is not reported yet
   bool reset_pending_ = false;
+  /// 延迟进入 URI 时 PR 已清零且存在状态不确定的 SETUP / Ambiguous SETUP seen on URI
+  /// after PORTSC1.PR already cleared
+  bool ambiguous_reset_setup_ = false;
   /// 已向核心报告挂起、还没有报告恢复 / Suspend reported to the core, resume not yet
   bool suspended_ = false;
+  /// 总线复位 FLUSH 重试起始时刻（us）/ Start time of bus-reset FlushAll retry (us)
+  uint64_t reset_flush_at_us_ = 0U;
 
   /// 已构造的设备，中断入口读 / The constructed device, read by the interrupt entry
   static inline HPMUSBDevice* device_ = nullptr;
@@ -695,12 +720,20 @@ class HPMUSBEndpoint : public USB::PipelinedEndpoint
   /// 硬件上没有请求了：清计数、覆盖区复位、结束未结束的停止 / No request on the hardware
   /// any more: clear the count, reset the overlay, end a pending stop
   void ClearRequests();
+  /// 写覆盖区并写 ENDPTPRIME（不改 queued_ 与 ENDPTCOMPLETE）/ Write overlay and
+  /// ENDPTPRIME without altering queued_ or ENDPTCOMPLETE
+  void PrimeOverlay(HPMUSBController::TransferDescriptor& td);
   /// 空端点装入：写覆盖区、清完成位、写 ENDPTPRIME / Prime an empty endpoint: write the
   /// overlay, clear the completion bit, write ENDPTPRIME
   void Prime(HPMUSBController::TransferDescriptor& td);
   /// 更早的请求还在硬件上时按 ATDTW 步骤追加到最后一个之后 / Append behind the last one
   /// with the ATDTW procedure while earlier requests are on the hardware
   void Append(HPMUSBController::TransferDescriptor& td);
+  /// 清除延迟追加恢复标记 / Clear deferred append-recovery tracking
+  void ClearAppendPending();
+  /// 推进延迟的追加补装；超时仍卡死返回 false / Advance deferred append; returns false
+  /// if ATDTW recovery exceeds STOP_TIMEOUT_US
+  bool AdvanceAppend(bool in_isr);
   /// 按先后报告已退役的 dTD，遇到还在活动的就停 / Report the retired dTDs in order,
   /// stopping at one still active
   void Complete(bool in_isr);
@@ -734,6 +767,9 @@ class HPMUSBEndpoint : public USB::PipelinedEndpoint
   uint8_t queued_ = 0U;
   /// 最早那个请求的 dTD（环上的下标）/ The dTD of the earliest request (ring index)
   uint8_t head_ = 0U;
+  /// PrimeOverlay 调用代次，防止 Complete 回调重启动后重复装入 / PrimeOverlay
+  /// generation to prevent AdvanceAppend from re-priming after callback restart
+  uint8_t prime_gen_ = 0U;
   /**
    * @brief 调用内停掉多个请求时，第一个之后各请求的结果，按先后 / Outcomes of the
    *        requests after the first when one call stopped several, in order
@@ -757,6 +793,10 @@ class HPMUSBEndpoint : public USB::PipelinedEndpoint
   bool reflushed_ = false;
   /// 停止写下的时刻（us）/ Time the stop was issued (us)
   uint64_t stop_at_us_ = 0U;
+  /// Append ATDTW 失败待在 owner 恢复 / Deferred append recovery pending after ATDTW fail
+  bool append_pending_ = false;
+  /// Append 失败起始时刻（us）/ Start time of deferred append recovery (us)
+  uint64_t append_at_us_ = 0U;
   /// @}
 };
 

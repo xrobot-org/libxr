@@ -112,44 +112,13 @@ HPMUSBController::HPMUSBController(
     USB_Type* regs, uint32_t irq, bool high_speed,
     const std::initializer_list<HPMUSBEndpointMemory>& rx_ep_cfgs,
     const std::initializer_list<HPMUSBEndpointMemory>& tx_ep_cfgs)
-    : regs_(regs), irq_(irq)
+    : regs_(regs), irq_(irq), high_speed_(high_speed)
 {
   REQUIRE(rx_ep_cfgs.size() > 0U && rx_ep_cfgs.size() <= MAX_ENDPOINTS);
   REQUIRE(tx_ep_cfgs.size() > 0U && tx_ep_cfgs.size() <= MAX_ENDPOINTS);
 
-  // SDK 的初始化：PHY、控制器复位、设备模式、SLOM（SETUP 用 tripwire 读）、不用中断
-  // 门限。之后保持断开（RS=0），到 StartController 才接上。
-  // The SDK's initialization: PHY, controller reset, device mode, SLOM (SETUPs read with
-  // the tripwire), no interrupt threshold. It stays detached (RS=0) until
-  // StartController.
   usb_dcd_init(regs_);
-  if (high_speed)
-  {
-    regs_->PORTSC1 &= ~USB_PORTSC1_PFSC_MASK;
-  }
-  else
-  {
-    regs_->PORTSC1 |= USB_PORTSC1_PFSC_MASK;
-  }
-  regs_->USBINTR = 0U;
-  for (auto& qh : qh_)
-  {
-    qh.next = NEXT_TERMINATE;
-  }
-  // EP0 OUT 收 SETUP 只看 dQH 的能力字，接上总线之前就写好。
-  // EP0 OUT receives SETUPs from the dQH capabilities alone; written before attaching.
-  qh_[QueueIndex(0U, false)].capabilities =
-      (EP0_PACKET << CAP_SIZE_SHIFT) | CAP_ZLT_OFF | CAP_IOS;
-  qh_[QueueIndex(0U, true)].capabilities = (EP0_PACKET << CAP_SIZE_SHIFT) | CAP_ZLT_OFF;
-  usb_dcd_set_edpt_list_addr(regs_, DmaAddress(qh_));
-  // 非控制端点两个方向的类型都不能是控制（复位值）。
-  // Neither direction of a non-control endpoint may keep the control type (the reset
-  // value).
-  for (uint8_t i = 1U; i < MAX_ENDPOINTS; ++i)
-  {
-    regs_->ENDPTCTRL[i] =
-        (TYPE_BULK << CTRL_TYPE_SHIFT) | ((TYPE_BULK << CTRL_TYPE_SHIFT) << IN_SHIFT);
-  }
+  InitControllerRegs();
 
   auto rx = rx_ep_cfgs.begin();
   auto tx = tx_ep_cfgs.begin();
@@ -185,11 +154,13 @@ HPMUSBController::HPMUSBController(
 
 bool HPMUSBController::FlushAll()
 {
-  // SDK usb_dcd_bus_reset 的握手：等装入结束，全部 FLUSH，等 FLUSH 和 STAT 清零；FLUSH
-  // 之后 STAT 仍为 1 的再 FLUSH。实测复位期间 8.36~8.48 us、挂起中 0.69~0.73 us。
+  // SDK usb_dcd_bus_reset 的握手：等装入结束，全部 FLUSH，等 PRIME/FLUSH/STAT 在 ATDTW
+  // 保护下全部归零；FLUSH 之后 STAT 仍为 1 的再 FLUSH。实测复位期间 8.36~8.48 us、挂起中
+  // 0.69~0.73 us。
   // The handshake of the SDK's usb_dcd_bus_reset: wait for primes, flush everything,
-  // wait for FLUSH and STAT to clear; flush again what STAT still shows after a FLUSH.
-  // Measured 8.36-8.48 us during a reset and 0.69-0.73 us while suspended.
+  // wait for PRIME, FLUSH, and STAT to read 0 under USBCMD.ATDTW; flush again what STAT
+  // still shows after a FLUSH. Measured 8.36-8.48 us during a reset and 0.69-0.73 us
+  // while suspended.
   const uint64_t start = NowUs();
   while (regs_->ENDPTPRIME != 0U)
   {
@@ -201,13 +172,17 @@ bool HPMUSBController::FlushAll()
   regs_->ENDPTFLUSH = 0xFFFFFFFFUL;
   while (true)
   {
+    regs_->USBCMD |= USB_USBCMD_ATDTW_MASK;
+    const uint32_t prime = regs_->ENDPTPRIME;
     const uint32_t flushing = regs_->ENDPTFLUSH;
     const uint32_t ready = regs_->ENDPTSTAT;
-    if (flushing == 0U && ready == 0U)
+    const bool valid = (regs_->USBCMD & USB_USBCMD_ATDTW_MASK) != 0U;
+    regs_->USBCMD &= ~USB_USBCMD_ATDTW_MASK;
+    if (prime == 0U && flushing == 0U && ready == 0U && valid)
     {
       return true;
     }
-    if (flushing == 0U)
+    if (flushing == 0U && ready != 0U)
     {
       regs_->ENDPTFLUSH = ready;
     }
@@ -303,10 +278,19 @@ void HPMUSBDevice::StartController(bool in_isr, bool in_owner)
   {
     MaskInterrupt();
   }
+  if (controller_fault_)
+  {
+    if (!in_owner)
+    {
+      UnmaskInterrupt();
+    }
+    return;
+  }
   // 断开时间未到时只记下"要接上"并使能中断线，到点后 owner 接上；已接上且 RS=1 时不重复
-  // 覆盖 USBINTR/USBSTS 与软件标志。
+  // 覆盖 USBINTR，避免清掉 GPTIMER0 轮询中断。
   // While the detach time has not passed only "attach wanted" is recorded and the line
-  // enabled; skip Attach() when already connected (RS=1) so USBSTS/flags are preserved.
+  // enabled; skip re-attaching when already connected (RS=1) so USBINTR.TIE0 stays
+  // intact.
   if (detach_.WantAttach() && (regs_->USBCMD & USB_USBCMD_RS_MASK) == 0U)
   {
     reset_pending_ = false;
@@ -322,14 +306,14 @@ void HPMUSBDevice::StartController(bool in_isr, bool in_owner)
 void HPMUSBDevice::Attach()
 {
   regs_->USBSTS = regs_->USBSTS;
-  regs_->USBINTR = INTERRUPTS;
+  regs_->USBINTR = INTERRUPTS | (poll_running_ ? USB_USBINTR_TIE0_MASK : 0U);
   usb_dcd_connect(regs_);
 }
 
 void HPMUSBDevice::StopController(bool in_isr)
 {
   UNUSED(in_isr);
-  HaltController();
+  (void)HaltController();
   regs_->USBINTR = 0U;
   (void)detach_.OnHalted(false);
 }
@@ -348,6 +332,68 @@ bool HPMUSBDevice::PendInterrupt()
   return true;
 }
 
+void HPMUSBController::InitControllerRegs()
+{
+  // 运行期从 USBCMD.RST 恢复后不调用带无界等待的 usb_dcd_init()；仅执行有界寄存器配置并
+  // 保持断开（RS=0），到 StartController 才接上。
+  // Runtime controller recovery after USBCMD.RST must not call usb_dcd_init() (which
+  // has unbounded PHY/reset waits); apply bounded register init and keep detached (RS=0).
+  regs_->USBINTR = 0U;
+  // SLOM=0（开启 Setup Lockout，与 HPM5300 SDK usb_dcd_init 一致），配合 HandleSetup 中的
+  // SUTW 伴随行程开关（tripwire）防止并发 SETUP 撕裂。
+  // Keep SLOM=0 (Setup Lockout On, matching HPM5300 SDK usb_dcd_init) and pair with
+  // the SUTW tripwire in HandleSetup() against concurrent SETUP tearing.
+  regs_->USBMODE = (regs_->USBMODE & ~(USB_USBMODE_CM_MASK | USB_USBMODE_SLOM_MASK |
+                                       USB_USBMODE_ES_MASK)) |
+                   USB_USBMODE_CM_SET(2U);
+  regs_->PORTSC1 &= ~(USB_PORTSC1_STS_MASK | USB_PORTSC1_PTW_MASK);
+  if (high_speed_)
+  {
+    regs_->PORTSC1 &= ~USB_PORTSC1_PFSC_MASK;
+  }
+  else
+  {
+    regs_->PORTSC1 |= USB_PORTSC1_PFSC_MASK;
+  }
+  regs_->USBCMD &= ~USB_USBCMD_ITC_MASK;
+  regs_->OTGSC |= USB_OTGSC_VD_MASK;
+  for (auto& qh : qh_)
+  {
+    qh.next = NEXT_TERMINATE;
+    qh.token = 0U;
+  }
+  // EP0 OUT 收 SETUP 只看 dQH 的能力字，接上总线之前就写好。
+  // EP0 OUT receives SETUPs from the dQH capabilities alone; written before attaching.
+  qh_[QueueIndex(0U, false)].capabilities =
+      (EP0_PACKET << CAP_SIZE_SHIFT) | CAP_ZLT_OFF | CAP_IOS;
+  qh_[QueueIndex(0U, true)].capabilities = (EP0_PACKET << CAP_SIZE_SHIFT) | CAP_ZLT_OFF;
+  usb_dcd_set_edpt_list_addr(regs_, DmaAddress(qh_));
+  // 非控制端点两个方向的类型都不能是控制（复位值）。
+  // Neither direction of a non-control endpoint may keep the control type (the reset
+  // value).
+  for (uint8_t i = 1U; i < MAX_ENDPOINTS; ++i)
+  {
+    regs_->ENDPTCTRL[i] =
+        (TYPE_BULK << CTRL_TYPE_SHIFT) | ((TYPE_BULK << CTRL_TYPE_SHIFT) << IN_SHIFT);
+  }
+}
+
+void HPMUSBController::SyncPollTimer()
+{
+  const bool need =
+      pending_stops_ != 0U || pending_appends_ != 0U || reset_flush_pending_;
+  if (need && !poll_running_)
+  {
+    StartPollTimer();
+    poll_running_ = true;
+  }
+  else if (!need && poll_running_)
+  {
+    StopPollTimer();
+    poll_running_ = false;
+  }
+}
+
 void HPMUSBDevice::SetAddress(uint8_t address, AddressStage stage)
 {
   // USBADRA：地址先暂存，EP0 的状态 IN 被 ACK 时才生效。
@@ -358,15 +404,30 @@ void HPMUSBDevice::SetAddress(uint8_t address, AddressStage stage)
   }
 }
 
-void HPMUSBDevice::HaltController()
+bool HPMUSBDevice::HaltController()
 {
-  // 断开之后总线上没有包，FlushAll 只取决于芯片。硬件上不再有请求：未结束的停止作废、不再
-  // 报告，之后每个 StopHardware 立即返回 ABORTED。
-  // Detached, no packet is on the bus and FlushAll depends on the chip alone. The
-  // hardware holds no request any more: pending stops are void and reported no more, and
-  // every later StopHardware returns ABORTED at once.
   regs_->USBCMD &= ~USB_USBCMD_RS_MASK;
-  (void)FlushAll();
+  regs_->USBINTR = 0U;
+  StopPollTimer();
+  poll_running_ = false;
+  if (controller_fault_)
+  {
+    return false;
+  }
+  bool halted = FlushAll();
+  if (!halted)
+  {
+    regs_->USBCMD |= USB_USBCMD_RST_MASK;
+    if (Spin([this]() { return (regs_->USBCMD & USB_USBCMD_RST_MASK) == 0U; }))
+    {
+      InitControllerRegs();
+      halted = true;
+    }
+  }
+  if (!halted)
+  {
+    controller_fault_ = true;
+  }
   regs_->ENDPTSETUPSTAT = regs_->ENDPTSETUPSTAT;
   regs_->ENDPTCOMPLETE = regs_->ENDPTCOMPLETE;
   regs_->ENDPTNAK = regs_->ENDPTNAK;
@@ -374,26 +435,45 @@ void HPMUSBDevice::HaltController()
   {
     for (HPMUSBEndpoint* ep : {in_[i], out_[i]})
     {
-      if (ep != nullptr)
+      if (ep == nullptr)
       {
-        ep->queued_ = 0U;
-        ep->further_count_ = 0U;
-        ep->further_next_ = 0U;
-        ep->stopping_ = false;
-        ep->self_stop_ = false;
+        continue;
+      }
+      ep->further_count_ = 0U;
+      ep->further_next_ = 0U;
+      ep->stopping_ = false;
+      ep->self_stop_ = false;
+      ep->append_pending_ = false;
+      if (halted)
+      {
         ep->stop_failed_ = false;
+        ep->queued_ = 0U;
         ep->ResetOverlay();
+      }
+      else if (ep->queued_ != 0U)
+      {
+        // 全局 FlushAll 与软复位均失败时不信任未同步的静止采样：保留描述符与 DMA 槽位。
+        // When both FlushAll and soft reset fail, do not trust unsynchronized Quiescent
+        // reads: keep stop_failed_ and preserve descriptors/DMA slots until hard reset.
+        ep->stop_failed_ = true;
       }
     }
   }
   pending_stops_ = 0U;
-  StopPollTimer();
+  pending_appends_ = 0U;
+  reset_flush_pending_ = false;
+  ambiguous_reset_setup_ = false;
   reset_pending_ = false;
   suspended_ = false;
+  return !controller_fault_;
 }
 
 void HPMUSBDevice::ServiceHardware(bool in_isr)
 {
+  if (controller_fault_)
+  {
+    return;
+  }
   // 断开时间已到、要接上：先接上，再读这一轮的快照。
   // The detach time has passed and an attach is wanted: attach first, then take this
   // pass's snapshot.
@@ -416,6 +496,29 @@ void HPMUSBDevice::ServiceHardware(bool in_isr)
   if ((status & USB_USBSTS_URI_MASK) != 0U)
   {
     OnUsbReset(in_isr);
+    if (reset_flush_pending_)
+    {
+      return;
+    }
+  }
+  else if (reset_flush_pending_)
+  {
+    if (FlushAll())
+    {
+      FinishResetSetup(in_isr);
+    }
+    else if (NowUs() - reset_flush_at_us_ >= HPMUSBEndpoint::STOP_TIMEOUT_US)
+    {
+      reset_flush_pending_ = false;
+      SyncPollTimer();
+      FinishPendingStops(in_isr, false);
+      NotifyStopFailed();
+      return;
+    }
+    else
+    {
+      return;
+    }
   }
   if (reset_pending_ && (regs_->PORTSC1 & USB_PORTSC1_PR_MASK) == 0U)
   {
@@ -427,6 +530,10 @@ void HPMUSBDevice::ServiceHardware(bool in_isr)
   }
   regs_->ENDPTCOMPLETE = regs_->ENDPTCOMPLETE;
   HandleCompletions(in_isr);
+  if (pending_appends_ != 0U)
+  {
+    AdvanceAppends(in_isr);
+  }
   if (pending_stops_ != 0U)
   {
     AdvanceStops(in_isr);
@@ -455,15 +562,42 @@ void HPMUSBDevice::ServiceHardware(bool in_isr)
 
 void HPMUSBDevice::OnUsbReset(bool in_isr)
 {
-  // 控制器在复位时已清掉非 EP0 端点的使能，但不结束传输（实测 URI 后 20 us ENDPTSTAT 仍
-  // 为 1）。这里在复位持续期内做 SDK usb_dcd_bus_reset 的握手（实测 8.4 us，结束时 PR 仍
-  // 为 1），结束未结束的停止，再清地址和事件。速度到端口回到工作状态时才确定，复位在那时
-  // 报告。
-  // At the reset the controller has cleared the enables of every endpoint but EP0, but
-  // ends no transfer (measured: ENDPTSTAT still 1 20 us after URI). The handshake of the
-  // SDK's usb_dcd_bus_reset runs here within the reset (measured 8.4 us, PR still 1 at
-  // its end), pending stops end, then the address and the events are cleared. The speed
-  // is settled only when the port is operational again, and the reset is reported then.
+  // 先快照 ENDPTSETUPSTAT 再读 PORTSC1.PR，并仅按快照 W1C 清除：防止 PR 判定与
+  // 回写之间复位结束、把刚到的枚举 SETUP 误清。确认整段都在 PR=1 内清掉的是陈旧
+  // SETUP；若 PR 已清零或跨越复位结束边界，对含 bit0 的快照置歧义标志并交由
+  // ReportReset 通过保留请求 STALL EP0 促使主机重发。
+  // Snapshot ENDPTSETUPSTAT before PORTSC1.PR and W1C-clear only that snapshot so a
+  // fresh SETUP arriving after PR drops is never wiped; re-evaluate ambiguity fresh.
+  const uint32_t setup_stat = regs_->ENDPTSETUPSTAT;
+  Fence();
+  const bool in_reset_before = (regs_->PORTSC1 & USB_PORTSC1_PR_MASK) != 0U;
+  ambiguous_reset_setup_ = false;
+  if (setup_stat != 0U)
+  {
+    regs_->ENDPTSETUPSTAT = setup_stat;
+    Fence();
+    const bool in_reset_after = (regs_->PORTSC1 & USB_PORTSC1_PR_MASK) != 0U;
+    if ((setup_stat & 1U) != 0U && !(in_reset_before && in_reset_after))
+    {
+      ambiguous_reset_setup_ = true;
+    }
+  }
+  if (!FlushAll())
+  {
+    if (!reset_flush_pending_)
+    {
+      reset_flush_pending_ = true;
+      reset_flush_at_us_ = NowUs();
+    }
+    suspended_ = false;
+    SyncPollTimer();
+    return;
+  }
+  FinishResetSetup(in_isr);
+}
+
+void HPMUSBDevice::FinishResetSetup(bool in_isr)
+{
   for (uint8_t i = 1U; i < MAX_ENDPOINTS; ++i)
   {
     regs_->ENDPTCTRL[i] =
@@ -471,19 +605,41 @@ void HPMUSBDevice::OnUsbReset(bool in_isr)
   }
   regs_->ENDPTNAK = regs_->ENDPTNAK;
   regs_->ENDPTNAKEN = 0U;
-  regs_->ENDPTSETUPSTAT = regs_->ENDPTSETUPSTAT;
+  const uint32_t setup_stat = regs_->ENDPTSETUPSTAT;
+  Fence();
+  if (setup_stat != 0U && (regs_->PORTSC1 & USB_PORTSC1_PR_MASK) != 0U)
+  {
+    regs_->ENDPTSETUPSTAT = setup_stat;
+    Fence();
+    if ((setup_stat & 1U) != 0U && (regs_->PORTSC1 & USB_PORTSC1_PR_MASK) == 0U)
+    {
+      ambiguous_reset_setup_ = true;
+    }
+  }
   regs_->ENDPTCOMPLETE = regs_->ENDPTCOMPLETE;
-  FinishPendingStops(in_isr);
+  FinishPendingStops(in_isr, true);
   regs_->DEVICEADDR = 0U;
+  reset_flush_pending_ = false;
   reset_pending_ = true;
   suspended_ = false;
+  SyncPollTimer();
 }
 
 void HPMUSBDevice::ReportReset(bool in_isr)
 {
   reset_pending_ = false;
+  const bool stall_ambiguous = ambiguous_reset_setup_;
+  ambiguous_reset_setup_ = false;
   const uint32_t speed = USB_PORTSC1_PSPD_GET(regs_->PORTSC1);
   OnBusReset(in_isr, speed == PSPD_HIGH ? USB::Speed::HIGH : USB::Speed::FULL);
+  if (stall_ambiguous && (regs_->ENDPTSETUPSTAT & 1U) == 0U)
+  {
+    // 延迟进入 URI 时 PR 已清零且 ENDPTSETUPSTAT 置位：无法区分陈旧与新 SETUP，
+    // 清掉后通过保留类型请求 STALL EP0，促使主机立即重发。
+    // URI arrived after PR cleared with ENDPTSETUPSTAT set: cannot distinguish stale
+    // vs fresh SETUP; after clearing it, STALL EP0 via reserved request so host retries.
+    OnSetup(in_isr, USB::SetupPacket{0x60U, 0U, 0U, 0U, 0U});
+  }
 }
 
 void HPMUSBDevice::ReportFrame(bool in_isr)
@@ -534,7 +690,11 @@ void HPMUSBDevice::HandleSetup(bool in_isr)
   // At a SETUP the controller clears ENDPTSTAT of both EP0 directions itself (measured
   // at most 0.47 us) and writes no dTD back. Wait for that, then, by the ordering
   // contract, report EP0 requests that retired and end EP0's pending stops first.
-  (void)Spin([this]() { return (regs_->ENDPTSTAT & EP0_BITS) == 0U; });
+  if (!Spin([this]() { return (regs_->ENDPTSTAT & EP0_BITS) == 0U; }))
+  {
+    NotifyStopFailed();
+    return;
+  }
   for (HPMUSBEndpoint* ep : {in_[0], out_[0]})
   {
     if (ep == nullptr || ep->queued_ == 0U || ep->stop_failed_)
@@ -554,15 +714,17 @@ void HPMUSBDevice::HandleSetup(bool in_isr)
     }
     ep->Complete(in_isr);
   }
-  // Setup tripwire（USBMODE.SLOM=1）：清 SETUPSTAT，置 SUTW，拷出 SETUP，SUTW 仍为 1 才算
-  // 拷完整；期间又来了 SETUP 就再拷一次（SDK hpm_usb_regs.h USBCMD.SUTW）。
-  // Setup tripwire (USBMODE.SLOM=1): clear SETUPSTAT, set SUTW, copy the SETUP; the copy
-  // is whole only if SUTW is still 1; a SETUP arriving meanwhile is copied again (SDK
-  // hpm_usb_regs.h USBCMD.SUTW).
+  // Setup tripwire（USBMODE.SLOM=0 锁定模式 + SUTW 校验）：清 SETUPSTAT，置 SUTW，
+  // 拷出 SETUP，SUTW 仍为 1 才算拷完整；期间又来了 SETUP 就再拷一次（SDK hpm_usb_regs.h
+  // USBCMD.SUTW）。 Setup tripwire (USBMODE.SLOM=0 lockout + SUTW check): clear
+  // SETUPSTAT, set SUTW, copy the SETUP; the copy is whole only if SUTW is still 1; a
+  // SETUP arriving meanwhile is copied again (SDK hpm_usb_regs.h USBCMD.SUTW).
   uint32_t words[2] = {};
   const QueueHead& qh = qh_[QueueIndex(0U, false)];
+  bool setup_ok = false;
   for (uint32_t round = 0; round < RETRY_LIMIT; ++round)
   {
+    bool copied = false;
     regs_->ENDPTSETUPSTAT = 1U;
     for (uint32_t copy = 0; copy < RETRY_LIMIT; ++copy)
     {
@@ -573,14 +735,21 @@ void HPMUSBDevice::HandleSetup(bool in_isr)
       Fence();
       if ((regs_->USBCMD & USB_USBCMD_SUTW_MASK) != 0U)
       {
+        copied = true;
         break;
       }
     }
     regs_->USBCMD &= ~USB_USBCMD_SUTW_MASK;
-    if ((regs_->ENDPTSETUPSTAT & 1U) == 0U)
+    if (copied && (regs_->ENDPTSETUPSTAT & 1U) == 0U)
     {
+      setup_ok = true;
       break;
     }
+  }
+  if (!setup_ok)
+  {
+    OnSetup(in_isr, USB::SetupPacket{0x60U, 0U, 0U, 0U, 0U});
+    return;
   }
   USB::SetupPacket packet = {};
   static_assert(sizeof(packet) == sizeof(words), "SETUP is 8 bytes");
@@ -588,12 +757,8 @@ void HPMUSBDevice::HandleSetup(bool in_isr)
   OnSetup(in_isr, packet);
 }
 
-void HPMUSBDevice::FinishPendingStops(bool in_isr)
+void HPMUSBDevice::FinishPendingStops(bool in_isr, bool flushed)
 {
-  // 在途但没有被停的请求也一并清掉装入：它们随后由复位报告引起的 Close 当场结束。
-  // Requests in flight but not stopped lose their primes too: the Close caused by the
-  // reset report ends them at once afterwards.
-  const bool flushed = FlushAll();
   if (pending_stops_ == 0U)
   {
     return;
@@ -606,7 +771,29 @@ void HPMUSBDevice::FinishPendingStops(bool in_isr)
           !(flushed && ep->FinishStop(in_isr)))
       {
         ep->stop_failed_ = true;
-        ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+        if (ep->self_stop_)
+        {
+          NotifyStopFailed();
+        }
+        else
+        {
+          ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+        }
+      }
+    }
+  }
+}
+
+void HPMUSBDevice::AdvanceAppends(bool in_isr)
+{
+  for (uint8_t i = 0; i < MAX_ENDPOINTS; ++i)
+  {
+    for (HPMUSBEndpoint* ep : {in_[i], out_[i]})
+    {
+      if (ep != nullptr && ep->append_pending_ && !ep->AdvanceAppend(in_isr))
+      {
+        NotifyStopFailed();
+        return;
       }
     }
   }
@@ -625,10 +812,17 @@ void HPMUSBDevice::AdvanceStops(bool in_isr)
       const uint32_t bit = ep->Bit();
       const uint64_t now = NowUs();
       const uint64_t age = now >= ep->stop_at_us_ ? now - ep->stop_at_us_ : 0U;
-      if (age >= HPMUSBEndpoint::STOP_TIMEOUT_US && !ep->self_stop_)
+      if (age >= HPMUSBEndpoint::STOP_TIMEOUT_US)
       {
         ep->stop_failed_ = true;
-        ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+        if (ep->self_stop_)
+        {
+          NotifyStopFailed();
+        }
+        else
+        {
+          ep->OnHardwareComplete(in_isr, 0U, ErrorCode::TIMEOUT);
+        }
       }
       else if ((regs_->ENDPTFLUSH & bit) == 0U && (regs_->ENDPTSTAT & bit) != 0U)
       {
@@ -781,11 +975,37 @@ void HPMUSBEndpoint::CloseHardware(bool in_isr)
   Regs()->ENDPTCTRL[num] &= ~(CTRL_STALL << CtrlShift());
 }
 
+namespace
+{
+bool SampleEndpointTripwire(USB_Type* regs, uint32_t bit, uint32_t rounds, bool& ready,
+                            bool& primed)
+{
+  bool tripwire_ok = false;
+  for (uint32_t round = 0U; round < rounds; ++round)
+  {
+    regs->USBCMD |= USB_USBCMD_ATDTW_MASK;
+    primed = (regs->ENDPTPRIME & bit) != 0U;
+    ready = (regs->ENDPTSTAT & bit) != 0U;
+    if ((regs->USBCMD & USB_USBCMD_ATDTW_MASK) != 0U)
+    {
+      tripwire_ok = true;
+      break;
+    }
+  }
+  regs->USBCMD &= ~USB_USBCMD_ATDTW_MASK;
+  return tripwire_ok;
+}
+}  // namespace
+
 bool HPMUSBEndpoint::Quiescent() const
 {
-  const uint32_t bit = Bit();
   auto* regs = Regs();
-  return ((regs->ENDPTFLUSH | regs->ENDPTSTAT | regs->ENDPTPRIME) & bit) == 0U;
+  const uint32_t bit = Bit();
+  bool ready = false;
+  bool primed = false;
+  return (regs->ENDPTFLUSH & bit) == 0U &&
+         SampleEndpointTripwire(regs, bit, RETRY_LIMIT, ready, primed) && !ready &&
+         !primed && (regs->ENDPTFLUSH & bit) == 0U;
 }
 
 bool HPMUSBEndpoint::SpinQuiescent() const
@@ -798,6 +1018,10 @@ ErrorCode HPMUSBEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   UNUSED(in_isr);
   ASSERT_FROM_CALLBACK(queued_ < slots_ && !stopping_, in_isr);
   ASSERT_FROM_CALLBACK(request.length <= MAX_BYTES, in_isr);
+  if (stop_failed_ || controller_.controller_fault_)
+  {
+    return ErrorCode::FAILED;
+  }
   const uint8_t num = Num();
   auto* regs = Regs();
   const uint32_t bit = Bit();
@@ -882,86 +1106,137 @@ ErrorCode HPMUSBEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   return ErrorCode::OK;
 }
 
-void HPMUSBEndpoint::Prime(HPMUSBController::TransferDescriptor& td)
+void HPMUSBEndpoint::PrimeOverlay(HPMUSBController::TransferDescriptor& td)
 {
-  // 覆盖区清 Active/Halted 并指向新 dTD：不清的话控制器接着跑旧覆盖区（实测缺 121 处、
-  // 重 42 处）；剩余字节写成请求长度、当前 dTD 清零，供停止时计数（还没装入时算出 0）。
-  // 本端点此刻没有装入，写覆盖区不会与硬件冲突。上一个请求在报告之后才置的完成位在这里
-  // 清掉。
-  // The overlay gets Active and Halted cleared and points at the new dTD: otherwise the
-  // controller runs on the old overlay (measured 121 gaps and 42 repeats); its bytes left
-  // are set to the request length and the current dTD to 0 for counting at a stop (0
-  // comes out before the load). Nothing is primed on this endpoint now, so the overlay
-  // write meets no hardware update. A completion bit of the previous request set after
-  // its report is cleared here.
-  auto* regs = Regs();
-  const uint32_t bit = Bit();
+  ++prime_gen_;
   auto& qh = Qh();
   qh.current = 0U;
   qh.token = td.length << TOKEN_BYTES_SHIFT;
   qh.next = DmaAddress(&td);
-  regs->ENDPTCOMPLETE = bit;
   Fence();
+  Regs()->ENDPTPRIME = Bit();
+  Fence();
+}
+
+void HPMUSBEndpoint::Prime(HPMUSBController::TransferDescriptor& td)
+{
+  ClearAppendPending();
+  Regs()->ENDPTCOMPLETE = Bit();
   queued_ = 1U;
-  regs->ENDPTPRIME = bit;
+  PrimeOverlay(td);
+}
+
+void HPMUSBEndpoint::ClearAppendPending()
+{
+  if (!append_pending_)
+  {
+    return;
+  }
+  append_pending_ = false;
+  --controller_.pending_appends_;
+  controller_.SyncPollTimer();
+}
+
+bool HPMUSBEndpoint::AdvanceAppend(bool in_isr)
+{
+  if (queued_ == 0U || stopping_)
+  {
+    ClearAppendPending();
+    return true;
+  }
+  bool ready = false;
+  bool primed = false;
+  const bool tripwire_ok =
+      SampleEndpointTripwire(Regs(), Bit(), RETRY_LIMIT * 4U, ready, primed);
+  if (tripwire_ok && ready)
+  {
+    ClearAppendPending();
+    return true;
+  }
+  if (tripwire_ok && !ready && !primed)
+  {
+    // 已通过 ATDTW 确认链完全停止：先收割已退役的
+    // dTD，再为首个仍活动的请求重新装入覆盖区。若 Complete 回调已重新装入，
+    // 跳过重复 PrimeOverlay；若触发了新的 append_pending_，留待下轮接续。
+    // Chain confirmed stopped under ATDTW: clear append_pending_ and harvest
+    // retired dTDs first; only prime head_ if Complete() did not already prime
+    // or re-arm append recovery.
+    const uint8_t gen = prime_gen_;
+    ClearAppendPending();
+    Complete(in_isr);
+    if (queued_ == 0U || stopping_ || stop_failed_ || controller_.controller_fault_ ||
+        prime_gen_ != gen || append_pending_)
+    {
+      return true;
+    }
+    PrimeOverlay(Td(head_));
+    return true;
+  }
+  if (NowUs() - append_at_us_ >= STOP_TIMEOUT_US)
+  {
+    // 超时后立刻锁定 stop_failed_，避免 NotifyStopFailed 生效前同轮后续请求越过前序 dTD
+    // 装入。 Latch stop_failed_ before releasing append_pending_ so same-pass StartNext
+    // cannot prime past the stalled request before recovery resets the controller.
+    stop_failed_ = true;
+    ClearAppendPending();
+    return false;
+  }
+  return true;
 }
 
 void HPMUSBEndpoint::Append(HPMUSBController::TransferDescriptor& td)
 {
-  // 往已装入的端点追加（SDK hpm_usb_regs.h USBCMD.ATDTW，即手册的 add dTD tripwire
-  // 步骤）：先把新 dTD 接到最后一个后面；装入还在进行（PRIME 为 1）就结束；否则置
-  // ATDTW、读 ENDPTSTAT、确认 ATDTW 仍为 1（控制器在危险区会清它，清了就重来），再清
-  // ATDTW。读到的 STAT 为 1 说明控制器还在这条链上，会接着做新 dTD；为 0 说明更早的都
-  // 已退役、链已经停了，新 dTD 按空端点重新装入。本端点的完成位不清：更早的请求的完成
-  // 可能刚刚置位。
-  // Appending to a primed endpoint (USBCMD.ATDTW in the SDK's hpm_usb_regs.h, the
-  // manual's add-dTD-tripwire procedure): link the new dTD behind the last one; done if
-  // the prime is still in progress (PRIME 1); otherwise set ATDTW, read ENDPTSTAT and
-  // check that ATDTW is still 1 (the controller clears it in its hazard region, and then
-  // this repeats), then clear ATDTW. STAT read as 1 means the controller is still on the
-  // list and goes on to the new dTD; 0 means the earlier ones retired and the list
-  // stopped, so the new dTD is primed as on an empty endpoint. This endpoint's completion
-  // bit is not cleared: an earlier request's completion may have just set it.
-  auto* regs = Regs();
-  const uint32_t bit = Bit();
   auto& previous = Td(RingAt(head_, static_cast<uint8_t>(queued_ - 1U)));
   Fence();
   previous.next = DmaAddress(&td);
   Fence();
-  if ((regs->ENDPTPRIME & bit) != 0U)
+  ++queued_;
+  if (append_pending_ || stop_failed_)
   {
-    ++queued_;
+    // 队列前端已有待恢复的追加：后续请求仅挂在队尾，禁止绕过前序请求单独重新装入。
+    // Earlier append recovery is already pending: keep tail linkage only so later slots
+    // never overtake earlier pending requests.
     return;
   }
   bool ready = false;
-  for (uint32_t round = 0U; round < RETRY_LIMIT * 4U; ++round)
+  bool primed = false;
+  const bool tripwire_ok =
+      SampleEndpointTripwire(Regs(), Bit(), RETRY_LIMIT * 4U, ready, primed);
+  if (!tripwire_ok || (!ready && primed))
   {
-    regs->USBCMD |= USB_USBCMD_ATDTW_MASK;
-    ready = (regs->ENDPTSTAT & bit) != 0U;
-    if ((regs->USBCMD & USB_USBCMD_ATDTW_MASK) != 0U)
+    // ATDTW 64 次撞上危险区或 ENDPTPRIME 仍活跃而 STAT 未置位：保留前序链表，交由 owner
+    // 通过 AdvanceAppend() 统一恢复或超时停机。
+    // ATDTW hazard or active ENDPTPRIME with STAT clear: keep linked chain intact and
+    // let owner's AdvanceAppend() finish recovery or fault on timeout.
+    append_pending_ = true;
+    append_at_us_ = NowUs();
+    ++controller_.pending_appends_;
+    controller_.SyncPollTimer();
+    return;
+  }
+  if (ready)
+  {
+    return;
+  }
+  // 链已经停了：从队头到队尾扫描最早仍活动的 dTD 并重新装入；若全部已退役则无需装入。
+  // The list has stopped: scan head-to-tail for the earliest still-active dTD to
+  // re-prime; if none remain active, nothing needs priming.
+  bool has_active = false;
+  uint8_t first_active = 0U;
+  for (uint8_t i = 0U; i < queued_; ++i)
+  {
+    const uint8_t idx = RingAt(head_, i);
+    if ((Td(idx).token & TOKEN_ACTIVE) != 0U)
     {
+      first_active = idx;
+      has_active = true;
       break;
     }
   }
-  regs->USBCMD &= ~USB_USBCMD_ATDTW_MASK;
-  if (ready)
+  if (has_active)
   {
-    ++queued_;
-    return;
+    PrimeOverlay(Td(first_active));
   }
-  // 链已经停了：更早的都已退役（控制器按链的顺序做，它们的完成按先后另行报告），新 dTD
-  // 按空端点装入。覆盖区写给新 dTD，更早的结果只看它们自己的令牌。
-  // The list has stopped: the earlier ones have all retired (the controller works down
-  // the list in order; their completions are reported in order on their own), and the
-  // new dTD is primed as on an empty endpoint. The overlay is written for the new dTD;
-  // the earlier ones' results come from their own tokens only.
-  auto& qh = Qh();
-  qh.current = 0U;
-  qh.token = td.length << TOKEN_BYTES_SHIFT;
-  qh.next = DmaAddress(&td);
-  Fence();
-  ++queued_;
-  regs->ENDPTPRIME = bit;
 }
 
 Endpoint::StopOutcome HPMUSBEndpoint::OutcomeOf(uint8_t which) const
@@ -1005,6 +1280,7 @@ void HPMUSBEndpoint::ClearRequests()
   queued_ = 0U;
   further_count_ = 0U;
   further_next_ = 0U;
+  ClearAppendPending();
   ResetOverlay();
   EndPending();
 }
@@ -1042,6 +1318,7 @@ void HPMUSBEndpoint::Complete(bool in_isr)
 
 void HPMUSBEndpoint::BeginPending()
 {
+  ClearAppendPending();
   if (stopping_)
   {
     return;
@@ -1049,10 +1326,8 @@ void HPMUSBEndpoint::BeginPending()
   stopping_ = true;
   reflushed_ = false;
   stop_at_us_ = NowUs();
-  if (controller_.pending_stops_++ == 0U)
-  {
-    controller_.StartPollTimer();
-  }
+  ++controller_.pending_stops_;
+  controller_.SyncPollTimer();
 }
 
 void HPMUSBEndpoint::EndPending()
@@ -1064,10 +1339,8 @@ void HPMUSBEndpoint::EndPending()
     return;
   }
   stopping_ = false;
-  if (--controller_.pending_stops_ == 0U)
-  {
-    controller_.StopPollTimer();
-  }
+  --controller_.pending_stops_;
+  controller_.SyncPollTimer();
 }
 
 uint8_t HPMUSBEndpoint::TakeOutcomes(StopOutcome (&outcomes)[MAX_SLOTS]) const
@@ -1126,6 +1399,10 @@ Endpoint::StopOutcome HPMUSBEndpoint::StopHardware(bool in_isr)
   if (queued_ == 0U)
   {
     return {ErrorCode::ABORTED, 0U};
+  }
+  if (controller_.controller_fault_)
+  {
+    return {ErrorCode::PENDING, 0U};
   }
   if (stopping_)
   {
@@ -1246,7 +1523,11 @@ void HPMUSBDevice::ResetController(bool in_isr)
   // The detach has to last until the host sees it, or the host does not reset the bus.
   // Only the detach happens here, no wait: detach_ counts RESET_DETACH_MS on the tick
   // and the owner attaches at the start of ServiceHardware once it has passed.
-  HaltController();
+  if (controller_fault_ || !HaltController())
+  {
+    (void)detach_.OnHalted(false);
+    return;
+  }
   if (detach_.OnHalted(true) == USB::DetachTimer::HaltResult::ATTACH_NOW)
   {
     Attach();

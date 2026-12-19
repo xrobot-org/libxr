@@ -114,6 +114,14 @@ class CH32EndpointOtgFs : public USB::SingleEndpoint
  protected:
   void ConfigureHardware(const Config& cfg) override;
   void CloseHardware(bool in_isr) override;
+  /**
+   * @brief 启动一次硬件传输 / Start one hardware transfer
+   * @note 单向端点直接 DMA 不支持 `request.length > mps && (mps & 3U) != 0U` 的多包传输，
+   *       直接返回 `ErrorCode::NOT_SUPPORT`（单包及 4 字节对齐包长照常支持）。
+   *       Direct-DMA single-direction endpoints reject multi-packet transfers with
+   *       `request.length > mps && (mps & 3U) != 0U` via `ErrorCode::NOT_SUPPORT`
+   *       (single-packet and 4-byte-aligned packet sizes remain supported).
+   */
   ErrorCode StartHardware(const HwRequest& request, bool in_isr) override;
   /**
    * @brief 写 NAK；SIE 此刻空闲就收下本端点已锁存的完成并给结果，否则 PENDING
@@ -308,7 +316,9 @@ class CH32EndpointOtgFs : public USB::SingleEndpoint
  * @note 停止，对应 Endpoint::StopHardware 的规则。
  *       停稳的证据：被停请求自己的完成；所有端点共用的 SIE 空闲状态（只作充分证据）；
  *       协议上界是写 NAK 之后经过 STOP_AGE_US（长于任何一包在线上的时间），毫秒节拍挂起
- *       USB 中断，由中断再处理一轮时检查。总线复位和挂起也结束它。本后端不报 TIMEOUT。
+ *       USB 中断，由中断再处理一轮时检查。总线复位和挂起也结束它。非等时端点不报
+ *       TIMEOUT；等时 IN 若在 ISO_STOP_TIMEOUT_US（20000 µs）内未能停稳则报告
+ *       ErrorCode::TIMEOUT 并保留槽位交由控制器复位回收。
  *       缺陷一，完成事件会被改写：INT_ST 只有一份，之后被忙 NAK 的令牌和紧跟着到来的
  *       SETUP 都会改写它（置 IS_NAK、清 TOG_OK）；SOF 中断打开时 SOF 也改写它，所以
  *       SOF 中断不开。IN 包是否发出按端点自己的 toggle 位判断（每轮扫描）；OUT 包在带
@@ -358,7 +368,10 @@ class CH32EndpointOtgFs : public USB::SingleEndpoint
  *       status shared by all endpoints (as sufficient evidence only); the protocol
  *       bound is STOP_AGE_US since NAK was written (longer than any packet on the
  *       wire), checked in the pass the USB interrupt runs when the millisecond tick
- *       pends it. A bus reset and suspend end it too. This backend reports no TIMEOUT.
+ *       pends it. A bus reset and suspend end it too. Non-isochronous endpoints report no
+ *       TIMEOUT; an unsettled isochronous IN stop exceeding ISO_STOP_TIMEOUT_US
+ *       (20000 us) reports ErrorCode::TIMEOUT while keeping the slot pinned until
+ *       controller reset.
  *       Flaw one, completion events are rewritten: there is one INT_ST, and a token
  *       busy-NAKed afterwards as well as a SETUP arriving right after rewrite it
  *       (IS_NAK set, TOG_OK cleared); with the SOF interrupt enabled a SOF rewrites it
@@ -393,6 +406,17 @@ class CH32EndpointOtgHs : public USB::SingleEndpoint
  protected:
   void ConfigureHardware(const Config& cfg) override;
   void CloseHardware(bool in_isr) override;
+  /**
+   * @brief 启动一次硬件传输 / Start one hardware transfer
+   * @note 不支持 `request.length > mps && (mps & 3U) != 0U` 的直达 DMA 多包传输，及 EP0
+   * OUT 单次超过 `max_packet_size` 的接收，均返回 `ErrorCode::NOT_SUPPORT`；EP0 OUT
+   * 实际收包 超过请求长度返回 `ErrorCode::OUT_OF_RANGE`，`stop_failed_` 锁定期间返回
+   * `FAILED`。 Rejects direct-DMA multi-packet transfers with `request.length > mps &&
+   * (mps & 3U) != 0U` and EP0 OUT requests exceeding `max_packet_size` via
+   * `ErrorCode::NOT_SUPPORT`; oversized EP0 OUT packets complete with
+   * `ErrorCode::OUT_OF_RANGE`, and requests while `stop_failed_` is latched fail with
+   * `ErrorCode::FAILED`.
+   */
   ErrorCode StartHardware(const HwRequest& request, bool in_isr) override;
   /**
    * @brief 写 NAK；SIE 此刻空闲就收下本端点已锁存的完成并给结果，否则 PENDING
@@ -497,6 +521,12 @@ class CH32EndpointOtgHs : public USB::SingleEndpoint
    */
   void TransferComplete(bool in_isr, size_t size, bool tog_ok);
 
+  /**
+   * @brief 非 EP0 OUT 与并发 SETUP 竞态导致共享 RX_LEN 不可信时的失败收尾 /
+   *        Fail an active non-EP0 OUT request when a concurrent SETUP poisoned RX_LEN
+   */
+  void FailOutOnSetupRace(bool in_isr);
+
   /// 挂着的批量或中断 IN 包是否已被主机 ACK（自动 toggle 已翻）/ Whether the armed
   /// bulk or interrupt IN packet was ACKed by the host (the auto toggle moved)
   bool InPacketAcked() const;
@@ -534,6 +564,21 @@ class CH32EndpointOtgHs : public USB::SingleEndpoint
   /// 好包之后补上被同号 OUT 挂包吞掉的 IN toggle 推进 / After a good packet, redo an IN
   /// toggle advance lost while the OUT of the same number was armed
   void RepairLostToggle();
+
+  /// 将指定 ep0_dma_ 缓冲前 8 字节拍入 ep0_prev_head_ / Snapshot first 8 bytes of
+  /// ep0_dma_[buf] into ep0_prev_head_ via volatile reads
+  static void SnapshotEp0Head(uint8_t buf);
+  /// 比对 ep0_dma_[buf] 前 8 字节是否已偏离 ep0_prev_head_ / Check via volatile reads
+  /// whether ep0_dma_[buf]'s first 8 bytes differ from ep0_prev_head_
+  static bool Ep0HeadChanged(uint8_t buf);
+
+  /// EP0 IN 双缓冲切 UEP0_DMA 装包并校验 SETUP 竞态（含 pre-EOP 前导快照）/ Stage an
+  /// EP0 IN chunk into inactive ep0_dma_, switch UEP0_DMA, and check SETUP/pre-EOP race
+  bool StageEp0InChunk(const void* data, size_t chunk);
+
+  /// 从隔离的 ep0_dma_ 校验并拷出 EP0 OUT 载荷，越界返回 OUT_OF_RANGE / Validate and copy
+  /// EP0 OUT payload from ep0_dma_, returning OUT_OF_RANGE on oversize packets
+  ErrorCode CopyEp0OutPayload(bool rx_len_suspect, uint16_t& rx_len);
 
   /**
    * @brief 完成所有已被 ACK 而 INT_ST 没报的 IN 包 / Complete every IN packet that was
@@ -630,6 +675,25 @@ class CH32EndpointOtgHs : public USB::SingleEndpoint
   /// 停止已写下、硬件还没有停稳 / The stop was issued and the hardware is not
   /// quiescent yet
   bool stopping_ = false;
+  /// 等时 IN 停止已超时 / Isochronous IN stop timed out
+  bool stop_failed_ = false;
+  /// UEP0_DMA 双缓冲（非当前缓冲用于 CPU 装载 EP0 IN，避免写覆盖并发 SETUP）/
+  /// Ping-pong UEP0_DMA buffers (CPU stages EP0 IN into the inactive buffer so memcpy
+  /// never overwrites an incoming SETUP)
+  alignas(4) static inline uint8_t ep0_dma_[2][64] = {};
+  /// 当前由 UEP0_DMA 指向的缓冲索引（0 或 1）/ Buffer index currently pointed to by
+  /// UEP0_DMA
+  static inline uint8_t ep0_active_buf_ = 0U;
+  /// UEP0_DMA 切换窗口撞上并发 SETUP：丢弃不可信快照并 STALL 恢复 /
+  /// Concurrent SETUP hit the UEP0_DMA switch window: drop untrusted snapshot and STALL
+  static inline bool ep0_setup_corrupted_ = false;
+  /// StageEp0InChunk 切 UEP0_DMA 前对原激活缓冲前 8 字节拍的快照，用于捕获 pre-EOP 期间
+  /// 硬件已写入原缓冲但 UIF_SETUP_ACT 尚未置位的窗口 / Snapshot of old active buffer's
+  /// first 8 bytes before switching UEP0_DMA to catch pre-EOP SETUP DMA before SETUP_ACT
+  alignas(4) static inline uint8_t ep0_prev_head_[8] = {};
+  /// 自上次 SETUP/复位后已切换过 UEP0_DMA，下个 SETUP 到来时需比对 ep0_prev_head_ /
+  /// UEP0_DMA switched since last SETUP/reset; next SETUP must validate ep0_prev_head_
+  static inline bool ep0_switched_ = false;
   /// 写下 NAK 的时刻（µs），stopping_ 时有效 / Time the NAK was written (µs), valid
   /// while stopping_
   uint32_t stop_us_ = 0U;

@@ -1,4 +1,5 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-type-cstyle-cast,performance-no-int-to-ptr)
+#include <atomic>
 #include <cstring>
 
 #include "ch32_usb_dev.hpp"
@@ -159,16 +160,37 @@ void CH32USBOtgHS::ServiceHardware(bool in_isr)
         reinterpret_cast<uintptr_t>(&USBHSD->INT_FG));
     const uint8_t flags = static_cast<uint8_t>(fgst & 0x00FFU);
     const uint8_t int_st = static_cast<uint8_t>(fgst >> 8U);
+    const uint16_t rx_len = USBHSD->RX_LEN;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+    const bool setup_in_flags = (flags & USBHS_UIF_SETUP_ACT) != 0U;
+    const bool bus_rst = (flags & USBHS_UIF_BUS_RST) != 0U;
+    const bool rx_len_suspect = ((flags | USBHSD->INT_FG) & USBHS_UIF_SETUP_ACT) != 0U;
     if (flags == 0U)
     {
       break;
     }
+    USB::SetupPacket setup{};
+    if (setup_in_flags)
+    {
+      if (Ep::ep0_switched_ &&
+          Ep::Ep0HeadChanged(static_cast<uint8_t>(Ep::ep0_active_buf_ ^ 1U)))
+      {
+        Ep::ep0_setup_corrupted_ = true;
+      }
+      if (!Ep::ep0_setup_corrupted_)
+      {
+        // 先抄出刚落入 ep0_dma_ 的 SETUP，避免后续 EP0 完成回调或其后再进包覆盖。
+        // Copy SETUP out of ep0_dma_ first before subsequent EP0 completions run.
+        std::memcpy(&setup, Ep::ep0_dma_[Ep::ep0_active_buf_], sizeof(setup));
+      }
+    }
     // 本轮看到的 UIF_TRANSFER 归事件循环，到本轮末尾才清；期间控制器对其他事务回忙
-    // NAK，寄存器写入和完成报告都不会撞上新事务。
+    // NAK，寄存器写入和完成报告都不会撞上新事务。若同轮出现 BUS_RST，复位前的传输已作废。
     // A UIF_TRANSFER seen in this round belongs to the event loop and is cleared at the
     // end of the round; meanwhile the controller busy-NAKs other transactions, so
-    // register writes and reports cannot collide with a new one.
-    const bool transfer = (flags & USBHS_UIF_TRANSFER) != 0U;
+    // register writes and reports cannot collide with a new one. Any UIF_TRANSFER
+    // co-occurring with BUS_RST belongs to pre-reset state and is ignored.
+    const bool transfer = !bus_rst && (flags & USBHS_UIF_TRANSFER) != 0U;
     Ep::transfer_held_ = transfer;
     const uint8_t token = int_st & USBHS_UIS_TOKEN_MASK;
     const uint8_t ep_num = int_st & USBHS_UIS_ENDP_MASK;
@@ -178,13 +200,15 @@ void CH32USBOtgHS::ServiceHardware(bool in_isr)
     // 1) 总线复位：核心先关闸门、结束全部请求，再把 EP0 置回等待 SETUP。
     // 1) Bus reset: the core closes the gate and ends every request first, then EP0
     //    goes back to waiting for a SETUP.
-    if ((flags & USBHS_UIF_BUS_RST) != 0U)
+    if (bus_rst)
     {
       USBHSD->DEV_AD = 0U;
       // 复位期间总线上没有事务：未结束的停止在报告复位之前结束。
       // No transaction is on the bus during a reset: pending stops end before the reset
       // is reported.
       Ep::FinishQuietStops(in_isr, true, false);
+      Ep::ep0_setup_corrupted_ = false;
+      Ep::ep0_switched_ = false;
       OnBusReset(in_isr, ReadBusSpeed());
       ResetEp0(USBHS_UEP_R_RES_ACK);
       setup_since_reset_ = true;
@@ -211,25 +235,33 @@ void CH32USBOtgHS::ServiceHardware(bool in_isr)
       // traffic alone a status completion never carried it.
       if (token == USBHS_UIS_TOKEN_OUT)
       {
-        // 同一轮还有 SETUP 时，数据包的字节已被 SETUP 覆盖（两者共用 UEP0_DMA 那一块），
-        // 报 FAILED。
-        // With a SETUP in the same round the data packet's bytes were overwritten by the
-        // SETUP (both use the UEP0_DMA block), so it is reported as FAILED.
+        // 从隔离的 ep0_dma_ 拷出数据前、后各查一次 UIF_SETUP_ACT；0 字节状态 OUT 无载荷，
+        // 忽略并发 SETUP 改写的 RX_LEN 并按 0 字节交付。
+        // Double-check UIF_SETUP_ACT around copying payload out of ep0_dma_; a zero-byte
+        // status OUT carries no payload and completes with 0 bytes ignoring RX_LEN.
         Ep* out0 = Ep::map_[0][OUT_IDX];
-        const uint16_t rx_len = USBHSD->RX_LEN;
-        if (out0->transfer_active_ && rx_len > 0U && (flags & USBHS_UIF_SETUP_ACT) != 0U)
+        if (out0->transfer_active_)
         {
-          // 停止未结束的请求已经回调过，这里只结束停止。 / A request whose stop is
-          // pending was called back already; only the stop ends here.
-          const bool stopping = out0->stopping_;
-          out0->EndPending();
-          out0->transfer_active_ = false;
-          out0->OnHardwareComplete(in_isr, 0U,
-                                   stopping ? ErrorCode::ABORTED : ErrorCode::FAILED);
-        }
-        else if (out0->transfer_active_)
-        {
-          out0->TransferComplete(in_isr, rx_len, true);
+          uint16_t len = rx_len;
+          const ErrorCode copy_ec = out0->CopyEp0OutPayload(rx_len_suspect, len);
+          if (copy_ec == ErrorCode::OK)
+          {
+            out0->TransferComplete(in_isr, len, true);
+          }
+          else
+          {
+            const ErrorCode report_ec =
+                (copy_ec == ErrorCode::OUT_OF_RANGE)
+                    ? ErrorCode::OUT_OF_RANGE
+                    : (out0->stopping_ ? ErrorCode::ABORTED : ErrorCode::FAILED);
+            if (copy_ec == ErrorCode::OUT_OF_RANGE)
+            {
+              out0->SetResponse(USBHS_UEP_R_RES_NAK);
+            }
+            out0->EndPending();
+            out0->transfer_active_ = false;
+            out0->OnHardwareComplete(in_isr, 0U, report_ec);
+          }
         }
       }
       else
@@ -238,68 +270,52 @@ void CH32USBOtgHS::ServiceHardware(bool in_isr)
       }
     }
 
-    // 3) SETUP：8 字节先拷出 EP0 的 DMA 块（EP0 两个方向和下一个 SETUP 都写这块）。
-    // 3) SETUP: the 8 bytes are copied out of EP0's DMA block first (both EP0
-    //    directions and the next SETUP write that block).
-    if ((flags & USBHS_UIF_SETUP_ACT) != 0U)
-    {
-      USB::SetupPacket setup{};
-      std::memcpy(&setup, Ep::map_[0][OUT_IDX]->SlotMemory().addr_, sizeof(setup));
-      if (setup_since_reset_)
-      {
-        setup_since_reset_ = false;
-        const USB::Speed speed = ReadBusSpeed();
-        if (speed != GetSpeed())
-        {
-          OnBusReset(in_isr, speed);
-        }
-      }
-      // 先写 NAK，SETUP_ACT 到本轮末尾才清：其间控制器对所有令牌回忙 NAK（CH32V307
-      // 实测，手册只写了 UIF_TRANSFER），控制端点上未结束的停止在交付 SETUP 之前结束，
-      // 交付期间对它的停止当场完成。
-      // NAK is written first and SETUP_ACT is cleared at the end of the round: meanwhile
-      // the controller busy-NAKs every token (measured on a CH32V307; the manual states
-      // it for UIF_TRANSFER only), a pending stop on the control endpoint ends before
-      // the SETUP is handed over, and a stop of it during the hand-over is complete at
-      // once.
-      ResetEp0(USBHS_UEP_R_RES_NAK);
-      Ep::setup_held_ = true;
-      Ep::FinishQuietStops(in_isr, true, true);
-      OnSetup(in_isr, setup);
-      Ep::setup_held_ = false;
-    }
-
-    // 4) 其余令牌：数据端点的完成。SETUP 令牌只是信息位（SETUP 经 SETUP_ACT 上报）；
-    //    SOF 中断不开，帧起始由 ReportFrame 上报。
-    // 4) Other tokens: data endpoint completions. A SETUP token is information only
-    //    (SETUP is reported through SETUP_ACT); the SOF interrupt stays off and
-    //    ReportFrame reports starts of frame.
+    // 3) 其余令牌：数据端点的完成必须在 SETUP（可能重配/重建端点）之前交付。SETUP
+    //    令牌只是信息位（SETUP 经 SETUP_ACT 上报）；SOF 中断不开，帧起始由 ReportFrame
+    //    上报。
+    // 3) Other tokens: data endpoint completions must settle before SETUP (which may
+    //    reconfigure or rebind endpoints). A SETUP token is information only (SETUP is
+    //    reported through SETUP_ACT); the SOF interrupt stays off and ReportFrame reports
+    //    starts of frame.
     if (transfer && !ep0_event)
     {
       if (token == USBHS_UIS_TOKEN_OUT && Ep::map_[ep_num][OUT_IDX] != nullptr)
       {
-        // 每个非 EP0 OUT 事件都是一个已应答、已写进槽的包。带 IS_NAK 的事件的 TOG_OK
-        // 不可信（后一个被忙 NAK 的令牌改写了 INT_ST）：板上实测这些事件带着新数据、
-        // 主机随后发下一包，TOG_OK 却多为 0。所以带 IS_NAK 的包按 toggle 正确处理，只有
-        // 不带 IS_NAK 的 TOG_OK=0 才是主机重发的旧包。
-        // Every non-EP0 OUT event is a packet acknowledged and written to the slot. The
-        // TOG_OK of an event with IS_NAK cannot be trusted (a later busy-NAKed token
-        // rewrote INT_ST): measured on the board, these events carry new data and the
-        // host sends the next packet afterwards, yet TOG_OK is mostly 0. So a packet
-        // with IS_NAK is taken as in step, and only TOG_OK=0 without IS_NAK is a resend
-        // of an old packet.
-        // 紧跟着到来的 SETUP 也会清掉挂着的 OUT 事件的 TOG_OK，而且不置 IS_NAK（SETUP
-        // 不会被忙 NAK）：这样的新包被当成重发丢掉，相位随之错开，下一包也丢（CH32V307
-        // 实测，5 次现场一致）。所以 SETUP 已锁存时这个事件的 TOG_OK 同样不作判据。
-        // A SETUP arriving right after also clears the TOG_OK of a pending OUT event,
-        // and sets no IS_NAK (a SETUP is never busy-NAKed): such a new packet was dropped
-        // as a resend, the phase went out of step and the next packet was dropped too
-        // (measured on a CH32V307, the same in 5 captures). So with a SETUP latched the
-        // TOG_OK of this event is no criterion either.
-        const bool setup_latched = ((flags | USBHSD->INT_FG) & USBHS_UIF_SETUP_ACT) != 0U;
-        Ep::map_[ep_num][OUT_IDX]->TransferComplete(
-            in_isr, USBHSD->RX_LEN,
-            setup_latched || (int_st & (USBHS_UIS_TOG_OK | USBHS_UIS_IS_NAK)) != 0U);
+        Ep* out_ep = Ep::map_[ep_num][OUT_IDX];
+        // fgst 未含 SETUP_ACT 时 int_st 仍代表该 OUT 事务本身；即使随后出现迟到
+        // SETUP 污染 RX_LEN，确认为重传的包也不得推进 toggle 或中止在途传输。
+        // When SETUP_ACT was not set in fgst, int_st still reflects this OUT packet:
+        // a confirmed duplicate resend must neither advance toggle nor abort the transfer
+        // even if a post-fgst SETUP makes RX_LEN suspect.
+        const bool is_dup = !setup_in_flags &&
+                            out_ep->GetConfig().type != Endpoint::Type::ISOCHRONOUS &&
+                            (int_st & (USBHS_UIS_TOG_OK | USBHS_UIS_IS_NAK)) == 0U;
+        if (is_dup)
+        {
+          out_ep->TransferComplete(in_isr, 0U, false);
+        }
+        else if (rx_len_suspect)
+        {
+          // 全局 RX_LEN 与后到或并发 SETUP 共享，不得将未证实的长度作为正常 OUT 包交付。
+          // Shared RX_LEN may be overwritten by a concurrent SETUP; fail rather than
+          // delivering an unverified packet length.
+          out_ep->FailOutOnSetupRace(in_isr);
+        }
+        else
+        {
+          // 每个非 EP0 OUT 事件都是一个已应答、已写进槽的包。带 IS_NAK 的事件的 TOG_OK
+          // 不可信（后一个被忙 NAK 的令牌改写了 INT_ST）：板上实测这些事件带着新数据、
+          // 主机随后发下一包，TOG_OK 却多为 0。所以带 IS_NAK 的包按 toggle 正确处理，只有
+          // 不带 IS_NAK 的 TOG_OK=0 才是主机重发的旧包。
+          // Every non-EP0 OUT event is a packet acknowledged and written to the slot. The
+          // TOG_OK of an event with IS_NAK cannot be trusted (a later busy-NAKed token
+          // rewrote INT_ST): measured on the board, these events carry new data and the
+          // host sends the next packet afterwards, yet TOG_OK is mostly 0. So a packet
+          // with IS_NAK is taken as in step, and only TOG_OK=0 without IS_NAK is a resend
+          // of an old packet.
+          out_ep->TransferComplete(
+              in_isr, rx_len, (int_st & (USBHS_UIS_TOG_OK | USBHS_UIS_IS_NAK)) != 0U);
+        }
       }
       else if (token == USBHS_UIS_TOKEN_IN && Ep::map_[ep_num][IN_IDX] != nullptr &&
                (int_st & USBHS_UIS_IS_NAK) == 0U)
@@ -324,6 +340,45 @@ void CH32USBOtgHS::ServiceHardware(bool in_isr)
       // endpoint's toggle changed, against 100,000 events pointing at it), so INT_ST is
       // not looked at.
       Ep::ServiceIsoIn(in_isr);
+    }
+
+    // 4) SETUP：已在循环顶部抄出 ep0_dma_ 中的 8 字节，先对齐速度，再清 EP0 并交付。
+    // 4) SETUP: the 8 bytes were copied out of ep0_dma_ at the top of the loop; update
+    //    speed if needed, reset EP0 to NAK, and hand over.
+    if (setup_in_flags)
+    {
+      if (setup_since_reset_)
+      {
+        setup_since_reset_ = false;
+        const USB::Speed speed = ReadBusSpeed();
+        if (speed != GetSpeed())
+        {
+          OnBusReset(in_isr, speed);
+        }
+      }
+      if (Ep::ep0_setup_corrupted_)
+      {
+        // 切换 UEP0_DMA 窗口撞上并发 SETUP：丢弃不可信内容并注入保留类型非法请求，确保
+        // DeviceCore 中止旧控制传输、清扫状态 OUT 并通过正常途径 STALL EP0。
+        // Concurrent SETUP hit UEP0_DMA switch: replace with a reserved SetupPacket so
+        // DeviceCore aborts any active control transfer, flushes status OUT, and STALLs.
+        Ep::ep0_setup_corrupted_ = false;
+        setup = USB::SetupPacket{0x60U, 0U, 0U, 0U, 0U};
+      }
+      Ep::ep0_switched_ = false;
+      // 先写 NAK，SETUP_ACT 到本轮末尾才清：其间控制器对所有令牌回忙 NAK（CH32V307
+      // 实测，手册只写了 UIF_TRANSFER），控制端点上未结束的停止在交付 SETUP 之前结束，
+      // 交付期间对它的停止当场完成。
+      // NAK is written first and SETUP_ACT is cleared at the end of the round: meanwhile
+      // the controller busy-NAKs every token (measured on a CH32V307; the manual states
+      // it for UIF_TRANSFER only), a pending stop on the control endpoint ends before
+      // the SETUP is handed over, and a stop of it during the hand-over is complete at
+      // once.
+      ResetEp0(USBHS_UEP_R_RES_NAK);
+      Ep::setup_held_ = true;
+      Ep::FinishQuietStops(in_isr, true, true);
+      OnSetup(in_isr, setup);
+      Ep::setup_held_ = false;
     }
 
     // 本轮清 HALT 的 toggle 复位放在本轮的完成都交付之后。 / The toggle resets of halts
@@ -451,9 +506,9 @@ void CH32USBOtgHS::StartController(bool in_isr, bool in_owner)
     NVIC_DisableIRQ(USBHS_IRQn);
   }
   self_ = this;
-  // 断开时间未到时只记下"要接上"，到点后 owner 接上；中断线照样使能。
+  // 断开时间未到时只记下"要接上"，到点后 owner 接上；中断线照样使能；已接上不重置 SIE。
   // While the detach time has not passed only "attach wanted" is recorded and the owner
-  // attaches once it has; the line is enabled all the same.
+  // attaches once it has; skip re-init when already attached (UC_DEV_PU_EN=1).
   if (detach_.WantAttach() && (USBHSD->CONTROL & USBHS_UC_DEV_PU_EN) == 0U)
   {
     SetUpController();
@@ -486,10 +541,14 @@ void CH32USBOtgHS::HaltController()
       {
         ep->transfer_active_ = false;
         ep->stopping_ = false;
+        ep->stop_failed_ = false;
+        ep->iso_loaded_ = false;
       }
     }
   }
   Ep::pending_stops_ = 0U;
+  Ep::ep0_setup_corrupted_ = false;
+  Ep::ep0_switched_ = false;
   suspended_ = false;
   last_frame_no_ = UINT32_MAX;
   setup_since_reset_ = false;
