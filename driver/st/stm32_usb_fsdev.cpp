@@ -186,6 +186,32 @@ void STM32USBDeviceDevFs::InitPlatform()
 #elif defined(STM32G0) && defined(UCPD1)
   SetSharedIrq(true);
 #endif
+#if defined(__NVIC_PRIO_BITS) && (__CORTEX_M >= 3U)
+  if (line_count_ == 2U)
+  {
+    const uint32_t priority_group = NVIC_GetPriorityGrouping();
+    uint32_t lp_preempt = 0U;
+    uint32_t lp_sub = 0U;
+    uint32_t hp_preempt = 0U;
+    uint32_t hp_sub = 0U;
+    NVIC_DecodePriority(NVIC_GetPriority(lines_[0]), priority_group, &lp_preempt,
+                        &lp_sub);
+    NVIC_DecodePriority(NVIC_GetPriority(lines_[1]), priority_group, &hp_preempt,
+                        &hp_sub);
+    if (IsSharedIrq())
+    {
+      REQUIRE(lp_preempt == hp_preempt);
+    }
+    else if (lp_preempt != hp_preempt)
+    {
+      // 以 BSP 配置的 LP 抢占优先级为准对齐 HP，绝不擅自提高 LP 抢占优先级以免
+      // 违反 FreeRTOS configMAX_SYSCALL_INTERRUPT_PRIORITY。
+      // Align HP to LP's preemption priority without raising LP above FreeRTOS limits.
+      NVIC_SetPriority(lines_[1],
+                       NVIC_EncodePriority(priority_group, lp_preempt, hp_sub));
+    }
+  }
+#endif
 
   // owner 总在控制器中断里（PendInterrupt 挂起 NVIC 线），可以用 EP0 的快速确认和状态
   // OUT 的晚放行。
@@ -194,9 +220,9 @@ void STM32USBDeviceDevFs::InitPlatform()
   // may be used.
   EnableEp0FastAck();
   EnableEp0LateStatus();
-  // 构造时断开一次（含 D+ 拉低，见类说明），DETACH_MS 之后由 Start 或 owner 接上。
-  // Detach once at construction (with D+ held low, see the class notes); Start or the
-  // owner attaches after DETACH_MS.
+  // 构造时断开一次（含 D+ 拉低，见类说明），DETACH_MS 之后由 owner 接上。
+  // Detach once at construction (with D+ held low, see the class notes); the owner
+  // attaches after DETACH_MS.
   DetachAtConstruction();
 }
 
@@ -312,6 +338,7 @@ void STM32USBDeviceDevFs::UnmaskInterrupt()
 bool STM32USBDeviceDevFs::PendInterrupt()
 {
   NVIC_SetPendingIRQ(lines_[0]);
+  WakeHeldOnPend();
   return true;
 }
 

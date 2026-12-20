@@ -150,8 +150,8 @@ class STM32OtgController : public USB::EndpointPool
    */
   void RequestGlobalOutNak();
 
-  /// 清中断状态、打开中断、接上总线；调用者：Start、ResetController / Clear status,
-  /// enable interrupts and attach; callers: Start, ResetController
+  /// 清中断状态、打开中断、接上总线；调用者：StartController / Clear status,
+  /// enable interrupts and attach; caller: StartController
   void Connect();
 
   USB_OTG_GlobalTypeDef* const core_;  ///< core 寄存器；构造时写 / Core registers
@@ -234,31 +234,6 @@ class STM32USBOtgDevice : public STM32OtgController,
    */
   static void Dispatch(USB_OTG_GlobalTypeDef* core);
 
-  /**
-   * @brief 打开中断并接上总线 / Enable interrupts and attach to the bus
-   * @note 调用者：应用（in_owner = false）或在与 Stop 重叠时由 SettleStopBusy 在 owner
-   *       内补调（in_owner = true）。in_owner = false 时在 owner 之外写
-   * GINTSTS、GINTMSK、 GAHBCFG、DCTL 并期间屏蔽本中断线；in_owner = true 时不触碰
-   *       MaskInterrupt/UnmaskInterrupt（见 DeviceCore::StartController）。
-   *       Caller: the application (in_owner = false), or SettleStopBusy inside the owner
-   *       when overlapping an in-flight Stop (in_owner = true). Writes GINTSTS, GINTMSK,
-   *       GAHBCFG and DCTL; masks the line when in_owner = false and leaves IRQ mask
-   *       management alone when in_owner = true (see DeviceCore::StartController).
-   */
-  void StartController(bool in_isr, bool in_owner) override;
-
-  /**
-   * @brief 断开总线并让控制器静止 / Detach from the bus and make the controller
-   *        quiescent
-   * @note 仅 owner，处理 Stop 的请求时调用，见 DeviceCore::StopController。与
-   *       ResetController 的前半相同，只是不再接上总线，并关掉控制器的中断源。
-   *       Owner only, called when the Stop request is served, see
-   *       DeviceCore::StopController. The same as the first half of ResetController,
-   *       except that the bus is not attached again and the controller's interrupt
-   *       sources are switched off.
-   */
-  void StopController(bool in_isr) override;
-
  protected:
   /**
    * @brief 构造 / Construct
@@ -321,51 +296,28 @@ class STM32USBOtgDevice : public STM32OtgController,
   void SetAddress(uint8_t address, AddressStage stage) override;
   /// ArmSetup
   void OnControlReady() override;
-  /**
-   * @brief 断开、禁用可禁用端点、清空 FIFO，再接上总线 / Detach, disable disableable
-   *        endpoints, flush the FIFOs and attach again
-   * @note 停机成功时可禁用端点（IN 与非 EP0 OUT）的 EPENA 和 XFRC 都为 0，之后每个
-   *       StopHardware 立即返回 ABORTED；EP0 OUT 在硬件上不能禁用（RM0468 p.2736），仅置
-   *       SNAK 并保持 EPENA/STUPCNT（DMA 只写入专用 EP0 缓冲而不写入槽内存）。若
-   *       HaltController 失败则锁存 halt_failed_ 并保持断开至硬复位，未停稳的直驱 DMA 槽
-   *       继续钉住。成功时只做前半段（HaltController、detach_.OnHalted(true)），不等待；
-   *       断开保持 RESET_DETACH_MS 由 detach_ 按节拍计时，到点后 owner 接上（Connect），
-   *       主机才会复位总线。
-   *       When halting succeeds, disableable endpoints (IN and non-EP0 OUT) have EPENA ==
-   * 0 and XFRC == 0 so every later StopHardware returns ABORTED at once; EP0 OUT cannot
-   *       be disabled in hardware (RM0468 p.2736) and is placed in SNAK with
-   * EPENA/STUPCNT retained (safe for slots because EP0 OUT DMA targets the dedicated EP0
-   * buffer). If HaltController fails, halt_failed_ is latched and the controller stays
-   * detached until hardware reset while failed direct-DMA slots remain pinned. First half
-   * only (HaltController, detach_.OnHalted(true)), no wait; the detach lasts
-   *       RESET_DETACH_MS, counted on the tick by detach_, and the owner attaches once it
-   *       has passed (Connect), so that the host resets the bus.
-   */
-  void ResetController(bool in_isr) override;
+  /// 仅 owner：打开中断并接上总线 / Owner only: enable interrupts and attach
+  void StartController(bool in_isr) override;
+  /// 仅 owner：断开、停稳端点并启动最短断开计时 / Owner only: detach, quiesce and arm
+  /// the minimum detach timer
+  USB::HaltResult HaltController(bool in_isr) override;
+  /// 仅 owner：最短断开时间已满足 / Owner only: minimum detach time elapsed
+  bool CanAttach() const override { return detach_.Elapsed(); }
   /// @}
 
  private:
   static constexpr uint8_t MAX_DEVICES = 2;
-  /**
-   * @brief 断开总线，让硬件不再为任何端点工作，作废未结束的停止 / Detach, make the
-   *        hardware stop working for every endpoint and void the pending stops
-   * @note StopController 和 ResetController 共用；若未能停稳则锁存 halt_failed_。
-   *       Shared by StopController and ResetController; latches halt_failed_ on failure.
-   */
-  bool HaltController();
+  /// 断开总线，让硬件不再为任何端点工作；失败时锁存 halt_failed_ / Detach and quiesce
+  /// hardware; latches halt_failed_ on failure
+  bool HaltHardware();
   /// 最短断开时长（毫秒，节拍计数）/ Minimum detach time (ms, counted in ticks)
   static constexpr uint32_t RESET_DETACH_MS = 10U;
   /**
    * @brief 最短断开时间 / Minimum detach time
-   * @note HaltController 之后调用 OnHalted：ResetController 传 true，StopController 传
-   *       false，都立即返回。StartController 用 WantAttach：true 时就地接上，false 时只
-   *       使能中断线。ServiceHardware 开头 BeginAttach 为 true 时做后半段（接上、
-   *       EndAttach）。
-   *       OnHalted after HaltController: true from ResetController, false from
-   *       StopController; both return at once. StartController uses WantAttach: on true
-   *       it attaches in place, on false it only enables the interrupt line. At the start
-   *       of ServiceHardware, when BeginAttach returns true, the second half runs and
-   * ends with EndAttach.
+   * @note HaltController 之后调用 detach_.Arm()；到点后发布 LIFECYCLE_EVENT，由 owner
+   *       在 CanAttach() 为 true 且 running_requested_ 为 1 时调用 StartController()。
+   *       Called via detach_.Arm() after HaltController; expiry publishes
+   *       LIFECYCLE_EVENT so the owner attaches when CanAttach() && running_requested_.
    * @note HaltController 里的 Spin 循环（等 GINTSTS.GINAKEFF / BOUTNAKEFF、EPDISD、
    *       FIFO 刷新、core 软复位）是芯片定上限的握手，不属于断开等待。
    *       The Spin loops in HaltController (GINAKEFF / BOUTNAKEFF, EPDISD, FIFO flush,

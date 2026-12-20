@@ -49,12 +49,13 @@ namespace LibXR::USB
  *
  * @note owner 一轮中的顺序（DeviceService 定的）：先 ServiceHardware，其中后端按硬件
  *       顺序报告端点完成、总线事件和 SETUP，核心逐个当场处理；再设备事件位，按
- *       STOP_FAILED_EVENT、ENABLE_EVENT、SERVICE_EVENT 的顺序；最后启动端点。
+ *       STOP_FAILED_EVENT、生命周期推进（LIFECYCLE/STOPS_ENDED）、ENABLE_EVENT、
+ *       SERVICE_EVENT 的顺序；最后启动端点。
  *       Order within one owner pass (set by DeviceService): first ServiceHardware, in
  *       which the backend reports endpoint completions, bus events and SETUPs in
  *       hardware order and the core handles each at once; then the device event bits,
- *       in the order STOP_FAILED_EVENT, ENABLE_EVENT, SERVICE_EVENT; then endpoint
- *       starts.
+ *       in the order STOP_FAILED_EVENT, lifecycle advance (LIFECYCLE/STOPS_ENDED),
+ *       ENABLE_EVENT, SERVICE_EVENT; then endpoint starts.
  * @note 后端在一次状态读取中同时看到的事件按此顺序报告：总线复位、端点完成（EP0 的在
  *       SETUP 之前，见 SingleEndpoint::OnHardwareComplete /
  *       PipelinedEndpoint::OnHardwareComplete）、SETUP、挂起和恢复、断开。挂起和
@@ -73,6 +74,28 @@ namespace LibXR::USB
  *       first initializes the device and the disconnect after it deinitializes it again,
  *       until the host's next reset (an enumeration retry) recovers it. STM32 OTG is
  *       currently the only backend that reports a disconnect.
+ * @note 生命周期仅 4 个 owner 状态（LifecycleState），与 Init/Deinit 意图
+ *       （enable_requested_）、Start/Stop 意图（running_requested_）和协议层 inited_
+ *       正交。Start/Stop/Init/Deinit 在任意上下文仅写意图并发布事件，所有硬件与状态机
+ *       转换严格在单一 owner 中执行：
+ *
+ *       // clang-format off
+ *       | 当前态   | 条件 / 事件                       | 动作与目标态                |
+ *       |----------|-----------------------------------|-----------------------------|
+ *       | STOPPED  | running==RUNNING && CanAttach()     | StartController -> RUNNING  |
+ *       | STOPPED  | CAS(STOP_PENDING->STOPPED) && inited| Deinit -> STOPPING          |
+ *       | RUNNING  | CAS(STOP_PENDING->STOPPED)          | Deinit -> STOPPING          |
+ *       | RUNNING  | STOP_FAILED                         | Halt -> STOPPED/FAULT       |
+ *       | STOPPING | !AnyStopPending()                   | Halt/CloseAll -> STOPPED/FLT|
+ *       | STOPPING | STOP_FAILED                         | Halt/CloseAll -> STOPPED/FLT|
+ *       | FAULT    | 生命周期事件                        | 忽略（仍交付 SERVICE_EVENT）|
+ *       // clang-format on
+ *
+ *       Lifecycle has exactly 4 owner-only states (LifecycleState), orthogonal to
+ *       enable_requested_ (Init/Deinit), running_requested_ (Start/Stop), and owner-only
+ *       inited_. Start/Stop/Init/Deinit only write intent and post events from any
+ *       context; all hardware and state transitions run in the single owner.
+ *
  * @note 合法状态：未初始化时闸门 CLOSED、未配置、EP0 关闭、没有控制传输；已配置蕴含
  *       已初始化；每个处理函数返回时闸门等于 (已初始化, 挂起, 已配置) 决定的值。
  *       Legal states: while not initialized the gate is CLOSED, the device is
@@ -149,47 +172,33 @@ class DeviceCore
   void Deinit(bool in_isr);
 
   /**
-   * @brief 启动控制器并接上总线 / Start the controller and attach to the bus
-   * @note 应用调用；当前没有 Stop 在处理时在调用者的上下文里执行 StartController。撤销
-   *       还没有开始处理的 Stop；已经有 Stop 在处理且等待断开时，不阻塞等待，改由
-   *       FinishDetach 在 owner 末尾补调 StartController。后端在断开之后的最短断开时间内
-   *       不重新接上；时间未到时只记下"要接上"并使能中断线（FSDEV 独立中断线在
-   *       DISP_DETACH_HELD 保持拉低 D+ 期间可能暂时屏蔽，至到点 WakeHeld()/AttachAgain()
-   *       再开线），到点后 owner 接上（见 USB::DetachTimer）。所以返回时总线可能还没有接
-   *       上。
-   *       Called by the application; runs StartController in the caller's context when no
-   *       Stop is active. Cancels a Stop whose handling has not begun; when a Stop is
-   *       already unwinding toward detach this returns without waiting, and FinishDetach
-   *       runs StartController in the owner at the end. A backend does not attach again
-   *       within its minimum detach time after a detach; while that time has not passed
-   *       this does not wait, it records "attach wanted" and enables the interrupt line
-   *       (a dedicated FSDEV line under DISP_DETACH_HELD may stay masked while D+ is held
-   *       and re-open in WakeHeld()/AttachAgain()), and the owner attaches once it has
-   *       passed (see USB::DetachTimer). So the bus may not be attached yet on return.
+   * @brief 请求启动控制器并接上总线（异步意图接口）/ Request starting the controller
+   *        and attaching to the bus (asynchronous intent API)
+   * @note 任何上下文，不等待、不直接访问硬件。写 running_requested_ = 1 并发布
+   *       DeviceService::LIFECYCLE_EVENT；唯一 owner 在 STOPPED 且后端 CanAttach()
+   *       返回 true（最短断开时间已满足）时调用 StartController()。若前一次 Stop 尚在
+   *       STOPPING 收尾，不会取消停机，而是待停稳断开并满足最短断开时间后重新接上。
+   *       Any context, non-blocking, never touches hardware directly. Sets
+   *       running_requested_ = 1 and posts DeviceService::LIFECYCLE_EVENT; the single
+   *       owner calls StartController() once in STOPPED and CanAttach() returns true.
+   *       Does not cancel an in-progress STOPPING unwind; restarts after STOPPED and
+   *       detach timing completes.
    */
   void Start(bool in_isr);
 
   /**
-   * @brief 请求断开总线并停止控制器 / Request to detach from the bus and stop the
-   *        controller
-   * @note 任何上下文，不等待。记下"要停止"，发布 STOP_EVENT；owner 中先中止控制传输并
-   *       Deinitialize：各端点按平常的路径关闭，在途请求以 ABORTED 回调，没有停稳的
-   *       停止照常由后端之后结束，被停的槽照常到那时才归还。所有端点的停止都结束之后
-   *       （通常在一个包或一帧之内），owner 才调用 StopController 断开总线。所以本函数
-   *       返回时总线可能还没有断开；这段时间设备不应答控制传输。处理程序可能在返回前
-   *       运行；owner 靠控制器中断运行的后端在中断线使能之前（Start 之前）不会处理它。
-   *       之后再 Start，主机的总线复位按记下的启用重新初始化。
-   *       Any context, never waits. Records "stop" and publishes STOP_EVENT; in the
-   *       owner the control transfer is aborted and Deinitialize runs first: the
-   *       endpoints are closed the ordinary way, requests in flight are called back
-   *       with ABORTED, a stop that is not quiescent ends later through the backend as
-   *       usual and its slot is given back only then. Once the stop of every endpoint
-   *       has ended (normally within a packet or a frame) the owner calls StopController
-   *       to detach. So the bus may still be attached when this function returns; the
-   *       device answers no control transfer in that time. The handler may run before
-   *       this returns; a backend whose owner runs in the controller interrupt does not
-   *       serve it before its line is enabled (before Start). After a later Start the
-   *       host's bus reset initializes again according to the recorded enable.
+   * @brief 请求断开总线并停止控制器（异步意图接口）/ Request detaching from the bus
+   *        and stopping the controller (asynchronous intent API)
+   * @note 任何上下文，不等待。写 running_requested_ = INTENT_STOP_PENDING 并发布
+   *       DeviceService::LIFECYCLE_EVENT；唯一 owner 用 CAS 一次性认领停止意图，随后
+   *       Deinitialize、进入 STOPPING 等所有端点停止结束，并调用 HaltController() 断开
+   *       且启动最短断开计时。在 STOPPED 且 !inited_ 时幂等忽略。若在 owner 认领之前又
+   *       收到 Start()，owner 见 INTENT_RUNNING 而取消此次停机。
+   *       Any context, non-blocking. Sets running_requested_ = INTENT_STOP_PENDING and
+   *       posts DeviceService::LIFECYCLE_EVENT; the owner claims the pending stop once
+   *       via CAS, deinitializes, enters STOPPING until all endpoint stops end, then
+   *       calls HaltController(). Idempotent when STOPPED and !inited_. A Start()
+   *       arriving before the CAS overwrites INTENT_STOP_PENDING and cancels the stop.
    */
   void Stop(bool in_isr);
 
@@ -291,6 +300,8 @@ class DeviceCore
 
   /// 是否已初始化（EP0 已打开）；仅 owner / Whether initialized (EP0 open); owner only
   bool IsInited() const { return inited_; }
+  /// 控制器是否处于 RUNNING 态；仅 owner / Whether controller is RUNNING; owner only
+  bool IsRunning() const { return state_ == LifecycleState::RUNNING; }
 
   /// @}
   /// @name 后端实现 / Implemented by the backend
@@ -323,94 +334,33 @@ class DeviceCore
   virtual void OnControlReady() {}
 
   /**
-   * @brief 端点停止失败后复位控制器 / Reset the controller after an endpoint stop
-   *        failed
-   * @note 仅 owner，收到 STOP_FAILED_EVENT 时调用。停机成功时硬件不再为任何端点收发或
-   *       读写内存，所有未结束的停止就此结束且不再报告，之后每个 StopHardware 立即返回
-   *       ABORTED；总线已断开（若硬件停机失败，未停稳的直驱 DMA 槽可继续返回 PENDING
-   *       并锁存故障、不再重连直至硬复位）。只做前半段，不等待：最短断开时间由
-   *       DetachTimer 计时，
-   *       到点后 owner 在之后的一轮里重新接上，主机重新枚举，复位照常报告。断开期间
-   *       （中断线使能）owner 照常处理请求：端点可以打开、关闭，停止立即结束；硬件在
-   *       接上时重新初始化，之后的总线复位让核心重新 Initialize。已经断开时（等断开期间
-   *       又复位）不重新计时。
-   *       Owner only, called on STOP_FAILED_EVENT. When halting succeeds, the hardware
-   *       no longer moves data or touches memory for any endpoint, pending stops end
-   *       without further reports, and every later StopHardware returns ABORTED at once;
-   *       the bus is detached (on a failed halt, stalled direct-DMA slots stay pinned and
-   *       PENDING while the controller latches the fault and stays detached until
-   *       hardware reset). Only the first half, no wait: the
-   *       minimum detach time is counted by DetachTimer, and once it has passed the owner
-   *       attaches in a later pass, the host enumerates again and the reset is reported
-   *       as usual. While detached (line enabled) the owner serves requests as usual:
-   *       endpoints may be opened and closed and their stops end at once; the hardware
-   *       is initialized again when it attaches, and the following bus reset makes the
-   *       core Initialize again. Already detached (another reset while the detach runs),
-   *       the count is not restarted.
+   * @brief 启动控制器并接上总线（仅 owner）/ Start the controller and attach (owner only)
+   * @note 仅在 DeviceCore 处于 STOPPED 且 CanAttach() 为 true 时调用。不得触碰 owner
+   *       之外的生命周期状态；硬件中断线须在后端构造完成时已具备唤醒能力。
+   *       Called only when STOPPED and CanAttach() is true. Backend IRQ line must be
+   *       capable of waking the owner upon construction.
    */
-  virtual void ResetController(bool in_isr) = 0;
+  virtual void StartController(bool in_isr) = 0;
 
   /**
-   * @brief 启动控制器并接上总线 / Start the controller and attach to the bus
-   * @param in_isr 是否处于中断上下文 / Whether called in an ISR
-   * @param in_owner 是否在持有 DeviceService owner 执行权期间由 SettleStopBusy() 补调
-   *        （位于 device_handler_.Run() 内，Serve() 对 HARDWARE_EVENT
-   * 已开线，但不会有并发 owner 轮次重叠；不得调用 MaskInterrupt()/UnmaskInterrupt() 干扰
-   * owner 的中断 线管理，尚未使能过的中断线仅首次开启例外）/ Whether called by
-   * SettleStopBusy() while holding DeviceService ownership (inside device_handler_.Run(),
-   * where Serve() may already have unmasked HARDWARE_EVENT, yet no concurrent owner pass
-   *        can overlap; must not call MaskInterrupt()/UnmaskInterrupt() except when
-   *        enabling an unenabled line for the first time)
-   * @note 后端实现；由 Start 在应用的上下文里调用（in_owner = false），或当 Start 与进行
-   *       中的 Stop 重叠时由 SettleStopBusy 在 owner 内补调（in_owner = true）。最迟在
-   *       这里使能控制器中断线（FSDEV 独立中断线处于 DISP_DETACH_HELD 等待期间可能保持
-   *       屏蔽，至 WakeHeld()/AttachAgain() 打开），之后总线复位才会报告上来。不等待：最
-   *       短断开时间已过（或从未断开）时就地接上，或通过 MarkAttachDue() /
-   *       WakeAttachDue() 委派至下一轮受屏蔽的 ServiceHardware() 接上（如 FSDev 的
-   *       shared_irq_、活跃 pre-owner 帧或 device_handler_.Run() 中的 in_owner
-   *       路径）；未过时只记下"要接上"（DetachTimer::WantAttach），到点后 owner 接上。
-   *       Implemented by the backend; called by Start in the application's context
-   *       (in_owner = false), or by SettleStopBusy inside the owner when Start overlaps
-   *       an in-flight Stop (in_owner = true). Enables the controller's interrupt line
-   *       here at the latest (a dedicated FSDEV line in DISP_DETACH_HELD may stay masked
-   *       until WakeHeld()/AttachAgain()); bus resets are reported only afterwards. Never
-   *       waits: when the minimum detach time has passed (or there was no detach) it
-   *       either attaches in place or delegates via MarkAttachDue() / WakeAttachDue() to
-   *       the next masked ServiceHardware() pass (e.g., FSDev shared_irq_, active
-   *       pre-owner frames, or in_owner inside device_handler_.Run()); otherwise it only
-   *       records "attach wanted" (DetachTimer::WantAttach) and the owner attaches once
-   *       the time has passed.
+   * @brief 断开总线并尝试让控制器静止（仅 owner）/ Detach and halt the controller
+   *        (owner only)
+   * @return HaltResult::QUIESCENT：硬件已停稳并启动最短断开计时（DetachTimer::Arm）；
+   *         HaltResult::FAULT：停机失败，DeviceCore 永久锁存 FAULT，随后调用
+   *         CloseAllEndpoints() 使未停稳的直驱 DMA 槽继续钉住至硬复位。
+   *         HaltResult::QUIESCENT: hardware quiescent and minimum detach timer armed;
+   *         HaltResult::FAULT: halt failed, DeviceCore latches FAULT permanently and
+   *         CloseAllEndpoints() pins stalled direct-DMA slots until hard reset.
    */
-  virtual void StartController(bool in_isr, bool in_owner) = 0;
+  virtual HaltResult HaltController(bool in_isr) = 0;
 
   /**
-   * @brief 断开总线并让控制器静止 / Detach from the bus and make the controller
-   *        quiescent
-   * @note 仅 owner。平常在 Stop 的收尾里调用，那时所有端点都已关闭、没有停止未结束，
-   *       硬件上没有任何请求，这里只需断开总线并关掉控制器自己的中断源，不需要等任何
-   *       握手。停止失败或保持断开时也会调用（代替 ResetController），停机成功时按
-   *       ResetController 的要求让硬件静止（失败时未停稳的直驱 DMA 槽继续钉住至硬复位，
-   *       两者均不再重新接上总线）。中断线本身保持使能：owner 一轮结束时总会开线，
-   *       之后的请求也靠它运行。
-   *       Owner only. Normally called at the end of a Stop, when every endpoint is closed
-   *       and no stop is pending: nothing is on the hardware, so it only detaches and
-   *       switches the controller's own interrupt sources off, with no handshake to wait
-   *       for. It is also called after a failed stop or while keeping a queued Stop
-   *       detached (instead of ResetController), and when halting succeeds makes the
-   *       hardware quiescent as ResetController must (on halt failure, stalled
-   *       direct-DMA slots stay pinned until hardware reset). Neither case attaches
-   *       again. The interrupt line itself stays enabled: an owner pass always unmasks
-   *       it at its end, and later requests need it to run.
-   * @note 不等待。断开之后开始最短断开时间的计时（DetachTimer::OnHalted(false)）；
-   *       正在计时时（复位的断开还没结束就停止）沿用原来的计时，并撤销"要接上"。到点
-   *       与否都不再接上，直到下一次 StartController。
-   *       Never waits. After the detach the minimum detach time starts counting
-   *       (DetachTimer::OnHalted(false)); while it already counts (a stop before a
-   *       reset's detach has ended) the running count is kept and "attach wanted" is
-   *       withdrawn. Nothing attaches again before the next StartController, whether
-   *       the time has passed or not.
+   * @brief 后端此刻是否允许重新接通总线（仅 owner）/ Whether the backend allows
+   *        attaching now (owner only)
+   * @note 带最短断开时间的后端返回 detach_.Elapsed()。
+   *       Backends with a minimum detach time return detach_.Elapsed().
    */
-  virtual void StopController(bool in_isr) = 0;
+  virtual bool CanAttach() const { return true; }
 
   /// @}
 
@@ -418,18 +368,19 @@ class DeviceCore
   /// Init、Deinit 发布：重新比较"要启用"与"已初始化" / Published by Init and Deinit:
   /// compare "enabled" with "initialized" again
   static constexpr uint32_t ENABLE_EVENT = 1U << 0U;
-  /// Stop 发布：按"要停止"决定是否停止控制器 / Published by Stop: stop the controller
-  /// if "stop" is still recorded
-  static constexpr uint32_t STOP_EVENT = 1U << 2U;
-  /// StartController 期间推迟的停止失败恢复 / Stop-failed recovery deferred across
-  /// StartController
-  static constexpr uint32_t RESET_RECOVERY_EVENT = 1U << 3U;
   static_assert(DeviceClass::SERVICE_EVENT != ENABLE_EVENT &&
-                    DeviceClass::SERVICE_EVENT != STOP_EVENT &&
-                    DeviceClass::SERVICE_EVENT != RESET_RECOVERY_EVENT &&
-                    ENABLE_EVENT != RESET_RECOVERY_EVENT &&
-                    STOP_EVENT != RESET_RECOVERY_EVENT,
+                    DeviceService::LIFECYCLE_EVENT != ENABLE_EVENT &&
+                    DeviceService::LIFECYCLE_EVENT != DeviceClass::SERVICE_EVENT,
                 "event bits must differ");
+
+  /// 控制器生命周期状态（仅 owner）/ Controller lifecycle state (owner only)
+  enum class LifecycleState : uint8_t
+  {
+    STOPPED,   ///< 已断开或尚未启动 / Detached or not started yet
+    RUNNING,   ///< 已调用 StartController / StartController has been called
+    STOPPING,  ///< 已开始停机收尾，等待端点停稳 / Unwinding; awaiting stop completion
+    FAULT      ///< HaltController 返回 FAULT，永久锁存 / Permanent fault latch
+  };
 
   /// 控制传输阶段 / Control transfer phase
   enum class Phase : uint8_t
@@ -443,30 +394,24 @@ class DeviceCore
 
   /**
    * @brief 设备事件处理程序 / Device event handler
-   * @note 设备服务在 owner 中调用。按顺序：STOP_FAILED_EVENT：中止控制传输，
-   *       ResetController（正在等断开时改用 StopController 并结束这次 Stop），设备服务
-   *       CloseAllEndpoints，Deinitialize；STOP_EVENT：仍"要停止"时中止控制传输、
-   *       Deinitialize，开始等断开；等断开期间每次进来都查一遍，所有停止都结束了就
-   *       FinishDetach；ENABLE_EVENT：要
-   *       启用且未初始化则 Initialize，不启用且已初始化则 Deinitialize；SERVICE_EVENT：
-   *       组合层 ServiceClasses。
-   *       Called by the device service in the owner. In order: STOP_FAILED_EVENT: abort
-   *       the control transfer, ResetController (StopController instead while a
-   *       detach is awaited, which ends that Stop), the device service's
-   *       CloseAllEndpoints, Deinitialize; STOP_EVENT: if "stop" is still recorded,
-   *       abort the control transfer, Deinitialize and start awaiting the detach;
-   *       while a detach is awaited every call checks and runs FinishDetach once all
-   *       stops have ended; ENABLE_EVENT: Initialize if enabled and not
-   *       initialized, Deinitialize if not enabled and initialized; SERVICE_EVENT: the
-   *       composition's ServiceClasses.
+   * @note 设备服务在 owner 中调用。非 FAULT 时按顺序：STOP_FAILED_EVENT：中止控制传输、
+   *       WatchStops(false)、FinishHalt（HaltController → CloseAllEndpoints →
+   *       Deinitialize），若未进入 FAULT 则继续 AdvanceLifecycle；STOP / LIFECYCLE /
+   *       STOPS_ENDED 或处于 STOPPING：AdvanceLifecycle；ENABLE_EVENT：按
+   *       enable_requested_ 执行 Initialize（非 STOPPING）或 Deinitialize。无论是否处于
+   *       FAULT，均继续分发 DeviceClass::SERVICE_EVENT。
+   *       Called by the device service in the owner. When not FAULT: STOP_FAILED_EVENT
+   *       aborts control transfers, stops watching, and calls FinishHalt (HaltController
+   *       -> CloseAllEndpoints -> Deinitialize), then runs AdvanceLifecycle unless FAULT;
+   *       STOP / LIFECYCLE / STOPS_ENDED or STOPPING runs AdvanceLifecycle; ENABLE_EVENT
+   *       initializes (outside STOPPING) or deinitializes per enable_requested_.
+   *       DeviceClass::SERVICE_EVENT is always dispatched even in FAULT.
    */
   void HandleDeviceEvents(bool in_isr, uint32_t events);
-  /**
-   * @brief Stop 的最后一步 / Last step of a Stop
-   * @note StopController，关闭复位中途又打开的端点，结束这次 Stop。
-   *       StopController, close endpoints a reset reopened meanwhile, end the Stop.
-   */
-  void FinishDetach(bool in_isr);
+  /// 按当前意图与条件推进 4 态生命周期 / Advance the 4-state lifecycle machine
+  void AdvanceLifecycle(bool in_isr);
+  /// 调用 HaltController 并关闭所有端点 / Call HaltController and close all endpoints
+  void FinishHalt(bool in_isr);
 
   /// 打开 EP0、置已初始化、更新闸门、OnControlReady / Open EP0, set initialized,
   /// update the gate, OnControlReady
@@ -587,44 +532,21 @@ class DeviceCore
    *       event handler and OnBusReset.
    */
   std::atomic<uint32_t> enable_requested_{0U};
-  /**
-   * @brief 在 owner 中结算 stop_busy_；若期间有 Start 或 Stop 并发则按态推进 /
-   *        Settle stop_busy_ in owner and advance any concurrent Start or Stop
-   */
-  void SettleStopBusy(bool in_isr);
-  /**
-   * @brief 在 StartController() 返回后结算 START_* 期间并发到达的 Stop/Fail 请求 /
-   *        Settle Stop/Fail requests that arrived concurrently during StartController()
-   */
-  void FinishStartBusy(bool in_isr);
-
-  static constexpr uint32_t STOP_IDLE = 0U;
-  static constexpr uint32_t START_ACTIVE = 1U;
-  static constexpr uint32_t START_STOP_PENDING = 2U;
-  static constexpr uint32_t START_FAIL_PENDING = 3U;
-  static constexpr uint32_t START_STOP_FAIL_PENDING = 4U;
-  static constexpr uint32_t STOP_QUEUED = 5U;
-  static constexpr uint32_t STOP_ACTIVE = 6U;
-  static constexpr uint32_t STOP_ACTIVE_STOP = 7U;
-  static constexpr uint32_t STOP_RESTART = 8U;
-  static constexpr uint32_t STOP_STATE_MASK = 0x0FU;
-  /// 最近一次 Stop() 的停止意图位：延迟的恢复事件不得让已停止设备重连 /
-  /// Sticky intent bit from Stop(): stale recovery events cannot re-attach a stopped
-  /// device
-  static constexpr uint32_t STOPPED_INTENT_BIT = 0x10U;
-
-  /// Start/Stop 跨上下文协调状态（消除 StartController 与 Stop/Deinit 的重入竞态）/
-  /// Cross-context Start/Stop state synchronizing StartController against Stop/Deinit
-  std::atomic<uint32_t> stop_busy_{STOP_IDLE};
+  /// running_requested_ 编码：无待消费停机（空闲或已认领停机）/ 要求运行 /
+  /// 待一次性认领的停止请求
+  static constexpr uint32_t INTENT_STOPPED = 0U;
+  static constexpr uint32_t INTENT_RUNNING = 1U;
+  static constexpr uint32_t INTENT_STOP_PENDING = 2U;
+  /// 应用运行/停止意图（Start 写 RUNNING，Stop 写 STOP_PENDING，owner CAS 消费）
+  std::atomic<uint32_t> running_requested_{INTENT_STOPPED};
 
   /// @name 仅 owner / Owner only
   /// @{
+  /// 控制器生命周期 4 状态 / 4-state controller lifecycle
+  LifecycleState state_ = LifecycleState::STOPPED;
   /// 已初始化（EP0 打开）：Initialize、Deinitialize 写 / Initialized (EP0 open):
   /// written by Initialize and Deinitialize
   bool inited_ = false;
-  /// Stop 已收尾、等所有端点停稳后断开；设备事件处理程序写 / A Stop has wound up and
-  /// awaits every endpoint's quiescence to detach; written by the device event handler
-  bool detach_pending_ = false;
   /**
    * @brief 总线挂起 / Bus suspended
    * @note OnSuspend、OnResume、OnBusReset、OnDisconnect 写，UpdateGate 读。

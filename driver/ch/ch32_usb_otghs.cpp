@@ -61,10 +61,26 @@ CH32USBOtgHS::CH32USBOtgHS(const std::initializer_list<RawData>& rx_ep_cfgs,
                       USB::USBSpec::USB_2_1, USB::Speed::HIGH,
                       USB::DeviceDescriptor::PacketSize0::SIZE_64, vid, pid, bcd,
                       languages, configs, uid),
-      tick_(TickCheck, TickDone, this),
-      irq_priority_(irq_priority)
+      tick_(TickCheck, TickDone, this)
 {
   Ep::tick_ = &tick_;
+  // 构造末尾即建立完整唤醒路径（时钟、静态断开、对象发布与中断使能），避免首次
+  // Start()/Init() 永久等待未使能的中断线。
+  // Establish clocks, detached quiet state, instance registration and NVIC enable at
+  // construction so the first Start()/Init() can always wake the owner.
+  CH32UsbRcc::ConfigureUsb48M();
+  RCC_AHBPeriphClockCmd(RCC_AHBPeriph_USBHS, ENABLE);
+  NVIC_DisableIRQ(USBHS_IRQn);
+  USBHSD->CONTROL = USBHS_UC_CLR_ALL | USBHS_UC_RESET_SIE;
+  USBHSD->CONTROL = 0U;
+  USBHSD->INT_EN = 0U;
+  ClearPendingOtgHsInterrupts();
+  self_ = this;
+  if (irq_priority.has_value())
+  {
+    NVIC_SetPriority(USBHS_IRQn, *irq_priority);
+  }
+  NVIC_EnableIRQ(USBHS_IRQn);
 }
 
 bool CH32USBOtgHS::TickCheck(void* arg)
@@ -146,14 +162,6 @@ void CH32USBOtgHS::ResetEp0(uint8_t rx_res)
 void CH32USBOtgHS::ServiceHardware(bool in_isr)
 {
   ++Ep::pass_;
-  // 断开时间已到、要接上：先接上，再照常处理这一轮。
-  // The detach time has passed and an attach is wanted: attach first, then handle the
-  // pass as usual.
-  if (detach_.BeginAttach())
-  {
-    SetUpController();
-    detach_.EndAttach();
-  }
   while (true)
   {
     const uint16_t fgst = *reinterpret_cast<volatile uint16_t*>(
@@ -401,7 +409,7 @@ void CH32USBOtgHS::ServiceHardware(bool in_isr)
   // pass. This comes after the pass's completions and SETUP (the device core's event
   // order).
   const bool suspended = (USBHSD->MIS_ST & USBHS_UMS_SUSPEND) != 0U;
-  if (!detach_.Detached() && suspended != suspended_)
+  if (IsRunning() && suspended != suspended_)
   {
     suspended_ = suspended;
     if (suspended)
@@ -421,7 +429,7 @@ void CH32USBOtgHS::ServiceHardware(bool in_isr)
   // otherwise those that are due end by time.
   Ep::FinishQuietStops(in_isr, false, false);
   Ep::AgeStops(in_isr);
-  if (!detach_.Detached() && !suspended_)
+  if (IsRunning() && !suspended_)
   {
     ReportFrame(in_isr);
     // 下限为 0：下一个节拍就挂起中断，约每毫秒一轮（下限为 1 时要等满一个完整的节拍，
@@ -492,39 +500,18 @@ void CH32USBOtgHS::SetUpController()
   USBHSD->CONTROL |= USBHS_UC_DEV_PU_EN;
 }
 
-void CH32USBOtgHS::StartController(bool in_isr, bool in_owner)
+void CH32USBOtgHS::StartController(bool in_isr)
 {
   UNUSED(in_isr);
-  // 先选共享的 48 MHz 时钟源，再开 USBHS 总线时钟。 / Select the shared 48 MHz source
-  // first, then enable the USBHS bus clock.
-  CH32UsbRcc::ConfigureUsb48M();
-  RCC_AHBPeriphClockCmd(RCC_AHBPeriph_USBHS, ENABLE);
-  // 先屏蔽并登记对象，再做控制器初始化（若到点立即接上），最后开启中断线。
-  // Mask IRQ and register self before initializing hardware, then enable IRQ.
-  if (!in_owner)
-  {
-    NVIC_DisableIRQ(USBHS_IRQn);
-  }
-  self_ = this;
-  // 断开时间未到时只记下"要接上"，到点后 owner 接上；中断线照样使能；已接上不重置 SIE。
-  // While the detach time has not passed only "attach wanted" is recorded and the owner
-  // attaches once it has; skip re-init when already attached (UC_DEV_PU_EN=1).
-  if (detach_.WantAttach() && (USBHSD->CONTROL & USBHS_UC_DEV_PU_EN) == 0U)
+  if ((USBHSD->CONTROL & USBHS_UC_DEV_PU_EN) == 0U)
   {
     SetUpController();
   }
-  if (!in_owner)
-  {
-    if (irq_priority_.has_value())
-    {
-      NVIC_SetPriority(USBHS_IRQn, *irq_priority_);
-    }
-    NVIC_EnableIRQ(USBHS_IRQn);
-  }
 }
 
-void CH32USBOtgHS::HaltController()
+USB::HaltResult CH32USBOtgHS::HaltController(bool in_isr)
 {
+  UNUSED(in_isr);
   // SIE 复位后硬件不再为任何端点收发；端点上的请求和未结束的停止作废，之后的
   // StopHardware 立即返回 ABORTED。上拉和中断源都关掉。
   // After the SIE reset the hardware moves no data for any endpoint; the requests and
@@ -552,33 +539,8 @@ void CH32USBOtgHS::HaltController()
   suspended_ = false;
   last_frame_no_ = UINT32_MAX;
   setup_since_reset_ = false;
-}
-
-void CH32USBOtgHS::StopController(bool in_isr)
-{
-  UNUSED(in_isr);
-  // 中断线保持使能、对象保持登记：owner 靠这条线运行。
-  // The line stays enabled and the object registered: the owner runs on this line.
-  HaltController();
-  (void)detach_.OnHalted(false);
-}
-
-void CH32USBOtgHS::ResetController(bool in_isr)
-{
-  UNUSED(in_isr);
-  // 拔出一段时间再接上，主机看到断开后重新枚举。断开要保持到主机看得见：全速下只断开
-  // 几十微秒，主机 5 次里 4 次看不见（CH32V208 实测），5 ms 以上都看得见。这里只断开，
-  // 不等：detach_ 按节拍计时，到点后 owner 在 ServiceHardware 开头接上。
-  // Detached for a while and attached again, the host sees a disconnect and enumerates
-  // again. The detach has to last until the host sees it: at full speed a detach of some
-  // tens of microseconds went unseen 4 times out of 5 (measured on a CH32V208); 5 ms and
-  // more were always seen. Only the detach happens here, no wait: detach_ counts on the
-  // tick and the owner attaches at the start of ServiceHardware once the time has passed.
-  HaltController();
-  if (detach_.OnHalted(true) == USB::DetachTimer::HaltResult::ATTACH_NOW)
-  {
-    SetUpController();
-  }
+  detach_.Arm();
+  return USB::HaltResult::QUIESCENT;
 }
 
 #endif  // LIBXR_CH32_HAS_USBHS

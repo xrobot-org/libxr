@@ -2346,18 +2346,17 @@ struct EndpointSuite
     TEST_ASSERT(r.dev.handled.back() == FakeDevice::NOTE_EVENT);
   }
 
-  /// 一次 Request 的位可能在两轮里出现：中断在发布之后、本调用尝试成为 owner 之前取走了它
-  /// / The bit of one Request may show up in two passes: the interrupt took it after the
-  /// publish and before this call tried to own
+  /// 一次 Request 的位在无 Pend 回退时只认领已有位（SerializedService::Claim），中断先
+  /// 取走后不再重复交付 / One Request uses Claim on the no-pend fallback so a bit already
+  /// consumed by an interrupt is not delivered a second time
   static void CheckRepeatedDeviceBit()
   {
     Rig r(EPNumber::EP1, Direction::IN);
     r.dev.handled.clear();
     r.dev.irq_at_pend = true;
     r.dev.Request(FakeDevice::NOTE_EVENT, false);
-    TEST_ASSERT(r.dev.handled.size() == 2U);
+    TEST_ASSERT(r.dev.handled.size() == 1U);
     TEST_ASSERT(r.dev.handled[0] == FakeDevice::NOTE_EVENT);
-    TEST_ASSERT(r.dev.handled[1] == FakeDevice::NOTE_EVENT);
   }
 
   // ---------------------------------------------------------------------------

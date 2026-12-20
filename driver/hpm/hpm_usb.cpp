@@ -255,6 +255,10 @@ HPMUSBDevice::HPMUSBDevice(USB_Type* regs, uint32_t irq, bool high_speed,
   // (measured).
   intc_m_complete_irq(irq_);
   device_ = this;
+  // 保持 USBINTR=0、RS=0 的前提下使能 PLIC 线，确保首次 Start()/Init() 能唤醒 owner。
+  // Enable the PLIC line with USBINTR=0 and RS=0 so the first Start()/Init() wakes the
+  // owner.
+  intc_m_enable_irq(irq_);
 }
 
 void HPMUSBDevice::Dispatch(USB_Type* regs)
@@ -271,35 +275,14 @@ void HPMUSBDevice::Dispatch(USB_Type* regs)
   device->OnControllerInterrupt();
 }
 
-void HPMUSBDevice::StartController(bool in_isr, bool in_owner)
+void HPMUSBDevice::StartController(bool in_isr)
 {
   UNUSED(in_isr);
-  if (!in_owner)
-  {
-    MaskInterrupt();
-  }
-  if (controller_fault_)
-  {
-    if (!in_owner)
-    {
-      UnmaskInterrupt();
-    }
-    return;
-  }
-  // 断开时间未到时只记下"要接上"并使能中断线，到点后 owner 接上；已接上且 RS=1 时不重复
-  // 覆盖 USBINTR，避免清掉 GPTIMER0 轮询中断。
-  // While the detach time has not passed only "attach wanted" is recorded and the line
-  // enabled; skip re-attaching when already connected (RS=1) so USBINTR.TIE0 stays
-  // intact.
-  if (detach_.WantAttach() && (regs_->USBCMD & USB_USBCMD_RS_MASK) == 0U)
+  if ((regs_->USBCMD & USB_USBCMD_RS_MASK) == 0U)
   {
     reset_pending_ = false;
     suspended_ = false;
     Attach();
-  }
-  if (!in_owner)
-  {
-    UnmaskInterrupt();
   }
 }
 
@@ -310,12 +293,16 @@ void HPMUSBDevice::Attach()
   usb_dcd_connect(regs_);
 }
 
-void HPMUSBDevice::StopController(bool in_isr)
+USB::HaltResult HPMUSBDevice::HaltController(bool in_isr)
 {
   UNUSED(in_isr);
-  (void)HaltController();
+  const bool ok = HaltHardware();
   regs_->USBINTR = 0U;
-  (void)detach_.OnHalted(false);
+  if (ok)
+  {
+    detach_.Arm();
+  }
+  return ok ? USB::HaltResult::QUIESCENT : USB::HaltResult::FAULT;
 }
 
 void HPMUSBDevice::MaskInterrupt()
@@ -404,16 +391,12 @@ void HPMUSBDevice::SetAddress(uint8_t address, AddressStage stage)
   }
 }
 
-bool HPMUSBDevice::HaltController()
+bool HPMUSBDevice::HaltHardware()
 {
   regs_->USBCMD &= ~USB_USBCMD_RS_MASK;
   regs_->USBINTR = 0U;
   StopPollTimer();
   poll_running_ = false;
-  if (controller_fault_)
-  {
-    return false;
-  }
   bool halted = FlushAll();
   if (!halted)
   {
@@ -473,16 +456,6 @@ void HPMUSBDevice::ServiceHardware(bool in_isr)
   if (controller_fault_)
   {
     return;
-  }
-  // 断开时间已到、要接上：先接上，再读这一轮的快照。
-  // The detach time has passed and an attach is wanted: attach first, then take this
-  // pass's snapshot.
-  if (detach_.BeginAttach())
-  {
-    reset_pending_ = false;
-    suspended_ = false;
-    Attach();
-    detach_.EndAttach();
   }
   // 一次快照。先清读到的 USBSTS 位，再读 ENDPTCOMPLETE 和 ENDPTSETUPSTAT：之后才到的
   // 完成会再置 UI，不会丢。顺序：总线复位、复位结束、端点完成（同号先 IN 后 OUT）、
@@ -968,7 +941,7 @@ void HPMUSBEndpoint::CloseHardware(bool in_isr)
 {
   UNUSED(in_isr);
   const uint8_t num = Num();
-  if (num == 0U)
+  if (num == 0U || controller_.controller_fault_)
   {
     return;
   }
@@ -1514,24 +1487,5 @@ void libxr_hpm_usb0_isr(void) { HPMUSBDevice::Dispatch(HPM_USB0); }
 SDK_DECLARE_EXT_ISR_M(IRQn_USB1, libxr_hpm_usb1_isr)
 void libxr_hpm_usb1_isr(void) { HPMUSBDevice::Dispatch(HPM_USB1); }
 #endif
-
-void HPMUSBDevice::ResetController(bool in_isr)
-{
-  UNUSED(in_isr);
-  // 断开要保持到主机看得见，否则主机不复位总线。这里只断开，不等：detach_ 按节拍计
-  // RESET_DETACH_MS，到点后 owner 在 ServiceHardware 开头接上。
-  // The detach has to last until the host sees it, or the host does not reset the bus.
-  // Only the detach happens here, no wait: detach_ counts RESET_DETACH_MS on the tick
-  // and the owner attaches at the start of ServiceHardware once it has passed.
-  if (controller_fault_ || !HaltController())
-  {
-    (void)detach_.OnHalted(false);
-    return;
-  }
-  if (detach_.OnHalted(true) == USB::DetachTimer::HaltResult::ATTACH_NOW)
-  {
-    Attach();
-  }
-}
 
 #endif

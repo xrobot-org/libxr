@@ -49,18 +49,23 @@ class SerializedService
   bool Invoke(uint32_t events, bool in_isr, Handler&& handler) noexcept
   {
     ASSERT_FROM_CALLBACK(IsEventMask(events), in_isr);
+    const uint32_t observed = state_.fetch_or(events, std::memory_order_release) | events;
+    return ClaimFrom(observed, in_isr, handler);
+  }
 
-    uint32_t observed = state_.fetch_or(events, std::memory_order_release) | events;
-    while ((observed & OWNER_BIT) == 0U)
-    {
-      if (state_.compare_exchange_weak(observed, OWNER_BIT, std::memory_order_acquire,
-                                       std::memory_order_relaxed))
-      {
-        Handler& handler_ref = handler;
-        return Drain(handler_ref, in_isr, observed & EVENT_MASK);
-      }
-    }
-    return false;
+  /**
+   * @brief 在已有待处理事件且空闲时尝试取得执行权（不重复发布事件）
+   *        Claim execution only if events are already pending and idle (never
+   * re-publishes)
+   * @param in_isr 当前调用上下文；仅传给取得执行权的调用 /
+   *        Context of this call; used only if it claims execution.
+   * @param handler 签名 void(uint32_t, bool) / Callable as void(uint32_t, bool).
+   * @return 当前调用执行了 handler 则为 true / True if this call ran the handler.
+   */
+  template <typename Handler>
+  bool Claim(bool in_isr, Handler&& handler) noexcept
+  {
+    return ClaimFrom(state_.load(std::memory_order_acquire), in_isr, handler);
   }
 
   /**
@@ -81,6 +86,15 @@ class SerializedService
     state_.fetch_or(events, std::memory_order_release);
   }
 
+  /**
+   * @brief 是否有未被排除的待处理事件 / Whether pending events exist outside exclude_mask
+   * @param exclude_mask 要忽略的事件位 / Event bits to ignore
+   */
+  bool HasPendingEvents(uint32_t exclude_mask = 0U) const noexcept
+  {
+    return (state_.load(std::memory_order_acquire) & EVENT_MASK & ~exclude_mask) != 0U;
+  }
+
   SerializedService(const SerializedService&) = delete;
   SerializedService& operator=(const SerializedService&) = delete;
 
@@ -91,6 +105,20 @@ class SerializedService
   static constexpr bool IsEventMask(uint32_t events)
   {
     return events != 0U && (events & OWNER_BIT) == 0U;
+  }
+
+  template <typename Handler>
+  bool ClaimFrom(uint32_t observed, bool in_isr, Handler& handler) noexcept
+  {
+    while ((observed & OWNER_BIT) == 0U && (observed & EVENT_MASK) != 0U)
+    {
+      if (state_.compare_exchange_weak(observed, OWNER_BIT, std::memory_order_acquire,
+                                       std::memory_order_relaxed))
+      {
+        return Drain(handler, in_isr, observed & EVENT_MASK);
+      }
+    }
+    return false;
   }
 
   template <typename Handler>

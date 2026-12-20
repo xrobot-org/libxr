@@ -500,6 +500,11 @@ ESP32USBDevice::ESP32USBDevice(
   REQUIRE(intr_result == ESP_OK);
   intr_cpu_ = esp_intr_get_cpu(intr_handle_);
   intr_number_ = static_cast<uint32_t>(esp_intr_get_intno(intr_handle_));
+  // GINTMSK/GLBLINTRMSK 为 0 且软断开生效，构造末尾即开启中断线以建立完整唤醒路径。
+  // With GINTMSK/GLBLINTRMSK cleared and soft-disconnect set, enable the interrupt line
+  // at construction.
+  const esp_err_t enable_result = esp_intr_enable(intr_handle_);
+  REQUIRE(enable_result == ESP_OK);
 }
 
 void ESP32USBDevice::IsrEntry(void* arg)
@@ -507,39 +512,15 @@ void ESP32USBDevice::IsrEntry(void* arg)
   static_cast<ESP32USBDevice*>(arg)->OnControllerInterrupt();
 }
 
-void ESP32USBDevice::StartController(bool in_isr, bool in_owner)
+void ESP32USBDevice::StartController(bool in_isr)
 {
   UNUSED(in_isr);
-  // 断开时间未到时只记下"要接上"，到点后定时器服务任务做接上的一轮；首次或从外部
-  // 调用时打开 CPU 中断线，owner 内重复补调不再提前开线。
-  // While detach time remains, record attach wanted; enable the CPU interrupt line on
-  // first attach or outside the owner, without unmasking prematurely inside the owner.
-  if (!in_owner)
+  auto* dev = Dwc();
+  const bool connected =
+      dev->gahbcfg_reg.glbllntrmsk != 0U && (dev->dctl_reg.val & DCTL_SFTDISCON) == 0U;
+  if (!connected)
   {
-    MaskInterrupt();
-  }
-  if (halt_failed_)
-  {
-    if (!in_owner && intr_enabled_)
-    {
-      UnmaskInterrupt();
-    }
-    return;
-  }
-  if (detach_.WantAttach())
-  {
-    auto* dev = Dwc();
-    const bool connected =
-        dev->gahbcfg_reg.glbllntrmsk != 0U && (dev->dctl_reg.val & DCTL_SFTDISCON) == 0U;
-    if (!connected)
-    {
-      Connect();
-    }
-  }
-  if (!in_owner || !intr_enabled_)
-  {
-    intr_enabled_ = true;
-    UnmaskInterrupt();
+    Connect();
   }
 }
 
@@ -563,13 +544,12 @@ bool ESP32USBDevice::DeferAttach(void* arg)
 void ESP32USBDevice::AttachInTask(void* arg, uint32_t unused)
 {
   UNUSED(unused);
-  // 定时器服务任务就地成为 owner；ServiceHardware 开头 TakeAttach 后接上。
-  // The timer service task owns in place; ServiceHardware attaches after TakeAttach at
-  // its start.
-  static_cast<ESP32USBDevice*>(arg)->RequestPoll(false);
+  // 定时器服务任务置 Elapsed() 并请求 LIFECYCLE_EVENT，消除队满重试 ABA。
+  // Mark elapsed and post LIFECYCLE_EVENT in the timer task, eliminating retry ABA.
+  static_cast<ESP32USBDevice*>(arg)->detach_.CompleteDeferred();
 }
 
-bool ESP32USBDevice::HaltController()
+bool ESP32USBDevice::HaltHardware()
 {
   WriteDctl(DCTL_SFTDISCON, 0U);
   if (!ResetCore())
@@ -617,11 +597,15 @@ bool ESP32USBDevice::HaltController()
   return true;
 }
 
-void ESP32USBDevice::StopController(bool in_isr)
+USB::HaltResult ESP32USBDevice::HaltController(bool in_isr)
 {
   UNUSED(in_isr);
-  (void)HaltController();
-  (void)detach_.OnHalted(false);
+  const bool ok = HaltHardware();
+  if (ok)
+  {
+    detach_.Arm();
+  }
+  return ok ? USB::HaltResult::QUIESCENT : USB::HaltResult::FAULT;
 }
 
 void ESP32USBDevice::MaskInterrupt()
@@ -654,42 +638,11 @@ void ESP32USBDevice::SetAddress(uint8_t address, AddressStage stage)
 
 void ESP32USBDevice::OnControlReady() { ArmSetup(); }
 
-void ESP32USBDevice::ResetController(bool in_isr)
-{
-  UNUSED(in_isr);
-  if (!HaltController())
-  {
-    // core 复位没有完成：保持断开、全局中断屏蔽，主机看到设备消失。
-    // The core reset did not finish: stay detached with the global interrupt masked;
-    // the host sees the device disappear.
-    (void)detach_.OnHalted(false);
-    return;
-  }
-  // 断开要保持到主机看得见，否则主机不复位总线（实测：只断开几微秒到几十微秒时主机
-  // 多半不重新枚举）。这里只断开，不等：到点后定时器服务任务做接上的一轮。
-  // The detach has to last until the host sees it, or the host does not reset the bus
-  // (measured: a detach of a few to a few tens of microseconds is mostly not enumerated
-  // again). Only the detach happens here, no wait: the timer service task runs the
-  // attach pass once the time has passed.
-  if (detach_.OnHalted(true) == USB::DetachTimer::HaltResult::ATTACH_NOW)
-  {
-    Connect();
-  }
-}
-
 void ESP32USBDevice::ServiceHardware(bool in_isr)
 {
   if (halt_failed_)
   {
     return;
-  }
-  // 断开时间已到、要接上：先接上，再读这一轮的快照。
-  // The detach time has passed and an attach is wanted: attach first, then take this
-  // pass's snapshot.
-  if (detach_.BeginAttach())
-  {
-    Connect();
-    detach_.EndAttach();
   }
   // 一次快照，不重读；还有标志时电平中断会再进来。顺序：总线复位（当场报告）、枚举
   // 完成、全局 OUT NAK 生效、IN（完成、NAK 生效）、OUT（数据完成、EP0 IN 完成、
@@ -1249,9 +1202,7 @@ void ESP32USBEndpoint::CloseHardware(bool in_isr)
 {
   UNUSED(in_isr);
   const uint8_t num = Num();
-  // EP0 保持激活，继续收 SETUP。
-  // EP0 stays active and keeps receiving SETUPs.
-  if (num == 0U)
+  if (num == 0U || controller_.halt_failed_)
   {
     return;
   }

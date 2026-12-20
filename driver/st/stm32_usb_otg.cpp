@@ -479,46 +479,32 @@ STM32USBOtgDevice::STM32USBOtgDevice(
     }
   }
   devices_[index_] = this;
+  UnmaskInterrupt();
 }
 
-void STM32USBOtgDevice::StartController(bool in_isr, bool in_owner)
+void STM32USBOtgDevice::StartController(bool in_isr)
 {
   UNUSED(in_isr);
-  if (!in_owner)
+  const bool connected = (core_->GAHBCFG & USB_OTG_GAHBCFG_GINT) != 0U &&
+                         (Device()->DCTL & USB_OTG_DCTL_SDIS) == 0U;
+  if (!connected)
   {
-    MaskInterrupt();
-  }
-  if (halt_failed_)
-  {
-    if (!in_owner)
-    {
-      UnmaskInterrupt();
-    }
-    return;
-  }
-  if (detach_.WantAttach())
-  {
-    const bool connected = (core_->GAHBCFG & USB_OTG_GAHBCFG_GINT) != 0U &&
-                           (Device()->DCTL & USB_OTG_DCTL_SDIS) == 0U;
-    if (!connected)
-    {
-      last_sof_position_ = NO_SOF_POSITION;
-      Connect();
-    }
-  }
-  if (!in_owner)
-  {
-    UnmaskInterrupt();
+    last_sof_position_ = NO_SOF_POSITION;
+    Connect();
   }
 }
 
-void STM32USBOtgDevice::StopController(bool in_isr)
+USB::HaltResult STM32USBOtgDevice::HaltController(bool in_isr)
 {
   UNUSED(in_isr);
-  (void)HaltController();
+  const bool ok = HaltHardware();
   core_->GAHBCFG &= ~USB_OTG_GAHBCFG_GINT;
   core_->GINTMSK &= ~USB_OTG_GINTMSK_SOFM;
-  (void)detach_.OnHalted(false);
+  if (ok)
+  {
+    detach_.Arm();
+  }
+  return ok ? USB::HaltResult::QUIESCENT : USB::HaltResult::FAULT;
 }
 
 void STM32USBOtgDevice::MaskInterrupt() { NVIC_DisableIRQ(irqn_); }
@@ -547,15 +533,9 @@ void STM32USBOtgDevice::SetAddress(uint8_t address, AddressStage stage)
 
 void STM32USBOtgDevice::OnControlReady() { ArmSetup(); }
 
-bool STM32USBOtgDevice::HaltController()
+bool STM32USBOtgDevice::HaltHardware()
 {
   (void)USB_DevDisconnect(core_);
-  if (halt_failed_)
-  {
-    core_->GAHBCFG &= ~USB_OTG_GAHBCFG_GINT;
-    core_->GINTMSK = 0U;
-    return false;
-  }
   bool all_quiescent = true;
   // 断开后总线上没有包，NAK 生效和禁用只取决于芯片，照停止的步骤做完（RM0468 p.2807、
   // p.2799-2800）。只写 EPDIS 而不等握手会把端点留在使能状态：STM32H723 实测重新接上后
@@ -688,29 +668,6 @@ bool STM32USBOtgDevice::HaltController()
   return !halt_failed_;
 }
 
-void STM32USBOtgDevice::ResetController(bool in_isr)
-{
-  UNUSED(in_isr);
-  // 断开要保持到主机看得见，否则主机不复位总线，核心等不到 OnBusReset（STM32H723 实测：
-  // 只断开 8~10 µs 时主机 10 次里 9 次看不见）。这里只断开，不等：detach_ 按节拍计
-  // RESET_DETACH_MS，到点后 owner 在 ServiceHardware 开头接上。
-  // The detach has to last until the host sees it, or the host does not reset the bus
-  // and the core never gets OnBusReset (measured on an STM32H723: a detach of 8 to 10 us
-  // went unseen 9 times out of 10). Only the detach happens here, no wait: detach_
-  // counts RESET_DETACH_MS on the tick and the owner attaches at the start of
-  // ServiceHardware once it has passed.
-  if (!HaltController())
-  {
-    (void)detach_.OnHalted(false);
-    return;
-  }
-  if (detach_.OnHalted(true) == USB::DetachTimer::HaltResult::ATTACH_NOW)
-  {
-    last_sof_position_ = NO_SOF_POSITION;
-    Connect();
-  }
-}
-
 void STM32USBOtgDevice::Dispatch(USB_OTG_GlobalTypeDef* core)
 {
   uint8_t index = MAX_DEVICES;
@@ -774,15 +731,6 @@ void STM32USBOtgDevice::ServiceHardware(bool in_isr)
   if (halt_failed_)
   {
     return;
-  }
-  // 断开时间已到、要接上：先接上，再读这一轮的快照。
-  // The detach time has passed and an attach is wanted: attach first, then take this
-  // pass's snapshot.
-  if (detach_.BeginAttach())
-  {
-    last_sof_position_ = NO_SOF_POSITION;
-    Connect();
-    detach_.EndAttach();
   }
   // 一次快照，不重读。顺序：总线复位、枚举完成（报告复位）、RX FIFO、IN（完成先于
   // SETUP）、OUT（数据完成、EP0 IN 完成、SETUP）、等时漏帧、SOF、恢复、挂起、断开。
@@ -1510,8 +1458,7 @@ void STM32OtgEndpoint::CloseHardware(bool in_isr)
 {
   UNUSED(in_isr);
   const uint8_t num = Num();
-  // EP0 保持激活 / EP0 stays active.
-  if (num == 0U)
+  if (num == 0U || controller_.halt_failed_)
   {
     return;
   }

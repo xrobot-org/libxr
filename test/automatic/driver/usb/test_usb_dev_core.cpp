@@ -1220,9 +1220,9 @@ void TestStopFailure()
   }
 }
 
-/// 停止未断开期间 Start() 不阻塞等待，而在 FinishDetach 末尾补调 StartController /
-/// Start() during in-flight Stop detach never busy-waits and runs StartController at the
-/// end of FinishDetach
+/// 4 态单 owner 生命周期测试：Stop/Start 交错、时间门控、FAULT 永久锁存与 DMA 钉槽
+/// 4-state single-owner lifecycle tests: Stop/Start interleaving, time gate, FAULT
+/// latch and pinned DMA slots
 void TestStartDuringStopDetach()
 {
   struct StartStopUsb final : FakeUsbTest::FakeUsb
@@ -1239,145 +1239,65 @@ void TestStartDuringStopDetach()
     }
     using DeviceService::NotifyStopFailed;
 
+    void TriggerLifecycle(bool in_isr = false)
+    {
+      Request(DeviceService::LIFECYCLE_EVENT, in_isr);
+    }
+
     bool PendInterrupt() override { return defer_service; }
 
-    void MaskInterrupt() override
-    {
-      mask_calls.fetch_add(1U, std::memory_order_relaxed);
-      if (in_owner_start.load(std::memory_order_acquire))
-      {
-        in_owner_mask_violation.store(true, std::memory_order_release);
-      }
-      FakeUsbTest::FakeUsb::MaskInterrupt();
-    }
-    void UnmaskInterrupt() override
-    {
-      unmask_calls.fetch_add(1U, std::memory_order_relaxed);
-      if (in_owner_start.load(std::memory_order_acquire))
-      {
-        in_owner_mask_violation.store(true, std::memory_order_release);
-      }
-      FakeUsbTest::FakeUsb::UnmaskInterrupt();
-    }
+    bool CanAttach() const override { return can_attach; }
 
-    void StartController(bool, bool in_owner) override
+    void StartController(bool) override
     {
-      if (in_owner)
+      if (in_halt_ctrl.load(std::memory_order_acquire) != 0U ||
+          in_start_ctrl.exchange(1U, std::memory_order_acq_rel) != 0U)
       {
-        in_owner_start.store(true, std::memory_order_release);
-        in_owner_starts.fetch_add(1U, std::memory_order_relaxed);
+        overlap.store(1U, std::memory_order_release);
       }
-      else
-      {
-        MaskInterrupt();
-      }
-      if (in_stop_ctrl.load(std::memory_order_acquire) ||
-          in_start_ctrl.exchange(true, std::memory_order_acq_rel))
-      {
-        overlap.store(true, std::memory_order_release);
-      }
-      if (halt_failed.load(std::memory_order_acquire))
-      {
-        if (!in_owner)
-        {
-          UnmaskInterrupt();
-        }
-        else
-        {
-          in_owner_start.store(false, std::memory_order_release);
-        }
-        in_start_ctrl.store(false, std::memory_order_release);
-        return;
-      }
-      if (pause_in_start != nullptr)
-      {
-        pause_entered.store(true, std::memory_order_release);
-        while (pause_in_start->load(std::memory_order_acquire))
-        {
-          std::this_thread::yield();
-        }
-      }
-      connects.fetch_add(1U, std::memory_order_relaxed);
       starts.fetch_add(1U, std::memory_order_relaxed);
       if (log_ctrl)
       {
         Log("ctrl-start");
       }
-      if (!in_owner)
-      {
-        UnmaskInterrupt();
-      }
-      else
-      {
-        in_owner_start.store(false, std::memory_order_release);
-      }
-      in_start_ctrl.store(false, std::memory_order_release);
+      in_start_ctrl.store(0U, std::memory_order_release);
     }
-    void StopController(bool) override
+
+    LibXR::USB::HaltResult HaltController(bool) override
     {
-      if (in_start_ctrl.load(std::memory_order_acquire) ||
-          in_stop_ctrl.exchange(true, std::memory_order_acq_rel))
+      if (in_start_ctrl.load(std::memory_order_acquire) != 0U ||
+          in_halt_ctrl.exchange(1U, std::memory_order_acq_rel) != 0U)
       {
-        overlap.store(true, std::memory_order_release);
+        overlap.store(1U, std::memory_order_release);
       }
-      if (mask_on_stop)
+      halts.fetch_add(1U, std::memory_order_relaxed);
+      if (on_halt)
       {
-        MaskInterrupt();
+        on_halt();
       }
-      stops.fetch_add(1U, std::memory_order_relaxed);
       if (log_ctrl)
       {
-        Log("ctrl-stop");
+        Log("ctrl-halt");
       }
-      in_stop_ctrl.store(false, std::memory_order_release);
+      const bool fail = fail_on_halt;
+      in_halt_ctrl.store(0U, std::memory_order_release);
+      return fail ? LibXR::USB::HaltResult::FAULT : LibXR::USB::HaltResult::QUIESCENT;
     }
-    void ResetController(bool) override
-    {
-      if (in_start_ctrl.load(std::memory_order_acquire) ||
-          in_stop_ctrl.exchange(true, std::memory_order_acq_rel))
-      {
-        overlap.store(true, std::memory_order_release);
-      }
-      if (fail_on_reset)
-      {
-        halt_failed.store(true, std::memory_order_release);
-      }
-      if (pause_in_reset != nullptr)
-      {
-        reset_pause_entered.store(true, std::memory_order_release);
-        while (pause_in_reset->load(std::memory_order_acquire))
-        {
-          std::this_thread::yield();
-        }
-      }
-      resets_ctrl.fetch_add(1U, std::memory_order_relaxed);
-      in_stop_ctrl.store(false, std::memory_order_release);
-    }
+
     std::atomic<size_t> starts{0U};
-    std::atomic<size_t> in_owner_starts{0U};
-    std::atomic<size_t> mask_calls{0U};
-    std::atomic<size_t> unmask_calls{0U};
-    std::atomic<size_t> stops{0U};
-    std::atomic<size_t> connects{0U};
-    std::atomic<size_t> resets_ctrl{0U};
-    std::atomic<bool> in_start_ctrl{false};
-    std::atomic<bool> in_owner_start{false};
-    std::atomic<bool> in_owner_mask_violation{false};
-    std::atomic<bool> in_stop_ctrl{false};
-    std::atomic<bool> overlap{false};
-    std::atomic<bool> halt_failed{false};
-    bool fail_on_reset = false;
-    bool mask_on_stop = false;
-    std::atomic<bool> pause_entered{false};
-    std::atomic<bool> reset_pause_entered{false};
-    std::atomic<bool>* pause_in_start = nullptr;
-    std::atomic<bool>* pause_in_reset = nullptr;
+    std::atomic<size_t> halts{0U};
+    bool can_attach = true;
+    bool fail_on_halt = false;
+    std::atomic<uint32_t> in_start_ctrl{0U};
+    std::atomic<uint32_t> in_halt_ctrl{0U};
+    std::atomic<uint32_t> overlap{0U};
+    std::function<void()> on_halt;
     bool log_ctrl = true;
     bool defer_service = false;
   };
 
-  // 单线程裸机：Stop 停在 detach_pending_ 时 Start 立即返回，FinishDetach 结束再启动 /
-  // Single-thread bare-metal: Start returns during detach_pending_, runs in FinishDetach
+  // Stop 进入 STOPPING 后 Start 不取消停机，待端点停稳 Halt 后再 Start /
+  // Start during STOPPING does not cancel unwind; halts first then restarts
   {
     Hw hw;
     TestClass cls;
@@ -1387,18 +1307,18 @@ void TestStartDuringStopDetach()
     log.clear();
     hw.ep2_out.stuck = true;
     dev.Stop(false);
-    TEST_ASSERT(dev.stops.load() == 0U && dev.starts.load() == 0U);
+    TEST_ASSERT(dev.halts.load() == 0U && dev.starts.load() == 0U);
     dev.Start(false);
-    TEST_ASSERT(dev.stops.load() == 0U && dev.starts.load() == 0U);
+    TEST_ASSERT(dev.halts.load() == 0U && dev.starts.load() == 0U);
     hw.ep2_out.stuck = false;
     dev.Irq([&hw](bool isr) { hw.ep2_out.Done(isr, 0U, ErrorCode::ABORTED); });
-    TEST_ASSERT(dev.stops.load() == 1U && dev.starts.load() == 1U);
-    TEST_ASSERT(log.size() >= 2U && log[log.size() - 2U] == "ctrl-stop" &&
+    TEST_ASSERT(dev.halts.load() == 1U && dev.starts.load() == 1U);
+    TEST_ASSERT(log.size() >= 2U && log[log.size() - 2U] == "ctrl-halt" &&
                 log[log.size() - 1U] == "ctrl-start");
   }
 
-  // Start 后在 FinishDetach 前再次 Stop：撤销待补启动，仅执行 StopController /
-  // Stop after deferred Start cancels the restart and leaves only StopController
+  // STOPPING 期间 Start -> Stop 保持断开；Stop 幂等 / Start->Stop stays detached;
+  // idempotent Stop does not halt again
   {
     Hw hw;
     TestClass cls;
@@ -1411,11 +1331,12 @@ void TestStartDuringStopDetach()
     dev.Stop(false);
     hw.ep2_out.stuck = false;
     dev.Irq([&hw](bool isr) { hw.ep2_out.Done(isr, 0U, ErrorCode::ABORTED); });
-    TEST_ASSERT(dev.stops.load() == 1U && dev.starts.load() == 0U);
+    TEST_ASSERT(dev.halts.load() == 1U && dev.starts.load() == 0U);
+    dev.Stop(false);
+    TEST_ASSERT(dev.halts.load() == 1U);
   }
 
-  // detach_pending_ 期间连续多次 Start 只合并成一次 StartController /
-  // Repeated Start calls while detach_pending_ coalesce into a single StartController
+  // STOPPING 期间多次 Start 合并为一次 StartController / Repeated Starts coalesce
   {
     Hw hw;
     TestClass cls;
@@ -1429,19 +1350,214 @@ void TestStartDuringStopDetach()
     TEST_ASSERT(dev.starts.load() == 0U);
     hw.ep2_out.stuck = false;
     dev.Irq([&hw](bool isr) { hw.ep2_out.Done(isr, 0U, ErrorCode::ABORTED); });
-    TEST_ASSERT(dev.stops.load() == 1U && dev.starts.load() == 1U);
+    TEST_ASSERT(dev.halts.load() == 1U && dev.starts.load() == 1U);
   }
 
-  // 多线程并发 Start / Stop 与控制器中断交替：无死锁且最终可干净停/启 /
-  // Multi-threaded concurrent Start/Stop racing with IRQ service: deadlock-free
+  // 延迟服务下 Stop 后立即 Start：取消尚未执行的 Stop，不触发 Halt /
+  // Start before owner drains Stop cancels Stop cleanly
+  {
+    Hw hw;
+    TestClass cls;
+    StartStopUsb dev(hw, {{&cls}});
+    dev.Init(false);
+    dev.Start(false);
+    Enumerate(dev, hw);
+    TEST_ASSERT(dev.starts.load() == 1U);
+    dev.defer_service = true;
+    dev.Stop(false);
+    dev.Start(false);
+    dev.defer_service = false;
+    dev.Fire();
+    TEST_ASSERT(dev.halts.load() == 0U && dev.starts.load() == 1U);
+  }
+
+  // Init() 在 Start() 之前时，定时器到期（LIFECYCLE_EVENT）不得拆掉 inited_ 或触发 Halt
+  // Init() before Start(): LIFECYCLE_EVENT must keep inited_ == true and halts == 0
+  {
+    Hw hw;
+    TestClass cls;
+    StartStopUsb dev(hw, {{&cls}});
+    dev.Init(false);
+    TEST_ASSERT(dev.Inited() && dev.starts.load() == 0U && dev.halts.load() == 0U);
+    dev.TriggerLifecycle(false);
+    TEST_ASSERT(dev.Inited() && dev.starts.load() == 0U && dev.halts.load() == 0U);
+    dev.Stop(false);
+    TEST_ASSERT(!dev.Inited() && dev.halts.load() == 1U);
+  }
+
+  // 无 Pend 后端的 Stop 事件只能消费一次（SerializedService::Claim 不重发已消费位）
+  // No-pend Stop event is consumed at most once (Claim does not re-publish)
+  {
+    LibXR::SerializedService svc;
+    constexpr uint32_t STOP_BIT = 1U << 2U;
+    size_t consumed = 0U;
+    svc.Publish(STOP_BIT);
+    TEST_ASSERT(svc.Claim(false,
+                          [&](uint32_t ev, bool)
+                          {
+                            TEST_ASSERT(ev == STOP_BIT);
+                            ++consumed;
+                          }));
+    TEST_ASSERT(!svc.Claim(false, [&](uint32_t, bool) { ++consumed; }));
+    TEST_ASSERT(consumed == 1U);
+  }
+
+  // CanAttach() 时间门控：陈旧 LIFECYCLE_EVENT 不得提前接通 / Time gate blocks early
+  // attach on stale LIFECYCLE_EVENT
+  {
+    Hw hw;
+    TestClass cls;
+    StartStopUsb dev(hw, {{&cls}});
+    dev.Init(false);
+    dev.can_attach = false;
+    dev.Start(false);
+    dev.TriggerLifecycle(false);
+    TEST_ASSERT(dev.starts.load() == 0U);
+    dev.can_attach = true;
+    dev.TriggerLifecycle(false);
+    TEST_ASSERT(dev.starts.load() == 1U);
+  }
+
+  // STOP_FAILED 恢复顺序：AbortTransfer -> HaltController -> CloseAll -> Deinitialize
+  // HaltController runs before class unbind / Deinitialize on STOP_FAILED
+  {
+    Hw hw;
+    TestClass cls;
+    StartStopUsb dev(hw, {{&cls}});
+    dev.Init(false);
+    dev.Start(false);
+    Enumerate(dev, hw);
+    size_t unbinds_at_halt = 99U;
+    dev.on_halt = [&] { unbinds_at_halt = cls.unbinds; };
+    dev.NotifyStopFailed();
+    dev.Fire();
+    TEST_ASSERT(unbinds_at_halt == 0U && cls.unbinds == 1U && dev.halts.load() == 1U);
+  }
+
+  // R3 P1-1 回归：Stop₁(延迟) -> Start(取消) -> Stop₂ -> owner 消费 Stop₂ -> Init ->
+  // 迟到 LIFECYCLE_EVENT 只触发复查，绝不第二次 Halt 或拆除 Init。
+  // Stop1 -> Start -> Stop2 -> owner halts once -> Init -> late LIFECYCLE_EVENT keeps
+  // inited_ == true and halts == 1.
+  {
+    Hw hw;
+    TestClass cls;
+    StartStopUsb dev(hw, {{&cls}});
+    dev.Init(false);
+    dev.Start(false);
+    Enumerate(dev, hw);
+    dev.defer_service = true;
+    dev.Stop(false);
+    dev.Start(false);
+    dev.Stop(false);
+    dev.defer_service = false;
+    dev.Fire();
+    TEST_ASSERT(dev.halts.load() == 1U && !dev.Inited());
+    dev.Init(false);
+    TEST_ASSERT(dev.Inited());
+    dev.TriggerLifecycle(false);
+    TEST_ASSERT(dev.halts.load() == 1U && dev.Inited());
+  }
+
+  // HaltResult::FAULT 永久锁存并钉住直驱 DMA 槽：走真实 PENDING -> TIMEOUT -> FAULT
+  // 路径，拒绝后续 Start / Init / 复位 / 陈旧故障，同时仍交付独立的软件 SERVICE_EVENT。
+  // HaltResult::FAULT latches permanently via real PENDING -> TIMEOUT -> FAULT, pins
+  // direct-DMA slots, rejects lifecycle recovery, and still delivers SERVICE_EVENT.
+  {
+    Hw hw;
+    TestClass cls;
+    StartStopUsb dev(hw, {{&cls}});
+    dev.Init(false);
+    dev.Start(false);
+    Enumerate(dev, hw);
+    TEST_ASSERT(hw.ep2_out.inflight);
+    const size_t services_before = cls.services;
+    hw.ep2_out.stuck = true;
+    dev.fail_on_halt = true;
+    // 发起带推迟 STALL 的请求：先以 ABORTED 完成一次，硬件仍 PENDING
+    // Deferred STALL completes the request once as ABORTED while hardware stays PENDING
+    dev.Setup(Make(0x02U, 3U, 0U, 0x02U, 0U));
+    TEST_ASSERT(cls.out_done.size() == 1U &&
+                cls.out_done[0].result == ErrorCode::ABORTED);
+    dev.defer_service = true;
+    cls.RequestService(false);
+    dev.defer_service = false;
+    // 真实超时触发 STOP_FAILED_EVENT -> HaltController() -> FAULT
+    // Real TIMEOUT triggers STOP_FAILED_EVENT -> HaltController() -> FAULT
+    dev.Irq([&hw](bool isr) { hw.ep2_out.TimedOut(isr); });
+    TEST_ASSERT(dev.halts.load() == 1U && !dev.Inited());
+    TEST_ASSERT(cls.out_done.size() == 1U);
+    TEST_ASSERT(cls.services == services_before + 1U);
+    TEST_ASSERT(hw.ep2_out.GetState() == Endpoint::State::DISABLED);
+    TEST_ASSERT(hw.ep2_out.inflight);  // direct-DMA slot stays pinned
+    TEST_ASSERT(hw.ep2_out.Configure(
+                    {Endpoint::Direction::OUT, Endpoint::Type::BULK, 64U}, false) ==
+                ErrorCode::STATE_ERR);
+    TEST_ASSERT(hw.ep2_out.Receive(64U, false) != ErrorCode::OK);
+    const size_t starts_before = dev.starts.load();
+    dev.Start(false);
+    dev.Init(false);
+    dev.Reset();
+    dev.NotifyStopFailed();
+    cls.RequestService(false);
+    dev.Fire();
+    TEST_ASSERT(dev.starts.load() == starts_before && dev.halts.load() == 1U &&
+                !dev.Inited() && dev.overlap.load() == 0U && cls.out_done.size() == 1U &&
+                cls.services == services_before + 2U);
+    TEST_ASSERT(hw.ep2_out.inflight);
+    TEST_ASSERT(hw.ep2_out.Configure(
+                    {Endpoint::Direction::OUT, Endpoint::Type::BULK, 64U}, false) ==
+                ErrorCode::STATE_ERR);
+  }
+
+  // 延迟服务下同时投递 Stop（INTENT_STOP_PENDING）与 STOP_FAILED：消费停机意图后
+  // 为 INTENT_STOPPED，不会误重连 /
+  // Concurrent Stop + STOP_FAILED stays detached without re-attaching
+  {
+    Hw hw;
+    TestClass cls;
+    StartStopUsb dev(hw, {{&cls}});
+    dev.Init(false);
+    dev.Start(false);
+    Enumerate(dev, hw);
+    dev.defer_service = true;
+    dev.Stop(false);
+    dev.NotifyStopFailed();
+    dev.defer_service = false;
+    dev.Fire();
+    TEST_ASSERT(dev.halts.load() == 1U && dev.starts.load() == 1U && !dev.Inited() &&
+                dev.overlap.load() == 0U);
+  }
+
+  // Stop 完成后陈旧 STOP_FAILED 不重复 Halt / Stale STOP_FAILED after Stop is ignored
+  {
+    Hw hw;
+    TestClass cls;
+    StartStopUsb dev(hw, {{&cls}});
+    dev.Init(false);
+    dev.Start(false);
+    Enumerate(dev, hw);
+    dev.Stop(false);
+    TEST_ASSERT(dev.halts.load() == 1U && !dev.Inited());
+    dev.NotifyStopFailed();
+    dev.Fire();
+    TEST_ASSERT(dev.halts.load() == 1U && !dev.Inited());
+    dev.Start(false);
+    TEST_ASSERT(dev.starts.load() == 2U);
+    dev.NotifyStopFailed();
+    dev.Fire();
+    TEST_ASSERT(dev.halts.load() == 2U && dev.starts.load() == 3U);
+  }
+
+  // 多线程并发 Start / Stop 与控制器中断交替：无重叠、无死锁 / Concurrent stress
   {
     Hw hw;
     TestClass cls;
     StartStopUsb dev(hw, {{&cls}});
     dev.log_ctrl = false;
     dev.Init(false);
+    dev.Start(false);
     Enumerate(dev, hw);
-    std::atomic<bool> done{false};
+    std::atomic<uint32_t> done{0U};
     std::thread caller(
         [&]
         {
@@ -1450,227 +1566,15 @@ void TestStartDuringStopDetach()
             dev.Stop(false);
             dev.Start(false);
           }
-          done.store(true, std::memory_order_release);
+          done.store(1U, std::memory_order_release);
         });
-    while (!done.load(std::memory_order_acquire))
+    while (done.load(std::memory_order_acquire) == 0U)
     {
       dev.Fire();
     }
     caller.join();
     dev.Fire();
-    const size_t before_start = dev.starts.load(std::memory_order_acquire);
-    dev.Start(false);
-    TEST_ASSERT(dev.starts.load(std::memory_order_acquire) >= before_start);
-    TEST_ASSERT(!dev.overlap.load(std::memory_order_acquire));
-  }
-
-  // StartController 执行期间并发 Stop()：停止须推迟到 StartController 返回后执行 /
-  // Concurrent Stop() while StartController() is running is deferred until Start returns
-  {
-    Hw hw;
-    TestClass cls;
-    StartStopUsb dev(hw, {{&cls}});
-    dev.Init(false);
-    Enumerate(dev, hw);
-    std::atomic<bool> pause{true};
-    dev.pause_in_start = &pause;
-    std::thread starter([&] { dev.Start(false); });
-    while (!dev.pause_entered.load(std::memory_order_acquire))
-    {
-      std::this_thread::yield();
-    }
-    dev.Stop(false);
-    dev.Fire();
-    TEST_ASSERT(dev.stops.load(std::memory_order_acquire) == 0U && dev.Inited());
-    TEST_ASSERT(!dev.overlap.load(std::memory_order_acquire));
-    pause.store(false, std::memory_order_release);
-    starter.join();
-    dev.Fire();
-    TEST_ASSERT(dev.stops.load(std::memory_order_acquire) == 1U);
-    TEST_ASSERT(!dev.overlap.load(std::memory_order_acquire));
-  }
-
-  // StartController 检查与接通之间注入 STOP_FAILED_EVENT，以及 ResetController
-  // 故障锁存期间并发 Start / Inject STOP_FAILED_EVENT during StartController and
-  // concurrent Start during fault-latching ResetController
-  {
-    Hw hw;
-    TestClass cls;
-    StartStopUsb dev(hw, {{&cls}});
-    dev.Init(false);
-    Enumerate(dev, hw);
-    dev.fail_on_reset = true;
-    std::atomic<bool> pause{true};
-    dev.pause_in_start = &pause;
-    std::thread starter([&] { dev.Start(false); });
-    while (!dev.pause_entered.load(std::memory_order_acquire))
-    {
-      std::this_thread::yield();
-    }
-    dev.NotifyStopFailed();
-    dev.Fire();
-    TEST_ASSERT(dev.resets_ctrl.load(std::memory_order_acquire) == 0U && dev.Inited());
-    TEST_ASSERT(!dev.overlap.load(std::memory_order_acquire));
-    pause.store(false, std::memory_order_release);
-    starter.join();
-    dev.Fire();
-    TEST_ASSERT(dev.resets_ctrl.load(std::memory_order_acquire) == 1U);
-    TEST_ASSERT(dev.halt_failed.load(std::memory_order_acquire));
-    TEST_ASSERT(!dev.overlap.load(std::memory_order_acquire));
-    const size_t connects_after_fault = dev.connects.load(std::memory_order_acquire);
-    dev.Start(false);
-    TEST_ASSERT(dev.connects.load(std::memory_order_acquire) == connects_after_fault);
-    TEST_ASSERT(!dev.masked.load(std::memory_order_acquire));
-  }
-  {
-    Hw hw;
-    TestClass cls;
-    StartStopUsb dev(hw, {{&cls}});
-    dev.Init(false);
-    Enumerate(dev, hw);
-    dev.fail_on_reset = true;
-    std::atomic<bool> pause{true};
-    dev.pause_in_reset = &pause;
-    std::thread resetter(
-        [&]
-        {
-          dev.NotifyStopFailed();
-          dev.Fire();
-        });
-    while (!dev.reset_pause_entered.load(std::memory_order_acquire))
-    {
-      std::this_thread::yield();
-    }
-    dev.Start(false);
-    TEST_ASSERT(dev.connects.load(std::memory_order_acquire) == 0U);
-    TEST_ASSERT(!dev.overlap.load(std::memory_order_acquire));
-    pause.store(false, std::memory_order_release);
-    resetter.join();
-    dev.Fire();
-    TEST_ASSERT(dev.halt_failed.load(std::memory_order_acquire));
-    TEST_ASSERT(dev.connects.load(std::memory_order_acquire) == 0U);
-    TEST_ASSERT(!dev.overlap.load(std::memory_order_acquire));
-  }
-
-  // StartController 执行期间依次发生 Stop() 与 STOP_FAILED_EVENT
-  // (START_STOP_FAIL_PENDING)：解除暂停后须走 FinishDetach 保持断开，不得 Reset 重连 /
-  // Stop() + STOP_FAILED_EVENT during StartController (START_STOP_FAIL_PENDING):
-  // stays detached via FinishDetach instead of re-attaching through ResetController
-  {
-    Hw hw;
-    TestClass cls;
-    StartStopUsb dev(hw, {{&cls}});
-    dev.Init(false);
-    Enumerate(dev, hw);
-    std::atomic<bool> pause{true};
-    dev.pause_in_start = &pause;
-    std::thread starter([&] { dev.Start(false); });
-    while (!dev.pause_entered.load(std::memory_order_acquire))
-    {
-      std::this_thread::yield();
-    }
-    dev.Stop(false);
-    dev.NotifyStopFailed();
-    dev.Fire();
-    TEST_ASSERT(dev.stops.load(std::memory_order_acquire) == 0U &&
-                dev.resets_ctrl.load(std::memory_order_acquire) == 0U);
-    pause.store(false, std::memory_order_release);
-    starter.join();
-    const size_t connects_before_settle = dev.connects.load(std::memory_order_acquire);
-    dev.Fire();
-    TEST_ASSERT(dev.stops.load(std::memory_order_acquire) == 1U &&
-                dev.resets_ctrl.load(std::memory_order_acquire) == 0U &&
-                dev.connects.load(std::memory_order_acquire) == connects_before_settle &&
-                !dev.Inited() && !dev.overlap.load(std::memory_order_acquire));
-  }
-
-  // 延迟服务下同时投递 STOP_EVENT 与 STOP_FAILED_EVENT：RESET_RECOVERY 处理须识别
-  // STOP_QUEUED 并转入 FinishDetach，不得通过 ResetController 误重连 /
-  // STOP_EVENT + STOP_FAILED_EVENT queued together: STOP_QUEUED must trigger
-  // FinishDetach instead of ResetController re-attaching
-  {
-    Hw hw;
-    TestClass cls;
-    StartStopUsb dev(hw, {{&cls}});
-    dev.Init(false);
-    Enumerate(dev, hw);
-    dev.defer_service = true;
-    dev.Stop(false);
-    dev.NotifyStopFailed();
-    dev.defer_service = false;
-    dev.Fire();
-    TEST_ASSERT(dev.stops.load(std::memory_order_acquire) == 1U &&
-                dev.resets_ctrl.load(std::memory_order_acquire) == 0U &&
-                dev.connects.load(std::memory_order_acquire) == 0U && !dev.Inited() &&
-                !dev.overlap.load(std::memory_order_acquire));
-  }
-
-  // Stop() 完成后再有延迟 RESET_RECOVERY/STOP_FAILED_EVENT（如双故障抢占窗口）须
-  // 保持断开，直至再次 Start() 才恢复由 ResetController 接通 /
-  // Stale recovery after Stop() (double-fault preemption) stays detached until Start()
-  {
-    Hw hw;
-    TestClass cls;
-    StartStopUsb dev(hw, {{&cls}});
-    dev.Init(false);
-    Enumerate(dev, hw);
-    dev.Stop(false);
-    TEST_ASSERT(dev.stops.load(std::memory_order_acquire) == 1U && !dev.Inited());
-    dev.NotifyStopFailed();
-    dev.Fire();
-    TEST_ASSERT(dev.stops.load(std::memory_order_acquire) == 2U &&
-                dev.resets_ctrl.load(std::memory_order_acquire) == 0U &&
-                dev.connects.load(std::memory_order_acquire) == 0U && !dev.Inited());
-    dev.Start(false);
-    TEST_ASSERT(dev.connects.load(std::memory_order_acquire) == 1U);
-    dev.NotifyStopFailed();
-    dev.Fire();
-    TEST_ASSERT(dev.resets_ctrl.load(std::memory_order_acquire) == 1U &&
-                dev.stops.load(std::memory_order_acquire) == 2U);
-  }
-
-  // SettleStopBusy 在 owner 内补调 StartController(in_isr, true) 时不得提前
-  // UnmaskInterrupt()， 且 StartController() 运行期间高优先级/并发 Start()
-  // 必须合并为单次启动 / SettleStopBusy must pass in_owner == true (no premature
-  // UnmaskInterrupt) and coalesce a concurrent Start() arriving while StartController()
-  // runs into a single invocation
-  {
-    Hw hw;
-    TestClass cls;
-    StartStopUsb dev(hw, {{&cls}});
-    dev.Init(false);
-    Enumerate(dev, hw);
-    hw.ep2_out.stuck = true;
-    dev.Stop(false);
-    dev.Start(false);
-    dev.mask_on_stop = true;
-    std::atomic<bool> pause{true};
-    dev.pause_in_start = &pause;
-    hw.ep2_out.stuck = false;
-    std::thread owner(
-        [&]
-        {
-          dev.MaskInterrupt();
-          dev.Irq([&hw](bool isr) { hw.ep2_out.Done(isr, 0U, ErrorCode::ABORTED); });
-        });
-    while (!dev.pause_entered.load(std::memory_order_acquire))
-    {
-      std::this_thread::yield();
-    }
-    const size_t masks_before = dev.mask_calls.load(std::memory_order_acquire);
-    const size_t unmasks_before = dev.unmask_calls.load(std::memory_order_acquire);
-    TEST_ASSERT(dev.masked.load(std::memory_order_acquire));
-    dev.Start(false);
-    pause.store(false, std::memory_order_release);
-    owner.join();
-    TEST_ASSERT(dev.starts.load(std::memory_order_acquire) == 1U);
-    TEST_ASSERT(dev.in_owner_starts.load(std::memory_order_acquire) == 1U);
-    TEST_ASSERT(!dev.in_owner_mask_violation.load(std::memory_order_acquire));
-    TEST_ASSERT(dev.mask_calls.load(std::memory_order_acquire) == masks_before);
-    TEST_ASSERT(dev.unmask_calls.load(std::memory_order_acquire) == unmasks_before);
-    TEST_ASSERT(dev.masked.load(std::memory_order_acquire));
-    dev.UnmaskInterrupt();
-    TEST_ASSERT(!dev.overlap.load(std::memory_order_acquire));
+    TEST_ASSERT(dev.overlap.load(std::memory_order_acquire) == 0U);
   }
 }
 

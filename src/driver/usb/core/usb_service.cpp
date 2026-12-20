@@ -76,20 +76,7 @@ bool DeviceService::AnyStopPending() const
   return false;
 }
 
-void DeviceService::RequestPoll(bool in_isr)
-{
-  // 只发布、只挂起：节拍上下文永远不成为 owner。没有 pend 时只允许线程调用，它就地
-  // 成为 owner（ESP32 的定时器服务任务）。
-  // Publish and pend only: the tick context never becomes the owner. Without pend only
-  // a thread may call this, and it owns in place (ESP32's timer service task).
-  service_.Publish(POLL_EVENT);
-  if (PendInterrupt())
-  {
-    return;
-  }
-  ASSERT_FROM_CALLBACK(!in_isr, in_isr);
-  InvokeServe(POLL_EVENT, in_isr);
-}
+void DeviceService::RequestPoll(bool in_isr) { Enter(POLL_EVENT, in_isr); }
 
 void DeviceService::Enter(uint32_t events, bool in_isr)
 {
@@ -98,7 +85,9 @@ void DeviceService::Enter(uint32_t events, bool in_isr)
   {
     return;
   }
-  InvokeServe(events, in_isr);
+  ASSERT_FROM_CALLBACK((events & POLL_EVENT) == 0U || !in_isr, in_isr);
+  service_.Claim(in_isr,
+                 [this](uint32_t taken, bool owner_isr) { Serve(taken, owner_isr); });
 }
 
 void DeviceService::InvokeServe(uint32_t events, bool in_isr)
@@ -112,7 +101,7 @@ void DeviceService::Serve(uint32_t events, bool in_isr)
   if ((events & (HARDWARE_EVENT | POLL_EVENT)) != 0U)
   {
     ServiceHardware(in_isr);
-    if ((events & HARDWARE_EVENT) != 0U && ShouldUnmaskAfterHardware())
+    if ((events & HARDWARE_EVENT) != 0U)
     {
       UnmaskInterrupt();
     }

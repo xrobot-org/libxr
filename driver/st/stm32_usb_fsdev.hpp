@@ -144,12 +144,12 @@ namespace LibXR
  * @note 断开时驱动 D+（LIBXR_STM32_FSDEV_DP_DETACH 为 1，默认）。有的板子 D+ 上焊了固定的
  *       1.5 kΩ 上拉（F103 的 Bluepill 一类；本库测过的 STM32H503 测试板也是：软件关掉
  *       DPPU 50 ms，FNR.RXDP 仍为 1、帧号照走），只关内部上拉断不开，设备复位之后主机还
- *       留着旧地址。于是构造、Stop、ResetController 的每次断开都按下面的顺序做：
+ *       留着旧地址。于是构造与 HaltController 的每次断开都按下面的顺序做：
  *       Connect(false) → CNTR = FRES|PDWN → 关 USB 外设时钟（HAL 的 RCC 宏；寄存器和 PMA
  *       保留，不复位 RCC）→ 保存 PA12 的 GPIO 配置 → ODR12 = 0（BSRR 的复位半边）、推挽
- *       输出 → 返回，DetachTimer 按节拍计 DETACH_MS（5 ms），不等待 →（到点后 owner 的
- *       Dispatch，或时间已过时 StartController 就地：AttachAgain）恢复 PA12 的配置 → 开
- *       USB 时钟 → CNTR = FRES 再 0（InitController）→ 打开中断源 → Connect(true)。
+ *       输出 → 返回，DetachTimer 按节拍计 DETACH_MS（5 ms），不等待 →（到点后 owner
+ *       恢复 PA12 的配置 → 开 USB 时钟 → CNTR = FRES 再 0（InitController）→ 打开中断源 →
+ *       Connect(true)）。
  *       - 引脚：所有支持的系列、所有带这个 USB 的封装，D+ 都是 GPIOA 的第 12 位（ST 的
  *         STM32_open_pin_data，887 个型号）。F04x/F070x6 小封装（PA11_PA12_RMP）和
  *         G0B/C071/U073 的共用焊盘（PA12_RMP）把 PA12 换到别的焊盘时，GPIOA 第 12 位跟着
@@ -161,14 +161,12 @@ namespace LibXR
  *         机记到断开并重新枚举，关掉驱动的对照镜像主机什么也没看到。PA12 设为 AF10 的系
  *         列没有测过。
  *       - 拉低时内部上拉已关、收发器已断电，引脚只对外部上拉灌电流（1.5 kΩ 约 2.2 mA）。
- *       - 关时钟期间不访问控制器的寄存器：Dispatch 只查 TakeAttach，不进；
- *         ResetController 只做前半段就返回，后半段在之后的 owner 一轮里；Stop 之后到
- *         Start 之前控制器保持断电、关时钟；拉住时 owner 不运行，不再复位或停止，D+ 一
- *         直拉住。
+ *       - 关时钟期间不访问控制器的寄存器：Dispatch 仅在有待处理软件事件时运行
+ *         OnSoftwareInterrupt()；Stop 之后到 Start 之前控制器保持断电、关时钟。
  *       - 关时钟期间控制器的中断请求停在关时钟那一刻，可能一直有效（实测 F103：中断线
  *         反复进入，节拍中断得不到运行，第 4 次强制复位起就不再接上；屏蔽后 70/70 次复
  *         位、30/30 次停止再启动都接上）。Dispatch 因此在拉住期间屏蔽中断线，到点时节拍
- *         打开并挂起（FSDevDevice::WakeHeld）；这是 DeviceService::MaskInterrupt 写明的
+ *         打开并挂起（FSDevDevice::WakeHeldOnPend）；这是 DeviceService::MaskInterrupt
  *         例外。
  *       - 找不到本系列 USB 时钟的 HAL 宏时不关时钟，只置 PDWN。
  * @note D+ is driven while detached (LIBXR_STM32_FSDEV_DP_DETACH 1, the default). Some
@@ -176,14 +174,13 @@ namespace LibXR
  *       so does the STM32H503 test board this library was measured on: with DPPU
  *       switched off for 50 ms, FNR.RXDP stayed 1 and the frame number went on), so
  *       switching the internal pull-up off does not detach, and after a device reset the
- *       host keeps the old address. Every detach (construction, Stop, ResetController)
+ *       host keeps the old address. Every detach (construction, HaltController)
  *       therefore runs: Connect(false) -> CNTR = FRES|PDWN -> USB peripheral clock off
  *       (HAL RCC macro; registers and PMA are kept, no RCC reset) -> save PA12's GPIO
  *       configuration -> ODR12 = 0 (reset half of BSRR) and push-pull output ->
  *       return; DetachTimer counts DETACH_MS (5 ms) on the tick, no wait -> (once it has
- *       passed, Dispatch in the owner, or StartController in place when it already has:
- *       AttachAgain) restore PA12's configuration -> USB clock on -> CNTR = FRES
- *       then 0 (InitController) -> enable the interrupt sources -> Connect(true).
+ *       passed, owner restores PA12's configuration -> USB clock on -> CNTR = FRES then 0
+ *       (InitController) -> enable the interrupt sources -> Connect(true)).
  *       - Pin: on every supported family and every package with this USB, D+ is bit 12
  *         of GPIOA (ST's STM32_open_pin_data, 887 parts). Where the small F04x/F070x6
  *         packages (PA11_PA12_RMP) or the shared pads of G0B/C071/U073 (PA12_RMP) move
@@ -200,18 +197,15 @@ namespace LibXR
  *         the host. Families with PA12 on AF10 are not measured.
  *       - While low, the internal pull-up is off and the transceiver powered down, so the
  *         pin only sinks the external pull-up (about 2.2 mA through 1.5 kOhm).
- *       - With the clock off the controller's registers are not accessed: Dispatch only
- *         asks TakeAttach and does not enter; ResetController does the first half and
- *         returns, the second half follows in a later owner pass; between Stop and Start
- *         the controller stays powered down with its clock off; while D+ is held the
- *         owner does not run, so no further reset or stop happens and D+ stays held.
+ *       - With the clock off the controller's registers are not accessed: Dispatch runs
+ *         OnSoftwareInterrupt() only when software work is pending; between Stop and
+ *         Start the controller stays powered down with its clock off.
  *       - With the clock off the controller's interrupt request stays as it was when the
  *         clock went off and may stay active (measured on an F103: the line kept
  *         entering, the tick interrupt never ran and from the 4th forced reset on the
  *         device did not attach again; with the mask 70/70 resets and 30/30
  *         stop-then-start cycles attached again). Dispatch therefore masks the line while
- *         held, and the tick opens and pends it when the time has passed
- *         (FSDevDevice::WakeHeld); this is the exception stated at
+ *         held, and WakeHeldOnPend unmasks it after pending software work; this is the
  *         DeviceService::MaskInterrupt.
  *       - Where no HAL macro for the family's USB clock is found, the clock stays on and
  *         only PDWN is set.

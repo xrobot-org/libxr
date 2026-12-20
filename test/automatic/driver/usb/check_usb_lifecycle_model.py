@@ -1,508 +1,452 @@
 #!/usr/bin/env python3
-"""Bounded exhaustive model checks for DeviceCore::stop_busy_ and FSDevDevice::disp_state_."""
+"""Bounded exhaustive model checks for the 4-state single-owner USB lifecycle."""
 
 from collections import deque
 
 # ---------------------------------------------------------------------------
-# Model 1: DeviceCore::stop_busy_ x owner / Start / Stop / ResetRecovery
+# Model 1: 4-state DeviceCore x 3-value running_requested_ x DetachTimer x HaltResult
 # ---------------------------------------------------------------------------
 
-STOP_IDLE = 0
-START_ACTIVE = 1
-START_STOP_PENDING = 2
-START_FAIL_PENDING = 3
-START_STOP_FAIL_PENDING = 4
-STOP_QUEUED = 5
-STOP_ACTIVE = 6
-STOP_ACTIVE_STOP = 7
-STOP_RESTART = 8
+STOPPED = 0
+RUNNING = 1
+STOPPING = 2
+FAULT = 3
+
+INTENT_STOPPED = 0
+INTENT_RUNNING = 1
+INTENT_STOP_PENDING = 2
 
 
-def check_stop_busy_model(
-    settle_to_stop_active: bool = False,
-    unmask_in_owner: bool = False,
+def check_device_core_model(
+    check_time_gate: bool = True,
+    latch_fault: bool = True,
+    defer_sets_elapsed_early: bool = False,
+    consume_stop_once: bool = True,
+    fault_serves_software: bool = True,
+    drop_delayed_stop_publish: bool = False,
 ):
     # State tuple:
-    # (stop_state, intent_stopped, last_intent_stopped, detach_pending,
-    #  stop_evt, reset_evt, in_start_ctrl, start_owner_ctx, in_stop_ctrl,
-    #  stop_ctrl_attached, ctrl_attached, start_count_since_finish_detach,
-    #  owner_unmasked_violation)
-    init = (STOP_IDLE, 0, 0, False, False, False, False, False, False, False, True, 0, False)
-    seen = {init}
-    q = deque([init])
-    reached_states = {STOP_IDLE}
-    reached_reset_evt = False
-    reached_in_stop = False
-
-    while q:
-        st = q.popleft()
-        (
-            busy,
-            intent,
-            last_intent,
-            detach_pend,
-            stop_evt,
-            reset_evt,
-            in_start,
-            start_in_owner,
-            in_stop,
-            stop_res_attached,
-            attached,
-            start_cnt,
-            unmask_bad,
-        ) = st
-        reached_states.add(busy)
-        if reset_evt:
-            reached_reset_evt = True
-        if in_stop:
-            reached_in_stop = True
-
-        # Safety invariants at every reachable state
-        if in_start and in_stop:
-            raise AssertionError(f"stop_busy overlap: StartController and Stop/Reset active in {st}")
-        if start_cnt > 1:
-            raise AssertionError(f"double StartController in STOP_RESTART settlement: {st}")
-        if unmask_bad:
-            raise AssertionError(f"owner unmasked interrupt prematurely in StartController: {st}")
-
-        # Quiescent invariant
-        if (
-            busy == STOP_IDLE
-            and not detach_pend
-            and not stop_evt
-            and not reset_evt
-            and not in_start
-            and not in_stop
-        ):
-            expected_attached = last_intent == 0
-            if attached != expected_attached:
-                raise AssertionError(
-                    f"quiescent state mismatch: attached={attached}, last_intent={last_intent}, st={st}"
-                )
-
-        def push(nxt):
-            if nxt not in seen:
-                seen.add(nxt)
-                q.append(nxt)
-
-        # T1: Start() call
-        if busy in (STOP_IDLE, STOP_QUEUED) and not in_start and not in_stop:
-            push((START_ACTIVE, 0, 0, detach_pend, stop_evt, reset_evt, True, False, False, False, attached, start_cnt, False))
-        elif busy in (START_STOP_PENDING, START_STOP_FAIL_PENDING):
-            nxt_b = START_ACTIVE if busy == START_STOP_PENDING else START_FAIL_PENDING
-            push((nxt_b, 0, 0, detach_pend, stop_evt, reset_evt, in_start, start_in_owner, in_stop, stop_res_attached, attached, start_cnt, unmask_bad))
-        elif busy in (STOP_ACTIVE, STOP_ACTIVE_STOP):
-            push((STOP_RESTART, 0, 0, detach_pend, stop_evt, reset_evt, in_start, start_in_owner, in_stop, stop_res_attached, attached, start_cnt, unmask_bad))
-
-        # T2: StartController body finishes -> FinishStartBusy (or buggy SettleStopBusy loop)
-        if in_start:
-            bad_unmask = unmask_in_owner and start_in_owner
-            if start_in_owner and settle_to_stop_active:
-                if busy == STOP_ACTIVE:
-                    push((STOP_IDLE, intent, last_intent, detach_pend, stop_evt, reset_evt, False, False, False, False, True, start_cnt, bad_unmask))
-                elif busy == STOP_RESTART:
-                    push((STOP_ACTIVE, intent, last_intent, detach_pend, stop_evt, reset_evt, True, True, False, False, True, start_cnt + 1, bad_unmask))
-            elif busy == START_ACTIVE:
-                push((STOP_IDLE, intent, last_intent, detach_pend, stop_evt, reset_evt, False, False, False, False, True, start_cnt, bad_unmask))
-            elif busy == START_STOP_PENDING:
-                push((STOP_QUEUED, 1, last_intent, detach_pend, True, reset_evt, False, False, False, False, True, start_cnt, bad_unmask))
-            elif busy == START_FAIL_PENDING:
-                push((STOP_IDLE, intent, last_intent, detach_pend, stop_evt, True, False, False, False, False, True, start_cnt, bad_unmask))
-            elif busy == START_STOP_FAIL_PENDING:
-                push((STOP_QUEUED, 1, last_intent, detach_pend, True, True, False, False, False, False, True, start_cnt, bad_unmask))
-
-        # T3: Stop() call
-        if busy == STOP_IDLE and not in_stop:
-            push((STOP_QUEUED, 1, 1, detach_pend, True, reset_evt, in_start, start_in_owner, False, False, attached, start_cnt, unmask_bad))
-        elif busy in (START_ACTIVE, START_FAIL_PENDING):
-            nxt_b = START_STOP_PENDING if busy == START_ACTIVE else START_STOP_FAIL_PENDING
-            push((nxt_b, 1, 1, detach_pend, stop_evt, reset_evt, in_start, start_in_owner, in_stop, stop_res_attached, attached, start_cnt, unmask_bad))
-        elif busy in (STOP_ACTIVE, STOP_RESTART):
-            push((STOP_ACTIVE_STOP, 1, 1, detach_pend, stop_evt, reset_evt, in_start, start_in_owner, in_stop, stop_res_attached, attached, start_cnt, unmask_bad))
-
-        # T4: STOP_FAILED_EVENT (allowed during in_start before FinishStartBusy)
-        if not in_stop:
-            if busy == START_ACTIVE:
-                push((START_FAIL_PENDING, intent, last_intent, detach_pend, stop_evt, reset_evt, in_start, start_in_owner, False, False, attached, start_cnt, unmask_bad))
-            elif busy == START_STOP_PENDING:
-                push((START_STOP_FAIL_PENDING, intent, last_intent, detach_pend, stop_evt, reset_evt, in_start, start_in_owner, False, False, attached, start_cnt, unmask_bad))
-            elif not in_start and reset_evt and busy in (STOP_IDLE, STOP_QUEUED):
-                want_detach = (busy == STOP_QUEUED) or (intent != 0)
-                if detach_pend or want_detach:
-                    push((STOP_ACTIVE, intent, last_intent, True, stop_evt, False, False, False, True, False, False, 0, unmask_bad))
-                else:
-                    push((STOP_ACTIVE, intent, last_intent, False, stop_evt, False, False, False, True, True, True, 0, unmask_bad))
-
-        # T5: Owner handles STOP_EVENT -> FinishDetach begins StopController (in_stop=True)
-        if stop_evt and busy in (STOP_QUEUED, STOP_ACTIVE_STOP) and not detach_pend and not in_start and not in_stop:
-            push((STOP_ACTIVE, intent, last_intent, True, False, reset_evt, False, False, True, False, False, 0, unmask_bad))
-
-        # T6: StopController / ResetController body finishes -> SettleStopBusy
-        if in_stop:
-            if busy == STOP_ACTIVE:
-                push((STOP_IDLE, intent, last_intent, False, stop_evt, reset_evt, False, False, False, False, stop_res_attached, 0, unmask_bad))
-            elif busy == STOP_ACTIVE_STOP:
-                push((STOP_QUEUED, 1, last_intent, False, True, reset_evt, False, False, False, False, stop_res_attached, 0, unmask_bad))
-            elif busy == STOP_RESTART:
-                if settle_to_stop_active:
-                    push((STOP_ACTIVE, intent, last_intent, False, stop_evt, reset_evt, True, True, False, False, stop_res_attached, start_cnt + 1, unmask_bad))
-                else:
-                    push((START_ACTIVE, intent, last_intent, False, stop_evt, reset_evt, True, True, False, False, stop_res_attached, start_cnt + 1, unmask_bad))
-
-    # Reachability assertions on positive model (every key state/flag must be exercised)
-    if not settle_to_stop_active and not unmask_in_owner:
-        for req in (
-            START_FAIL_PENDING,
-            START_STOP_FAIL_PENDING,
-            STOP_RESTART,
-        ):
-            if req not in reached_states:
-                raise AssertionError(f"stop_busy_ positive model failed to reach state {req}")
-        if not reached_reset_evt or not reached_in_stop:
-            raise AssertionError("stop_busy_ positive model failed to reach reset_evt / in_stop")
-
-    return len(seen)
-
-
-# ---------------------------------------------------------------------------
-# Model 2: FSDevDevice::disp_state_ x DetachTimer x pre-owner/post-owner LP
-# ---------------------------------------------------------------------------
-
-TIMER_ATTACHED = 0
-TIMER_DETACHING = 1
-TIMER_DETACHING_WANTED = 2
-TIMER_DETACHED = 3
-TIMER_ATTACH_DUE = 4
-TIMER_ATTACHING = 5
-
-
-def check_fsdev_disp_model(
-    shared_irq: bool,
-    hold_detached: bool,
-    drop_service_missed: bool = False,
-    init_before_lp_drain: bool = False,
-    unmasked_attach_when_not_held: bool = False,
-    drop_attached_guard: bool = False,
-    on_halted_before_hold: bool = False,
-    skip_post_want_attached_check: bool = False,
-    unguarded_release_ep0: bool = False,
-    allow_nested_pre_owner: bool = False,
-    skip_mask_on_pre_owner: bool = False,
-    thread_attach_shared_irq: bool = False,
-    owner_start_bypass_mask: bool = False,
-):
-    # State tuple:
-    # (timer, active_lp, release_ep0, hold_pending, holding, hold_done, detach_held,
-    #  attach_wanted, service_missed, masked, defer_masked, pended, pending_service,
-    #  lp_dirty, attached, reg_dirty, start_stage)
-    init = (TIMER_ATTACHED, 0, 0, False, False, True, False, False, False, False, False, False, False, False, True, False, 0)
-    seen = {init}
-    q = deque([init])
-    reached_holding = False
-    reached_rel_ep0 = False
-    reached_pre_owner_skip = False
-    reached_timers = {TIMER_ATTACHED}
-
-    while q:
-        st = q.popleft()
-        (
-            timer,
-            lp,
-            rel_ep0,
-            hp,
-            holding,
-            hold_done,
-            held,
-            att_w,
-            srv_missed,
-            masked,
-            def_masked,
-            pended,
-            pending_srv,
-            lp_dirty,
-            attached,
-            reg_dirty,
-            start_stage,
-        ) = st
-        if holding:
-            reached_holding = True
-        if rel_ep0 > 0:
-            reached_rel_ep0 = True
-        if lp == 1 and srv_missed and def_masked and not hp and not held and not holding:
-            reached_pre_owner_skip = True
-        reached_timers.add(timer)
-
-        # Effective active counter visible in disp_state_
-        disp_active = lp + (0 if unguarded_release_ep0 else rel_ep0)
-
-        if lp > 1:
-            raise AssertionError(f"concurrent pre-owner Dispatch reentrancy (R13 P1-2): {st}")
-        if shared_irq and masked and lp == 0 and not hp and not holding:
-            raise AssertionError(f"shared IRQ line masked: {st}")
-        if attached and reg_dirty:
-            raise AssertionError(f"stale LP pre-owner state survived into attached state: {st}")
-        if hold_detached and not hold_done and (hp or holding) and timer != TIMER_ATTACHED:
-            raise AssertionError(f"DETACH_MS started before HoldDetached() finished (P1-2): {st}")
-        if rel_ep0 > 0 and held:
-            raise AssertionError(f"ReleaseEp0Status() accessed unclocked hardware while held (R12 P1-1): {st}")
-
-        # Deadlock / lost wakeup invariant: if nothing active/counting/attaching and pending_srv=True
-        if (
-            pending_srv
-            and not pended
-            and not masked
-            and lp == 0
-            and rel_ep0 == 0
-            and not hp
-            and not holding
-            and not held
-            and start_stage == 0
-            and timer in (TIMER_ATTACHED, TIMER_DETACHED)
-        ):
-            raise AssertionError(f"lost pending_service wakeup in quiescent state: {st}")
-
-        def push(nxt):
-            if nxt not in seen:
-                seen.add(nxt)
-                q.append(nxt)
-
-        # T1: LP pre-owner entry (Dispatch)
-        if lp == 0:
-            if held:
-                if timer == TIMER_ATTACH_DUE:
-                    # Enter owner: BeginAttach -> TIMER_ATTACHING
-                    push((TIMER_ATTACHING, 0, rel_ep0, False, False, True, True, False, False, False, False, False, pending_srv, False, False, False, start_stage))
-                elif not shared_irq:
-                    new_missed = False if drop_service_missed else True
-                    push((timer, 0, rel_ep0, hp, holding, hold_done, True, att_w, new_missed, True, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-                else:
-                    new_missed = False if drop_service_missed else True
-                    push((timer, 0, rel_ep0, hp, holding, hold_done, True, att_w, new_missed, False, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-            elif holding or hp:
-                new_missed = False if drop_service_missed else True
-                new_att_w = att_w or (timer == TIMER_ATTACH_DUE)
-                push((timer, 0, rel_ep0, hp, holding, hold_done, held, new_att_w, new_missed, True, True, pended, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-            elif timer == TIMER_ATTACH_DUE:
-                push((TIMER_ATTACHING, 0, rel_ep0, False, False, True, False, False, False, False, False, False, pending_srv, False, False, False, start_stage))
-            elif timer != TIMER_ATTACHING:
-                # Normal pre-owner entry
-                push((timer, 1, rel_ep0, False, False, hold_done, False, False, srv_missed, masked, def_masked, pended, pending_srv, True, attached, reg_dirty, start_stage))
-        elif lp == 1 and not held and not hp and not holding and timer != TIMER_ATTACHING:
-            if allow_nested_pre_owner:
-                push((timer, 2, rel_ep0, False, False, hold_done, False, False, srv_missed, masked, def_masked, pended, pending_srv, True, attached, reg_dirty, start_stage))
-            elif skip_mask_on_pre_owner and not masked:
-                raise AssertionError(f"HP IRQ livelock / LP starvation while DISP_PRE_OWNER is active (R14 P1-1): {st}")
-            else:
-                # Nested / higher-priority Dispatch sees DISP_PRE_OWNER: masks NVIC first, records
-                # DISP_SERVICE_MISSED | DISP_DEFER_MASKED, and yields to let LP advance.
-                new_missed = False if drop_service_missed else True
-                push((timer, 1, rel_ep0, False, False, hold_done, False, False, new_missed, True, True, pended, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-
-        # T2: LP completes pre-owner & enters TryCompleteHold or OnControllerInterrupt
-        if lp == 1:
-            if hp:
-                if rel_ep0 > 0 and not unguarded_release_ep0:
-                    # rel_ep0 still holds disp_active=1 -> HP remains pending until rel_ep0 exits
-                    push((timer, 0, rel_ep0, True, False, hold_done, held, att_w, srv_missed, masked, def_masked, pended, pending_srv, False, False, init_before_lp_drain, start_stage))
-                else:
-                    surviving_dirty = init_before_lp_drain
-                    push((timer, 0, rel_ep0, False, True, False, False, att_w, srv_missed, masked, def_masked, pended, pending_srv, False, False, surviving_dirty, start_stage))
-            else:
-                push((timer, 0, rel_ep0, False, False, hold_done, False, False, False, False, False, False, False, False, attached, False, start_stage))
-                if rel_ep0 == 0 and attached:
-                    push((timer, 0, 1, False, False, hold_done, False, False, False, False, False, False, False, False, attached, False, start_stage))
-
-        # T2_rel: Post-owner ReleaseEp0Status() exits
-        if rel_ep0 == 1:
-            if hp and not unguarded_release_ep0 and lp == 0:
-                push((timer, 0, 0, False, True, False, False, att_w, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, False, reg_dirty, start_stage))
-            else:
-                push((timer, lp, 0, hp, holding, hold_done, held, att_w, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-
-        # T2b: Finish TryCompleteHold (holding=True) -> HoldDetached -> OnHalted -> exit CAS
-        if holding:
-            if not hold_done:
-                if on_halted_before_hold:
-                    push((timer, lp, rel_ep0, False, True, True, False, att_w, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-                else:
-                    next_t = TIMER_DETACHING_WANTED if att_w else TIMER_DETACHING
-                    push((next_t, lp, rel_ep0, False, True, True, False, False, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-            else:
-                unmask_exit = def_masked and ((not hold_detached) or shared_irq)
-                if att_w:
-                    next_t = TIMER_DETACHING_WANTED if timer == TIMER_DETACHING else (TIMER_ATTACH_DUE if timer in (TIMER_DETACHED, TIMER_ATTACH_DUE) else timer)
-                    pend_w = pended or (next_t == TIMER_ATTACH_DUE)
-                    exit_masked = False if unmask_exit else masked
-                    if pend_w and hold_detached and not shared_irq:
-                        exit_masked = False
-                    push((next_t, lp, rel_ep0, False, False, True, hold_detached, False, srv_missed if hold_detached else False, exit_masked, False, pend_w, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-                else:
-                    pend_w = pended or (timer == TIMER_ATTACH_DUE) or ((not hold_detached) and srv_missed)
-                    exit_masked = False if unmask_exit else masked
-                    if (timer == TIMER_ATTACH_DUE) and hold_detached and not shared_irq:
-                        exit_masked = False
-                    push((timer, lp, rel_ep0, False, False, True, hold_detached, False, srv_missed if hold_detached else False, exit_masked, False, pend_w, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-
-        # T2c: Owner finishes AttachAgain(true) + EndAttach from TIMER_ATTACHING
-        if timer == TIMER_ATTACHING:
-            push((TIMER_ATTACHED, 0, rel_ep0, False, False, True, False, False, False, False, False, False, False, False, True, False, start_stage))
-            if rel_ep0 == 0:
-                push((TIMER_ATTACHED, 0, 1, False, False, True, False, False, False, False, False, False, False, False, True, False, start_stage))
-
-        # T3: Owner executes HaltController (Reset or Stop) while attached & idle
-        if not held and not hp and not holding and timer == TIMER_ATTACHED and start_stage == 0:
-            for attach_w in (False, True):
-                if on_halted_before_hold:
-                    next_t = TIMER_DETACHING_WANTED if attach_w else TIMER_DETACHING
-                    if disp_active == 0:
-                        push((next_t, lp, rel_ep0, False, True, False, False, False, srv_missed, masked, def_masked, pended, pending_srv, False, False, False, 0))
-                    else:
-                        push((next_t, lp, rel_ep0, True, False, False, False, attach_w, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, False, init_before_lp_drain, 0))
-                else:
-                    if disp_active == 0:
-                        push((TIMER_ATTACHED, lp, rel_ep0, False, True, False, False, attach_w, srv_missed, masked, def_masked, pended, pending_srv, False, False, False, 0))
-                    else:
-                        push((TIMER_ATTACHED, lp, rel_ep0, True, False, False, False, attach_w, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, False, init_before_lp_drain, 0))
-
-        # T4: DetachTimer tick completes DETACHING / DETACHING_WANTED
-        if timer == TIMER_DETACHING:
-            push((TIMER_DETACHED, lp, rel_ep0, hp, holding, hold_done, held, att_w, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-        elif timer == TIMER_DETACHING_WANTED:
-            if held and holding:
-                push((TIMER_ATTACH_DUE, lp, rel_ep0, hp, True, hold_done, True, True, srv_missed, masked, def_masked, True, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-            else:
-                new_masked = False if held else masked
-                push((TIMER_ATTACH_DUE, lp, rel_ep0, hp, holding, hold_done, held, att_w, srv_missed, new_masked, def_masked, True, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-
-        # T5: DeviceService::Request() publishes pending_srv and calls PendInterrupt()
-        if not pending_srv:
-            if not masked and not held and not hp and not holding and disp_active == 0 and timer in (TIMER_ATTACHED, TIMER_DETACHED):
-                pass
-            else:
-                push((timer, lp, rel_ep0, hp, holding, hold_done, held, att_w, srv_missed, masked, def_masked, True, True, lp_dirty, attached, reg_dirty, start_stage))
-
-        # T6: Pended IRQ fires Dispatch (NVIC clears pended=False on entry!)
-        if pended and not masked:
-            if timer == TIMER_ATTACH_DUE and not holding and not hp and disp_active == 0:
-                push((TIMER_ATTACHING, 0, 0, False, False, True, held, False, False, False, False, False, pending_srv, False, False, False, start_stage))
-            elif held and lp == 0:
-                new_missed = False if drop_service_missed else True
-                new_masked = not shared_irq
-                push((timer, 0, rel_ep0, hp, holding, hold_done, True, att_w, new_missed, new_masked, def_masked, False, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-            elif (hp or holding) and disp_active == 0:
-                new_missed = False if drop_service_missed else True
-                new_att_w = att_w or (timer == TIMER_ATTACH_DUE)
-                push((timer, 0, rel_ep0, hp, holding, hold_done, held, new_att_w, new_missed, True, True, False, pending_srv, lp_dirty, attached, reg_dirty, start_stage))
-            elif not hp and not holding and disp_active == 0 and timer != TIMER_ATTACHING:
-                push((timer, 0, 0, False, False, hold_done, False, False, False, False, False, False, False, False, attached, False, start_stage))
-                if rel_ep0 == 0 and attached:
-                    push((timer, 0, 1, False, False, hold_done, False, False, False, False, False, False, False, False, attached, False, start_stage))
-
-        # T7: StartController Stage 0 (init check) -> Stage 1 (WantAttach) -> Stage 2 (AttachAgain)
-        if start_stage == 0:
-            if timer == TIMER_ATTACHED and attached and not held and not hp and not holding:
-                if drop_attached_guard and disp_active > 0:
-                    raise AssertionError("unprotected CNTR write during attached StartController while LP active")
-            elif hp or holding:
-                push((timer, lp, rel_ep0, hp, holding, hold_done, held, True, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, 0))
-            else:
-                push((timer, lp, rel_ep0, hp, holding, hold_done, held, att_w, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, 1))
-        elif start_stage == 1:
-            if timer == TIMER_DETACHING:
-                push((TIMER_DETACHING_WANTED, lp, rel_ep0, hp, holding, hold_done, held, att_w, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, 0))
-            elif timer in (TIMER_DETACHING_WANTED, TIMER_ATTACH_DUE, TIMER_ATTACHING):
-                push((timer, lp, rel_ep0, hp, holding, hold_done, held, att_w, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, 0))
-            else:
-                push((TIMER_ATTACHED, lp, rel_ep0, hp, holding, hold_done, held, att_w, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, 2))
-        else:
-            if attached and not held and not hp and not holding:
-                if skip_post_want_attached_check:
-                    raise AssertionError("duplicate AttachAgain after preempting attach (P2-1)")
-                push((timer, lp, rel_ep0, hp, holding, hold_done, held, att_w, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, 0))
-            elif hp or holding:
-                push((timer, lp, rel_ep0, hp, holding, hold_done, held, True, srv_missed, masked, def_masked, pended, pending_srv, lp_dirty, attached, reg_dirty, 0))
-            elif unmasked_attach_when_not_held and not held and disp_active > 0 and shared_irq:
-                raise AssertionError("unmasked shared attach while LP active")
-            elif shared_irq and thread_attach_shared_irq:
-                if held:
-                    raise AssertionError(
-                        "shared IRQ thread attach livelock with DISP_DETACH_HELD unmasked"
-                    )
-                # Models AttachAgain(false) holding DISP_HOLDING while preempted by
-                # Dispatch(), leaking DISP_DEFER_MASKED with shared NVIC line masked.
-                push((TIMER_ATTACHED, lp, rel_ep0, False, False, hold_done, False, False, False, True, False, pended, pending_srv, False, True, reg_dirty, 0))
-            elif shared_irq or disp_active > 0:
-                push((TIMER_ATTACH_DUE, lp, rel_ep0, False, False, hold_done, held, False, srv_missed, masked, def_masked, True, pending_srv, lp_dirty, attached, reg_dirty, 0))
-            else:
-                new_pended = pended or srv_missed
-                new_pend_srv = False if (pending_srv and srv_missed) else pending_srv
-                new_dirty = False if held else reg_dirty
-                push((TIMER_ATTACHED, lp, rel_ep0, False, False, hold_done, False, False, False, False, False, new_pended, new_pend_srv, False, True, new_dirty, 0))
-
-        # T8: SettleStopBusy() calling StartController(in_isr, true) inside
-        # device_handler_.Run() (after Serve() already unmasked HARDWARE_EVENT).
-        if timer == TIMER_DETACHED and not hp and not holding and start_stage == 0:
-            if owner_start_bypass_mask:
-                if shared_irq and held and not masked:
-                    raise AssertionError(
-                        "owner STOP_RESTART attach livelock with DISP_DETACH_HELD unmasked"
-                    )
-            else:
-                push((TIMER_ATTACH_DUE, lp, rel_ep0, False, False, hold_done, held, False, srv_missed, masked, def_masked, True, pending_srv, lp_dirty, attached, reg_dirty, 0))
-
-    clean_run = not (
-        drop_service_missed
-        or init_before_lp_drain
-        or unmasked_attach_when_not_held
-        or drop_attached_guard
-        or on_halted_before_hold
-        or skip_post_want_attached_check
-        or unguarded_release_ep0
-        or allow_nested_pre_owner
-        or skip_mask_on_pre_owner
-        or thread_attach_shared_irq
-        or owner_start_bypass_mask
+    # (state, enable_req, running_req, inited, stop_pending,
+    #  evt_enable, evt_lifecycle, evt_stops_ended, evt_stop_failed, evt_service,
+    #  stop_unpub_count, stop_budget,
+    #  timer_counting, timer_elapsed, defer_queued,
+    #  attached, fault_ever, violation)
+    #
+    # stop_budget: independent observer counting unconsumed Stop() calls (capped at 1
+    # because coalesced STOPs can trigger at most 1 Halt until a new Stop() runs).
+    # stop_unpub_count: pending delayed Publish(LIFECYCLE_EVENT) steps from Stop()
+    # preempted between writing INTENT_STOP_PENDING and calling Request().
+    init = (
+        STOPPED,
+        0,
+        INTENT_STOPPED,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+        0,
+        0,
+        False,
+        True,
+        False,
+        False,
+        False,
+        None,
     )
-    if clean_run:
-        if not reached_holding or not reached_rel_ep0 or not reached_pre_owner_skip:
-            raise AssertionError("FSDEV positive model never reached holding / ReleaseEp0Status / DISP_PRE_OWNER skip")
-        for req_t in (TIMER_DETACHING_WANTED, TIMER_ATTACH_DUE, TIMER_ATTACHING):
-            if req_t not in reached_timers:
-                raise AssertionError(f"FSDEV positive model never reached timer state {req_t}")
+    seen = {init}
+    q = deque([init])
+    reached_states = {STOPPED}
+    reached_defer_retry = False
+    reached_init_before_start_expiry = False
 
+    def push(nxt):
+        if nxt not in seen:
+            seen.add(nxt)
+            q.append(nxt)
+
+    while q:
+        st = q.popleft()
+        (
+            state,
+            enable_req,
+            running_req,
+            inited,
+            stop_pending,
+            evt_enable,
+            evt_lifecycle,
+            evt_stops_ended,
+            evt_stop_failed,
+            evt_service,
+            stop_unpub,
+            stop_budget,
+            timer_counting,
+            timer_elapsed,
+            defer_queued,
+            attached,
+            fault_ever,
+            violation,
+        ) = st
+        reached_states.add(state)
+
+        if violation is not None:
+            raise AssertionError(f"{violation} in {st}")
+        if fault_ever and (attached or state != FAULT or inited):
+            raise AssertionError(f"FAULT resurrection violated in {st}")
+        if (
+            state == STOPPED
+            and not evt_enable
+            and not evt_lifecycle
+            and not evt_stops_ended
+            and not evt_stop_failed
+            and not evt_service
+            and stop_unpub == 0
+            and not defer_queued
+            and attached
+        ):
+            raise AssertionError(f"attached while STOPPED in {st}")
+        if (
+            state == RUNNING
+            and running_req == INTENT_STOP_PENDING
+            and stop_unpub == 0
+            and not evt_lifecycle
+            and not evt_stops_ended
+            and not evt_stop_failed
+        ):
+            raise AssertionError(f"lost Stop publish in quiescent RUNNING state {st}")
+
+        def arm_timer(tc, te, dq):
+            can_arm = (
+                te and not tc
+                if defer_sets_elapsed_early
+                else te and not tc and not dq
+            )
+            if can_arm:
+                return True, False, dq if defer_sets_elapsed_early else False
+            return tc, te, dq
+
+        # T1: External Init() / Deinit()
+        push((state, 1, running_req, inited, stop_pending, True, evt_lifecycle, evt_stops_ended, evt_stop_failed, evt_service, stop_unpub, stop_budget, timer_counting, timer_elapsed, defer_queued, attached, fault_ever, None))
+        push((state, 0, running_req, inited, stop_pending, True, evt_lifecycle, evt_stops_ended, evt_stop_failed, evt_service, stop_unpub, stop_budget, timer_counting, timer_elapsed, defer_queued, attached, fault_ever, None))
+
+        # T2: External Start() (overwrites INTENT_STOP_PENDING, cancelling unconsumed Stop)
+        push((state, enable_req, INTENT_RUNNING, inited, stop_pending, evt_enable, True, evt_stops_ended, evt_stop_failed, evt_service, stop_unpub, 0, timer_counting, timer_elapsed, defer_queued, attached, fault_ever, None))
+
+        # T2a: External Stop() atomic intent write -> publish (full step)
+        push((state, enable_req, INTENT_STOP_PENDING, inited, stop_pending, evt_enable, True, evt_stops_ended, evt_stop_failed, evt_service, stop_unpub, 1, timer_counting, timer_elapsed, defer_queued, attached, fault_ever, None))
+
+        # T2b: External Stop() preempted between writing INTENT_STOP_PENDING and publishing LIFECYCLE_EVENT
+        if stop_unpub < 2:
+            push((state, enable_req, INTENT_STOP_PENDING, inited, stop_pending, evt_enable, evt_lifecycle, evt_stops_ended, evt_stop_failed, evt_service, stop_unpub + 1, 1, timer_counting, timer_elapsed, defer_queued, attached, fault_ever, None))
+
+        # T2c: Delayed Stop() resumes and publishes LIFECYCLE_EVENT (does NOT touch running_req)
+        if stop_unpub > 0:
+            pub_lc = evt_lifecycle if drop_delayed_stop_publish else True
+            push((state, enable_req, running_req, inited, stop_pending, evt_enable, pub_lc, evt_stops_ended, evt_stop_failed, evt_service, stop_unpub - 1, stop_budget, timer_counting, timer_elapsed, defer_queued, attached, fault_ever, None))
+
+        # T2d: Software class RequestService()
+        push((state, enable_req, running_req, inited, stop_pending, evt_enable, evt_lifecycle, evt_stops_ended, evt_stop_failed, True, stop_unpub, stop_budget, timer_counting, timer_elapsed, defer_queued, attached, fault_ever, None))
+
+        # T3: Endpoint stop becomes pending while RUNNING, or ends while STOPPING
+        if state == RUNNING and inited and not stop_pending:
+            push((state, enable_req, running_req, inited, True, evt_enable, evt_lifecycle, evt_stops_ended, evt_stop_failed, evt_service, stop_unpub, stop_budget, timer_counting, timer_elapsed, defer_queued, attached, fault_ever, None))
+        if stop_pending:
+            push((state, enable_req, running_req, inited, False, evt_enable, evt_lifecycle, True, evt_stop_failed, evt_service, stop_unpub, stop_budget, timer_counting, timer_elapsed, defer_queued, attached, fault_ever, None))
+
+        # T4: STOP_FAILED_EVENT (including stale delivery in STOPPED/FAULT)
+        push((state, enable_req, running_req, inited, stop_pending, evt_enable, evt_lifecycle, evt_stops_ended, True, evt_service, stop_unpub, stop_budget, timer_counting, timer_elapsed, defer_queued, attached, fault_ever, None))
+
+        # T5: DetachTimer tick expiry (non-defer AND ESP defer queue-full retry)
+        if timer_counting:
+            if not defer_sets_elapsed_early:
+                push((state, enable_req, running_req, inited, stop_pending, evt_enable, True, evt_stops_ended, evt_stop_failed, evt_service, stop_unpub, stop_budget, False, True, False, attached, fault_ever, None))
+                push((state, enable_req, running_req, inited, stop_pending, evt_enable, evt_lifecycle, evt_stops_ended, evt_stop_failed, evt_service, stop_unpub, stop_budget, False, False, True, attached, fault_ever, None))
+            else:
+                push((state, enable_req, running_req, inited, stop_pending, evt_enable, evt_lifecycle, evt_stops_ended, evt_stop_failed, evt_service, stop_unpub, stop_budget, False, True, True, attached, fault_ever, None))
+                reached_defer_retry = True
+
+        # T6: Deferred task executes CompleteDeferred()
+        if defer_queued:
+            reached_defer_retry = True
+            if defer_sets_elapsed_early and timer_counting:
+                raise AssertionError(f"ESP defer retry ABA overlapped new Arm() in {st}")
+            push((state, enable_req, running_req, inited, stop_pending, evt_enable, True, evt_stops_ended, evt_stop_failed, evt_service, stop_unpub, stop_budget, timer_counting, True, False, attached, fault_ever, None))
+
+        # T7: Single owner pass HandleDeviceEvents()
+        if evt_enable or evt_lifecycle or evt_stops_ended or evt_stop_failed or evt_service or state == STOPPING:
+            if state == STOPPED and inited and running_req == INTENT_STOPPED and evt_lifecycle and not evt_stop_failed:
+                reached_init_before_start_expiry = True
+
+            if state == FAULT and latch_fault:
+                next_sv = False if fault_serves_software else evt_service
+                bad = "FAULT swallowed software SERVICE_EVENT" if (evt_service and next_sv) else None
+                push((FAULT, enable_req, running_req, False, False, False, False, False, False, next_sv, stop_unpub, stop_budget, timer_counting, timer_elapsed, defer_queued, False, fault_ever, bad))
+                continue
+
+            cur_state = state
+            cur_inited = inited
+            cur_attached = attached
+            cur_t_cnt = timer_counting
+            cur_t_el = timer_elapsed
+            cur_d_q = defer_queued
+            cur_fault = fault_ever
+            cur_stop_pend = stop_pending
+            cur_run = running_req
+            cur_budget = stop_budget
+            run_lc = evt_lifecycle or evt_stops_ended or (cur_state == STOPPING)
+
+            halt_outcomes = [True, False] if (evt_stop_failed and (cur_state != STOPPED or cur_inited)) else [None]
+            for fail_halt_ok in halt_outcomes:
+                s2, i2, a2, tc2, te2, dq2, f2, sp2, rlc2, r2, b2 = (
+                    cur_state, cur_inited, cur_attached, cur_t_cnt, cur_t_el, cur_d_q, cur_fault, cur_stop_pend, run_lc, cur_run, cur_budget
+                )
+                if fail_halt_ok is not None:
+                    if fail_halt_ok:
+                        tc2, te2, dq2 = arm_timer(tc2, te2, dq2)
+                    i2, sp2, a2 = False, False, False
+                    if not fail_halt_ok:
+                        f2 = True
+                        if latch_fault:
+                            next_sv = False if fault_serves_software else evt_service
+                            bad = "FAULT swallowed software SERVICE_EVENT" if (evt_service and next_sv) else None
+                            push((FAULT, enable_req, r2, False, False, False, False, False, False, next_sv, stop_unpub, b2, tc2, te2, dq2, False, f2, bad))
+                            continue
+                    s2 = STOPPED
+                    rlc2 = True
+
+                # AdvanceLifecycle: CAS(INTENT_STOP_PENDING -> INTENT_STOPPED)
+                stop_halt_outcomes = [None]
+                bad_stop = None
+                if rlc2:
+                    trigger_stop = False
+                    if consume_stop_once:
+                        if r2 == INTENT_STOP_PENDING:
+                            r2 = INTENT_STOPPED
+                            trigger_stop = True
+                    else:
+                        # Buggy non-consuming check: treats INTENT_STOPPED or INTENT_STOP_PENDING as stop
+                        if r2 != INTENT_RUNNING:
+                            trigger_stop = True
+
+                    if trigger_stop and (s2 == RUNNING or (s2 == STOPPED and i2)):
+                        if b2 == 0 and fail_halt_ok is None:
+                            bad_stop = "Stop tore down device without unconsumed Stop() budget"
+                        b2 = 0
+                        i2 = False
+                        s2 = STOPPING
+                    if s2 == STOPPING and not sp2:
+                        stop_halt_outcomes = [True, False]
+
+                for sh_ok in stop_halt_outcomes:
+                    s3, i3, a3, tc3, te3, dq3, f3, sp3, r3, b3 = s2, i2, a2, tc2, te2, dq2, f2, sp2, r2, b2
+                    if sh_ok is not None:
+                        if sh_ok:
+                            tc3, te3, dq3 = arm_timer(tc3, te3, dq3)
+                        i3, a3, sp3 = False, False, False
+                        if sh_ok:
+                            s3 = STOPPED
+                        else:
+                            f3 = True
+                            s3 = FAULT if latch_fault else STOPPED
+                            if latch_fault:
+                                next_sv = False if fault_serves_software else evt_service
+                                bad = "FAULT swallowed software SERVICE_EVENT" if (evt_service and next_sv) else None
+                                push((FAULT, enable_req, r3, False, False, False, False, False, False, next_sv, stop_unpub, b3, tc3, te3, dq3, False, f3, bad))
+                                continue
+
+                    bad = bad_stop
+                    if rlc2 and s3 == STOPPED and r3 == INTENT_RUNNING:
+                        can_attach = te3 if check_time_gate else True
+                        if can_attach:
+                            if not te3:
+                                bad = "premature attach before DetachTimer::Elapsed()"
+                            s3 = RUNNING
+                            a3 = True
+                    if evt_enable and s3 != FAULT:
+                        if enable_req == 1 and not i3 and s3 != STOPPING:
+                            i3 = True
+                        elif enable_req == 0 and i3:
+                            i3 = False
+                    if f3 and a3:
+                        bad = "FAULT resurrection: attached after HaltResult::FAULT"
+                    if (
+                        state == STOPPED
+                        and inited
+                        and running_req == INTENT_STOPPED
+                        and evt_lifecycle
+                        and not evt_stop_failed
+                        and not evt_enable
+                        and not i3
+                    ):
+                        bad = "LIFECYCLE_EVENT tore down Init-before-Start"
+                    push((s3, enable_req, r3, i3, sp3, False, False, False, False, False, stop_unpub, b3, tc3, te3, dq3, a3, f3, bad))
+
+    if check_time_gate and latch_fault and not defer_sets_elapsed_early and consume_stop_once and fault_serves_software:
+        if not {STOPPED, RUNNING, STOPPING, FAULT}.issubset(reached_states):
+            raise AssertionError(f"missing lifecycle states: {reached_states}")
+        if not reached_defer_retry:
+            raise AssertionError("positive model never reached ESP defer retry")
+        if not reached_init_before_start_expiry:
+            raise AssertionError("positive model never reached Init-before-Start timer expiry")
     return len(seen)
+
+
+# ---------------------------------------------------------------------------
+# Model 2: FSDev hw_held_ (dedicated mask-then-check + shared IRQ + ReleaseEp0Status)
+# ---------------------------------------------------------------------------
+
+def check_fsdev_held_model(
+    mask_before_check: bool = True,
+    recheck_held_before_release: bool = True,
+):
+    results = {}
+    for shared in (False, True):
+        init = (True, shared, not shared, False, False, False, False, 0, False, False, False)
+        seen = {init}
+        q = deque([init])
+        reached_held_wake = False
+        reached_post_owner_skip = False
+
+        def push(nxt):
+            if nxt not in seen:
+                seen.add(nxt)
+                q.append(nxt)
+
+        while q:
+            st = q.popleft()
+            hw_held, sh, masked, pended, sw_pend, want_run, can_attach, pc, mmio_bad, lost_bad, sh_mask_bad = st
+
+            if mmio_bad:
+                raise AssertionError(f"unclocked MMIO in {st}")
+            if sh_mask_bad:
+                raise AssertionError(f"shared IRQ masked NVIC in {st}")
+            if lost_bad:
+                raise AssertionError(f"lost wakeup in {st}")
+
+            if want_run and can_attach and hw_held and pc == 0 and (masked or not pended):
+                if sw_pend or not pended:
+                    raise AssertionError(f"lost wakeup in quiescent state {st}")
+
+            if not (want_run and can_attach):
+                new_sw = True
+                new_pend = True
+                new_masked = masked if sh else (False if hw_held else masked)
+                push((hw_held, sh, new_masked, new_pend, new_sw, True, True, pc, False, False, False))
+                push((hw_held, sh, new_masked, new_pend, new_sw, True, False, pc, False, False, False))
+                if hw_held and not can_attach:
+                    push((hw_held, sh, new_masked, new_pend, new_sw, want_run, True, pc, False, False, False))
+
+            if pc == 0 and (not masked or not hw_held):
+                if hw_held:
+                    if sh:
+                        if sw_pend:
+                            if want_run and can_attach:
+                                reached_held_wake = True
+                                push((False, True, False, False, False, True, True, 0, False, False, False))
+                            else:
+                                push((True, True, False, False, False, want_run, can_attach, 0, False, False, False))
+                        else:
+                            push((True, True, False, False, False, want_run, can_attach, 0, False, False, False))
+                    else:
+                        push((True, False, masked, False, sw_pend, want_run, can_attach, 1, False, False, False))
+                else:
+                    push((True, sh, not sh, False, False, False, False, 3, False, False, False))
+                    push((False, sh, False, False, False, want_run, can_attach, 3, False, False, False))
+
+            if pc == 1:
+                if mask_before_check:
+                    push((hw_held, False, True, pended, sw_pend, want_run, can_attach, 2, False, False, False))
+                else:
+                    if sw_pend:
+                        if want_run and can_attach:
+                            push((False, False, False, False, False, True, True, 0, False, False, False))
+                        else:
+                            push((True, False, masked, pended, False, want_run, can_attach, 0, False, False, False))
+                    else:
+                        push((hw_held, False, masked, pended, sw_pend, want_run, can_attach, 2, False, False, False))
+
+            if pc == 2:
+                if mask_before_check:
+                    if sw_pend:
+                        if want_run and can_attach:
+                            reached_held_wake = True
+                            push((False, False, False, False, False, True, True, 0, False, False, False))
+                        else:
+                            push((True, False, True, pended, False, want_run, can_attach, 0, False, False, False))
+                    else:
+                        push((True, False, True, pended, False, want_run, can_attach, 0, False, False, False))
+                else:
+                    push((hw_held, False, True, pended, sw_pend, want_run, can_attach, 0, False, False, False))
+
+            if pc == 3:
+                if hw_held:
+                    if recheck_held_before_release:
+                        reached_post_owner_skip = True
+                        push((hw_held, sh, masked, pended, sw_pend, want_run, can_attach, 0, False, False, False))
+                    else:
+                        push((hw_held, sh, masked, pended, sw_pend, want_run, can_attach, 0, True, False, False))
+                else:
+                    push((hw_held, sh, masked, pended, sw_pend, want_run, can_attach, 0, False, False, False))
+
+        if mask_before_check and recheck_held_before_release:
+            if not reached_held_wake or not reached_post_owner_skip:
+                raise AssertionError(
+                    f"FSDev positive model (shared={shared}) missed wake={reached_held_wake} skip={reached_post_owner_skip}"
+                )
+        results["shared" if shared else "dedicated"] = len(seen)
+    return results
+
+
+def expect_fail(name, fn):
+    try:
+        fn()
+    except AssertionError as exc:
+        print(f"Negative control PASS [{name}]: {exc}")
+        return
+    raise SystemExit(f"Negative control FAILED to catch bug [{name}]")
+
+
+def main():
+    core_states = check_device_core_model()
+    print(f"Positive DeviceCore 4-state model: PASS ({core_states} states)")
+    fs_counts = check_fsdev_held_model()
+    print(f"Positive FSDev hw_held_ model: PASS {fs_counts}")
+
+    expect_fail(
+        "Neg-1 check-then-mask",
+        lambda: check_fsdev_held_model(mask_before_check=False),
+    )
+    expect_fail(
+        "Neg-2 missing CanAttach time gate",
+        lambda: check_device_core_model(check_time_gate=False),
+    )
+    expect_fail(
+        "Neg-3 missing FAULT latch",
+        lambda: check_device_core_model(latch_fault=False),
+    )
+    expect_fail(
+        "Neg-4 missing post-owner hw_held recheck",
+        lambda: check_fsdev_held_model(recheck_held_before_release=False),
+    )
+    expect_fail(
+        "Neg-5 ESP defer early elapsed ABA",
+        lambda: check_device_core_model(defer_sets_elapsed_early=True),
+    )
+    expect_fail(
+        "Neg-6 non-consuming Stop tears down Init / double-halts",
+        lambda: check_device_core_model(consume_stop_once=False),
+    )
+    expect_fail(
+        "Neg-7 FAULT swallows software SERVICE_EVENT",
+        lambda: check_device_core_model(fault_serves_software=False),
+    )
+    expect_fail(
+        "Neg-8 delayed Stop loses LIFECYCLE_EVENT publish",
+        lambda: check_device_core_model(drop_delayed_stop_publish=True),
+    )
 
 
 if __name__ == "__main__":
-    sb_states = check_stop_busy_model()
-    print(f"Positive stop_busy_ model: PASS ({sb_states} states)")
-
-    fs_counts = {}
-    for s in (False, True):
-        for h in (False, True):
-            fs_counts[(s, h)] = check_fsdev_disp_model(s, h)
-    print(f"Positive fsdev disp_state_ model: PASS {fs_counts}")
-
-    negatives = [
-        ("Neg stop_busy_ settle_to_stop_active", lambda: check_stop_busy_model(settle_to_stop_active=True)),
-        ("Neg stop_busy_ unmask_in_owner", lambda: check_stop_busy_model(unmask_in_owner=True)),
-        ("Neg fsdev drop_service_missed (shared unheld)", lambda: check_fsdev_disp_model(True, False, drop_service_missed=True)),
-        ("Neg fsdev drop_service_missed (dedicated)", lambda: check_fsdev_disp_model(False, True, drop_service_missed=True)),
-        ("Neg fsdev init_before_lp_drain", lambda: check_fsdev_disp_model(False, False, init_before_lp_drain=True)),
-        ("Neg fsdev unmasked_attach_when_not_held", lambda: check_fsdev_disp_model(True, False, unmasked_attach_when_not_held=True)),
-        ("Neg fsdev drop_attached_guard", lambda: check_fsdev_disp_model(True, False, drop_attached_guard=True)),
-        ("Neg fsdev on_halted_before_hold", lambda: check_fsdev_disp_model(False, True, on_halted_before_hold=True)),
-        ("Neg fsdev skip_post_want_attached_check", lambda: check_fsdev_disp_model(False, True, skip_post_want_attached_check=True)),
-        ("Neg fsdev unguarded_release_ep0", lambda: check_fsdev_disp_model(True, True, unguarded_release_ep0=True)),
-        ("Neg fsdev allow_nested_pre_owner", lambda: check_fsdev_disp_model(True, True, allow_nested_pre_owner=True)),
-        ("Neg fsdev skip_mask_on_pre_owner", lambda: check_fsdev_disp_model(False, True, skip_mask_on_pre_owner=True)),
-        ("Neg fsdev thread_attach_shared_irq (held)", lambda: check_fsdev_disp_model(True, True, thread_attach_shared_irq=True)),
-        ("Neg fsdev thread_attach_shared_irq (unheld)", lambda: check_fsdev_disp_model(True, False, thread_attach_shared_irq=True)),
-        ("Neg fsdev owner_start_bypass_mask", lambda: check_fsdev_disp_model(True, True, owner_start_bypass_mask=True)),
-    ]
-    for name, fn in negatives:
-        try:
-            fn()
-            raise RuntimeError(f"{name} unexpectedly passed!")
-        except AssertionError as exc:
-            print(f"{name} CAUGHT: {exc}")
+    main()
