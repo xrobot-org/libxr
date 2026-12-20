@@ -7,6 +7,7 @@
  * non-printable input.
  */
 
+#include <atomic>
 #include <cstring>
 #include <vector>
 
@@ -18,6 +19,67 @@
 
 namespace
 {
+void CheckPollingContention()
+{
+  using namespace LibXR;
+  using Status = ReadOperation::OperationPollingStatus;
+  RamFS ramfs;
+  Pipe input(16);
+  Pipe output(256);
+  auto& port = input.GetReadPort();
+  Terminal<> terminal(ramfs, nullptr, &port, &output.GetWritePort());
+  int calls = 0;
+  auto command = RamFS::CreateCommand<int*>(
+      "go",
+      [](int* count, int, char**)
+      {
+        ++*count;
+        return 0;
+      },
+      &calls);
+  ramfs.Add(command);
+  auto feed = [&](const char* data)
+  {
+    WriteOperation op;
+    TEST_ASSERT(input.GetWritePort()(ConstRawData{data, std::strlen(data)}, op) ==
+                ErrorCode::OK);
+  };
+
+  terminal.read_status_ = Status::ERROR;
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(terminal.read_status_ == Status::READY);
+
+  uint8_t other_byte = 0;
+  std::atomic<Status> other_status{Status::READY};
+  ReadOperation other(other_status);
+  TEST_ASSERT(port(RawData{&other_byte, 1u}, other) == ErrorCode::OK);
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(terminal.read_status_ == Status::READY);
+  feed("!");
+  TEST_ASSERT(other_status == Status::DONE && other_byte == '!');
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(terminal.read_status_ == Status::RUNNING);
+  feed("\ngo\n");
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(terminal.read_status_ == Status::DONE);
+
+  // Another reader wins the port between completion and resubmission.
+  uint8_t more[4]{};
+  TEST_ASSERT(port(RawData{more, sizeof(more)}, other) == ErrorCode::OK);
+  feed("abc");
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(calls == 1);
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(calls == 1);
+  TEST_ASSERT(terminal.read_status_ == Status::READY);
+  feed("?go\n");
+  TEST_ASSERT(other_status == Status::DONE && more[3] == '?');
+  Terminal<>::TaskFun(&terminal);
+  TEST_ASSERT(calls == 2 && terminal.read_status_ == Status::RUNNING);
+  feed(" ");
+  TEST_ASSERT(terminal.read_status_ == Status::DONE);
+}
+
 void TestTerminalDestructorUnbindsStdioStream()
 {
   // Terminal 销毁时若 STDIO::write_stream_ 仍指向自身，必须清空并释放写端口，避免后续
@@ -75,11 +137,39 @@ void TestTerminalDestructorUnbindsStdioStream()
 
 void test_terminal()
 {
+  CheckPollingContention();
   LibXR::RamFS ramfs;
   LibXR::Pipe input(64);
   LibXR::Pipe output(256);
   LibXR::Terminal<> terminal(ramfs, nullptr, &input.GetReadPort(),
                              &output.GetWritePort());
+
+  // 构造终端不应占用输出端口；探测字节须读完，避免混入后续终端输出。
+  // Terminal construction leaves output available; drain the probe before later output.
+  {
+    static const uint8_t DIRECT_TX[] = {0x31, 0x32, 0x33};
+    uint8_t received[sizeof(DIRECT_TX)] = {};
+    LibXR::WriteOperation write_op;
+    LibXR::ReadOperation read_op;
+    TEST_ASSERT(output.GetWritePort()(LibXR::ConstRawData{DIRECT_TX, sizeof(DIRECT_TX)},
+                                      write_op) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(output.GetReadPort().Size() == sizeof(DIRECT_TX));
+    TEST_ASSERT(output.GetReadPort()(LibXR::RawData{received, sizeof(received)},
+                                     read_op) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(std::memcmp(received, DIRECT_TX, sizeof(DIRECT_TX)) == 0);
+    TEST_ASSERT(output.GetReadPort().Size() == 0U);
+  }
+
+  // 空格式化也应成功；检查结果前先恢复全局写端口。
+  // Empty formatting also succeeds; restore the global write port before checking.
+  {
+    auto* saved_write = LibXR::STDIO::write_;
+    LibXR::STDIO::write_ = &output.GetWritePort();
+    const int result = LibXR::STDIO::Printf<"">();
+    LibXR::STDIO::write_ = saved_write;
+    TEST_ASSERT(result == 0);
+    TEST_ASSERT(output.GetReadPort().Size() == 0U);
+  }
 
   auto dir_1 = LibXR::RamFS::CreateDir("dir1");
   auto dir_2 = LibXR::RamFS::CreateDir("dir2");

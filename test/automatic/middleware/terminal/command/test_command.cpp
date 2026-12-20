@@ -13,6 +13,101 @@
 namespace
 {
 
+void TestArgumentLimit()
+{
+  TerminalFixture fixture;
+  int calls = 0;
+  auto command = LibXR::RamFS::CreateCommand<int*>(
+      "run",
+      [](int* count, int argc, char** argv)
+      {
+        ++*count;
+        TEST_ASSERT(argc == 5);
+        TEST_ASSERT(std::strcmp(argv[4], "d") == 0);
+        return 0;
+      },
+      &calls);
+  fixture.ramfs.Add(command);
+  auto dir = LibXR::RamFS::CreateDir("dir");
+  fixture.ramfs.Add(dir);
+
+  auto output = fixture.SendText("run a b c d e\r\n");
+  TEST_ASSERT(calls == 0);
+  TEST_ASSERT(output.ends_with("Too many arguments.\r\nramfs:/$ "));
+  TEST_ASSERT(CountSubstring(output, "Too many arguments.") == 1U);
+  output = fixture.SendText("cd dir a b c d\r");
+  TEST_ASSERT(fixture.terminal.current_dir_ == &fixture.ramfs.root_);
+  TEST_ASSERT(output.ends_with("Too many arguments.\r\nramfs:/$ "));
+  output = fixture.SendText("  run  a b  c d  \r");
+  TEST_ASSERT(calls == 1 && output.ends_with("ramfs:/$ "));
+}
+
+void TestLongOutput()
+{
+  using namespace LibXR;
+  RamFS fs;
+  Pipe input(64);
+  WritePort output(1, 16);
+  static std::string received;
+  received.clear();
+  output = [](WritePort& port, bool in_isr)
+  {
+    auto queue = port.GetWriteQueue(in_isr);
+    uint8_t bytes[16];
+    const size_t size = queue.AvailableSize();
+    TEST_ASSERT(size > 0U && size <= sizeof(bytes));
+    queue.PopAll(bytes);
+    received.append(reinterpret_cast<const char*>(bytes), size);
+  };
+  Terminal<> terminal(fs, nullptr, &input.GetReadPort(), &output);
+  int value = 0;
+  const std::string name(600, 'x');
+  auto file = RamFS::CreateFile(name.c_str(), value);
+  fs.Add(file);
+  auto other = RamFS::CreateDir("xy");
+  fs.Add(other);
+
+  auto send = [&](const char* text)
+  {
+    received.clear();
+    WriteOperation op;
+    TEST_ASSERT(input.GetWritePort()(ConstRawData(text), op) == ErrorCode::OK);
+    for (int i = 0; i < 4; ++i)
+    {
+      Terminal<>::TaskFun(&terminal);
+    }
+  };
+  send("ls\r");
+  TEST_ASSERT(received == "ls\r\nd xy\r\nf " + name + "\r\nd bin\r\nramfs:/$ ");
+  send("x\t");
+  TEST_ASSERT(received == "x\r\nxy\r\n" + name + "\r\nramfs:/$ x");
+  TEST_ASSERT(terminal.GetDroppedOutputBytes() == 0U);
+  FinishPendingRead(input, terminal);
+}
+
+void TestFullOutputRecovery()
+{
+  using namespace LibXR;
+  RamFS fs;
+  Pipe input(16);
+  Pipe output(8);
+  Terminal<> terminal(fs, nullptr, &input.GetReadPort(), &output.GetWritePort());
+  // No consumer during the prompt. Account for the rejected suffix without spinning.
+  terminal.ShowHeader();
+  TEST_ASSERT(terminal.write_stream_.Commit() == ErrorCode::OK);
+  TEST_ASSERT(terminal.GetDroppedOutputBytes() == 1U);
+  char bytes[8] = {};
+  ReadOperation op;
+  TEST_ASSERT(output.GetReadPort()(RawData(bytes, sizeof(bytes)), op) == ErrorCode::OK);
+  TEST_ASSERT(std::memcmp(bytes, "ramfs:/$", sizeof(bytes)) == 0);
+
+  terminal.LineFeed();
+  TEST_ASSERT(terminal.write_stream_.Commit() == ErrorCode::OK);
+  TEST_ASSERT(output.GetReadPort()(RawData(bytes, 2U), op) == ErrorCode::OK);
+  TEST_ASSERT(std::memcmp(bytes, "\r\n", 2U) == 0);
+  TEST_ASSERT(terminal.GetDroppedOutputBytes() == 1U);
+}
+
 void TestCdBuiltins()
 {
   // 切换目录后，当前目录和提示符都应更新；无效路径不能改变当前目录。
@@ -168,6 +263,9 @@ void TestTabCompleteLcpAndSingleMatch()
 
 void test_terminal_command()
 {
+  TestArgumentLimit();
+  TestLongOutput();
+  TestFullOutputRecovery();
   TestCdBuiltins();
   TestLsBuiltin();
   TestTabCompleteLcpAndSingleMatch();
