@@ -286,7 +286,8 @@ ErrorCode CH32PWM::SetConfig(Configuration cfg)
     {
       break;
     }
-    if (ARR <= 0x10000u)
+    // 100% 占空比时 CCR 等于周期拍数，SPL 只接受 16 位比较值。
+    if (ARR <= 0xFFFFu)
     {
       best_psc = psc;
       best_arr = ARR;  // 写寄存器时用 (arr-1)
@@ -294,7 +295,7 @@ ErrorCode CH32PWM::SetConfig(Configuration cfg)
       break;
     }
   }
-  if (!found || best_arr == 0u)
+  if (!found || best_arr < 2u)
   {
     return ErrorCode::INIT_ERR;
   }

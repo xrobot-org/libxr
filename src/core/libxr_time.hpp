@@ -38,6 +38,18 @@ inline void ConfigureTimebaseWrapRange(uint64_t max_valid_us,
   TimebaseMaxValidMsStorage() = max_valid_ms;
 }
 
+// Reconstruct a 64-bit SleepUntil deadline from a 32-bit MillisecondTimestamp.
+constexpr uint64_t ResolveSleepUntilDeadline(uint64_t now_ms, uint32_t previous_ms,
+                                             uint32_t interval_ms) noexcept
+{
+  if (now_ms <= UINT32_MAX && previous_ms > now_ms)
+  {
+    return static_cast<uint64_t>(previous_ms) + interval_ms;
+  }
+  const uint32_t age_ms = static_cast<uint32_t>(now_ms) - previous_ms;
+  return now_ms - age_ms + interval_ms;
+}
+
 }  // namespace Detail
 
 /**
