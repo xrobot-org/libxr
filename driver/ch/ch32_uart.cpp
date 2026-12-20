@@ -6,6 +6,7 @@
 
 #include "ch32_dma.hpp"
 #include "ch32_gpio.hpp"
+#include "ch32_interrupt_guard.h"
 
 using namespace LibXR;
 
@@ -26,6 +27,51 @@ bool Ch32DataBitsSupported(const UART::Configuration& config)
 bool Ch32StopBitsSupported(const UART::Configuration& config)
 {
   return config.stop_bits == 1U || config.stop_bits == 2U;
+}
+
+// 原子更新 CTLR1 使能位 / Atomically update CTLR1 enable bits.
+LIBXR_NOINLINE void UpdateCtlr1Bits(USART_TypeDef* instance, uint16_t clear_mask,
+                                    uint16_t set_mask)
+{
+  const uint32_t irq_state = libxr_ch32_interrupt_save_and_disable();
+  const uint16_t ctlr1 = instance->CTLR1;
+  instance->CTLR1 = static_cast<uint16_t>((ctlr1 & ~clear_mask) | set_mask);
+  libxr_ch32_interrupt_restore(irq_state);
+}
+
+// 写入 USART 帧格式与波特率配置 / Apply USART frame format and baudrate settings.
+void InitUsartConfig(USART_TypeDef* instance, uint16_t uart_mode,
+                     const UART::Configuration& config)
+{
+  USART_InitTypeDef usart_cfg = {};
+  usart_cfg.USART_BaudRate = config.baudrate;
+  usart_cfg.USART_StopBits =
+      (config.stop_bits == 2) ? USART_StopBits_2 : USART_StopBits_1;
+
+  switch (config.parity)
+  {
+    case UART::Parity::NO_PARITY:
+      usart_cfg.USART_Parity = USART_Parity_No;
+      usart_cfg.USART_WordLength = USART_WordLength_8b;
+      break;
+    case UART::Parity::EVEN:
+      usart_cfg.USART_Parity = USART_Parity_Even;
+      usart_cfg.USART_WordLength =
+          config.data_bits == 7U ? USART_WordLength_8b : USART_WordLength_9b;
+      break;
+    case UART::Parity::ODD:
+      usart_cfg.USART_Parity = USART_Parity_Odd;
+      usart_cfg.USART_WordLength =
+          config.data_bits == 7U ? USART_WordLength_8b : USART_WordLength_9b;
+      break;
+    default:
+      DEV_ASSERT(false);
+      return;
+  }
+
+  usart_cfg.USART_Mode = uart_mode;
+  usart_cfg.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
+  USART_Init(instance, &usart_cfg);
 }
 
 }  // namespace
@@ -113,35 +159,9 @@ CH32UART::CH32UART(ch32_uart_id_t id, RawData dma_rx, RawData dma_tx,
   ASSERT(config.baudrate > 0U);
   ASSERT(Ch32DataBitsSupported(config));
   ASSERT(Ch32StopBitsSupported(config));
-  USART_InitTypeDef usart_cfg = {};
-  usart_cfg.USART_BaudRate = config.baudrate;
-  usart_cfg.USART_StopBits =
-      (config.stop_bits == 2) ? USART_StopBits_2 : USART_StopBits_1;
-  switch (config.parity)
-  {
-    case UART::Parity::NO_PARITY:
-      usart_cfg.USART_Parity = USART_Parity_No;
-      usart_cfg.USART_WordLength = USART_WordLength_8b;
-      break;
-    case UART::Parity::EVEN:
-      usart_cfg.USART_Parity = USART_Parity_Even;
-      usart_cfg.USART_WordLength =
-          config.data_bits == 7U ? USART_WordLength_8b : USART_WordLength_9b;
-      break;
-    case UART::Parity::ODD:
-      usart_cfg.USART_Parity = USART_Parity_Odd;
-      usart_cfg.USART_WordLength =
-          config.data_bits == 7U ? USART_WordLength_8b : USART_WordLength_9b;
-      break;
-    default:
-      ASSERT(false);
-  }
-
-  usart_cfg.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
-  usart_cfg.USART_Mode =
-      (tx_enable ? USART_Mode_Tx : 0) | (rx_enable ? USART_Mode_Rx : 0);
-  uart_mode_ = usart_cfg.USART_Mode;
-  USART_Init(instance_, &usart_cfg);
+  uart_mode_ = static_cast<uint16_t>((tx_enable ? USART_Mode_Tx : 0) |
+                                     (rx_enable ? USART_Mode_Rx : 0));
+  InitUsartConfig(instance_, uart_mode_, config);
 
   // 配置收发 DMA / Configure RX and TX DMA.
   DMA_InitTypeDef dma_init = {};
@@ -170,6 +190,8 @@ CH32UART::CH32UART(ch32_uart_id_t id, RawData dma_rx, RawData dma_tx,
     DMA_Cmd(dma_rx_channel_, ENABLE);
     DMA_ITConfig(dma_rx_channel_, DMA_IT_TC, ENABLE);
     DMA_ITConfig(dma_rx_channel_, DMA_IT_HT, ENABLE);
+    (void)instance_->STATR;
+    (void)instance_->DATAR;
     USART_DMACmd(instance_, USART_DMAReq_Rx, ENABLE);
   }
 
@@ -196,7 +218,7 @@ CH32UART::CH32UART(ch32_uart_id_t id, RawData dma_rx, RawData dma_tx,
 
   if (rx_enable)
   {
-    USART_ITConfig(instance_, USART_IT_IDLE, ENABLE);
+    UpdateCtlr1Bits(instance_, USART_CTLR1_RXNEIE, USART_CTLR1_IDLEIE);
     const IRQn_Type RX_DMA_IRQ = CH32_DMA_IRQ_MAP[ch32_dma_get_id(dma_rx_channel_)];
     if (irq_priority.has_value())
     {
@@ -259,66 +281,62 @@ ErrorCode CH32UART::SetConfig(UART::Configuration config, bool in_isr)
   }
 
   pending_config_ = config;
-  tx_service_.Invoke(TX_EVENT_CONFIG, in_isr, [this](uint32_t events, bool owner_in_isr)
-                     { HandleTxService(events, owner_in_isr); });
+  InvokeService(TX_EVENT_CONFIG, in_isr);
   return ErrorCode::OK;
 }
 
-void CH32UART::ApplyConfig(UART::Configuration config)
+void CH32UART::ApplyConfig(UART::Configuration config, bool in_isr)
 {
-  USART_ITConfig(instance_, USART_IT_TC, DISABLE);
+  UpdateCtlr1Bits(instance_,
+                  static_cast<uint16_t>(USART_CTLR1_UE | USART_CTLR1_TCIE |
+                                        USART_CTLR1_IDLEIE | USART_CTLR1_RXNEIE),
+                  0U);
 
-  USART_InitTypeDef usart_cfg = {};
-  usart_cfg.USART_BaudRate = config.baudrate;
-  usart_cfg.USART_StopBits =
-      (config.stop_bits == 2) ? USART_StopBits_2 : USART_StopBits_1;
-
-  switch (config.parity)
+  if ((uart_mode_ & USART_Mode_Rx) != 0U)
   {
-    case UART::Parity::NO_PARITY:
-      usart_cfg.USART_Parity = USART_Parity_No;
-      usart_cfg.USART_WordLength = USART_WordLength_8b;
-      break;
-    case UART::Parity::EVEN:
-      usart_cfg.USART_Parity = USART_Parity_Even;
-      usart_cfg.USART_WordLength =
-          config.data_bits == 7U ? USART_WordLength_8b : USART_WordLength_9b;
-      break;
-    case UART::Parity::ODD:
-      usart_cfg.USART_Parity = USART_Parity_Odd;
-      usart_cfg.USART_WordLength =
-          config.data_bits == 7U ? USART_WordLength_8b : USART_WordLength_9b;
-      break;
-    default:
-      DEV_ASSERT(false);
-      return;
+    // 重配前停止接收 DMA 并结算已有字节，避免清残留标志时与活跃 DMA 抢读 DATAR。
+    // Stop RX DMA and drain pending bytes before clearing flags to avoid DATAR races.
+    USART_DMACmd(instance_, USART_DMAReq_Rx, DISABLE);
+    DMA_Cmd(dma_rx_channel_, DISABLE);
+    DMA_ClearITPendingBit(CH32_UART_RX_DMA_IT_HT_MAP[id_]);
+    DMA_ClearITPendingBit(CH32_UART_RX_DMA_IT_TC_MAP[id_]);
+    HandleRxData(in_isr);
+    dma_rx_channel_->CNTR = dma_buff_rx_.size_;
+    last_rx_pos_ = 0U;
   }
 
-  usart_cfg.USART_Mode = uart_mode_;
-  usart_cfg.USART_HardwareFlowControl = USART_HardwareFlowControl_None;
-  USART_Init(instance_, &usart_cfg);
+  InitUsartConfig(instance_, uart_mode_, config);
 
-  if (uart_mode_ & USART_Mode_Rx)
+  if ((uart_mode_ & USART_Mode_Rx) != 0U)
   {
+    (void)instance_->STATR;
+    (void)instance_->DATAR;
+    DMA_Cmd(dma_rx_channel_, ENABLE);
     USART_DMACmd(instance_, USART_DMAReq_Rx, ENABLE);
-    USART_ITConfig(instance_, USART_IT_IDLE, ENABLE);
   }
 
-  if (uart_mode_ & USART_Mode_Tx)
+  if ((uart_mode_ & USART_Mode_Tx) != 0U)
   {
     USART_DMACmd(instance_, USART_DMAReq_Tx, ENABLE);
   }
 
-  USART_Cmd(instance_, ENABLE);
+  UpdateCtlr1Bits(instance_, USART_CTLR1_RXNEIE,
+                  static_cast<uint16_t>(
+                      USART_CTLR1_UE |
+                      (((uart_mode_ & USART_Mode_Rx) != 0U) ? USART_CTLR1_IDLEIE : 0U)));
+}
+
+void CH32UART::InvokeService(uint32_t events, bool in_isr)
+{
+  tx_service_.Invoke(events, in_isr, [this](uint32_t pending, bool owner_in_isr)
+                     { HandleTxService(pending, owner_in_isr); });
 }
 
 void CH32UART::WriteFun(WritePort& port, bool in_isr)
 {
   auto* uart = LibXR::ContainerOf(&port, &CH32UART::_write_port);
 
-  uart->tx_service_.Invoke(TX_EVENT_WRITE, in_isr,
-                           [uart](uint32_t events, bool owner_in_isr)
-                           { uart->HandleTxService(events, owner_in_isr); });
+  uart->InvokeService(TX_EVENT_WRITE, in_isr);
 }
 
 void CH32UART::HandleTxService(uint32_t events, bool in_isr)
@@ -452,21 +470,12 @@ void CH32UART::TryApplyConfig(bool in_isr)
   if ((uart_mode_ & USART_Mode_Tx) != 0U &&
       USART_GetFlagStatus(instance_, USART_FLAG_TC) == RESET)
   {
-    USART_ITConfig(instance_, USART_IT_TC, ENABLE);
+    UpdateCtlr1Bits(instance_, 0U, USART_CTLR1_TCIE);
     return;
   }
 
   const UART::Configuration config = pending_config_;
-  ApplyConfig(config);
-
-  if ((uart_mode_ & USART_Mode_Rx) != 0U && dma_buff_rx_.size_ != 0U)
-  {
-    const size_t remaining = dma_rx_channel_->CNTR;
-    DEV_ASSERT_FROM_CALLBACK(remaining <= dma_buff_rx_.size_, in_isr);
-    const size_t position =
-        remaining == 0U ? dma_buff_rx_.size_ : dma_buff_rx_.size_ - remaining;
-    last_rx_pos_ = position == dma_buff_rx_.size_ ? 0U : position;
-  }
+  ApplyConfig(config, in_isr);
 
   config_state_.store(ConfigState::EMPTY, std::memory_order_release);
   UNUSED(in_isr);
@@ -532,28 +541,74 @@ void CH32UART::HandleRxData(bool in_isr)
 
 void CH32UART::UartIRQHandler()
 {
-  const bool idle = USART_GetITStatus(instance_, USART_IT_IDLE) != RESET;
-  const bool tc = USART_GetITStatus(instance_, USART_IT_TC) != RESET;
+  uint32_t events = 0U;
 
-  if (idle)
-  {
-    USART_ReceiveData(instance_);
-    tx_service_.Invoke(TX_EVENT_RX_WORK, true, [this](uint32_t events, bool in_isr)
-                       { HandleTxService(events, in_isr); });
-  }
+  const uint32_t irq_state = libxr_ch32_interrupt_save_and_disable();
+  uint16_t ctlr1 = instance_->CTLR1;
+  uint16_t statr = instance_->STATR;
 
-  if (tc)
+  if ((ctlr1 & USART_CTLR1_IDLEIE) != 0U && (statr & USART_STATR_IDLE) != 0U)
   {
-    if (config_state_.load(std::memory_order_acquire) != ConfigState::EMPTY)
+    // 循环接收 DMA 运行期间不读 DATAR，以免抢在 DMA 前吞字节；上方读 STATR
+    // 已预装清除序列，先切到 RXNEIE 再复查 IDLE，避免切中断前 DMA 刚清掉 IDLE。
+    // Never read DATAR while circular RX DMA runs; reading STATR above arms
+    // IDLE-clear for the next DMA DATAR read. Switch to RXNEIE, then recheck IDLE.
+    ctlr1 = static_cast<uint16_t>((ctlr1 & ~USART_CTLR1_IDLEIE) | USART_CTLR1_RXNEIE);
+    instance_->CTLR1 = ctlr1;
+    if ((instance_->STATR & USART_STATR_IDLE) == 0U)
     {
-      USART_ITConfig(instance_, USART_IT_TC, DISABLE);
-      tx_service_.Invoke(TX_EVENT_TC, true, [this](uint32_t events, bool in_isr)
-                         { HandleTxService(events, in_isr); });
+      ctlr1 = static_cast<uint16_t>((ctlr1 & ~USART_CTLR1_RXNEIE) | USART_CTLR1_IDLEIE);
+      instance_->CTLR1 = ctlr1;
+    }
+    events |= TX_EVENT_RX_WORK;
+  }
+  else if ((ctlr1 & USART_CTLR1_RXNEIE) != 0U)
+  {
+    if ((statr & USART_STATR_IDLE) != 0U && (statr & USART_STATR_ORE) != 0U &&
+        (statr & USART_STATR_RXNE) == 0U)
+    {
+      // IDLE 与 ORE 同时锁存且无待 DMA 读取字节时清标志，防止 RXNEIE 持续重入。
+      // Clear latched ORE/IDLE when RXNE=0 to prevent an RXNEIE interrupt storm.
+      (void)instance_->DATAR;
+      statr = instance_->STATR;
+    }
+
+    if ((statr & USART_STATR_IDLE) == 0U)
+    {
+      ctlr1 = static_cast<uint16_t>((ctlr1 & ~USART_CTLR1_RXNEIE) | USART_CTLR1_IDLEIE);
+      instance_->CTLR1 = ctlr1;
+      events |= TX_EVENT_RX_WORK;
+    }
+    else if ((statr & USART_STATR_RXNE) != 0U)
+    {
+      // 字节刚到但 DMA 尚未读走 DATAR，主动挂起一次串口中断待 DMA 完成后复查。
+      // Byte arrived before DMA drained DATAR; self-pend IRQ to recheck after DMA.
+      NVIC_SetPendingIRQ(CH32_UART_IRQ_MAP[id_]);
     }
     else
     {
-      USART_ITConfig(instance_, USART_IT_TC, DISABLE);
+      // RXNE=0 且 IDLE=1：可能因 ISR 延迟超过一帧导致新 IDLE 已置位，保持
+      // RXNEIE（上方读 STATR 已重新预装清除序列）并发布 DMA 已搬运的字节。
+      // RXNE=0 with IDLE=1: a new IDLE may have set while ISR was delayed; keep
+      // RXNEIE (STATR read above re-armed clear) and publish any DMA-received bytes.
+      events |= TX_EVENT_RX_WORK;
     }
+  }
+
+  if ((ctlr1 & USART_CTLR1_TCIE) != 0U && (statr & USART_STATR_TC) != 0U)
+  {
+    ctlr1 = static_cast<uint16_t>(ctlr1 & ~USART_CTLR1_TCIE);
+    instance_->CTLR1 = ctlr1;
+    if (config_state_.load(std::memory_order_acquire) != ConfigState::EMPTY)
+    {
+      events |= TX_EVENT_TC;
+    }
+  }
+  libxr_ch32_interrupt_restore(irq_state);
+
+  if (events != 0U)
+  {
+    InvokeService(events, true);
   }
 }
 
@@ -578,8 +633,7 @@ void CH32UART::TxDmaIRQHandler()
   if (dma_tx_channel_->CNTR == 0)
   {
     DMA_ClearITPendingBit(CH32_UART_TX_DMA_IT_MAP[id_]);
-    tx_service_.Invoke(TX_EVENT_DMA_DONE, true, [this](uint32_t events, bool in_isr)
-                       { HandleTxService(events, in_isr); });
+    InvokeService(TX_EVENT_DMA_DONE, true);
   }
 }
 
@@ -588,18 +642,34 @@ void CH32UART::TxDmaIRQHandler()
  */
 void CH32UART::RxDmaIRQHandler()
 {
+  bool has_rx = false;
   if (DMA_GetITStatus(CH32_UART_RX_DMA_IT_HT_MAP[id_]) == SET)
   {
     DMA_ClearITPendingBit(CH32_UART_RX_DMA_IT_HT_MAP[id_]);
-    tx_service_.Invoke(TX_EVENT_RX_WORK, true, [this](uint32_t events, bool in_isr)
-                       { HandleTxService(events, in_isr); });
+    has_rx = true;
   }
 
   if (DMA_GetITStatus(CH32_UART_RX_DMA_IT_TC_MAP[id_]) == SET)
   {
     DMA_ClearITPendingBit(CH32_UART_RX_DMA_IT_TC_MAP[id_]);
-    tx_service_.Invoke(TX_EVENT_RX_WORK, true, [this](uint32_t events, bool in_isr)
-                       { HandleTxService(events, in_isr); });
+    has_rx = true;
+  }
+
+  if (has_rx)
+  {
+    // 若 DMA 读 DATAR 已顺带清掉 IDLE，则原子切回 IDLEIE 监听下一帧。
+    // Re-arm IDLEIE atomically once DMA has cleared IDLE.
+    const uint32_t irq_state = libxr_ch32_interrupt_save_and_disable();
+    const uint16_t ctlr1 = instance_->CTLR1;
+    if (((ctlr1 & USART_CTLR1_RXNEIE) != 0U) &&
+        ((instance_->STATR & USART_STATR_IDLE) == 0U))
+    {
+      instance_->CTLR1 =
+          static_cast<uint16_t>((ctlr1 & ~USART_CTLR1_RXNEIE) | USART_CTLR1_IDLEIE);
+    }
+    libxr_ch32_interrupt_restore(irq_state);
+
+    InvokeService(TX_EVENT_RX_WORK, true);
   }
 }
 

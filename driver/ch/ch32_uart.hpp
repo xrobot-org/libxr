@@ -126,6 +126,8 @@ class CH32UART : public UART
   static constexpr uint32_t TX_EVENT_TC = 1U << 3U;
   static constexpr uint32_t TX_EVENT_RX_WORK = 1U << 4U;
 
+  /// 串行投递收发与配置服务事件 / Dispatch serialized RX, TX, and config events.
+  LIBXR_NOINLINE void InvokeService(uint32_t events, bool in_isr);
   /// 串行处理收发和配置通知 / Serialize RX, TX, and configuration progress.
   void HandleTxService(uint32_t events, bool in_isr);
   /// 填充空闲发送半区并启动 DMA / Fill available TX halves and start DMA.
@@ -135,7 +137,7 @@ class CH32UART : public UART
   /// 启动当前半区发送 / Start transmitting the active half.
   void StartTxDma(bool in_isr);
   /// 应用已验证配置 / Apply validated configuration.
-  void ApplyConfig(UART::Configuration config);
+  void ApplyConfig(UART::Configuration config, bool in_isr);
   /// 在发送空闲边界尝试应用配置 / Try applying configuration at the TX idle boundary.
   void TryApplyConfig(bool in_isr);
   /// 复制可容纳的接收前缀，更新游标后发布 / Copy fitting RX bytes, advance, then publish.
