@@ -28,17 +28,17 @@
 #include "print_config_probe.hpp"
 
 using LibXR::Print::Printf;
-using LibXR::Print::Config::enable_float;
-using LibXR::Print::Config::enable_float_fixed;
-using LibXR::Print::Config::enable_float_general;
-using LibXR::Print::Config::enable_float_scientific;
+using LibXR::Print::Config::ENABLE_FLOAT;
+using LibXR::Print::Config::ENABLE_FLOAT_FIXED;
+using LibXR::Print::Config::ENABLE_FLOAT_GENERAL;
+using LibXR::Print::Config::ENABLE_FLOAT_SCIENTIFIC;
 using LibXR::Print::Detail::FormatFrontend::Error;
 using namespace LibXRPrintConfigTest;
 
-static_assert(!enable_float);
-static_assert(!enable_float_fixed);
-static_assert(!enable_float_scientific);
-static_assert(!enable_float_general);
+static_assert(!ENABLE_FLOAT);
+static_assert(!ENABLE_FLOAT_FIXED);
+static_assert(!ENABLE_FLOAT_SCIENTIFIC);
+static_assert(!ENABLE_FLOAT_GENERAL);
 
 // Brace 前端：所有浮点 presentation 都被总开关挡住。
 // Brace frontend: every float presentation is blocked by the master switch.
@@ -46,20 +46,20 @@ static_assert(!LibXR::Format<"{}">::Matches<float>());
 static_assert(!LibXR::Format<"{:.1f}">::Matches<float>());
 static_assert(!LibXR::Format<"{:.1e}">::Matches<double>());
 static_assert(!LibXR::Format<"{:g}">::Matches<double>());
-static_assert(FormatCompileError<"{:.1f}", float>() == Error::ArgumentTypeMismatch);
-static_assert(FormatCompileError<"{:.1e}", double>() == Error::ArgumentTypeMismatch);
-static_assert(FormatCompileError<"{:g}", double>() == Error::ArgumentTypeMismatch);
+static_assert(FormatCompileError<"{:.1f}", float>() == Error::ARGUMENT_TYPE_MISMATCH);
+static_assert(FormatCompileError<"{:.1e}", double>() == Error::ARGUMENT_TYPE_MISMATCH);
+static_assert(FormatCompileError<"{:g}", double>() == Error::ARGUMENT_TYPE_MISMATCH);
 
 // Printf 前端：浮点说明符在 source analysis 阶段即不可用。
 // Printf frontend: float specifiers are unavailable during source analysis.
-static_assert(PrintfSourceError<"%f">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%e">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%g">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%Lf">() == Printf::Error::InvalidSpecifier);
+static_assert(PrintfSourceError<"%f">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%e">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%g">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%Lf">() == Printf::Error::INVALID_SPECIFIER);
 
 // 非浮点格式仍可用，确认不是探针或 include 配置整体坏掉。
 // Non-float formats remain usable, proving the profile and probes are otherwise live.
 static_assert(LibXR::Format<"{}">::Matches<int>());
 static_assert(LibXR::Format<"{:s}">::Matches<const char*>());
 static_assert(LibXR::Format<"{:p}">::Matches<const void*>());
-static_assert(PrintfSourceError<"%d %s %p">() == Printf::Error::None);
+static_assert(PrintfSourceError<"%d %s %p">() == Printf::Error::NONE);

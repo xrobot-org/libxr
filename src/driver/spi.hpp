@@ -77,8 +77,8 @@ class SPI : public Bus
     {
       return 0u;
     }
-    const uint8_t ORD = static_cast<uint8_t>(prescaler);
-    return (ORD <= 30) ? (1u << ORD) : 0u;
+    const uint8_t ord = static_cast<uint8_t>(prescaler);
+    return (ord <= 30) ? (1u << ord) : 0u;
   }
 
   /**
@@ -169,13 +169,13 @@ class SPI : public Bus
    */
   uint32_t GetBusSpeed() const
   {
-    const uint32_t DIV = PrescalerToDiv(config_.prescaler);
-    const uint32_t SRC = GetMaxBusSpeed();
-    if (DIV == 0u || SRC == 0u)
+    const uint32_t div = PrescalerToDiv(config_.prescaler);
+    const uint32_t src = GetMaxBusSpeed();
+    if (div == 0u || src == 0u)
     {
       return 0u;
     }
-    return SRC / DIV;
+    return src / div;
   }
 
   /**
@@ -190,8 +190,8 @@ class SPI : public Bus
   Prescaler CalcPrescaler(uint32_t target_max_bus_speed, uint32_t target_min_bus_speed,
                           bool increase)
   {
-    const uint32_t SRC = GetMaxBusSpeed();
-    if (SRC == 0u)
+    const uint32_t src = GetMaxBusSpeed();
+    if (src == 0u)
     {
       return Prescaler::UNKNOWN;
     }
@@ -204,27 +204,27 @@ class SPI : public Bus
       target_max_bus_speed = t;
     }
 
-    const Prescaler P_FASTEST = GetMinPrescaler();
-    const uint8_t MIN_IDX = static_cast<uint8_t>(P_FASTEST);
-    const uint8_t MAX_IDX = static_cast<uint8_t>(GetMaxPrescaler());
+    const Prescaler p_fastest = GetMinPrescaler();
+    const uint8_t min_idx = static_cast<uint8_t>(p_fastest);
+    const uint8_t max_idx = static_cast<uint8_t>(GetMaxPrescaler());
 
-    ASSERT(MIN_IDX != static_cast<uint8_t>(Prescaler::UNKNOWN));
-    ASSERT(MAX_IDX != static_cast<uint8_t>(Prescaler::UNKNOWN));
-    ASSERT(MIN_IDX <= MAX_IDX);
+    ASSERT(min_idx != static_cast<uint8_t>(Prescaler::UNKNOWN));
+    ASSERT(max_idx != static_cast<uint8_t>(Prescaler::UNKNOWN));
+    ASSERT(min_idx <= max_idx);
 
     auto fits = [&](Prescaler p) -> bool
     {
-      const uint32_t DIV = PrescalerToDiv(p);
-      if (DIV == 0u)
+      const uint32_t div = PrescalerToDiv(p);
+      if (div == 0u)
       {
         return false;
       }
-      const uint32_t F = SRC / DIV;
-      if (target_max_bus_speed && F > target_max_bus_speed)
+      const uint32_t f = src / div;
+      if (target_max_bus_speed && f > target_max_bus_speed)
       {
         return false;
       }
-      if (target_min_bus_speed && F < target_min_bus_speed)
+      if (target_min_bus_speed && f < target_min_bus_speed)
       {
         return false;
       }
@@ -233,7 +233,7 @@ class SPI : public Bus
 
     if (increase)
     {
-      for (uint8_t i = MIN_IDX; i <= MAX_IDX; ++i)
+      for (uint8_t i = min_idx; i <= max_idx; ++i)
       {
         Prescaler p = static_cast<Prescaler>(i);
         if (fits(p))
@@ -244,7 +244,7 @@ class SPI : public Bus
     }
     else
     {
-      for (int i = static_cast<int>(MAX_IDX); i >= static_cast<int>(MIN_IDX); --i)
+      for (int i = static_cast<int>(max_idx); i >= static_cast<int>(min_idx); --i)
       {
         Prescaler p = static_cast<Prescaler>(i);
         if (fits(p))
@@ -254,44 +254,44 @@ class SPI : public Bus
       }
     }
 
-    const uint32_t F_FASTEST = SRC / PrescalerToDiv(P_FASTEST);
-    const Prescaler P_SLOWEST = static_cast<Prescaler>(MAX_IDX);
-    const uint32_t F_SLOWEST = SRC / PrescalerToDiv(P_SLOWEST);
+    const uint32_t f_fastest = src / PrescalerToDiv(p_fastest);
+    const Prescaler p_slowest = static_cast<Prescaler>(max_idx);
+    const uint32_t f_slowest = src / PrescalerToDiv(p_slowest);
 
-    if (target_min_bus_speed && F_FASTEST < target_min_bus_speed)
+    if (target_min_bus_speed && f_fastest < target_min_bus_speed)
     {
-      return P_FASTEST;
+      return p_fastest;
     }
-    if (target_max_bus_speed && F_SLOWEST > target_max_bus_speed)
+    if (target_max_bus_speed && f_slowest > target_max_bus_speed)
     {
-      return P_SLOWEST;
+      return p_slowest;
     }
 
     if (increase)
     {
-      for (uint8_t i = MIN_IDX; i <= MAX_IDX; ++i)
+      for (uint8_t i = min_idx; i <= max_idx; ++i)
       {
         Prescaler p = static_cast<Prescaler>(i);
-        const uint32_t F = SRC / PrescalerToDiv(p);
-        if (!target_max_bus_speed || F <= target_max_bus_speed)
+        const uint32_t f = src / PrescalerToDiv(p);
+        if (!target_max_bus_speed || f <= target_max_bus_speed)
         {
           return p;
         }
       }
-      return P_SLOWEST;
+      return p_slowest;
     }
     else
     {
-      for (int i = static_cast<int>(MAX_IDX); i >= static_cast<int>(MIN_IDX); --i)
+      for (int i = static_cast<int>(max_idx); i >= static_cast<int>(min_idx); --i)
       {
         Prescaler p = static_cast<Prescaler>(i);
-        const uint32_t F = SRC / PrescalerToDiv(p);
-        if (!target_min_bus_speed || F >= target_min_bus_speed)
+        const uint32_t f = src / PrescalerToDiv(p);
+        if (!target_min_bus_speed || f >= target_min_bus_speed)
         {
           return p;
         }
       }
-      return P_FASTEST;
+      return p_fastest;
     }
   }
 

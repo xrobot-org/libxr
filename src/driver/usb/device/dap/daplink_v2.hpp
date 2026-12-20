@@ -256,9 +256,9 @@ class DapLinkV2Class : public DeviceClass
   {
     out_len = 0u;
     exec_state_.fetch_and(~DapLinkV2Def::DAP_EXEC_ABORT_BIT, std::memory_order_acq_rel);
-    const ErrorCode EC = ProcessOneCommand(req, req_len, resp, resp_cap, out_len);
+    const ErrorCode ec = ProcessOneCommand(req, req_len, resp, resp_cap, out_len);
     exec_state_.fetch_and(~DapLinkV2Def::DAP_EXEC_ABORT_BIT, std::memory_order_acq_rel);
-    return EC;
+    return ec;
   }
 
   /**
@@ -1337,8 +1337,8 @@ class DapLinkV2Class : public DeviceClass
 
   uint16_t ClipResponseLength(uint16_t len, uint16_t cap) const
   {
-    const uint16_t DAP_PS = GetDapPacketSize();
-    len = std::min<uint16_t>(len, DAP_PS);
+    const uint16_t dap_ps = GetDapPacketSize();
+    len = std::min<uint16_t>(len, dap_ps);
     len = std::min<uint16_t>(len, RESP_SLOT_SIZE);
     return std::min<uint16_t>(len, cap);
   }
@@ -1562,16 +1562,16 @@ class DapLinkV2Class : public DeviceClass
       out_len = 2u;
       return ErrorCode::ARG_ERR;
     }
-    const uint8_t IDLE = req[1];
+    const uint8_t idle = req[1];
     const uint16_t wait_retry = Detail::LoadU16Le(&req[2]);
     const uint16_t match_retry = Detail::LoadU16Le(&req[4]);
 
-    dap_state_.transfer_cfg.idle_cycles = IDLE;
+    dap_state_.transfer_cfg.idle_cycles = idle;
     dap_state_.transfer_cfg.retry_count = wait_retry;
     dap_state_.transfer_cfg.match_retry = match_retry;
 
     Debug::Swd::TransferPolicy pol = swd_.Link().GetTransferPolicy();
-    pol.idle_cycles = IDLE;
+    pol.idle_cycles = idle;
     pol.wait_retry = wait_retry;
     swd_.Link().SetTransferPolicy(pol);
 
@@ -1662,9 +1662,9 @@ class DapLinkV2Class : public DeviceClass
       resp[1] = Detail::DapToU8(DapLinkV2Def::Status::ERROR);
       return ErrorCode::ARG_ERR;
     }
-    const uint32_t BIT_COUNT = (req[1] == 0u) ? 256u : static_cast<uint32_t>(req[1]);
-    const uint32_t BYTE_COUNT = (BIT_COUNT + 7u) / 8u;
-    if (2u + BYTE_COUNT > req_len)
+    const uint32_t bit_count = (req[1] == 0u) ? 256u : static_cast<uint32_t>(req[1]);
+    const uint32_t byte_count = (bit_count + 7u) / 8u;
+    if (2u + byte_count > req_len)
     {
       resp[1] = Detail::DapToU8(DapLinkV2Def::Status::ERROR);
       return ErrorCode::ARG_ERR;
@@ -1675,19 +1675,19 @@ class DapLinkV2Class : public DeviceClass
     if constexpr (JTAG_ENABLED)
     {
       ec = (jtag_.IsPresent() && dap_state_.debug_port == DapLinkV2Def::DebugPort::JTAG)
-               ? jtag_.RunSwjSequence(BIT_COUNT, data)
-               : swd_.Link().SeqWriteBits(BIT_COUNT, data);
+               ? jtag_.RunSwjSequence(bit_count, data)
+               : swd_.Link().SeqWriteBits(bit_count, data);
     }
     else
     {
-      ec = swd_.Link().SeqWriteBits(BIT_COUNT, data);
+      ec = swd_.Link().SeqWriteBits(bit_count, data);
     }
     if (ec != ErrorCode::OK)
     {
       resp[1] = Detail::DapToU8(DapLinkV2Def::Status::ERROR);
       return ErrorCode::OK;
     }
-    Detail::DapLinkV2Framing::UpdateSwjShadowAfterSeq(swj_pins_, BIT_COUNT, data);
+    Detail::DapLinkV2Framing::UpdateSwjShadowAfterSeq(swj_pins_, bit_count, data);
     return ErrorCode::OK;
   }
 

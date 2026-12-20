@@ -74,16 +74,16 @@ void test_rw_block_write_timeout_detaches_waiter()
   WritePort w(2, 64);
   w = PendingWriteFun;
 
-  static const uint8_t TX1[] = {1, 2, 3};
-  static const uint8_t TX2[] = {4, 5, 6};
+  static const uint8_t t_x1[] = {1, 2, 3};
+  static const uint8_t t_x2[] = {4, 5, 6};
 
   Semaphore sem1;
   WriteOperation op1(sem1, 0);
-  auto ec = w(ConstRawData{TX1, sizeof(TX1)}, op1);
+  auto ec = w(ConstRawData{t_x1, sizeof(t_x1)}, op1);
   TEST_ASSERT(ec == ErrorCode::TIMEOUT);
   TEST_ASSERT(sem1.Value() == 0);
 
-  static uint8_t sink[sizeof(TX1)] = {};
+  static uint8_t sink[sizeof(t_x1)] = {};
   {
     auto queue = w.GetWriteQueue(false);
     TEST_ASSERT(!queue.Empty());
@@ -92,11 +92,11 @@ void test_rw_block_write_timeout_detaches_waiter()
 
   Semaphore sem2;
   WriteOperation op2(sem2, 0);
-  ec = w(ConstRawData{TX2, sizeof(TX2)}, op2);
+  ec = w(ConstRawData{t_x2, sizeof(t_x2)}, op2);
   TEST_ASSERT(ec == ErrorCode::TIMEOUT);
   TEST_ASSERT(sem2.Value() == 0);
 
-  static uint8_t sink2[sizeof(TX2)] = {};
+  static uint8_t sink2[sizeof(t_x2)] = {};
   {
     auto queue = w.GetWriteQueue(false);
     TEST_ASSERT(!queue.Empty());
@@ -115,14 +115,14 @@ void test_rw_write_port_block_pending_result_propagates()
   WritePort w(2, 16);
   w = PendingWriteFun;
 
-  static const uint8_t TX[] = {0x5A};
+  static const uint8_t tx[] = {0x5A};
   Semaphore sem;
   WriteOperation op(sem, 100);
   Semaphore done;
   Thread finisher;
   StartWriteFinisher(finisher, w, done, ErrorCode::FAILED, "wr_finish");
 
-  auto ec = w(ConstRawData{TX, sizeof(TX)}, op);
+  auto ec = w(ConstRawData{tx, sizeof(tx)}, op);
   TEST_ASSERT(ec == ErrorCode::FAILED);
   ExpectWaitOk(done, SHORT_WAIT_MS);
   JoinThreadIfNeeded(finisher);
@@ -138,15 +138,15 @@ void test_rw_write_port_block_reused_waiter_discards_stale_signal()
   WritePort w(2, 16);
   w = PendingWriteFun;
 
-  static const uint8_t TX1[] = {0x6B};
-  static const uint8_t TX2[] = {0x7C};
+  static const uint8_t t_x1[] = {0x6B};
+  static const uint8_t t_x2[] = {0x7C};
   Semaphore sem;
   WriteOperation op(sem, 100);
   Semaphore done1;
   Thread finisher1;
   StartWriteFinisher(finisher1, w, done1, ErrorCode::FAILED, "wr_stale1");
 
-  auto ec = w(ConstRawData{TX1, sizeof(TX1)}, op);
+  auto ec = w(ConstRawData{t_x1, sizeof(t_x1)}, op);
   TEST_ASSERT(ec == ErrorCode::FAILED);
   ExpectWaitOk(done1, SHORT_WAIT_MS);
   JoinThreadIfNeeded(finisher1);
@@ -156,7 +156,7 @@ void test_rw_write_port_block_reused_waiter_discards_stale_signal()
   Thread finisher2;
   StartWriteFinisher(finisher2, w, done2, ErrorCode::OK, "wr_stale2");
 
-  ec = w(ConstRawData{TX2, sizeof(TX2)}, op);
+  ec = w(ConstRawData{t_x2, sizeof(t_x2)}, op);
   TEST_ASSERT(ec == ErrorCode::OK);
   ExpectWaitOk(done2, SHORT_WAIT_MS);
   JoinThreadIfNeeded(finisher2);
@@ -221,9 +221,9 @@ void test_rw_write_port_block_detached_retirement_race()
   WritePort w(2, 16);
   w = PendingWriteFun;
 
-  static const uint8_t DETACHED_TX[] = {0x11};
-  static const uint8_t OVERSIZED_TX[17] = {0x22};
-  static const uint8_t FOLLOW_UP_TX[16] = {
+  static const uint8_t detached_tx[] = {0x11};
+  static const uint8_t oversized_tx[17] = {0x22};
+  static const uint8_t follow_up_tx[16] = {
       0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
       0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
   };
@@ -231,17 +231,17 @@ void test_rw_write_port_block_detached_retirement_race()
   {
     Semaphore sem_detached;
     WriteOperation detached_op(sem_detached, 0);
-    TEST_ASSERT(w(ConstRawData{DETACHED_TX, sizeof(DETACHED_TX)}, detached_op) ==
+    TEST_ASSERT(w(ConstRawData{detached_tx, sizeof(detached_tx)}, detached_op) ==
                 ErrorCode::TIMEOUT);
 
     Semaphore sem_oversized;
     WriteOperation oversized_op(sem_oversized, ASYNC_TIMEOUT_MS);
-    TEST_ASSERT(w(ConstRawData{OVERSIZED_TX, sizeof(OVERSIZED_TX)}, oversized_op) ==
+    TEST_ASSERT(w(ConstRawData{oversized_tx, sizeof(oversized_tx)}, oversized_op) ==
                 ErrorCode::BUSY);
     TEST_ASSERT(sem_oversized.Value() == 0);
 
     WriteOperation async_op;
-    TEST_ASSERT(w(ConstRawData{DETACHED_TX, sizeof(DETACHED_TX)}, async_op) ==
+    TEST_ASSERT(w(ConstRawData{detached_tx, sizeof(detached_tx)}, async_op) ==
                 ErrorCode::BUSY);
 
     uint8_t sink[16];
@@ -264,7 +264,7 @@ void test_rw_write_port_block_detached_retirement_race()
   for (uint32_t iter = 0; iter < ITERATIONS; ++iter)
   {
     WriteOperation op1(sem1, 0);
-    TEST_ASSERT(w(ConstRawData{DETACHED_TX, sizeof(DETACHED_TX)}, op1) ==
+    TEST_ASSERT(w(ConstRawData{detached_tx, sizeof(detached_tx)}, op1) ==
                 ErrorCode::TIMEOUT);
     TEST_ASSERT(sem1.Value() == 0);
 
@@ -276,7 +276,7 @@ void test_rw_write_port_block_detached_retirement_race()
 
     const size_t follow_up_size = (iter % 4U == 0U) ? w.Capacity() : 4U;
     WriteOperation op2(sem2, ASYNC_TIMEOUT_MS);
-    const ErrorCode ec = w(ConstRawData{FOLLOW_UP_TX, follow_up_size}, op2);
+    const ErrorCode ec = w(ConstRawData{follow_up_tx, follow_up_size}, op2);
     TEST_ASSERT(ec != ErrorCode::BUSY);
     TEST_ASSERT(ec == ErrorCode::OK);
 
@@ -327,8 +327,8 @@ void test_rw_write_port_inline_callback_reconfigures_op_to_block()
       &ctx);
   op = WriteOperation(cb);
 
-  static const uint8_t TX[] = {0xAA, 0xBB, 0xCC};
-  TEST_ASSERT(w(ConstRawData{TX, sizeof(TX)}, op) == ErrorCode::OK);
+  static const uint8_t tx[] = {0xAA, 0xBB, 0xCC};
+  TEST_ASSERT(w(ConstRawData{tx, sizeof(tx)}, op) == ErrorCode::OK);
   TEST_ASSERT(ctx.calls == 1U);
   TEST_ASSERT(block_sem.Value() == 0U);
   TEST_ASSERT(w.Size() == 0U);

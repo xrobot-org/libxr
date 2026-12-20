@@ -159,9 +159,9 @@ class LinuxBinaryFileFlash : public Flash
 
  private:
 #ifdef O_PATH
-  static constexpr int kDirPinFlags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+  static constexpr int DIR_PIN_FLAGS = O_PATH | O_DIRECTORY | O_CLOEXEC;
 #else
-  static constexpr int kDirPinFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+  static constexpr int DIR_PIN_FLAGS = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
 #endif
 
   struct ScopedFd
@@ -252,7 +252,7 @@ class LinuxBinaryFileFlash : public Flash
       return;
     }
 
-    const int dir_fd = ::open(dir_path.c_str(), kDirPinFlags);
+    const int dir_fd = ::open(dir_path.c_str(), DIR_PIN_FLAGS);
     if (dir_fd >= 0)
     {
       parent_dir_fd_.Reset(dir_fd);

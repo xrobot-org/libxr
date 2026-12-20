@@ -354,12 +354,19 @@ static_assert(sizeof(FunctionScopedWinUsbMsOs20DescSet<GUID_MULTI_SZ_UTF16_BYTES
                   0x00B2,
               "Function-scoped WinUSB MS OS 2.0 set size mismatch");
 
-// ---- platform capability helper ----
-
-inline void init_msos20_platform_capability(MsOs20PlatformCapability& cap,
-                                            uint16_t msos_descriptor_set_total_length,
-                                            uint8_t vendor_code = 0x20,
-                                            uint32_t windows_version = 0x06030000)
+/**
+ * @brief 初始化 MS OS 2.0 平台能力描述符 / Initialize an MS OS 2.0 platform capability.
+ * @param cap 待初始化的描述符 / Descriptor to initialize.
+ * @param msos_descriptor_set_total_length 描述符集总字节数 / Descriptor set size in
+ * bytes.
+ * @param vendor_code 获取描述符集的请求码 / Request code for retrieving the descriptor
+ * set.
+ * @param windows_version 最低 Windows 版本值 / Minimum Windows version value.
+ */
+inline void InitMsOs20PlatformCapability(MsOs20PlatformCapability& cap,
+                                         uint16_t msos_descriptor_set_total_length,
+                                         uint8_t vendor_code = 0x20,
+                                         uint32_t windows_version = 0x06030000)
 {
   cap = MsOs20PlatformCapability{};
   Memory::FastCopy(cap.PlatformCapabilityUUID, MSOS20_PLATFORM_CAPABILITY_UUID,
@@ -437,16 +444,16 @@ class MsOs20BosCapability final : public LibXR::USB::BosCapability
       return ErrorCode::ARG_ERR;
     }
 
-    const uint8_t BM = setup->bmRequestType;
+    const uint8_t bm = setup->bmRequestType;
 
     // type must be Vendor (bits[6:5] == 10)
-    if ((BM & 0x60) != 0x40)
+    if ((bm & 0x60) != 0x40)
     {
       return ErrorCode::NOT_SUPPORT;
     }
 
     // recipient must be Device (bits[4:0] == 00000)
-    if ((BM & 0x1F) != 0x00)
+    if ((bm & 0x1F) != 0x00)
     {
       return ErrorCode::NOT_SUPPORT;
     }
@@ -461,7 +468,7 @@ class MsOs20BosCapability final : public LibXR::USB::BosCapability
     if (setup->wIndex == MSOS20_DESCRIPTOR_INDEX)
     {
       // direction must be IN
-      if ((BM & 0x80) == 0)
+      if ((bm & 0x80) == 0)
       {
         return ErrorCode::NOT_SUPPORT;
       }
@@ -489,18 +496,13 @@ class MsOs20BosCapability final : public LibXR::USB::BosCapability
     if (setup->wIndex == MSOS20_SET_ALT_ENUMERATION)
     {
       // direction should be OUT
-      if ((BM & 0x80) != 0)
+      if ((bm & 0x80) != 0)
       {
         // Strict behavior: reject IN.
         return ErrorCode::NOT_SUPPORT;
       }
 
-      // Usually no data stage. If wLength != 0, we still ACK to keep flow smooth.
-      if (setup->wLength != 0)
-      {
-        // no-op
-      }
-
+      // 所有 wLength 值都应答 / Acknowledge regardless of wLength.
       result.handled = true;
       result.in_data = {nullptr, 0};
       result.write_zlp = true;  // complete status stage
@@ -517,8 +519,8 @@ class MsOs20BosCapability final : public LibXR::USB::BosCapability
     const uint16_t total_length = (descriptor_set_.size_ <= 0xFFFF)
                                       ? static_cast<uint16_t>(descriptor_set_.size_)
                                       : 0u;
-    init_msos20_platform_capability(platform_cap_, total_length, vendor_code_,
-                                    windows_version_);
+    InitMsOs20PlatformCapability(platform_cap_, total_length, vendor_code_,
+                                 windows_version_);
   }
 
   // Cached MS OS 2.0 descriptor set bytes.

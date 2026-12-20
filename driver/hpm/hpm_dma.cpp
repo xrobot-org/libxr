@@ -15,13 +15,13 @@ constexpr uint32_t DMA_MGR_UNINITIALIZED = 0U;
 constexpr uint32_t DMA_MGR_INITIALIZING = 1U;
 constexpr uint32_t DMA_MGR_INITIALIZED = 2U;
 
-constinit std::atomic<uint32_t> g_dma_mgr_init_state{DMA_MGR_UNINITIALIZED};
+constinit std::atomic<uint32_t> dma_mgr_init_state{DMA_MGR_UNINITIALIZED};
 
 }  // namespace
 
 void HPMDmaManager::EnsureInitialized()
 {
-  if (g_dma_mgr_init_state.load(std::memory_order_acquire) == DMA_MGR_INITIALIZED)
+  if (dma_mgr_init_state.load(std::memory_order_acquire) == DMA_MGR_INITIALIZED)
   {
     return;
   }
@@ -33,13 +33,13 @@ void HPMDmaManager::EnsureInitialized()
   std::atomic_signal_fence(std::memory_order_acq_rel);
 
   uint32_t expected = DMA_MGR_UNINITIALIZED;
-  if (g_dma_mgr_init_state.compare_exchange_strong(expected, DMA_MGR_INITIALIZING,
-                                                   std::memory_order_acq_rel,
-                                                   std::memory_order_acquire))
+  if (dma_mgr_init_state.compare_exchange_strong(expected, DMA_MGR_INITIALIZING,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_acquire))
   {
     dma_mgr_init();
     DEV_ASSERT((read_csr(CSR_MSTATUS) & CSR_MSTATUS_MIE_MASK) == 0U);
-    g_dma_mgr_init_state.store(DMA_MGR_INITIALIZED, std::memory_order_release);
+    dma_mgr_init_state.store(DMA_MGR_INITIALIZED, std::memory_order_release);
     std::atomic_signal_fence(std::memory_order_acq_rel);
     restore_global_irq(irq_state);
     return;
@@ -53,7 +53,7 @@ void HPMDmaManager::EnsureInitialized()
     return;
   }
 
-  while (g_dma_mgr_init_state.load(std::memory_order_acquire) != DMA_MGR_INITIALIZED)
+  while (dma_mgr_init_state.load(std::memory_order_acquire) != DMA_MGR_INITIALIZED)
   {
   }
 }

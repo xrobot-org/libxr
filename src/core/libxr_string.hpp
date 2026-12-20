@@ -57,11 +57,11 @@ struct RuntimeStringNormalized<T, true>
  *        branches.
  */
 template <typename T>
-static constexpr bool runtime_string_always_false = false;
+static constexpr bool runtime_string_always_false_v = false;
 
-inline constexpr size_t runtime_string_unbounded_capacity =
+inline constexpr size_t RUNTIME_STRING_UNBOUNDED_CAPACITY =
     std::numeric_limits<size_t>::max();
-inline constexpr size_t runtime_string_max_field_width =
+inline constexpr size_t RUNTIME_STRING_MAX_FIELD_WIDTH =
     std::numeric_limits<uint8_t>::max();
 
 /**
@@ -79,44 +79,44 @@ inline constexpr size_t runtime_string_max_field_width =
  */
 [[nodiscard]] constexpr size_t RuntimeStringFieldCapacity(Print::FormatPackKind pack)
 {
-  constexpr size_t width = runtime_string_max_field_width;
-  constexpr size_t precision = runtime_string_max_field_width;
+  constexpr size_t WIDTH = RUNTIME_STRING_MAX_FIELD_WIDTH;
+  constexpr size_t PRECISION = RUNTIME_STRING_MAX_FIELD_WIDTH;
 
   switch (pack)
   {
     case Print::FormatPackKind::I32:
-      return 1U + precision;
+      return 1U + PRECISION;
     case Print::FormatPackKind::I64:
-      return 1U + precision;
+      return 1U + PRECISION;
     case Print::FormatPackKind::U32:
-      return 2U + precision;
+      return 2U + PRECISION;
     case Print::FormatPackKind::U64:
-      return 2U + precision;
-    case Print::FormatPackKind::Pointer:
+      return 2U + PRECISION;
+    case Print::FormatPackKind::POINTER:
       return 2U +
-             (precision > 2U * sizeof(uintptr_t) ? precision : 2U * sizeof(uintptr_t));
-    case Print::FormatPackKind::Character:
-      return width;
-    case Print::FormatPackKind::StringView:
-      return runtime_string_unbounded_capacity;
+             (PRECISION > 2U * sizeof(uintptr_t) ? PRECISION : 2U * sizeof(uintptr_t));
+    case Print::FormatPackKind::CHARACTER:
+      return WIDTH;
+    case Print::FormatPackKind::STRING_VIEW:
+      return RUNTIME_STRING_UNBOUNDED_CAPACITY;
     case Print::FormatPackKind::F32:
       return 1U + static_cast<size_t>(std::numeric_limits<float>::max_exponent10) + 2U +
-             1U + precision;
+             1U + PRECISION;
     case Print::FormatPackKind::F64:
       return 1U + static_cast<size_t>(std::numeric_limits<double>::max_exponent10) + 2U +
-             1U + precision;
-    case Print::FormatPackKind::LongDouble:
+             1U + PRECISION;
+    case Print::FormatPackKind::LONG_DOUBLE:
       return 1U + static_cast<size_t>(std::numeric_limits<long double>::max_exponent10) +
-             2U + 1U + precision;
+             2U + 1U + PRECISION;
   }
 
-  return runtime_string_unbounded_capacity;
+  return RUNTIME_STRING_UNBOUNDED_CAPACITY;
 }
 
 [[nodiscard]] constexpr bool RuntimeStringAddCapacity(size_t& total, size_t value)
 {
-  if (value == runtime_string_unbounded_capacity ||
-      runtime_string_unbounded_capacity - total < value)
+  if (value == RUNTIME_STRING_UNBOUNDED_CAPACITY ||
+      RUNTIME_STRING_UNBOUNDED_CAPACITY - total < value)
   {
     return false;
   }
@@ -132,7 +132,7 @@ template <typename Built>
   {
     if (!RuntimeStringAddCapacity(total, RuntimeStringFieldCapacity(argument.pack)))
     {
-      return runtime_string_unbounded_capacity;
+      return RUNTIME_STRING_UNBOUNDED_CAPACITY;
     }
   }
   return total;
@@ -159,19 +159,19 @@ struct RuntimeStringArgumentTraits
       typename RuntimeStringNormalized<Decayed>::Type;  ///< 归一化类型 / Normalized type.
 
   /// 是否为文本类型参数 / Whether the argument is a text-like type.
-  static constexpr bool is_text =
+  static constexpr bool IS_TEXT =
       std::is_array_v<Decayed> || std::is_same_v<Decayed, char*> ||
       std::is_same_v<Decayed, const char*> || std::is_same_v<Decayed, std::string> ||
       std::is_same_v<Decayed, std::string_view>;
 
   /// 是否为非函数指针类型 / Whether the argument is a non-function pointer.
-  static constexpr bool is_pointer =
+  static constexpr bool IS_POINTER =
       std::is_pointer_v<Decayed> && !std::is_function_v<std::remove_pointer_t<Decayed>>;
 
   /// 是否具备可静态界定的输出容量 / Whether output capacity can be statically bounded.
-  static constexpr bool has_static_capacity =
-      !is_text &&
-      (std::is_same_v<Decayed, std::nullptr_t> || is_pointer ||
+  static constexpr bool HAS_STATIC_CAPACITY =
+      !IS_TEXT &&
+      (std::is_same_v<Decayed, std::nullptr_t> || IS_POINTER ||
        std::is_integral_v<Normalized> || std::is_floating_point_v<Normalized>);
 };
 
@@ -274,7 +274,7 @@ class RuntimeStringView
                  ...),
                 "LibXR::RuntimeStringView argument types must be unqualified "
                 "value types");
-  static_assert((Detail::RuntimeStringArgumentTraits<Args>::has_static_capacity && ...),
+  static_assert((Detail::RuntimeStringArgumentTraits<Args>::HAS_STATIC_CAPACITY && ...),
                 "LibXR::RuntimeStringView formatted arguments cannot contain "
                 "runtime strings; use RuntimeStringView<> for text concatenation");
 
@@ -363,14 +363,14 @@ class RuntimeStringView
                   "LibXR::RuntimeStringView format argument types do not match "
                   "the format");
     using Built = typename LibXR::Format<Source>::template Compiled<Args...>;
-    static constexpr size_t max_size =
+    static constexpr size_t MAX_SIZE =
         Detail::RuntimeStringMaxFormattedSize<Built>(Source.Size());
-    static_assert(max_size != Detail::runtime_string_unbounded_capacity,
+    static_assert(MAX_SIZE != Detail::RUNTIME_STRING_UNBOUNDED_CAPACITY,
                   "LibXR::RuntimeStringView cannot retain unbounded formatted "
                   "runtime strings");
 
     return AssignFormatted(
-        max_size, [&](auto& sink)
+        MAX_SIZE, [&](auto& sink)
         { return Print::FormatTo<Source>(sink, std::forward<CallArgs>(args)...); });
   }
 
@@ -387,14 +387,14 @@ class RuntimeStringView
                   "LibXR::RuntimeStringView printf argument types do not match "
                   "the format");
     using Built = Print::Printf::Compiled<Source>;
-    static constexpr size_t max_size =
+    static constexpr size_t MAX_SIZE =
         Detail::RuntimeStringMaxFormattedSize<Built>(Source.Size());
-    static_assert(max_size != Detail::runtime_string_unbounded_capacity,
+    static_assert(MAX_SIZE != Detail::RUNTIME_STRING_UNBOUNDED_CAPACITY,
                   "LibXR::RuntimeStringView cannot retain unbounded formatted "
                   "runtime strings");
 
     return AssignFormatted(
-        max_size, [&](auto& sink)
+        MAX_SIZE, [&](auto& sink)
         { return Print::PrintfTo<Source>(sink, std::forward<CallArgs>(args)...); });
   }
 
@@ -678,7 +678,7 @@ class RuntimeStringView
     }
     else
     {
-      static_assert(Detail::runtime_string_always_false<T>,
+      static_assert(Detail::runtime_string_always_false_v<T>,
                     "RuntimeStringView constructor only accepts text-like parts. "
                     "Use Reformat() or Reprintf() for numeric formatting.");
       return {.status = ErrorCode::ARG_ERR};

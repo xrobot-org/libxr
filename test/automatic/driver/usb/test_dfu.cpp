@@ -94,10 +94,10 @@ class RamFlash : public LibXR::Flash
   RawData area_;
 };
 
-std::atomic<unsigned> g_app_jumps{0U};
-std::atomic<unsigned> g_boot_jumps{0U};
-void JumpToApp(void*) { g_app_jumps.fetch_add(1U, std::memory_order_relaxed); }
-void JumpToBootloader(void*) { g_boot_jumps.fetch_add(1U, std::memory_order_relaxed); }
+std::atomic<unsigned> app_jumps{0U};
+std::atomic<unsigned> boot_jumps{0U};
+void JumpToApp(void*) { app_jumps.fetch_add(1U, std::memory_order_relaxed); }
+void JumpToBootloader(void*) { boot_jumps.fetch_add(1U, std::memory_order_relaxed); }
 
 template <typename Condition>
 bool WaitUntil(Condition condition, unsigned timeout_ms = 5000U)
@@ -422,20 +422,20 @@ void TestRuntimeJump()
   bool clean = false;
   for (unsigned attempt = 0; attempt < 20U && !clean; ++attempt)
   {
-    g_boot_jumps = 0U;
+    boot_jumps = 0U;
     Hw hw;
     DfuRuntimeClass rt(&JumpToBootloader, nullptr, 20U);
     FakeUsb dev(hw, {{&rt}});
     Enumerate(dev, hw);
 
     rt.Process();
-    TEST_ASSERT(g_boot_jumps == 0U);
+    TEST_ASSERT(boot_jumps == 0U);
     // 状态 IN 留在途 30 ms：超时从状态阶段完成算起，不跳 / The status IN stays in
     // flight for 30 ms: the timeout counts from its completion, no jump
     ControlNone(dev, hw, Make(0x21U, DETACH, 0U, 0U, 0U), false);
     SleepMs(30U);
     rt.Process();
-    TEST_ASSERT(g_boot_jumps == 0U);
+    TEST_ASSERT(boot_jumps == 0U);
     const auto begin = std::chrono::steady_clock::now();
     InDone(dev, hw.in0);
     rt.Process();
@@ -444,23 +444,23 @@ void TestRuntimeJump()
       continue;
     }
     clean = true;
-    TEST_ASSERT(g_boot_jumps == 0U);
+    TEST_ASSERT(boot_jumps == 0U);
     TEST_ASSERT(WaitUntil(
         [&]()
         {
           rt.Process();
-          return g_boot_jumps != 0U;
+          return boot_jumps != 0U;
         }));
-    TEST_ASSERT(g_boot_jumps == 1U);
+    TEST_ASSERT(boot_jumps == 1U);
     rt.Process();
-    TEST_ASSERT(g_boot_jumps == 1U);
+    TEST_ASSERT(boot_jumps == 1U);
   }
   TEST_ASSERT(clean);
 
   // wValue 给的超时优先于默认值；GETSTATUS 报剩下的时间 / The timeout in wValue wins
   // over the default; GETSTATUS reports what is left
   {
-    g_boot_jumps = 0U;
+    boot_jumps = 0U;
     Hw hw;
     DfuRuntimeClass rt(&JumpToBootloader, nullptr, 60000U);
     FakeUsb dev(hw, {{&rt}});
@@ -471,7 +471,7 @@ void TestRuntimeJump()
         [&]()
         {
           rt.Process();
-          return g_boot_jumps != 0U;
+          return boot_jumps != 0U;
         },
         2000U));
   }
@@ -479,7 +479,7 @@ void TestRuntimeJump()
   // 状态 IN 被新的 SETUP 取代：OnControlAbort，回到 APP_IDLE，永远不跳 / The status IN
   // is superseded by a new SETUP: OnControlAbort, back to APP_IDLE, never a jump
   {
-    g_boot_jumps = 0U;
+    boot_jumps = 0U;
     Hw hw;
     DfuRuntimeClass rt(&JumpToBootloader, nullptr, 5U);
     FakeUsb dev(hw, {{&rt}});
@@ -488,14 +488,14 @@ void TestRuntimeJump()
     TEST_ASSERT(GetState(dev, hw) == S(DFUState::APP_IDLE));
     SleepMs(20U);
     rt.Process();
-    TEST_ASSERT(g_boot_jumps == 0U);
+    TEST_ASSERT(boot_jumps == 0U);
     // 再来一次 DETACH 是允许的 / Another DETACH is allowed
     ControlNone(dev, hw, Make(0x21U, DETACH, 0U, 0U, 0U));
     TEST_ASSERT(WaitUntil(
         [&]()
         {
           rt.Process();
-          return g_boot_jumps != 0U;
+          return boot_jumps != 0U;
         },
         2000U));
   }
@@ -503,7 +503,7 @@ void TestRuntimeJump()
   // DETACH 完成后总线复位：解绑取消跳转 / Bus reset after a completed DETACH: the
   // unbind cancels the jump
   {
-    g_boot_jumps = 0U;
+    boot_jumps = 0U;
     Hw hw;
     DfuRuntimeClass rt(&JumpToBootloader, nullptr, 5U);
     FakeUsb dev(hw, {{&rt}});
@@ -512,7 +512,7 @@ void TestRuntimeJump()
     Reenumerate(dev, hw);
     SleepMs(20U);
     rt.Process();
-    TEST_ASSERT(g_boot_jumps == 0U);
+    TEST_ASSERT(boot_jumps == 0U);
     TEST_ASSERT(GetState(dev, hw) == S(DFUState::APP_IDLE));
   }
 }
@@ -521,7 +521,7 @@ void TestRuntimeJump()
 /// and RUN_APP flow
 void TestDownload()
 {
-  g_app_jumps = 0U;
+  app_jumps = 0U;
   BootFixture f;
   Hw& hw = f.hw;
   FakeUsb dev(hw, {{&f.boot}});
@@ -601,13 +601,13 @@ void TestDownload()
   uint32_t crc = 0xFFFFFFFFU;
   for (uint8_t b : image)
   {
-    crc = LibXR::CRC32::tab_[(crc ^ b) & 0xFFU] ^ (crc >> 8U);
+    crc = LibXR::CRC32::TABLE[(crc ^ b) & 0xFFU] ^ (crc >> 8U);
   }
   TEST_ASSERT(seal.magic == DfuBootloaderBackend::SEAL_MAGIC &&
               seal.image_size == image.size() && seal.crc32 == crc &&
               seal.crc32_inv == ~crc);
   // autorun 关闭：WAIT_RESET 不登记启动 / autorun off: WAIT_RESET records no launch
-  TEST_ASSERT(!f.boot.TryConsumeAppLaunch(0U) && g_app_jumps == 0U);
+  TEST_ASSERT(!f.boot.TryConsumeAppLaunch(0U) && app_jumps == 0U);
 
   // 复位后上传：两个满块和一个短块，短块结束上传 / Upload after a reset: two full blocks
   // and a short one that ends the upload
@@ -631,8 +631,8 @@ void TestDownload()
   // status stage completed; the application jumps once when it takes it
   Refused(dev, hw, Make(0x41U, RUN_APP, 1U, 0U, 0U));
   ControlNone(dev, hw, Make(0x41U, RUN_APP, 0U, 0U, 0U));
-  TEST_ASSERT(f.boot.TryConsumeAppLaunch(0U) && g_app_jumps == 1U);
-  TEST_ASSERT(!f.boot.TryConsumeAppLaunch(0U) && g_app_jumps == 1U);
+  TEST_ASSERT(f.boot.TryConsumeAppLaunch(0U) && app_jumps == 1U);
+  TEST_ASSERT(!f.boot.TryConsumeAppLaunch(0U) && app_jumps == 1U);
 
   // 其他拒绝 / Other refusals
   Refused(dev, hw, Make(0x21U, DNLOAD, 0U, 0U, 257U));  // 超过 wTransferSize
@@ -824,7 +824,7 @@ void TestStatusStage()
   // (c) autorun: the launch is recorded only when the GETSTATUS reporting
   //     MANIFEST-WAIT-RESET is acknowledged; a bus reset after that does not cancel it
   {
-    g_app_jumps = 0U;
+    app_jumps = 0U;
     BootFixture f(true);
     FakeUsb dev(f.hw, {{&f.boot}});
     Enumerate(dev, f.hw);
@@ -846,7 +846,7 @@ void TestStatusStage()
     status = GetStatus(dev, f.hw, 0U, false);
     TEST_ASSERT(status.state == S(DFUState::DFU_MANIFEST_WAIT_RESET));
     TEST_ASSERT(GetState(dev, f.hw) == S(DFUState::DFU_MANIFEST_WAIT_RESET));
-    TEST_ASSERT(!f.boot.TryConsumeAppLaunch(0U) && g_app_jumps == 0U);
+    TEST_ASSERT(!f.boot.TryConsumeAppLaunch(0U) && app_jumps == 0U);
     // 这次确认 / This time it is acknowledged
     status = GetStatus(dev, f.hw, 0U, false);
     TEST_ASSERT(status.state == S(DFUState::DFU_MANIFEST_WAIT_RESET));
@@ -856,12 +856,12 @@ void TestStatusStage()
     // application loop comes for it only after the reset
     Reenumerate(dev, f.hw);
     TEST_ASSERT(GetState(dev, f.hw) == S(DFUState::DFU_IDLE));
-    TEST_ASSERT(f.boot.TryConsumeAppLaunch(0U) && g_app_jumps == 1U);
+    TEST_ASSERT(f.boot.TryConsumeAppLaunch(0U) && app_jumps == 1U);
     // ABORT 也不取消 RUN_APP 登记的启动 / ABORT does not cancel a launch recorded by
     // RUN_APP either
     ControlNone(dev, f.hw, Make(0x41U, RUN_APP, 0U, 0U, 0U));
     ControlNone(dev, f.hw, Make(0x21U, ABORT, 0U, 0U, 0U));
-    TEST_ASSERT(f.boot.TryConsumeAppLaunch(0U) && g_app_jumps == 2U);
+    TEST_ASSERT(f.boot.TryConsumeAppLaunch(0U) && app_jumps == 2U);
     // 新的下载会话取消它 / A new download session cancels it
     ControlNone(dev, f.hw, Make(0x41U, RUN_APP, 0U, 0U, 0U));
     TEST_ASSERT(Dnload(dev, f.hw, 0U, Bytes(16U, 0x01U)));
@@ -871,7 +871,7 @@ void TestStatusStage()
   // (d) RUN_APP 的状态 IN 被取代：不登记 / The RUN_APP status IN is superseded: nothing
   //     recorded
   {
-    g_app_jumps = 0U;
+    app_jumps = 0U;
     BootFixture f;
     FakeUsb dev(f.hw, {{&f.boot}});
     Enumerate(dev, f.hw);
@@ -881,7 +881,7 @@ void TestStatusStage()
     Reenumerate(dev, f.hw);
     ControlNone(dev, f.hw, Make(0x41U, RUN_APP, 0U, 0U, 0U), false);
     TEST_ASSERT(GetState(dev, f.hw) == S(DFUState::DFU_IDLE));
-    TEST_ASSERT(!f.boot.TryConsumeAppLaunch(0U) && g_app_jumps == 0U);
+    TEST_ASSERT(!f.boot.TryConsumeAppLaunch(0U) && app_jumps == 0U);
     // 有未完成工作时 RUN_APP 被拒绝 / RUN_APP is refused while work is pending
     TEST_ASSERT(Dnload(dev, f.hw, 0U, Bytes(16U, 0x01U)));
     Refused(dev, f.hw, Make(0x41U, RUN_APP, 0U, 0U, 0U));
@@ -950,7 +950,7 @@ void TestBindFail()
   // Two configurations: in configuration 2 the bootloader fails to bind, the runtime
   // bound before it is unbound and its pending jump cancelled
   {
-    g_boot_jumps = 0U;
+    boot_jumps = 0U;
     BootFixture f;
     DfuRuntimeClass rt(&JumpToBootloader, nullptr, 5U);
     FakeBackend backend;
@@ -966,7 +966,7 @@ void TestBindFail()
     TEST_ASSERT(GetConfiguration(dev, f.hw) == 0U);
     SleepMs(20U);
     rt.Process();
-    TEST_ASSERT(g_boot_jumps == 0U);
+    TEST_ASSERT(boot_jumps == 0U);
     // 配置 1 照常可用 / Configuration 1 still works
     SetConfiguration(dev, f.hw, 1U);
     TEST_ASSERT(GetState(dev, f.hw, 0U) == S(DFUState::APP_IDLE));
@@ -1180,7 +1180,7 @@ void TestWinUsb()
  */
 void TestThreads()
 {
-  g_app_jumps = 0U;
+  app_jumps = 0U;
   BootFixture f(true);
   FakeUsb dev(f.hw, {{&f.boot}});
   Enumerate(dev, f.hw);
@@ -1207,14 +1207,14 @@ void TestThreads()
     const Status status = DownloadImage(dev, f.hw, image, 256U, [] {});
     TEST_ASSERT(status.status == 0U &&
                 status.state == S(DFUState::DFU_MANIFEST_WAIT_RESET));
-    TEST_ASSERT(WaitUntil([&]() { return g_app_jumps.load() == round + 1U; }));
+    TEST_ASSERT(WaitUntil([&]() { return app_jumps.load() == round + 1U; }));
     TEST_ASSERT(f.boot.ImageSize() == image.size());
     TEST_ASSERT(std::equal(image.begin(), image.end(), f.flash_mem.begin()));
     Reenumerate(dev, f.hw);
   }
   stop = true;
   app.join();
-  TEST_ASSERT(loops.load() > 0U && g_app_jumps == 2U);
+  TEST_ASSERT(loops.load() > 0U && app_jumps == 2U);
 }
 
 }  // namespace

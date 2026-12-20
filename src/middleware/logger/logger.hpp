@@ -89,10 +89,10 @@ class Logger
   template <Print::Text Source, typename... Args>
   static void Publish(LogLevel level, const char* file, uint32_t line, Args&&... args)
   {
-    constexpr auto frontend =
-        Detail::LoggerLiteral::SelectFrontend<Detail::LoggerLiteral::Frontend::Auto,
+    constexpr auto FRONTEND =
+        Detail::LoggerLiteral::SelectFrontend<Detail::LoggerLiteral::Frontend::AUTO,
                                               Source, Args...>();
-    PublishSelected<frontend, Source>(level, file, line, std::forward<Args>(args)...);
+    PublishSelected<FRONTEND, Source>(level, file, line, std::forward<Args>(args)...);
   }
 
   /**
@@ -116,12 +116,12 @@ class Logger
   static void Publish(LogLevel level, const char* file, uint32_t line, Args&&... args)
   {
     static_assert(
-        Forced != Detail::LoggerLiteral::Frontend::Auto,
+        Forced != Detail::LoggerLiteral::Frontend::AUTO,
         "LibXR::Logger: explicit literal tag must be XR_FMT(...) or XR_PRINTF(...)");
 
-    constexpr auto frontend =
+    constexpr auto FRONTEND =
         Detail::LoggerLiteral::SelectFrontend<Forced, Source, Args...>();
-    PublishSelected<frontend, Source>(level, file, line, std::forward<Args>(args)...);
+    PublishSelected<FRONTEND, Source>(level, file, line, std::forward<Args>(args)...);
   }
 
  private:
@@ -151,17 +151,17 @@ class Logger
     data.file = file;
     data.line = line;
 
-    if constexpr (FrontendMode == Detail::LoggerLiteral::Frontend::Format)
+    if constexpr (FrontendMode == Detail::LoggerLiteral::Frontend::FORMAT)
     {
-      constexpr LibXR::Format<Source> format{};
-      auto written = Print::FormatIntoBuffer(data.message, sizeof(data.message), format,
+      constexpr LibXR::Format<Source> FORMAT{};
+      auto written = Print::FormatIntoBuffer(data.message, sizeof(data.message), FORMAT,
                                              std::forward<Args>(args)...);
       UNUSED(written);
     }
     else
     {
-      constexpr auto format = Print::Printf::Build<Source>();
-      auto written = Print::FormatIntoBuffer(data.message, sizeof(data.message), format,
+      constexpr auto FORMAT = Print::Printf::Build<Source>();
+      auto written = Print::FormatIntoBuffer(data.message, sizeof(data.message), FORMAT,
                                              std::forward<Args>(args)...);
       UNUSED(written);
     }

@@ -76,13 +76,13 @@ void test_rw_read_port_clear_queued_data_clears_idle_queue()
 
   TrackingReadPort r(16);
 
-  static const uint8_t TX[] = {0x21, 0x43, 0x65, 0x87};
+  static const uint8_t tx[] = {0x21, 0x43, 0x65, 0x87};
   {
     auto queue = r.GetReadQueue(false);
-    TEST_ASSERT(queue.PushBatch(TX, sizeof(TX)) == ErrorCode::OK);
+    TEST_ASSERT(queue.PushBatch(tx, sizeof(tx)) == ErrorCode::OK);
     queue.Publish();
   }
-  TEST_ASSERT(r.Size() == sizeof(TX));
+  TEST_ASSERT(r.Size() == sizeof(tx));
 
   TEST_ASSERT(r.ClearQueuedData() == ErrorCode::OK);
   TEST_ASSERT(r.Size() == 0);
@@ -140,22 +140,22 @@ void test_rw_block_read_timeout_detaches_pending()
   auto ec = r(RawData{timed_out_rx, sizeof(timed_out_rx)}, block_op);
   TEST_ASSERT(ec == ErrorCode::TIMEOUT);
 
-  static const uint8_t STALE_EXPECT[] = {0xA1, 0xA2, 0xA3, 0xA4};
-  TEST_ASSERT(std::memcmp(timed_out_rx, STALE_EXPECT, sizeof(STALE_EXPECT)) == 0);
+  static const uint8_t stale_expect[] = {0xA1, 0xA2, 0xA3, 0xA4};
+  TEST_ASSERT(std::memcmp(timed_out_rx, stale_expect, sizeof(stale_expect)) == 0);
 
-  static const uint8_t TX[] = {0x10, 0x20, 0x30, 0x40};
+  static const uint8_t tx[] = {0x10, 0x20, 0x30, 0x40};
   WriteOperation wop;
-  ec = w(ConstRawData{TX, sizeof(TX)}, wop);
+  ec = w(ConstRawData{tx, sizeof(tx)}, wop);
   TEST_ASSERT(ec == ErrorCode::OK);
 
-  TEST_ASSERT(std::memcmp(timed_out_rx, STALE_EXPECT, sizeof(STALE_EXPECT)) == 0);
+  TEST_ASSERT(std::memcmp(timed_out_rx, stale_expect, sizeof(stale_expect)) == 0);
   TEST_ASSERT(sem.Value() == 0);
 
-  uint8_t fresh_rx[sizeof(TX)] = {0};
+  uint8_t fresh_rx[sizeof(tx)] = {0};
   ReadOperation rop;
   ec = r(RawData{fresh_rx, sizeof(fresh_rx)}, rop);
   TEST_ASSERT(ec == ErrorCode::OK);
-  TEST_ASSERT(std::memcmp(fresh_rx, TX, sizeof(TX)) == 0);
+  TEST_ASSERT(std::memcmp(fresh_rx, tx, sizeof(tx)) == 0);
 }
 
 void test_rw_zero_read_notifies_without_dequeue()
@@ -173,8 +173,8 @@ void test_rw_zero_read_notifies_without_dequeue()
     Semaphore done;
     Thread finisher;
 
-    static const uint8_t TX[] = {0x31, 0x32};
-    StartReadQueueCompleter(finisher, r, done, TX, sizeof(TX), "rd_zero_ready");
+    static const uint8_t tx[] = {0x31, 0x32};
+    StartReadQueueCompleter(finisher, r, done, tx, sizeof(tx), "rd_zero_ready");
 
     auto ec = r(RawData{&dummy, 0}, read.op);
     TEST_ASSERT(ec == ErrorCode::OK);
@@ -188,13 +188,13 @@ void test_rw_zero_read_notifies_without_dequeue()
 
     TEST_ASSERT(dummy == 0xA0);
     TEST_ASSERT(r.dequeue_count == 0);
-    TEST_ASSERT(r.Size() == sizeof(TX));
+    TEST_ASSERT(r.Size() == sizeof(tx));
 
-    uint8_t follow_up[sizeof(TX)] = {};
+    uint8_t follow_up[sizeof(tx)] = {};
     ReadOperation follow_op;
     ec = r(RawData{follow_up, sizeof(follow_up)}, follow_op);
     TEST_ASSERT(ec == ErrorCode::OK);
-    TEST_ASSERT(std::memcmp(follow_up, TX, sizeof(TX)) == 0);
+    TEST_ASSERT(std::memcmp(follow_up, tx, sizeof(tx)) == 0);
     TEST_ASSERT(r.dequeue_count == 1);
   }
 }
@@ -207,19 +207,19 @@ void test_rw_read_port_block_queue_completion_copies_data()
 
   ReadPort r(16);
 
-  static const uint8_t TX[] = {0x5A};
-  uint8_t rx[sizeof(TX)] = {0};
+  static const uint8_t tx[] = {0x5A};
+  uint8_t rx[sizeof(tx)] = {0};
   Semaphore sem;
   ReadOperation op(sem, 100);
   Semaphore done;
   Thread finisher;
-  StartReadQueueCompleter(finisher, r, done, TX, sizeof(TX), "rd_queue_block");
+  StartReadQueueCompleter(finisher, r, done, tx, sizeof(tx), "rd_queue_block");
 
   auto ec = r(RawData{rx, sizeof(rx)}, op);
   TEST_ASSERT(ec == ErrorCode::OK);
   ExpectWaitOk(done, SHORT_WAIT_MS);
   JoinThreadIfNeeded(finisher);
-  TEST_ASSERT(std::memcmp(rx, TX, sizeof(TX)) == 0);
+  TEST_ASSERT(std::memcmp(rx, tx, sizeof(tx)) == 0);
   TEST_ASSERT(sem.Value() == 0);
 }
 }  // namespace

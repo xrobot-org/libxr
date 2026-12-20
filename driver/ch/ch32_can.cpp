@@ -7,7 +7,7 @@ using namespace LibXR;
 CH32CAN* CH32CAN::map[CH32_CAN_NUMBER] = {nullptr};
 
 #if defined(CAN1) && defined(RCC_APB1Periph_USB)
-static void can1_rx0_thunk()
+static void Can1Rx0Thunk()
 {
   if (auto* can = LibXR::CH32CAN::map[CH32_CAN1])
   {
@@ -15,7 +15,7 @@ static void can1_rx0_thunk()
   }
 }
 
-static void can1_tx_thunk()
+static void Can1TxThunk()
 {
   if (auto* can = LibXR::CH32CAN::map[CH32_CAN1])
   {
@@ -24,7 +24,7 @@ static void can1_tx_thunk()
 }
 #endif
 
-static inline uint8_t ch32_can_mode_macro(const CAN::Mode& m)
+static inline uint8_t Ch32CanModeMacro(const CAN::Mode& m)
 {
   if (m.loopback && m.listen_only)
   {
@@ -41,8 +41,8 @@ static inline uint8_t ch32_can_mode_macro(const CAN::Mode& m)
   return CAN_Mode_Normal;
 }
 
-static inline void ch32_can_enable_irq_line(IRQn_Type irqn,
-                                            std::optional<uint8_t> irq_priority)
+static inline void Ch32CanEnableIrqLine(IRQn_Type irqn,
+                                        std::optional<uint8_t> irq_priority)
 {
   if (irq_priority.has_value())
   {
@@ -51,8 +51,8 @@ static inline void ch32_can_enable_irq_line(IRQn_Type irqn,
   NVIC_EnableIRQ(irqn);
 }
 
-static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo,
-                                        std::optional<uint8_t> irq_priority)
+static inline void Ch32CanEnableNvic(ch32_can_id_t id, uint8_t fifo,
+                                     std::optional<uint8_t> irq_priority)
 {
   // TX 中断线。
   // TX interrupt line.
@@ -60,13 +60,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo,
   {
 #if defined(CAN1)
     case CH32_CAN1:
-      ch32_can_enable_irq_line(USB_HP_CAN1_TX_IRQn, irq_priority);
+      Ch32CanEnableIrqLine(USB_HP_CAN1_TX_IRQn, irq_priority);
       break;
 #endif
 
 #if LIBXR_CH32_HAS_CAN2
     case CH32_CAN2:
-      ch32_can_enable_irq_line(CAN2_TX_IRQn, irq_priority);
+      Ch32CanEnableIrqLine(CAN2_TX_IRQn, irq_priority);
       break;
 #endif
     default:
@@ -81,13 +81,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo,
     {
 #if defined(CAN1)
       case CH32_CAN1:
-        ch32_can_enable_irq_line(USB_LP_CAN1_RX0_IRQn, irq_priority);
+        Ch32CanEnableIrqLine(USB_LP_CAN1_RX0_IRQn, irq_priority);
         break;
 #endif
 
 #if LIBXR_CH32_HAS_CAN2
       case CH32_CAN2:
-        ch32_can_enable_irq_line(CAN2_RX0_IRQn, irq_priority);
+        Ch32CanEnableIrqLine(CAN2_RX0_IRQn, irq_priority);
         break;
 #endif
       default:
@@ -100,13 +100,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo,
     {
 #if defined(CAN1)
       case CH32_CAN1:
-        ch32_can_enable_irq_line(CAN1_RX1_IRQn, irq_priority);
+        Ch32CanEnableIrqLine(CAN1_RX1_IRQn, irq_priority);
         break;
 #endif
 
 #if LIBXR_CH32_HAS_CAN2
       case CH32_CAN2:
-        ch32_can_enable_irq_line(CAN2_RX1_IRQn, irq_priority);
+        Ch32CanEnableIrqLine(CAN2_RX1_IRQn, irq_priority);
         break;
 #endif
 
@@ -121,13 +121,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo,
   {
 #if defined(CAN1)
     case CH32_CAN1:
-      ch32_can_enable_irq_line(CAN1_SCE_IRQn, irq_priority);
+      Ch32CanEnableIrqLine(CAN1_SCE_IRQn, irq_priority);
       break;
 #endif
 
 #if LIBXR_CH32_HAS_CAN2
     case CH32_CAN2:
-      ch32_can_enable_irq_line(CAN2_SCE_IRQn, irq_priority);
+      Ch32CanEnableIrqLine(CAN2_SCE_IRQn, irq_priority);
       break;
 #endif
 
@@ -227,8 +227,8 @@ ErrorCode CH32CAN::Init()
 #if defined(CAN1) && defined(RCC_APB1Periph_USB)
     if (id_ == CH32_CAN1)
     {
-      LibXR::CH32UsbCanShared::register_can1_rx0(&can1_rx0_thunk);
-      LibXR::CH32UsbCanShared::register_can1_tx(&can1_tx_thunk);
+      LibXR::CH32UsbCanShared::register_can1_rx0(&Can1Rx0Thunk);
+      LibXR::CH32UsbCanShared::register_can1_tx(&Can1TxThunk);
       LibXR::CH32UsbCanShared::can1_inited.store(1U, std::memory_order_release);
     }
 #if LIBXR_CH32_HAS_CAN2
@@ -256,7 +256,7 @@ ErrorCode CH32CAN::Init()
 #endif
 
   EnableIRQs();
-  ch32_can_enable_nvic(id_, fifo_, irq_priority_);
+  Ch32CanEnableNvic(id_, fifo_, irq_priority_);
 
   return ErrorCode::OK;
 }
@@ -380,8 +380,7 @@ void CH32CAN::EnableIRQs()
   }
 }
 
-static inline bool fill_keep_zero_from_cache(CAN::BitTiming& dst,
-                                             const CAN::BitTiming& cache)
+static inline bool FillKeepZeroFromCache(CAN::BitTiming& dst, const CAN::BitTiming& cache)
 {
   auto keep = [&](uint32_t& field, uint32_t cached) -> bool
   {
@@ -405,8 +404,7 @@ static inline bool fill_keep_zero_from_cache(CAN::BitTiming& dst,
   return ok;
 }
 
-static inline void fill_ch32_can_init(const CAN::Configuration& cfg,
-                                      CAN_InitTypeDef& init)
+static inline void FillCh32CanInit(const CAN::Configuration& cfg, CAN_InitTypeDef& init)
 {
   const CAN::BitTiming& bt = cfg.bit_timing;
   const uint32_t bs1 = bt.prop_seg + bt.phase_seg1;
@@ -415,7 +413,7 @@ static inline void fill_ch32_can_init(const CAN::Configuration& cfg,
   CAN_StructInit(&init);
 
   init.CAN_Prescaler = static_cast<uint16_t>(bt.brp);
-  init.CAN_Mode = ch32_can_mode_macro(cfg.mode);
+  init.CAN_Mode = Ch32CanModeMacro(cfg.mode);
 
   init.CAN_SJW = static_cast<uint8_t>(bt.sjw - 1u);
   init.CAN_BS1 = static_cast<uint8_t>(bs1 - 1u);
@@ -458,7 +456,7 @@ ErrorCode CH32CAN::SetConfig(const CAN::Configuration& cfg_in)
     CAN::Configuration cfg = cfg_in;
     const bool has_valid_cache = (cfg_cache_.bit_timing.brp != 0u);
 
-    bool args_valid = fill_keep_zero_from_cache(cfg.bit_timing, cfg_cache_.bit_timing);
+    bool args_valid = FillKeepZeroFromCache(cfg.bit_timing, cfg_cache_.bit_timing);
     const CAN::BitTiming& bt = cfg.bit_timing;
 
     // 校验 bxCAN 时序约束（先防无符号加法回绕，再保持基线参数与错误语义）。
@@ -495,7 +493,7 @@ ErrorCode CH32CAN::SetConfig(const CAN::Configuration& cfg_in)
       else
       {
         CAN_InitTypeDef init;
-        fill_ch32_can_init(cfg, init);
+        FillCh32CanInit(cfg, init);
 
         if (CAN_Init(instance_, &init) == CAN_InitStatus_Success)
         {
@@ -527,7 +525,7 @@ ErrorCode CH32CAN::SetConfig(const CAN::Configuration& cfg_in)
           if (has_valid_cache)
           {
             CAN_InitTypeDef rollback_init;
-            fill_ch32_can_init(cfg_cache_, rollback_init);
+            FillCh32CanInit(cfg_cache_, rollback_init);
             if (CAN_Init(instance_, &rollback_init) == CAN_InitStatus_Success &&
                 CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Normal) ==
                     CAN_ModeStatus_Success)

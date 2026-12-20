@@ -33,7 +33,7 @@ bool Writer::FormatFixedText(Float value, uint8_t precision, bool alternate, cha
   out_size = 0;
   for (int pos = start_pos; pos >= 0; --pos)
   {
-    if (!AppendBufferChar(out, float_buffer_capacity, out_size,
+    if (!AppendBufferChar(out, FLOAT_BUFFER_CAPACITY, out_size,
                           static_cast<char>('0' + ExtractDigit(rounded, scale))))
     {
       return false;
@@ -43,7 +43,7 @@ bool Writer::FormatFixedText(Float value, uint8_t precision, bool alternate, cha
 
   if (precision != 0 || alternate)
   {
-    if (!AppendBufferChar(out, float_buffer_capacity, out_size, '.'))
+    if (!AppendBufferChar(out, FLOAT_BUFFER_CAPACITY, out_size, '.'))
     {
       return false;
     }
@@ -51,7 +51,7 @@ bool Writer::FormatFixedText(Float value, uint8_t precision, bool alternate, cha
 
   for (uint8_t i = 0; i < precision; ++i)
   {
-    if (!AppendBufferChar(out, float_buffer_capacity, out_size,
+    if (!AppendBufferChar(out, FLOAT_BUFFER_CAPACITY, out_size,
                           static_cast<char>('0' + ExtractDigit(rounded, scale))))
     {
       return false;

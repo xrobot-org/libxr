@@ -471,13 +471,13 @@ Endpoint::StopOutcome FSDevIsoEndpoint::IsoStop()
 
 const FSDevPool::EndpointOps& FSDevPool::IsoOps()
 {
-  static const EndpointOps OPS = {
+  static const EndpointOps ops = {
       &CreateIsoEndpoint,
       &FSDevIsoEndpoint::CompleteFromCore,
       &FSDevIsoEndpoint::HaltIsoFromCore,
       &FSDevIsoEndpoint::IsoOnPacketFromCore,
   };
-  return OPS;
+  return ops;
 }
 
 FSDevDevice::FSDevDevice(

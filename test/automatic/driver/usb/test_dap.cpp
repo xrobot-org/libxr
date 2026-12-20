@@ -6464,7 +6464,7 @@ void TestV2CommandPostHook()
     ctx->posts.push_back(std::move(rec));
   };
 
-  const uint8_t EXEC_CMD = static_cast<uint8_t>(CommandId::EXECUTE_COMMANDS);
+  const uint8_t exec_cmd = static_cast<uint8_t>(CommandId::EXECUTE_COMMANDS);
 
   // 1-5: single SWD connect, rejected JTAG connect, trailing batch connect,
   //      ExecuteExternal(), and pre-hook-handled command (must skip post_hook).
@@ -6491,13 +6491,13 @@ void TestV2CommandPostHook()
 
     // 3. Batched USB Step() EXECUTE_COMMANDS [INFO(0x01), CONNECT(JTAG)] (trailing)
     ctx.posts.clear();
-    b.Send({EXEC_CMD, 0x02U, INFO, 0x01U, CONNECT, 0x02U});
+    b.Send({exec_cmd, 0x02U, INFO, 0x01U, CONNECT, 0x02U});
     b.DrainIn();
     TEST_ASSERT(ctx.posts.size() == 3U);
     TEST_ASSERT(ctx.posts[0].req == (Bytes{INFO, 0x01U}));
     TEST_ASSERT(ctx.posts[1].req == (Bytes{CONNECT, 0x02U}));
     TEST_ASSERT(ctx.posts[1].resp == (Bytes{CONNECT, 0x00U}));
-    TEST_ASSERT(ctx.posts[2].req[0] == EXEC_CMD);
+    TEST_ASSERT(ctx.posts[2].req[0] == exec_cmd);
 
     // 4. ExecuteExternal() rejected JTAG connect
     ctx.posts.clear();

@@ -44,8 +44,8 @@ template <Text Source>
  * @tparam Source printf 风格格式串字面量 / Printf-style format literal
  * @param visitor 接收文本片段与最终 `FormatField` 记录的 visitor / Visitor receiving text
  * spans and final `FormatField` records
- * @return 首个源级解析错误或字段选择错误；成功时返回 `Error::None` / Returns the first
- * source-level parse or field-selection error; returns `Error::None` on success
+ * @return 首个源级解析错误或字段选择错误；成功时返回 `Error::NONE` / Returns the first
+ * source-level parse or field-selection error; returns `Error::NONE` on success
  */
 template <Text Source>
 [[nodiscard]] consteval Error WalkSourceAsFormatFields(auto& visitor)
@@ -102,8 +102,8 @@ class Printf::Compiler
    * source order and emit text spans plus final field records
    * @param visitor 接收文本片段与最终字段记录的 visitor / Visitor receiving text spans
    * and final field records
-   * @return 首个源级解析错误或字段选择错误；成功时返回 `Error::None` / Returns the first
-   * source-level parse or field-selection error; returns `Error::None` on success
+   * @return 首个源级解析错误或字段选择错误；成功时返回 `Error::NONE` / Returns the first
+   * source-level parse or field-selection error; returns `Error::NONE` on success
    */
   [[nodiscard]] static consteval ErrorType Walk(auto& visitor)
   {

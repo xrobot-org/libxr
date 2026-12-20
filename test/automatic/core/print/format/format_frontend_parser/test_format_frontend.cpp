@@ -152,9 +152,9 @@ void TestFormatFrontendSemantics()
   // {:.2f} overflow: float::max() * 10^2 overflows; must return
   // OUT_OF_RANGE, not NO_BUFF or undefined behavior.
   {
-    constexpr LibXR::Format<"{:.2f}"> format{};
+    constexpr LibXR::Format<"{:.2f}"> FORMAT{};
     StringSink sink;
-    auto ec = LibXR::Print::Write(sink, format, std::numeric_limits<float>::max());
+    auto ec = LibXR::Print::Write(sink, FORMAT, std::numeric_limits<float>::max());
     if (ec != LibXR::ErrorCode::OUT_OF_RANGE)
     {
       Fail("f32 fixed overflow should return OUT_OF_RANGE");
@@ -194,10 +194,10 @@ void TestFormatFrontendSemantics()
   // 直接 writer 路径和指针默认格式：不经过 helper 包装也应生成同一类输出。
   // Direct writer path and pointer defaults: output should match without helper wrappers.
   {
-    constexpr LibXR::Format<"{:c} {:.3s} {:p}"> format{};
+    constexpr LibXR::Format<"{:c} {:.3s} {:p}"> FORMAT{};
     int value = 7;
     StringSink sink;
-    auto ec = format.WriteTo(sink, 'A', "abcdef", &value);
+    auto ec = FORMAT.WriteTo(sink, 'A', "abcdef", &value);
     if (ec != LibXR::ErrorCode::OK || !sink.buffer.starts_with("A abc 0x"))
     {
       Fail("format frontend writeto mismatch");

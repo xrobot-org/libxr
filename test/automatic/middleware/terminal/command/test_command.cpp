@@ -108,19 +108,19 @@ void TestTabCompleteLcpAndSingleMatch()
     int ax1_cnt = 0;
     int ax2_cnt = 0;
     int single_cnt = 0;
-    CommandState s_abc{"abc", &abc_cnt};
-    CommandState s_ax1{"ax1", &ax1_cnt};
-    CommandState s_ax2{"ax2", &ax2_cnt};
-    CommandState s_zz{"zz_cmd", &single_cnt};
+    CommandState abc_state{"abc", &abc_cnt};
+    CommandState ax1_state{"ax1", &ax1_cnt};
+    CommandState ax2_state{"ax2", &ax2_cnt};
+    CommandState zz_state{"zz_cmd", &single_cnt};
 
     auto cmd_abc =
-        LibXR::RamFS::CreateCommand<CommandState*>("abc", CountCommand, &s_abc);
+        LibXR::RamFS::CreateCommand<CommandState*>("abc", CountCommand, &abc_state);
     auto cmd_ax1 =
-        LibXR::RamFS::CreateCommand<CommandState*>("ax1", CountCommand, &s_ax1);
+        LibXR::RamFS::CreateCommand<CommandState*>("ax1", CountCommand, &ax1_state);
     auto cmd_ax2 =
-        LibXR::RamFS::CreateCommand<CommandState*>("ax2", CountCommand, &s_ax2);
+        LibXR::RamFS::CreateCommand<CommandState*>("ax2", CountCommand, &ax2_state);
     auto cmd_zz =
-        LibXR::RamFS::CreateCommand<CommandState*>("zz_cmd", CountCommand, &s_zz);
+        LibXR::RamFS::CreateCommand<CommandState*>("zz_cmd", CountCommand, &zz_state);
 
     if (reverse_order)
     {

@@ -247,8 +247,8 @@ class STDIO
   template <Print::Text Source, typename... Args>
   static int Print(Args&&... args)
   {
-    constexpr LibXR::Format<Source> format{};
-    return RunCompiled(format, std::forward<Args>(args)...);
+    constexpr LibXR::Format<Source> FORMAT{};
+    return RunCompiled(FORMAT, std::forward<Args>(args)...);
   }
 
   /**
@@ -264,8 +264,8 @@ class STDIO
   template <Print::Text Source, typename... Args>
   static int Printf(Args&&... args)
   {
-    constexpr auto format = Print::Printf::Build<Source>();
-    return RunCompiled(format, std::forward<Args>(args)...);
+    constexpr auto FORMAT = Print::Printf::Build<Source>();
+    return RunCompiled(FORMAT, std::forward<Args>(args)...);
   }
 };
 

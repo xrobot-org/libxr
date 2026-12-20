@@ -10,7 +10,7 @@ namespace LibXRPrintTest
 {
 void TestStreamBackedPrintFailureKeepsPrefix()
 {
-  static constexpr char expected[] = "hello ";
+  static constexpr char EXPECTED[] = "hello ";
 
   // Pipe 读端先挂起，写入流提交格式化失败前已经写出的前缀。
   // Arm the pipe read first; the write stream only has to commit the emitted prefix.
@@ -18,7 +18,7 @@ void TestStreamBackedPrintFailureKeepsPrefix()
   LibXR::ReadPort& read = pipe.GetReadPort();
   LibXR::WritePort& write = pipe.GetWritePort();
 
-  uint8_t rx[sizeof(expected) - 1] = {0};
+  uint8_t rx[sizeof(EXPECTED) - 1] = {0};
   LibXR::ReadOperation read_op;
   if (read(LibXR::RawData{rx, sizeof(rx)}, read_op) != LibXR::ErrorCode::OK)
   {
@@ -38,7 +38,7 @@ void TestStreamBackedPrintFailureKeepsPrefix()
     Fail("stream-backed print failure commit mismatch");
   }
 
-  if (std::memcmp(rx, expected, sizeof(rx)) != 0)
+  if (std::memcmp(rx, EXPECTED, sizeof(rx)) != 0)
   {
     Fail("stream-backed print failure prefix mismatch");
   }

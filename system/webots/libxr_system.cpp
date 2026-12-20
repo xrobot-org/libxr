@@ -37,7 +37,7 @@ LibXR::condition_var_handle* _libxr_webots_time_notify = nullptr;
 // The STDIO threads never exit, so the semaphores stay valid during process exit.
 static LibXR::Semaphore& stdo_sem = *new LibXR::Semaphore();
 static LibXR::Semaphore& stdi_space_sem = *new LibXR::Semaphore();
-static constexpr size_t host_stdio_queue_bytes = 4096;
+static constexpr size_t HOST_STDIO_QUEUE_BYTES = 4096;
 
 struct LibXR::WebotsRealtimeThreadRegistration
 {
@@ -51,21 +51,21 @@ namespace
 {
 // TLS 保存注册项地址，插入或删除其他项时须保持地址稳定。
 // TLS holds entry addresses; inserting or removing other entries must preserve them.
-std::list<LibXR::WebotsRealtimeThreadRegistration> g_webots_realtime_threads;
-pthread_mutex_t g_webots_realtime_threads_mutex = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t g_webots_realtime_threads_cond = PTHREAD_COND_INITIALIZER;
-uint64_t g_webots_step_epoch = 0;
-thread_local LibXR::WebotsRealtimeThreadRegistration* g_current_realtime_thread = nullptr;
+std::list<LibXR::WebotsRealtimeThreadRegistration> webots_realtime_threads;
+pthread_mutex_t webots_realtime_threads_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t webots_realtime_threads_cond = PTHREAD_COND_INITIALIZER;
+uint64_t webots_step_epoch = 0;
+thread_local LibXR::WebotsRealtimeThreadRegistration* current_realtime_thread = nullptr;
 
 void RemoveWebotsRealtimeThreadUnlocked(
     LibXR::WebotsRealtimeThreadRegistration* registration)
 {
-  for (auto it = g_webots_realtime_threads.begin(); it != g_webots_realtime_threads.end();
+  for (auto it = webots_realtime_threads.begin(); it != webots_realtime_threads.end();
        ++it)
   {
     if (&(*it) == registration)
     {
-      g_webots_realtime_threads.erase(it);
+      webots_realtime_threads.erase(it);
       return;
     }
   }
@@ -74,7 +74,7 @@ void RemoveWebotsRealtimeThreadUnlocked(
 bool AllWebotsRealtimeThreadsParkedUnlocked(
     const LibXR::WebotsRealtimeThreadRegistration* excluded)
 {
-  for (const auto& registration : g_webots_realtime_threads)
+  for (const auto& registration : webots_realtime_threads)
   {
     if (!registration.started)
     {
@@ -96,7 +96,7 @@ bool AllWebotsRealtimeThreadsParkedUnlocked(
     // Step-woken sleepers must finish this step and park again. Other waits need
     // only be parked, since a simulation step does not wake them.
     if (registration.parked_on_step_wait &&
-        registration.parked_epoch != g_webots_step_epoch)
+        registration.parked_epoch != webots_step_epoch)
     {
       return false;
     }
@@ -128,7 +128,7 @@ class StdioReadPort final : public LibXR::ReadPort
 
 void StdiThread(LibXR::ReadPort* read_port)
 {
-  static uint8_t read_buff[host_stdio_queue_bytes];
+  static uint8_t read_buff[HOST_STDIO_QUEUE_BYTES];
 
   if (!isatty(STDIN_FILENO))
   {
@@ -295,11 +295,11 @@ void LibXR::PlatformInit(webots::Robot* robot, uint32_t timer_pri,
 
   (void)LibXR::STDIO::EnsureWriteMutex();
 
-  LibXR::STDIO::write_ = new LibXR::WritePort(32, host_stdio_queue_bytes);
+  LibXR::STDIO::write_ = new LibXR::WritePort(32, HOST_STDIO_QUEUE_BYTES);
 
   *LibXR::STDIO::write_ = write_fun;
 
-  LibXR::STDIO::read_ = new StdioReadPort(host_stdio_queue_bytes, stdi_space_sem);
+  LibXR::STDIO::read_ = new StdioReadPort(HOST_STDIO_QUEUE_BYTES, stdi_space_sem);
 
   struct termios tty = {};
   if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &tty) == 0)
@@ -386,11 +386,11 @@ void LibXR::PlatformInit(webots::Robot* robot, uint32_t timer_pri,
 
 LibXR::WebotsRealtimeThreadRegistration* LibXR::WebotsRegisterRealtimeThread()
 {
-  pthread_mutex_lock(&g_webots_realtime_threads_mutex);
-  g_webots_realtime_threads.emplace_back();
-  auto* registration = &g_webots_realtime_threads.back();
-  pthread_mutex_unlock(&g_webots_realtime_threads_mutex);
-  pthread_cond_broadcast(&g_webots_realtime_threads_cond);
+  pthread_mutex_lock(&webots_realtime_threads_mutex);
+  webots_realtime_threads.emplace_back();
+  auto* registration = &webots_realtime_threads.back();
+  pthread_mutex_unlock(&webots_realtime_threads_mutex);
+  pthread_cond_broadcast(&webots_realtime_threads_cond);
   return registration;
 }
 
@@ -402,12 +402,12 @@ void LibXR::WebotsBindCurrentRealtimeThread(
     return;
   }
 
-  pthread_mutex_lock(&g_webots_realtime_threads_mutex);
+  pthread_mutex_lock(&webots_realtime_threads_mutex);
   registration->started = true;
   registration->parked = false;
-  g_current_realtime_thread = registration;
-  pthread_mutex_unlock(&g_webots_realtime_threads_mutex);
-  pthread_cond_broadcast(&g_webots_realtime_threads_cond);
+  current_realtime_thread = registration;
+  pthread_mutex_unlock(&webots_realtime_threads_mutex);
+  pthread_cond_broadcast(&webots_realtime_threads_cond);
 }
 
 void LibXR::WebotsReleaseRealtimeThread(WebotsRealtimeThreadRegistration* registration)
@@ -417,57 +417,57 @@ void LibXR::WebotsReleaseRealtimeThread(WebotsRealtimeThreadRegistration* regist
     return;
   }
 
-  pthread_mutex_lock(&g_webots_realtime_threads_mutex);
-  if (g_current_realtime_thread == registration)
+  pthread_mutex_lock(&webots_realtime_threads_mutex);
+  if (current_realtime_thread == registration)
   {
-    g_current_realtime_thread = nullptr;
+    current_realtime_thread = nullptr;
   }
   RemoveWebotsRealtimeThreadUnlocked(registration);
-  pthread_mutex_unlock(&g_webots_realtime_threads_mutex);
-  pthread_cond_broadcast(&g_webots_realtime_threads_cond);
+  pthread_mutex_unlock(&webots_realtime_threads_mutex);
+  pthread_cond_broadcast(&webots_realtime_threads_cond);
 }
 
 void LibXR::WebotsMarkCurrentRealtimeThreadRunning()
 {
-  if (g_current_realtime_thread == nullptr)
+  if (current_realtime_thread == nullptr)
   {
     return;
   }
 
-  pthread_mutex_lock(&g_webots_realtime_threads_mutex);
-  g_current_realtime_thread->parked = false;
-  g_current_realtime_thread->parked_on_step_wait = false;
-  pthread_mutex_unlock(&g_webots_realtime_threads_mutex);
+  pthread_mutex_lock(&webots_realtime_threads_mutex);
+  current_realtime_thread->parked = false;
+  current_realtime_thread->parked_on_step_wait = false;
+  pthread_mutex_unlock(&webots_realtime_threads_mutex);
 }
 
 void LibXR::WebotsMarkCurrentRealtimeThreadParked(bool waiting_for_step)
 {
-  if (g_current_realtime_thread == nullptr)
+  if (current_realtime_thread == nullptr)
   {
     return;
   }
 
-  pthread_mutex_lock(&g_webots_realtime_threads_mutex);
-  g_current_realtime_thread->parked = true;
-  g_current_realtime_thread->parked_on_step_wait = waiting_for_step;
-  g_current_realtime_thread->parked_epoch = g_webots_step_epoch;
-  pthread_mutex_unlock(&g_webots_realtime_threads_mutex);
-  pthread_cond_broadcast(&g_webots_realtime_threads_cond);
+  pthread_mutex_lock(&webots_realtime_threads_mutex);
+  current_realtime_thread->parked = true;
+  current_realtime_thread->parked_on_step_wait = waiting_for_step;
+  current_realtime_thread->parked_epoch = webots_step_epoch;
+  pthread_mutex_unlock(&webots_realtime_threads_mutex);
+  pthread_cond_broadcast(&webots_realtime_threads_cond);
 }
 
 void LibXR::WebotsAdvanceStepEpoch()
 {
-  pthread_mutex_lock(&g_webots_realtime_threads_mutex);
-  ++g_webots_step_epoch;
-  pthread_mutex_unlock(&g_webots_realtime_threads_mutex);
+  pthread_mutex_lock(&webots_realtime_threads_mutex);
+  ++webots_step_epoch;
+  pthread_mutex_unlock(&webots_realtime_threads_mutex);
 }
 
 void LibXR::WebotsWaitUntilRealtimeThreadsParked()
 {
-  pthread_mutex_lock(&g_webots_realtime_threads_mutex);
-  while (!AllWebotsRealtimeThreadsParkedUnlocked(g_current_realtime_thread))
+  pthread_mutex_lock(&webots_realtime_threads_mutex);
+  while (!AllWebotsRealtimeThreadsParkedUnlocked(current_realtime_thread))
   {
-    pthread_cond_wait(&g_webots_realtime_threads_cond, &g_webots_realtime_threads_mutex);
+    pthread_cond_wait(&webots_realtime_threads_cond, &webots_realtime_threads_mutex);
   }
-  pthread_mutex_unlock(&g_webots_realtime_threads_mutex);
+  pthread_mutex_unlock(&webots_realtime_threads_mutex);
 }

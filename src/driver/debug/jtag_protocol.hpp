@@ -180,10 +180,10 @@ inline void UpdateChainCache(ChainConfig& cfg)
  */
 inline uint64_t PackDpDr(const Request& req)
 {
-  const uint64_t RNW = req.rnw ? 1u : 0u;
-  const uint64_t A2 = static_cast<uint64_t>(req.addr2b & 0x1u);
-  const uint64_t A3 = static_cast<uint64_t>((req.addr2b >> 1) & 0x1u);
-  return (static_cast<uint64_t>(req.wdata) << 3) | (A3 << 2) | (A2 << 1) | RNW;
+  const uint64_t rnw = req.rnw ? 1u : 0u;
+  const uint64_t a2 = static_cast<uint64_t>(req.addr2b & 0x1u);
+  const uint64_t a3 = static_cast<uint64_t>((req.addr2b >> 1) & 0x1u);
+  return (static_cast<uint64_t>(req.wdata) << 3) | (a3 << 2) | (a2 << 1) | rnw;
 }
 
 /**
@@ -199,8 +199,8 @@ inline uint64_t PackDpDr(const Request& req)
  */
 inline void UnpackDpDr(uint64_t dr_lsb_first, Response& resp)
 {
-  const uint8_t RAW_ACK = static_cast<uint8_t>(dr_lsb_first & 0x7u);
-  resp.ack = MapJtagAck(RAW_ACK);
+  const uint8_t raw_ack = static_cast<uint8_t>(dr_lsb_first & 0x7u);
+  resp.ack = MapJtagAck(raw_ack);
   resp.rdata = static_cast<uint32_t>((dr_lsb_first >> 3) & 0xFFFF'FFFFu);
 }
 

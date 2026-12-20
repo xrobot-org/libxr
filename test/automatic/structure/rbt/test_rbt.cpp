@@ -53,21 +53,21 @@ void test_rbt()
 
   LibXR::RBTree<uint32_t> uint32_tree([](const uint32_t& a, const uint32_t& b)
                                       { return (a > b) - (a < b); });
-  constexpr uint32_t keys[] = {0U, 1U, 0x7FFFFFFFU, 0x80000000U, 0xFFFFFFFFU};
-  LibXR::RBTree<uint32_t>::Node<uint32_t> uint32_nodes[std::size(keys)];
+  constexpr uint32_t KEYS[] = {0U, 1U, 0x7FFFFFFFU, 0x80000000U, 0xFFFFFFFFU};
+  LibXR::RBTree<uint32_t>::Node<uint32_t> uint32_nodes[std::size(KEYS)];
 
-  for (size_t i = 0; i < std::size(keys); i++)
+  for (size_t i = 0; i < std::size(KEYS); i++)
   {
-    uint32_nodes[i] = keys[i];
-    uint32_tree.Insert(uint32_nodes[i], keys[i]);
+    uint32_nodes[i] = KEYS[i];
+    uint32_tree.Insert(uint32_nodes[i], KEYS[i]);
   }
 
   LibXR::RBTree<uint32_t>::Node<uint32_t>* uint32_node_pos = nullptr;
-  for (size_t i = 0; i < std::size(keys); i++)
+  for (size_t i = 0; i < std::size(KEYS); i++)
   {
     uint32_node_pos = uint32_tree.ForeachDisc(uint32_node_pos);
     TEST_ASSERT(uint32_node_pos != nullptr);
-    TEST_ASSERT(*uint32_node_pos == keys[i]);
-    TEST_ASSERT(uint32_tree.Search<uint32_t>(keys[i]) == &uint32_nodes[i]);
+    TEST_ASSERT(*uint32_node_pos == KEYS[i]);
+    TEST_ASSERT(uint32_tree.Search<uint32_t>(KEYS[i]) == &uint32_nodes[i]);
   }
 }

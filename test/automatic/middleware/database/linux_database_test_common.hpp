@@ -68,7 +68,12 @@ enum class MainChecksum
   INVALID,
 };
 
-class FailingFlash : public Flash
+struct FailingFlashStorage
+{
+  std::array<uint8_t, XR_DB_FLASH_SIZE> flash_storage_{};
+};
+
+class FailingFlash : private FailingFlashStorage, public Flash
 {
  public:
   enum class FailOp
@@ -82,7 +87,7 @@ class FailingFlash : public Flash
   explicit FailingFlash(size_t min_erase_size = 512, size_t min_write_size = 8,
                         size_t sequential_buffer_size = 256)
       : Flash(min_erase_size, min_write_size,
-              RawData(flash_area_.data(), flash_area_.size())),
+              RawData(flash_storage_.data(), flash_storage_.size())),
         sequential_buffer_size_(sequential_buffer_size)
   {
     SeedValidSequentialBlocks();
@@ -96,8 +101,8 @@ class FailingFlash : public Flash
     {
       return ErrorCode::FAILED;
     }
-    TEST_ASSERT(offset + size <= flash_area_.size());
-    std::memset(flash_area_.data() + offset, 0xFF, size);
+    TEST_ASSERT(offset + size <= flash_storage_.size());
+    std::memset(flash_storage_.data() + offset, 0xFF, size);
     return ErrorCode::OK;
   }
 
@@ -107,8 +112,8 @@ class FailingFlash : public Flash
     {
       return ErrorCode::FAILED;
     }
-    TEST_ASSERT(offset + data.size_ <= flash_area_.size());
-    std::memcpy(flash_area_.data() + offset, data.addr_, data.size_);
+    TEST_ASSERT(offset + data.size_ <= flash_storage_.size());
+    std::memcpy(flash_storage_.data() + offset, data.addr_, data.size_);
     return ErrorCode::OK;
   }
 
@@ -124,24 +129,23 @@ class FailingFlash : public Flash
  private:
   void SeedValidSequentialBlocks()
   {
-    std::memset(flash_area_.data(), 0xFF, flash_area_.size());
+    std::memset(flash_storage_.data(), 0xFF, flash_storage_.size());
 
-    const size_t block_size = flash_area_.size() / 2;
+    const size_t block_size = flash_storage_.size() / 2;
     const uint32_t empty_key = 0;
 
-    std::memcpy(flash_area_.data(), &XR_DB_FLASH_HEADER, sizeof(XR_DB_FLASH_HEADER));
-    std::memcpy(flash_area_.data() + sizeof(XR_DB_FLASH_HEADER), &empty_key,
+    std::memcpy(flash_storage_.data(), &XR_DB_FLASH_HEADER, sizeof(XR_DB_FLASH_HEADER));
+    std::memcpy(flash_storage_.data() + sizeof(XR_DB_FLASH_HEADER), &empty_key,
                 sizeof(empty_key));
-    flash_area_[sequential_buffer_size_ - 1] = XR_DB_SEQ_CHECKSUM;
+    flash_storage_[sequential_buffer_size_ - 1] = XR_DB_SEQ_CHECKSUM;
 
-    std::memcpy(flash_area_.data() + block_size, &XR_DB_FLASH_HEADER,
+    std::memcpy(flash_storage_.data() + block_size, &XR_DB_FLASH_HEADER,
                 sizeof(XR_DB_FLASH_HEADER));
-    std::memcpy(flash_area_.data() + block_size + sizeof(XR_DB_FLASH_HEADER), &empty_key,
-                sizeof(empty_key));
-    flash_area_[block_size + sequential_buffer_size_ - 1] = XR_DB_SEQ_CHECKSUM;
+    std::memcpy(flash_storage_.data() + block_size + sizeof(XR_DB_FLASH_HEADER),
+                &empty_key, sizeof(empty_key));
+    flash_storage_[block_size + sequential_buffer_size_ - 1] = XR_DB_SEQ_CHECKSUM;
   }
 
-  std::array<uint8_t, XR_DB_FLASH_SIZE> flash_area_{};
   size_t sequential_buffer_size_ = 0;
   FailOp fail_op_ = FailOp::NONE;
 };

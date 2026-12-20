@@ -36,7 +36,7 @@ void test_lpfilter()
     LibXR::LPFilter<> filter(param);
 
     filter.Update(0.0f, 0.01f);
-    TEST_ASSERT(equal(static_cast<double>(filter.State()), 0.0));
+    TEST_ASSERT(Equal(static_cast<double>(filter.State()), 0.0));
 
     const double alpha = 0.01 / 0.11;
     double expected = 0.0;
@@ -45,19 +45,19 @@ void test_lpfilter()
       filter.Update(1.0f, 0.01f);
       expected += alpha * (1.0 - expected);
     }
-    TEST_ASSERT(equal(static_cast<double>(filter.State()), expected));
+    TEST_ASSERT(Equal(static_cast<double>(filter.State()), expected));
 
     // 检查内容：dt 不是正数或非有限值时保持状态。
     // Check: a non-positive or non-finite dt keeps the state.
     const float before = filter.State();
     filter.Update(10.0f, 0.0f);
-    TEST_ASSERT(equal(static_cast<double>(filter.State()), static_cast<double>(before)));
+    TEST_ASSERT(Equal(static_cast<double>(filter.State()), static_cast<double>(before)));
     filter.Update(10.0f, -0.01f);
-    TEST_ASSERT(equal(static_cast<double>(filter.State()), static_cast<double>(before)));
+    TEST_ASSERT(Equal(static_cast<double>(filter.State()), static_cast<double>(before)));
     filter.Update(10.0f, std::numeric_limits<float>::infinity());
-    TEST_ASSERT(equal(static_cast<double>(filter.State()), static_cast<double>(before)));
+    TEST_ASSERT(Equal(static_cast<double>(filter.State()), static_cast<double>(before)));
     filter.Update(10.0f, std::numeric_limits<float>::quiet_NaN());
-    TEST_ASSERT(equal(static_cast<double>(filter.State()), static_cast<double>(before)));
+    TEST_ASSERT(Equal(static_cast<double>(filter.State()), static_cast<double>(before)));
 
     // 检查内容：Reset 之后下一次更新重新吸收样本。
     // Check: after Reset the next update absorbs its sample again.
@@ -65,7 +65,7 @@ void test_lpfilter()
     TEST_ASSERT(!filter.IsInitialized());
     filter.Update(5.0f, 0.01f);
     TEST_ASSERT(filter.IsInitialized());
-    TEST_ASSERT(equal(static_cast<double>(filter.State()), 5.0));
+    TEST_ASSERT(Equal(static_cast<double>(filter.State()), 5.0));
   }
 
   // 检查内容：时间常数、截止频率与固定系数三者互相换算。
@@ -112,7 +112,7 @@ void test_lpfilter()
     LibXR::LPFilter<> filter(LibXR::LPFilter<>::Param{.time_constant = 0.1f});
     filter.Update(1.0f, 0.1f);
     filter.SetParam(LibXR::LPFilter<>::Param{.time_constant = 0.5f});
-    TEST_ASSERT(equal(static_cast<double>(filter.State()), 1.0));
+    TEST_ASSERT(Equal(static_cast<double>(filter.State()), 1.0));
     TEST_ASSERT(std::abs(filter.GetParam().time_constant - 0.5f) < 1e-6f);
   }
 

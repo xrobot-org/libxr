@@ -22,171 +22,171 @@ void RunTransformEulerOrderTests()
 
   /* ZYX Order */
   rot = eulr.ToRotationMatrixZYX();
-  TEST_ASSERT(equal(rot(0, 0), 0.6123725) && equal(rot(0, 1), -0.5915064) &&
-              equal(rot(0, 2), 0.5245190) && equal(rot(1, 0), 0.6123725) &&
-              equal(rot(1, 1), 0.7745190) && equal(rot(1, 2), 0.1584937) &&
-              equal(rot(2, 0), -0.5000000) && equal(rot(2, 1), 0.2241439) &&
-              equal(rot(2, 2), 0.8365163));
+  TEST_ASSERT(Equal(rot(0, 0), 0.6123725) && Equal(rot(0, 1), -0.5915064) &&
+              Equal(rot(0, 2), 0.5245190) && Equal(rot(1, 0), 0.6123725) &&
+              Equal(rot(1, 1), 0.7745190) && Equal(rot(1, 2), 0.1584937) &&
+              Equal(rot(2, 0), -0.5000000) && Equal(rot(2, 1), 0.2241439) &&
+              Equal(rot(2, 2), 0.8365163));
 
   eulr_new = rot.ToEulerAngleZYX();
-  TEST_ASSERT(equal(eulr_new(0), eulr(0)) && equal(eulr_new(1), eulr(1)) &&
-              equal(eulr_new(2), eulr(2)));
+  TEST_ASSERT(Equal(eulr_new(0), eulr(0)) && Equal(eulr_new(1), eulr(1)) &&
+              Equal(eulr_new(2), eulr(2)));
 
   quat = LibXR::Quaternion(rot);
   quat_new = eulr.ToQuaternionZYX();
-  TEST_ASSERT(equal(quat_new.w(), quat.w()) && equal(quat_new.x(), quat.x()) &&
-              equal(quat_new.y(), quat.y()) && equal(quat_new.z(), quat.z()));
+  TEST_ASSERT(Equal(quat_new.w(), quat.w()) && Equal(quat_new.x(), quat.x()) &&
+              Equal(quat_new.y(), quat.y()) && Equal(quat_new.z(), quat.z()));
 
   rot_new = quat.ToRotationMatrix();
-  TEST_ASSERT(equal(rot_new(0, 0), rot(0, 0)) && equal(rot_new(0, 1), rot(0, 1)) &&
-              equal(rot_new(0, 2), rot(0, 2)) && equal(rot_new(1, 0), rot(1, 0)) &&
-              equal(rot_new(1, 1), rot(1, 1)) && equal(rot_new(1, 2), rot(1, 2)) &&
-              equal(rot_new(2, 0), rot(2, 0)) && equal(rot_new(2, 1), rot(2, 1)) &&
-              equal(rot_new(2, 2), rot(2, 2)));
+  TEST_ASSERT(Equal(rot_new(0, 0), rot(0, 0)) && Equal(rot_new(0, 1), rot(0, 1)) &&
+              Equal(rot_new(0, 2), rot(0, 2)) && Equal(rot_new(1, 0), rot(1, 0)) &&
+              Equal(rot_new(1, 1), rot(1, 1)) && Equal(rot_new(1, 2), rot(1, 2)) &&
+              Equal(rot_new(2, 0), rot(2, 0)) && Equal(rot_new(2, 1), rot(2, 1)) &&
+              Equal(rot_new(2, 2), rot(2, 2)));
 
   eulr_new = quat.ToEulerAngleZYX();
-  TEST_ASSERT(equal(eulr_new(0), eulr(0)) && equal(eulr_new(1), eulr(1)) &&
-              equal(eulr_new(2), eulr(2)));
+  TEST_ASSERT(Equal(eulr_new(0), eulr(0)) && Equal(eulr_new(1), eulr(1)) &&
+              Equal(eulr_new(2), eulr(2)));
 
   /* ZXY Order */
   rot = eulr.ToRotationMatrixZXY();
-  TEST_ASSERT(equal(rot(0, 0), 0.5208661) && equal(rot(0, 1), -0.6830127) &&
-              equal(rot(0, 2), 0.5120471) && equal(rot(1, 0), 0.7038788) &&
-              equal(rot(1, 1), 0.6830127) && equal(rot(1, 2), 0.1950597) &&
-              equal(rot(2, 0), -0.4829629) && equal(rot(2, 1), 0.2588190) &&
-              equal(rot(2, 2), 0.8365163));
+  TEST_ASSERT(Equal(rot(0, 0), 0.5208661) && Equal(rot(0, 1), -0.6830127) &&
+              Equal(rot(0, 2), 0.5120471) && Equal(rot(1, 0), 0.7038788) &&
+              Equal(rot(1, 1), 0.6830127) && Equal(rot(1, 2), 0.1950597) &&
+              Equal(rot(2, 0), -0.4829629) && Equal(rot(2, 1), 0.2588190) &&
+              Equal(rot(2, 2), 0.8365163));
 
   eulr_new = rot.ToEulerAngleZXY();
-  TEST_ASSERT(equal(eulr_new(0), eulr(0)) && equal(eulr_new(1), eulr(1)) &&
-              equal(eulr_new(2), eulr(2)));
+  TEST_ASSERT(Equal(eulr_new(0), eulr(0)) && Equal(eulr_new(1), eulr(1)) &&
+              Equal(eulr_new(2), eulr(2)));
 
   quat = LibXR::Quaternion(rot);
   quat_new = eulr.ToQuaternionZXY();
-  TEST_ASSERT(equal(quat_new.w(), quat.w()) && equal(quat_new.x(), quat.x()) &&
-              equal(quat_new.y(), quat.y()) && equal(quat_new.z(), quat.z()));
+  TEST_ASSERT(Equal(quat_new.w(), quat.w()) && Equal(quat_new.x(), quat.x()) &&
+              Equal(quat_new.y(), quat.y()) && Equal(quat_new.z(), quat.z()));
 
   rot_new = quat.ToRotationMatrix();
-  TEST_ASSERT(equal(rot_new(0, 0), rot(0, 0)) && equal(rot_new(0, 1), rot(0, 1)) &&
-              equal(rot_new(0, 2), rot(0, 2)) && equal(rot_new(1, 0), rot(1, 0)) &&
-              equal(rot_new(1, 1), rot(1, 1)) && equal(rot_new(1, 2), rot(1, 2)) &&
-              equal(rot_new(2, 0), rot(2, 0)) && equal(rot_new(2, 1), rot(2, 1)) &&
-              equal(rot_new(2, 2), rot(2, 2)));
+  TEST_ASSERT(Equal(rot_new(0, 0), rot(0, 0)) && Equal(rot_new(0, 1), rot(0, 1)) &&
+              Equal(rot_new(0, 2), rot(0, 2)) && Equal(rot_new(1, 0), rot(1, 0)) &&
+              Equal(rot_new(1, 1), rot(1, 1)) && Equal(rot_new(1, 2), rot(1, 2)) &&
+              Equal(rot_new(2, 0), rot(2, 0)) && Equal(rot_new(2, 1), rot(2, 1)) &&
+              Equal(rot_new(2, 2), rot(2, 2)));
 
   eulr_new = quat.ToEulerAngleZXY();
-  TEST_ASSERT(equal(eulr_new(0), eulr(0)) && equal(eulr_new(1), eulr(1)) &&
-              equal(eulr_new(2), eulr(2)));
+  TEST_ASSERT(Equal(eulr_new(0), eulr(0)) && Equal(eulr_new(1), eulr(1)) &&
+              Equal(eulr_new(2), eulr(2)));
 
   /* YXZ Order */
   rot = eulr.ToRotationMatrixYXZ();
-  TEST_ASSERT(equal(rot(0, 0), 0.7038788) && equal(rot(0, 1), -0.5208661) &&
-              equal(rot(0, 2), 0.4829629) && equal(rot(1, 0), 0.6830127) &&
-              equal(rot(1, 1), 0.6830127) && equal(rot(1, 2), -0.2588190) &&
-              equal(rot(2, 0), -0.1950597) && equal(rot(2, 1), 0.5120471) &&
-              equal(rot(2, 2), 0.8365163));
+  TEST_ASSERT(Equal(rot(0, 0), 0.7038788) && Equal(rot(0, 1), -0.5208661) &&
+              Equal(rot(0, 2), 0.4829629) && Equal(rot(1, 0), 0.6830127) &&
+              Equal(rot(1, 1), 0.6830127) && Equal(rot(1, 2), -0.2588190) &&
+              Equal(rot(2, 0), -0.1950597) && Equal(rot(2, 1), 0.5120471) &&
+              Equal(rot(2, 2), 0.8365163));
 
   eulr_new = rot.ToEulerAngleYXZ();
-  TEST_ASSERT(equal(eulr_new(0), eulr(0)) && equal(eulr_new(1), eulr(1)) &&
-              equal(eulr_new(2), eulr(2)));
+  TEST_ASSERT(Equal(eulr_new(0), eulr(0)) && Equal(eulr_new(1), eulr(1)) &&
+              Equal(eulr_new(2), eulr(2)));
 
   quat = LibXR::Quaternion(rot);
   quat_new = eulr.ToQuaternionYXZ();
-  TEST_ASSERT(equal(quat_new.w(), quat.w()) && equal(quat_new.x(), quat.x()) &&
-              equal(quat_new.y(), quat.y()) && equal(quat_new.z(), quat.z()));
+  TEST_ASSERT(Equal(quat_new.w(), quat.w()) && Equal(quat_new.x(), quat.x()) &&
+              Equal(quat_new.y(), quat.y()) && Equal(quat_new.z(), quat.z()));
 
   rot_new = quat.ToRotationMatrix();
-  TEST_ASSERT(equal(rot_new(0, 0), rot(0, 0)) && equal(rot_new(0, 1), rot(0, 1)) &&
-              equal(rot_new(0, 2), rot(0, 2)) && equal(rot_new(1, 0), rot(1, 0)) &&
-              equal(rot_new(1, 1), rot(1, 1)) && equal(rot_new(1, 2), rot(1, 2)) &&
-              equal(rot_new(2, 0), rot(2, 0)) && equal(rot_new(2, 1), rot(2, 1)) &&
-              equal(rot_new(2, 2), rot(2, 2)));
+  TEST_ASSERT(Equal(rot_new(0, 0), rot(0, 0)) && Equal(rot_new(0, 1), rot(0, 1)) &&
+              Equal(rot_new(0, 2), rot(0, 2)) && Equal(rot_new(1, 0), rot(1, 0)) &&
+              Equal(rot_new(1, 1), rot(1, 1)) && Equal(rot_new(1, 2), rot(1, 2)) &&
+              Equal(rot_new(2, 0), rot(2, 0)) && Equal(rot_new(2, 1), rot(2, 1)) &&
+              Equal(rot_new(2, 2), rot(2, 2)));
 
   eulr_new = quat.ToEulerAngleYXZ();
-  TEST_ASSERT(equal(eulr_new(0), eulr(0)) && equal(eulr_new(1), eulr(1)) &&
-              equal(eulr_new(2), eulr(2)));
+  TEST_ASSERT(Equal(eulr_new(0), eulr(0)) && Equal(eulr_new(1), eulr(1)) &&
+              Equal(eulr_new(2), eulr(2)));
 
   /* XYZ Order */
   rot = eulr.ToRotationMatrixXYZ();
-  TEST_ASSERT(equal(rot(0, 0), 0.6123725) && equal(rot(0, 1), -0.6123725) &&
-              equal(rot(0, 2), 0.5000000) && equal(rot(1, 0), 0.7745190) &&
-              equal(rot(1, 1), 0.5915064) && equal(rot(1, 2), -0.2241439) &&
-              equal(rot(2, 0), -0.1584937) && equal(rot(2, 1), 0.5245190) &&
-              equal(rot(2, 2), 0.8365163));
+  TEST_ASSERT(Equal(rot(0, 0), 0.6123725) && Equal(rot(0, 1), -0.6123725) &&
+              Equal(rot(0, 2), 0.5000000) && Equal(rot(1, 0), 0.7745190) &&
+              Equal(rot(1, 1), 0.5915064) && Equal(rot(1, 2), -0.2241439) &&
+              Equal(rot(2, 0), -0.1584937) && Equal(rot(2, 1), 0.5245190) &&
+              Equal(rot(2, 2), 0.8365163));
 
   eulr_new = rot.ToEulerAngleXYZ();
-  TEST_ASSERT(equal(eulr_new(0), eulr(0)) && equal(eulr_new(1), eulr(1)) &&
-              equal(eulr_new(2), eulr(2)));
+  TEST_ASSERT(Equal(eulr_new(0), eulr(0)) && Equal(eulr_new(1), eulr(1)) &&
+              Equal(eulr_new(2), eulr(2)));
 
   quat = LibXR::Quaternion(rot);
   quat_new = eulr.ToQuaternionXYZ();
-  TEST_ASSERT(equal(quat_new.w(), quat.w()) && equal(quat_new.x(), quat.x()) &&
-              equal(quat_new.y(), quat.y()) && equal(quat_new.z(), quat.z()));
+  TEST_ASSERT(Equal(quat_new.w(), quat.w()) && Equal(quat_new.x(), quat.x()) &&
+              Equal(quat_new.y(), quat.y()) && Equal(quat_new.z(), quat.z()));
 
   rot_new = quat.ToRotationMatrix();
-  TEST_ASSERT(equal(rot_new(0, 0), rot(0, 0)) && equal(rot_new(0, 1), rot(0, 1)) &&
-              equal(rot_new(0, 2), rot(0, 2)) && equal(rot_new(1, 0), rot(1, 0)) &&
-              equal(rot_new(1, 1), rot(1, 1)) && equal(rot_new(1, 2), rot(1, 2)) &&
-              equal(rot_new(2, 0), rot(2, 0)) && equal(rot_new(2, 1), rot(2, 1)) &&
-              equal(rot_new(2, 2), rot(2, 2)));
+  TEST_ASSERT(Equal(rot_new(0, 0), rot(0, 0)) && Equal(rot_new(0, 1), rot(0, 1)) &&
+              Equal(rot_new(0, 2), rot(0, 2)) && Equal(rot_new(1, 0), rot(1, 0)) &&
+              Equal(rot_new(1, 1), rot(1, 1)) && Equal(rot_new(1, 2), rot(1, 2)) &&
+              Equal(rot_new(2, 0), rot(2, 0)) && Equal(rot_new(2, 1), rot(2, 1)) &&
+              Equal(rot_new(2, 2), rot(2, 2)));
 
   eulr_new = quat.ToEulerAngleXYZ();
-  TEST_ASSERT(equal(eulr_new(0), eulr(0)) && equal(eulr_new(1), eulr(1)) &&
-              equal(eulr_new(2), eulr(2)));
+  TEST_ASSERT(Equal(eulr_new(0), eulr(0)) && Equal(eulr_new(1), eulr(1)) &&
+              Equal(eulr_new(2), eulr(2)));
 
   /* XZY Order */
   rot = eulr.ToRotationMatrixXZY();
-  TEST_ASSERT(equal(rot(0, 0), 0.6123725) && equal(rot(0, 1), -0.7071068) &&
-              equal(rot(0, 2), 0.3535534) && equal(rot(1, 0), 0.7209159) &&
-              equal(rot(1, 1), 0.6830127) && equal(rot(1, 2), 0.1173625) &&
-              equal(rot(2, 0), -0.3244693) && equal(rot(2, 1), 0.1830127) &&
-              equal(rot(2, 2), 0.9280227));
+  TEST_ASSERT(Equal(rot(0, 0), 0.6123725) && Equal(rot(0, 1), -0.7071068) &&
+              Equal(rot(0, 2), 0.3535534) && Equal(rot(1, 0), 0.7209159) &&
+              Equal(rot(1, 1), 0.6830127) && Equal(rot(1, 2), 0.1173625) &&
+              Equal(rot(2, 0), -0.3244693) && Equal(rot(2, 1), 0.1830127) &&
+              Equal(rot(2, 2), 0.9280227));
 
   eulr_new = rot.ToEulerAngleXZY();
-  TEST_ASSERT(equal(eulr_new(0), eulr(0)) && equal(eulr_new(1), eulr(1)) &&
-              equal(eulr_new(2), eulr(2)));
+  TEST_ASSERT(Equal(eulr_new(0), eulr(0)) && Equal(eulr_new(1), eulr(1)) &&
+              Equal(eulr_new(2), eulr(2)));
 
   quat = LibXR::Quaternion(rot);
   quat_new = eulr.ToQuaternionXZY();
-  TEST_ASSERT(equal(quat_new.w(), quat.w()) && equal(quat_new.x(), quat.x()) &&
-              equal(quat_new.y(), quat.y()) && equal(quat_new.z(), quat.z()));
+  TEST_ASSERT(Equal(quat_new.w(), quat.w()) && Equal(quat_new.x(), quat.x()) &&
+              Equal(quat_new.y(), quat.y()) && Equal(quat_new.z(), quat.z()));
 
   rot_new = quat.ToRotationMatrix();
-  TEST_ASSERT(equal(rot_new(0, 0), rot(0, 0)) && equal(rot_new(0, 1), rot(0, 1)) &&
-              equal(rot_new(0, 2), rot(0, 2)) && equal(rot_new(1, 0), rot(1, 0)) &&
-              equal(rot_new(1, 1), rot(1, 1)) && equal(rot_new(1, 2), rot(1, 2)) &&
-              equal(rot_new(2, 0), rot(2, 0)) && equal(rot_new(2, 1), rot(2, 1)) &&
-              equal(rot_new(2, 2), rot(2, 2)));
+  TEST_ASSERT(Equal(rot_new(0, 0), rot(0, 0)) && Equal(rot_new(0, 1), rot(0, 1)) &&
+              Equal(rot_new(0, 2), rot(0, 2)) && Equal(rot_new(1, 0), rot(1, 0)) &&
+              Equal(rot_new(1, 1), rot(1, 1)) && Equal(rot_new(1, 2), rot(1, 2)) &&
+              Equal(rot_new(2, 0), rot(2, 0)) && Equal(rot_new(2, 1), rot(2, 1)) &&
+              Equal(rot_new(2, 2), rot(2, 2)));
 
   eulr_new = quat.ToEulerAngleXZY();
-  TEST_ASSERT(equal(eulr_new(0), eulr(0)) && equal(eulr_new(1), eulr(1)) &&
-              equal(eulr_new(2), eulr(2)));
+  TEST_ASSERT(Equal(eulr_new(0), eulr(0)) && Equal(eulr_new(1), eulr(1)) &&
+              Equal(eulr_new(2), eulr(2)));
 
   /* YZX Order */
   rot = eulr.ToRotationMatrixYZX();
-  TEST_ASSERT(equal(rot(0, 0), 0.6123725) && equal(rot(0, 1), -0.4620968) &&
-              equal(rot(0, 2), 0.6414565) && equal(rot(1, 0), 0.7071068) &&
-              equal(rot(1, 1), 0.6830127) && equal(rot(1, 2), -0.1830127) &&
-              equal(rot(2, 0), -0.3535534) && equal(rot(2, 1), 0.5656502) &&
-              equal(rot(2, 2), 0.7450100));
+  TEST_ASSERT(Equal(rot(0, 0), 0.6123725) && Equal(rot(0, 1), -0.4620968) &&
+              Equal(rot(0, 2), 0.6414565) && Equal(rot(1, 0), 0.7071068) &&
+              Equal(rot(1, 1), 0.6830127) && Equal(rot(1, 2), -0.1830127) &&
+              Equal(rot(2, 0), -0.3535534) && Equal(rot(2, 1), 0.5656502) &&
+              Equal(rot(2, 2), 0.7450100));
 
   eulr_new = rot.ToEulerAngleYZX();
-  TEST_ASSERT(equal(eulr_new(0), eulr(0)) && equal(eulr_new(1), eulr(1)) &&
-              equal(eulr_new(2), eulr(2)));
+  TEST_ASSERT(Equal(eulr_new(0), eulr(0)) && Equal(eulr_new(1), eulr(1)) &&
+              Equal(eulr_new(2), eulr(2)));
 
   quat = LibXR::Quaternion(rot);
   quat_new = eulr.ToQuaternionYZX();
-  TEST_ASSERT(equal(quat_new.w(), quat.w()) && equal(quat_new.x(), quat.x()) &&
-              equal(quat_new.y(), quat.y()) && equal(quat_new.z(), quat.z()));
+  TEST_ASSERT(Equal(quat_new.w(), quat.w()) && Equal(quat_new.x(), quat.x()) &&
+              Equal(quat_new.y(), quat.y()) && Equal(quat_new.z(), quat.z()));
 
   rot_new = quat.ToRotationMatrix();
-  TEST_ASSERT(equal(rot_new(0, 0), rot(0, 0)) && equal(rot_new(0, 1), rot(0, 1)) &&
-              equal(rot_new(0, 2), rot(0, 2)) && equal(rot_new(1, 0), rot(1, 0)) &&
-              equal(rot_new(1, 1), rot(1, 1)) && equal(rot_new(1, 2), rot(1, 2)) &&
-              equal(rot_new(2, 0), rot(2, 0)) && equal(rot_new(2, 1), rot(2, 1)) &&
-              equal(rot_new(2, 2), rot(2, 2)));
+  TEST_ASSERT(Equal(rot_new(0, 0), rot(0, 0)) && Equal(rot_new(0, 1), rot(0, 1)) &&
+              Equal(rot_new(0, 2), rot(0, 2)) && Equal(rot_new(1, 0), rot(1, 0)) &&
+              Equal(rot_new(1, 1), rot(1, 1)) && Equal(rot_new(1, 2), rot(1, 2)) &&
+              Equal(rot_new(2, 0), rot(2, 0)) && Equal(rot_new(2, 1), rot(2, 1)) &&
+              Equal(rot_new(2, 2), rot(2, 2)));
 
   eulr_new = quat.ToEulerAngleYZX();
-  TEST_ASSERT(equal(eulr_new(0), eulr(0)) && equal(eulr_new(1), eulr(1)) &&
-              equal(eulr_new(2), eulr(2)));
+  TEST_ASSERT(Equal(eulr_new(0), eulr(0)) && Equal(eulr_new(1), eulr(1)) &&
+              Equal(eulr_new(2), eulr(2)));
 
   // 再用三组互不相等的角度检查六种顺序的往返；上面的 yaw 为 π/4，atan2 两个参数互换时
   // 结果也相同，测不出参数顺序。
@@ -198,8 +198,8 @@ void RunTransformEulerOrderTests()
   {
     auto same = [&](const LibXR::EulerAngle<>& got)
     {
-      return equal(got(0), angles(0)) && equal(got(1), angles(1)) &&
-             equal(got(2), angles(2));
+      return Equal(got(0), angles(0)) && Equal(got(1), angles(1)) &&
+             Equal(got(2), angles(2));
     };
 
     rot = angles.ToRotationMatrixZYX();

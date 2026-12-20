@@ -6,7 +6,7 @@
 namespace SourceSyntax
 {
 /**
- * @brief 供位置参数分析使用的仅源串临时摘要 / Source-only scratch summary for positional
+ * @brief 供位置参数分析使用的仅源串临时摘要 / Source-only SCRATCH summary for positional
  * argument analysis
  * @tparam MaxFieldCount 已解析转换项数量的保守上界 / Conservative upper bound for parsed
  * conversion count
@@ -19,20 +19,20 @@ struct SourceAnalysisScratch
   size_t field_count = 0;  ///< 已解析的转换项数量 / parsed conversion count
   size_t argument_count =
       0;  ///< 最高引用到的参数个数 / highest referenced argument count
-  Error error = Error::None;  ///< 首个解析或分析错误 / first parse/analysis error
+  Error error = Error::NONE;  ///< 首个解析或分析错误 / first parse/analysis error
 
   /**
    * @brief 访问字面文本片段（仅统计分析阶段为空操作） / Visit a literal text span
    *        (no-op during source analysis)
-   * @return 始终返回 `Error::None` / Always returns `Error::None`
+   * @return 始终返回 `Error::NONE` / Always returns `Error::NONE`
    */
-  [[nodiscard]] consteval Error Text(size_t, size_t) const { return Error::None; }
+  [[nodiscard]] consteval Error Text(size_t, size_t) const { return Error::NONE; }
 
   /**
    * @brief 记录一个已解析转换的参数引用顺序 / Record the argument reference order of a
    *        parsed conversion
    * @param conversion 已解析的转换描述 / Parsed conversion descriptor
-   * @return 始终返回 `Error::None` / Always returns `Error::None`
+   * @return 始终返回 `Error::NONE` / Always returns `Error::NONE`
    */
   [[nodiscard]] consteval Error Field(const Conversion& conversion)
   {
@@ -42,7 +42,7 @@ struct SourceAnalysisScratch
     {
       argument_count = used_argument_count;
     }
-    return Error::None;
+    return Error::NONE;
   }
 };
 
@@ -59,7 +59,7 @@ struct SourceAnalysis
       order{};  ///< 按字段顺序排列的源参数索引 / field-ordered source argument indexes
   std::array<FormatArgumentInfo, ArgCount>
       args{};  ///< 按源参数顺序排列的参数元信息 / source-ordered argument metadata
-  Error error = Error::None;  ///< 首个解析或分析错误 / first parse/analysis error
+  Error error = Error::NONE;  ///< 首个解析或分析错误 / first parse/analysis error
 };
 
 /**
@@ -78,15 +78,15 @@ struct ResolvedArgumentVisitor
   /**
    * @brief 访问字面文本片段（仅统计分析阶段为空操作） / Visit a literal text span
    *        (no-op during source analysis)
-   * @return 始终返回 `Error::None` / Always returns `Error::None`
+   * @return 始终返回 `Error::NONE` / Always returns `Error::NONE`
    */
-  [[nodiscard]] consteval Error Text(size_t, size_t) const { return Error::None; }
+  [[nodiscard]] consteval Error Text(size_t, size_t) const { return Error::NONE; }
 
   /**
    * @brief 记录一个已解析转换的参数引用顺序 / Record the argument reference order of a
    *        parsed conversion
    * @param conversion 已解析的转换描述 / Parsed conversion descriptor
-   * @return 始终返回 `Error::None` / Always returns `Error::None`
+   * @return 始终返回 `Error::NONE` / Always returns `Error::NONE`
    */
   [[nodiscard]] consteval Error Field(const Conversion& conversion)
   {
@@ -96,14 +96,14 @@ struct ResolvedArgumentVisitor
         .rule = field.rule,
     };
     auto& slot = analysis.args[conversion.arg_index];
-    if (slot.rule != FormatArgumentRule::None &&
+    if (slot.rule != FormatArgumentRule::NONE &&
         (slot.rule != info.rule || slot.pack != info.pack))
     {
-      return Error::ConflictingArgument;
+      return Error::CONFLICTING_ARGUMENT;
     }
 
     slot = info;
-    return Error::None;
+    return Error::NONE;
   }
 };
 
@@ -112,14 +112,14 @@ struct ResolvedArgumentVisitor
 /**
  * @brief 遍历一个 printf 源字符串，并发射字面文本片段与已解析转换项 / Walk one printf
  * source string and emit literal-text spans plus parsed conversions
- * @return 首个源级解析错误；成功时返回 `Error::None` / Returns the first source-level
- * parse error, or `Error::None` on success
+ * @return 首个源级解析错误；成功时返回 `Error::NONE` / Returns the first source-level
+ * parse error, or `Error::NONE` on success
  */
 [[nodiscard]] consteval Error WalkSource(std::string_view source, auto& visitor)
 {
   if (HasEmbeddedNul(source))
   {
-    return Error::EmbeddedNul;
+    return Error::EMBEDDED_NUL;
   }
 
   size_t pos = 0;
@@ -135,7 +135,7 @@ struct ResolvedArgumentVisitor
     }
 
     auto error = visitor.Text(text_begin, pos - text_begin);
-    if (error != Error::None)
+    if (error != Error::NONE)
     {
       return error;
     }
@@ -143,7 +143,7 @@ struct ResolvedArgumentVisitor
     if (pos + 1 < source.size() && source[pos + 1] == '%')
     {
       error = visitor.Text(pos, 1);
-      if (error != Error::None)
+      if (error != Error::NONE)
       {
         return error;
       }
@@ -156,13 +156,13 @@ struct ResolvedArgumentVisitor
     auto parse_pos = pos;
     Conversion conversion{};
     error = Parse(source, parse_pos, indexing, conversion);
-    if (error != Error::None)
+    if (error != Error::NONE)
     {
       return error;
     }
 
     error = visitor.Field(conversion);
-    if (error != Error::None)
+    if (error != Error::NONE)
     {
       return error;
     }
@@ -186,27 +186,27 @@ struct ResolvedArgumentVisitor
 template <Text Source>
 [[nodiscard]] consteval auto Analyze()
 {
-  constexpr auto scratch = []() consteval
+  constexpr auto SCRATCH = []() consteval
   {
     SourceAnalysisScratch<Source.Size()> visitor{};
     visitor.error = WalkSource(std::string_view(Source.Data(), Source.Size()), visitor);
     return visitor;
   }();
 
-  SourceAnalysis<scratch.field_count, scratch.argument_count> result{};
-  result.error = scratch.error;
-  for (size_t i = 0; i < scratch.field_count; ++i)
+  SourceAnalysis<SCRATCH.field_count, SCRATCH.argument_count> result{};
+  result.error = SCRATCH.error;
+  for (size_t i = 0; i < SCRATCH.field_count; ++i)
   {
-    result.order[i] = scratch.order[i];
+    result.order[i] = SCRATCH.order[i];
   }
 
-  if constexpr (scratch.error != Error::None)
+  if constexpr (SCRATCH.error != Error::NONE)
   {
     return result;
   }
   else
   {
-    ResolvedArgumentVisitor<scratch.field_count, scratch.argument_count> visitor{result};
+    ResolvedArgumentVisitor<SCRATCH.field_count, SCRATCH.argument_count> visitor{result};
     result.error = WalkSource(std::string_view(Source.Data(), Source.Size()), visitor);
     return result;
   }

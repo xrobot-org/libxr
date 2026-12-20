@@ -7,4 +7,4 @@
 
 #include <cmath>
 
-inline bool equal(double left, double right) { return std::abs(left - right) < 1e-6; }
+inline bool Equal(double left, double right) { return std::abs(left - right) < 1e-6; }

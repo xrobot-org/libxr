@@ -7,45 +7,11 @@
 
 using namespace LibXR::USB;
 
-namespace
-{
-using Header = ConfigDescriptorItem::Header;
-
-static size_t calc_max_config_size(
-    const std::initializer_list<const std::initializer_list<ConfigDescriptorItem*>>&
-        configs)
-{
-  // 初始化时一次性为最大的 configuration 预留缓冲区。
-  // Reserve enough space for the largest configuration during initialization.
-  size_t max_config_size = 0;
-
-  for (const auto& cfg_group : configs)
-  {
-    size_t config_size = sizeof(Header);
-    for (auto* item : cfg_group)
-    {
-      if (item != nullptr)
-      {
-        config_size += item->GetMaxConfigSize();
-      }
-    }
-
-    if (config_size > max_config_size)
-    {
-      max_config_size = config_size;
-    }
-  }
-
-  return max_config_size;
-}
-
-}  // namespace
-
 LibXR::RawData ConfigDescriptorItem::GetData() { return data_; }
 
-ConfigDescriptor::ConfigDescriptor(size_t buffer_size, uint8_t bmAttributes,
-                                   uint8_t bMaxPower)
-    : bm_attributes_(bmAttributes), b_max_power_(bMaxPower)
+ConfigDescriptor::ConfigDescriptor(size_t buffer_size, uint8_t bm_attributes,
+                                   uint8_t b_max_power)
+    : bm_attributes_(bm_attributes), b_max_power_(b_max_power)
 {
   ASSERT(buffer_size > 0);
   buffer_.addr_ = new uint8_t[buffer_size];
@@ -56,7 +22,23 @@ size_t ConfigDescriptor::CalcMaxConfigSize(
     const std::initializer_list<const std::initializer_list<ConfigDescriptorItem*>>&
         configs)
 {
-  return calc_max_config_size(configs);
+  size_t max_config_size = 0;
+  for (const auto& cfg_group : configs)
+  {
+    size_t config_size = sizeof(Header);
+    for (auto* item : cfg_group)
+    {
+      if (item != nullptr)
+      {
+        config_size += item->GetMaxConfigSize();
+      }
+    }
+    if (config_size > max_config_size)
+    {
+      max_config_size = config_size;
+    }
+  }
+  return max_config_size;
 }
 
 LibXR::ErrorCode ConfigDescriptor::BuildConfigDescriptor(

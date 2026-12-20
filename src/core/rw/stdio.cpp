@@ -56,20 +56,20 @@ LibXR::Mutex* STDIO::EnsureWriteMutex()
 {
   static_assert(alignof(decltype(write_mutex_)) >=
                 std::atomic_ref<LibXR::Mutex*>::required_alignment);
-  auto* const CREATING =
+  auto* const creating =
       reinterpret_cast<LibXR::Mutex*>(static_cast<uintptr_t>(1));  // NOLINT
   std::atomic_ref<LibXR::Mutex*> mutex_ref(write_mutex_);
 
   for (;;)
   {
     LibXR::Mutex* mutex = mutex_ref.load(std::memory_order_acquire);
-    if (mutex != nullptr && mutex != CREATING)
+    if (mutex != nullptr && mutex != creating)
     {
       return mutex;
     }
 
     if (mutex == nullptr &&
-        mutex_ref.compare_exchange_strong(mutex, CREATING, std::memory_order_acq_rel,
+        mutex_ref.compare_exchange_strong(mutex, creating, std::memory_order_acq_rel,
                                           std::memory_order_acquire))
     {
       mutex = new LibXR::Mutex();

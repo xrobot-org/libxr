@@ -11,13 +11,13 @@ using namespace LibXR;
 namespace
 {
 
-constexpr uint16_t kSharedMax7BitAddress = 0x7FU;
-constexpr uint16_t kSharedMax10BitAddress = 0x3FFU;
+constexpr uint16_t SHARED_MAX_7_BIT_ADDRESS = 0x7FU;
+constexpr uint16_t SHARED_MAX_10_BIT_ADDRESS = 0x3FFU;
 
 uint16_t ResolveHpmI2cMaxSlaveAddress(HPMI2C::AddressMode mode)
 {
-  return mode == HPMI2C::AddressMode::ADDR_10BIT ? kSharedMax10BitAddress
-                                                 : kSharedMax7BitAddress;
+  return mode == HPMI2C::AddressMode::ADDR_10BIT ? SHARED_MAX_10_BIT_ADDRESS
+                                                 : SHARED_MAX_7_BIT_ADDRESS;
 }
 
 ErrorCode ValidateHpmI2cSlaveAddress(HPMI2C::AddressMode mode, uint16_t slave_addr)
@@ -89,20 +89,20 @@ namespace
 {
 
 // Core blocking flags and timeout policy shared by polling and async setup paths.
-constexpr uint16_t kI2CFlagRead = I2C_RD;
-constexpr uint16_t kI2CFlagAddr10Bit = I2C_ADDR_10BIT;
-constexpr uint16_t kI2CFlagNoStart = I2C_NO_START;
-constexpr uint16_t kI2CFlagNoAddress = I2C_NO_ADDRESS;
-constexpr uint16_t kI2CFlagNoStop = I2C_NO_STOP;
-constexpr uint16_t kI2CFlagWriteCheckAck = I2C_WRITE_CHECK_ACK;
-constexpr uint32_t kMinAsyncTimeoutMs = 20U;
+constexpr uint16_t I2C_FLAG_READ = I2C_RD;
+constexpr uint16_t I2C_FLAG_ADDR_10_BIT = I2C_ADDR_10BIT;
+constexpr uint16_t I2C_FLAG_NO_START = I2C_NO_START;
+constexpr uint16_t I2C_FLAG_NO_ADDRESS = I2C_NO_ADDRESS;
+constexpr uint16_t I2C_FLAG_NO_STOP = I2C_NO_STOP;
+constexpr uint16_t I2C_FLAG_WRITE_CHECK_ACK = I2C_WRITE_CHECK_ACK;
+constexpr uint32_t MIN_ASYNC_TIMEOUT_MS = 20U;
 
 uint32_t ComputeAsyncTimeoutMs(uint32_t wire_bytes, uint32_t scl_hz)
 {
   const uint64_t rate = (scl_hz == 0U) ? 100000ULL : static_cast<uint64_t>(scl_hz);
   const uint64_t transfer_ms =
       (9000ULL * static_cast<uint64_t>(wire_bytes) + rate - 1ULL) / rate;
-  const uint64_t total_ms = transfer_ms + static_cast<uint64_t>(kMinAsyncTimeoutMs);
+  const uint64_t total_ms = transfer_ms + static_cast<uint64_t>(MIN_ASYNC_TIMEOUT_MS);
   return static_cast<uint32_t>(
       total_ms > static_cast<uint64_t>(DriverAsyncCondition::MAX_WAIT_MS)
           ? DriverAsyncCondition::MAX_WAIT_MS
@@ -125,19 +125,19 @@ uint32_t ToHpmI2cDmaAddress(const volatile void* addr)
 }
 
 #if defined(HPM_I2C7)
-constexpr size_t kHpmI2cInstanceCount = 8U;
+constexpr size_t HPM_I2C_INSTANCE_COUNT = 8U;
 #elif defined(HPM_I2C6)
-constexpr size_t kHpmI2cInstanceCount = 7U;
+constexpr size_t HPM_I2C_INSTANCE_COUNT = 7U;
 #elif defined(HPM_I2C5)
-constexpr size_t kHpmI2cInstanceCount = 6U;
+constexpr size_t HPM_I2C_INSTANCE_COUNT = 6U;
 #elif defined(HPM_I2C4)
-constexpr size_t kHpmI2cInstanceCount = 5U;
+constexpr size_t HPM_I2C_INSTANCE_COUNT = 5U;
 #else
-constexpr size_t kHpmI2cInstanceCount = 4U;
+constexpr size_t HPM_I2C_INSTANCE_COUNT = 4U;
 #endif
-HPMI2C* g_hpm_i2c_instance_map[kHpmI2cInstanceCount] = {};
+HPMI2C* hpm_i2c_instance_map[HPM_I2C_INSTANCE_COUNT] = {};
 
-using HPMI2CPlatform::kInvalidDmaSource;
+using HPMI2CPlatform::INVALID_DMA_SOURCE;
 using HPMI2CPlatform::ResolveI2cDmaSource;
 using HPMI2CPlatform::ResolveI2cIndex;
 using HPMI2CPlatform::ResolveI2cIrq;
@@ -177,9 +177,9 @@ class HPMI2CIrqGuard
 uint32_t GetPlicIrqPriority(uint32_t irq)
 {
 #if defined(HPM_PLIC)
-  constexpr size_t kPlicPriorityCount =
+  constexpr size_t PLIC_PRIORITY_COUNT =
       sizeof(HPM_PLIC->PRIORITY) / sizeof(HPM_PLIC->PRIORITY[0]);
-  if (irq >= 1U && static_cast<size_t>(irq - 1U) < kPlicPriorityCount)
+  if (irq >= 1U && static_cast<size_t>(irq - 1U) < PLIC_PRIORITY_COUNT)
   {
     return HPM_PLIC->PRIORITY[irq - 1U];
   }
@@ -539,7 +539,7 @@ hpm_stat_t DoManualTransferWithFlagsImpl(I2C_Type* i2c, uint16_t slave_addr, Raw
 extern "C" void libxr_hpm_i2c_process_interrupt(I2C_Type* ptr)
 {
   const int32_t index = ResolveI2cIndex(ptr);
-  if (index < 0 || static_cast<size_t>(index) >= kHpmI2cInstanceCount)
+  if (index < 0 || static_cast<size_t>(index) >= HPM_I2C_INSTANCE_COUNT)
   {
     return;
   }
@@ -547,7 +547,7 @@ extern "C" void libxr_hpm_i2c_process_interrupt(I2C_Type* ptr)
   HPMI2C* instance = nullptr;
   {
     HPMI2CIrqGuard irq_guard;
-    instance = g_hpm_i2c_instance_map[index];
+    instance = hpm_i2c_instance_map[index];
   }
   if (instance != nullptr)
   {
@@ -753,7 +753,8 @@ i2c_seq_transfer_opt_t HPMI2C::ConvertSequenceFrame(SequenceFrame frame)
 
 uint16_t HPMI2C::BuildTransferFlags(uint16_t flags) const
 {
-  return (address_mode_ == AddressMode::ADDR_10BIT) ? (flags | kI2CFlagAddr10Bit) : flags;
+  return (address_mode_ == AddressMode::ADDR_10BIT) ? (flags | I2C_FLAG_ADDR_10_BIT)
+                                                    : flags;
 }
 
 ErrorCode HPMI2C::EnsureClockReady()
@@ -1561,7 +1562,7 @@ ErrorCode HPMI2C::EnsureAsyncDmaReady()
   }
 
   async_dma_source_ = ResolveI2cDmaSource(i2c_);
-  if (async_dma_source_ == kInvalidDmaSource)
+  if (async_dma_source_ == INVALID_DMA_SOURCE)
   {
     return ErrorCode::NOT_SUPPORT;
   }
@@ -1761,17 +1762,17 @@ ErrorCode HPMI2C::EnsureAsyncI2cIrqRegistered()
 #else
   const int32_t irq = ResolveI2cIrq(i2c_);
   const int32_t index = ResolveI2cIndex(i2c_);
-  if (irq < 0 || index < 0 || static_cast<size_t>(index) >= kHpmI2cInstanceCount)
+  if (irq < 0 || index < 0 || static_cast<size_t>(index) >= HPM_I2C_INSTANCE_COUNT)
   {
     return ErrorCode::NOT_SUPPORT;
   }
   {
     HPMI2CIrqGuard irq_guard;
-    if (g_hpm_i2c_instance_map[index] != nullptr && g_hpm_i2c_instance_map[index] != this)
+    if (hpm_i2c_instance_map[index] != nullptr && hpm_i2c_instance_map[index] != this)
     {
       return ErrorCode::NOT_SUPPORT;
     }
-    g_hpm_i2c_instance_map[index] = this;
+    hpm_i2c_instance_map[index] = this;
     async_irq_ = irq;
   }
   intc_m_enable_irq_with_priority(static_cast<uint32_t>(irq), irq_priority_);
@@ -2183,7 +2184,7 @@ ErrorCode HPMI2C::DoSequenceWrite(uint16_t slave_addr, ConstRawData write_data,
   hpm_stat_t status;
   if (address_mode_ == AddressMode::ADDR_10BIT)
   {
-    uint16_t flags = kI2CFlagWriteCheckAck;
+    uint16_t flags = I2C_FLAG_WRITE_CHECK_ACK;
     if (!check_ack)
     {
       flags = 0U;
@@ -2192,15 +2193,15 @@ ErrorCode HPMI2C::DoSequenceWrite(uint16_t slave_addr, ConstRawData write_data,
     {
       case SequenceFrame::FIRST:
         flags |= 0U;
-        flags |= kI2CFlagAddr10Bit;
-        flags |= kI2CFlagNoStop;
+        flags |= I2C_FLAG_ADDR_10_BIT;
+        flags |= I2C_FLAG_NO_STOP;
         break;
       case SequenceFrame::NEXT:
-        flags |= kI2CFlagAddr10Bit | I2C_NO_START | I2C_NO_ADDRESS | kI2CFlagNoStop;
+        flags |= I2C_FLAG_ADDR_10_BIT | I2C_NO_START | I2C_NO_ADDRESS | I2C_FLAG_NO_STOP;
         break;
       case SequenceFrame::LAST:
       default:
-        flags |= kI2CFlagAddr10Bit | I2C_NO_START | I2C_NO_ADDRESS;
+        flags |= I2C_FLAG_ADDR_10_BIT | I2C_NO_START | I2C_NO_ADDRESS;
         break;
     }
     const hpm_stat_t raw_status = DoManualTransferWithFlags(
@@ -2241,14 +2242,14 @@ ErrorCode HPMI2C::DoSequenceRead(uint16_t slave_addr, RawData read_data,
   hpm_stat_t status;
   if (address_mode_ == AddressMode::ADDR_10BIT)
   {
-    uint16_t flags = kI2CFlagRead | kI2CFlagAddr10Bit;
+    uint16_t flags = I2C_FLAG_READ | I2C_FLAG_ADDR_10_BIT;
     switch (frame)
     {
       case SequenceFrame::FIRST:
-        flags |= kI2CFlagNoStop;
+        flags |= I2C_FLAG_NO_STOP;
         break;
       case SequenceFrame::NEXT:
-        flags |= I2C_NO_START | I2C_NO_ADDRESS | kI2CFlagNoStop;
+        flags |= I2C_NO_START | I2C_NO_ADDRESS | I2C_FLAG_NO_STOP;
         break;
       case SequenceFrame::LAST:
       default:
@@ -2368,7 +2369,7 @@ ErrorCode HPMI2C::TransferWithFlags(uint16_t slave_addr, ConstRawData data,
   return FinishOperation(
       callback, in_isr,
       DoTransferWithFlags(slave_addr, RawData(const_cast<void*>(data.addr_), data.size_),
-                          static_cast<uint16_t>(flags & ~kI2CFlagRead)));
+                          static_cast<uint16_t>(flags & ~I2C_FLAG_READ)));
 }
 
 ErrorCode HPMI2C::Write(uint16_t slave_addr, ConstRawData prefix, ConstRawData write_data,

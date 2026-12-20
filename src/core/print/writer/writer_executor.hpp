@@ -21,8 +21,8 @@ class Writer::Executor
   Executor(Sink& sink, const uint8_t* codes, const uint8_t* args);
 
   /**
-   * @brief 持续执行记录流，直到遇到 `FormatOp::End` / Run until the compiled record
-   * stream reaches `FormatOp::End`
+   * @brief 持续执行记录流，直到遇到 `FormatOp::END` / Run until the compiled record
+   * stream reaches `FormatOp::END`
    * @tparam Profile 当前编译格式需要的操作码配置 / Opcode profile required by the current
    * compiled format
    * @return 返回首个 sink 或运行期错误；正常执行到记录流结束时返回 `ErrorCode::OK` /

@@ -41,21 +41,21 @@ static_assert(!LibXR::Format<"{}">::Matches<const void*>());
 static_assert(!LibXR::Format<"{:p}">::Matches<const void*>());
 static_assert(!LibXR::Format<"{}">::Matches<unsigned long long>());
 static_assert(!LibXR::Format<"{:x}">::Matches<unsigned long long>());
-static_assert(FormatCompileError<"{}", const void*>() == Error::ArgumentTypeMismatch);
-static_assert(FormatCompileError<"{:p}", const void*>() == Error::ArgumentTypeMismatch);
+static_assert(FormatCompileError<"{}", const void*>() == Error::ARGUMENT_TYPE_MISMATCH);
+static_assert(FormatCompileError<"{:p}", const void*>() == Error::ARGUMENT_TYPE_MISMATCH);
 static_assert(FormatCompileError<"{}", unsigned long long>() ==
-              Error::ArgumentTypeMismatch);
+              Error::ARGUMENT_TYPE_MISMATCH);
 static_assert(FormatCompileError<"{:x}", unsigned long long>() ==
-              Error::ArgumentTypeMismatch);
+              Error::ARGUMENT_TYPE_MISMATCH);
 
 // Printf 前端：指针是禁用说明符，`ll` 长度修饰符是禁用长度族。
 // Printf frontend: pointer is a disabled specifier; `ll` is a disabled length family.
-static_assert(PrintfSourceError<"%p">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%llu">() == Printf::Error::InvalidLength);
-static_assert(PrintfSourceError<"%llx">() == Printf::Error::InvalidLength);
+static_assert(PrintfSourceError<"%p">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%llu">() == Printf::Error::INVALID_LENGTH);
+static_assert(PrintfSourceError<"%llx">() == Printf::Error::INVALID_LENGTH);
 
 // 32 位整数仍可用，确认不是整数总开关被关闭。
 // 32-bit integers remain accepted, proving the integer master gate is still enabled.
 static_assert(LibXR::Format<"{}">::Matches<int32_t>());
 static_assert(LibXR::Format<"{:x}">::Matches<uint32_t>());
-static_assert(PrintfSourceError<"%d %u %x">() == Printf::Error::None);
+static_assert(PrintfSourceError<"%d %u %x">() == Printf::Error::NONE);

@@ -151,23 +151,23 @@ ErrorCode Writer::Executor<Sink>::DispatchUnsigned(const Spec& spec, UInt value)
 {
   auto prefix = IntegerPrefix(Type, spec, value);
 
-  if constexpr (Type == FormatType::Unsigned32 || Type == FormatType::Unsigned64)
+  if constexpr (Type == FormatType::UNSIGNED32 || Type == FormatType::UNSIGNED64)
   {
     return WriteUnsignedDigits<10>(prefix, spec, value);
   }
-  if constexpr (Type == FormatType::Binary32 || Type == FormatType::Binary64)
+  if constexpr (Type == FormatType::BINARY32 || Type == FormatType::BINARY64)
   {
     return WriteUnsignedDigits<2>(prefix, spec, value);
   }
-  if constexpr (Type == FormatType::Octal32 || Type == FormatType::Octal64)
+  if constexpr (Type == FormatType::OCTAL32 || Type == FormatType::OCTAL64)
   {
     return WriteUnsignedDigits<8, false, true>(prefix, spec, value);
   }
-  if constexpr (Type == FormatType::HexLower32 || Type == FormatType::HexLower64)
+  if constexpr (Type == FormatType::HEX_LOWER32 || Type == FormatType::HEX_LOWER64)
   {
     return WriteUnsignedDigits<16>(prefix, spec, value);
   }
-  if constexpr (Type == FormatType::HexUpper32 || Type == FormatType::HexUpper64)
+  if constexpr (Type == FormatType::HEX_UPPER32 || Type == FormatType::HEX_UPPER64)
   {
     return WriteUnsignedDigits<16, true>(prefix, spec, value);
   }
@@ -253,22 +253,22 @@ ErrorCode Writer::Executor<Sink>::WriteFloat(FormatType type, const Spec& spec, 
   Spec actual = spec;
   if (!std::isfinite(value))
   {
-    actual.flags &= static_cast<uint8_t>(~static_cast<uint8_t>(FormatFlag::ZeroPad));
+    actual.flags &= static_cast<uint8_t>(~static_cast<uint8_t>(FormatFlag::ZERO_PAD));
   }
 
   char sign_char = ResolveFloatSignChar(value, actual);
   T magnitude = std::signbit(value) ? -static_cast<T>(value) : static_cast<T>(value);
   uint8_t precision = actual.HasPrecision() ? actual.precision : DefaultFloatPrecision();
-  if (type == FormatType::FloatFixed || type == FormatType::DoubleFixed ||
-      type == FormatType::LongDoubleFixed)
+  if (type == FormatType::FLOAT_FIXED || type == FormatType::DOUBLE_FIXED ||
+      type == FormatType::LONG_DOUBLE_FIXED)
   {
     if (ExceedsFixedIntegerDigits(magnitude, precision))
     {
       return ErrorCode::OUT_OF_RANGE;
     }
   }
-  else if (type == FormatType::FloatGeneral || type == FormatType::DoubleGeneral ||
-           type == FormatType::LongDoubleGeneral)
+  else if (type == FormatType::FLOAT_GENERAL || type == FormatType::DOUBLE_GENERAL ||
+           type == FormatType::LONG_DOUBLE_GENERAL)
   {
     uint8_t significant = precision == 0 ? 1 : precision;
     int exponent =
@@ -287,7 +287,7 @@ ErrorCode Writer::Executor<Sink>::WriteFloat(FormatType type, const Spec& spec, 
       }
     }
   }
-  char output_buffer[float_buffer_capacity];
+  char output_buffer[FLOAT_BUFFER_CAPACITY];
   size_t output_size = 0;
   if (!FormatFloatText(type, actual, magnitude, output_buffer, output_size))
   {

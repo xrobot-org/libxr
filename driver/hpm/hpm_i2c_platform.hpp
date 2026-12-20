@@ -27,9 +27,9 @@ namespace LibXR
 namespace HPMI2CPlatform
 {
 
-constexpr uint8_t kInvalidDmaSource = 0xFFU;
-constexpr int32_t kInvalidIndex = -1;
-constexpr int32_t kInvalidIrq = -1;
+constexpr uint8_t INVALID_DMA_SOURCE = 0xFFU;
+constexpr int32_t INVALID_INDEX = -1;
+constexpr int32_t INVALID_IRQ = -1;
 
 struct Resource
 {
@@ -42,83 +42,83 @@ struct Resource
 #if defined(HPM_DMA_SRC_I2C0)
 #define LIBXR_HPM_I2C_DMA_SRC_0 HPM_DMA_SRC_I2C0
 #else
-#define LIBXR_HPM_I2C_DMA_SRC_0 kInvalidDmaSource
+#define LIBXR_HPM_I2C_DMA_SRC_0 INVALID_DMA_SOURCE
 #endif
 #if defined(HPM_DMA_SRC_I2C1)
 #define LIBXR_HPM_I2C_DMA_SRC_1 HPM_DMA_SRC_I2C1
 #else
-#define LIBXR_HPM_I2C_DMA_SRC_1 kInvalidDmaSource
+#define LIBXR_HPM_I2C_DMA_SRC_1 INVALID_DMA_SOURCE
 #endif
 #if defined(HPM_DMA_SRC_I2C2)
 #define LIBXR_HPM_I2C_DMA_SRC_2 HPM_DMA_SRC_I2C2
 #else
-#define LIBXR_HPM_I2C_DMA_SRC_2 kInvalidDmaSource
+#define LIBXR_HPM_I2C_DMA_SRC_2 INVALID_DMA_SOURCE
 #endif
 #if defined(HPM_DMA_SRC_I2C3)
 #define LIBXR_HPM_I2C_DMA_SRC_3 HPM_DMA_SRC_I2C3
 #else
-#define LIBXR_HPM_I2C_DMA_SRC_3 kInvalidDmaSource
+#define LIBXR_HPM_I2C_DMA_SRC_3 INVALID_DMA_SOURCE
 #endif
 #if defined(HPM_DMA_SRC_I2C4)
 #define LIBXR_HPM_I2C_DMA_SRC_4 HPM_DMA_SRC_I2C4
 #else
-#define LIBXR_HPM_I2C_DMA_SRC_4 kInvalidDmaSource
+#define LIBXR_HPM_I2C_DMA_SRC_4 INVALID_DMA_SOURCE
 #endif
 #if defined(HPM_DMA_SRC_I2C5)
 #define LIBXR_HPM_I2C_DMA_SRC_5 HPM_DMA_SRC_I2C5
 #else
-#define LIBXR_HPM_I2C_DMA_SRC_5 kInvalidDmaSource
+#define LIBXR_HPM_I2C_DMA_SRC_5 INVALID_DMA_SOURCE
 #endif
 #if defined(HPM_DMA_SRC_I2C6)
 #define LIBXR_HPM_I2C_DMA_SRC_6 HPM_DMA_SRC_I2C6
 #else
-#define LIBXR_HPM_I2C_DMA_SRC_6 kInvalidDmaSource
+#define LIBXR_HPM_I2C_DMA_SRC_6 INVALID_DMA_SOURCE
 #endif
 #if defined(HPM_DMA_SRC_I2C7)
 #define LIBXR_HPM_I2C_DMA_SRC_7 HPM_DMA_SRC_I2C7
 #else
-#define LIBXR_HPM_I2C_DMA_SRC_7 kInvalidDmaSource
+#define LIBXR_HPM_I2C_DMA_SRC_7 INVALID_DMA_SOURCE
 #endif
 
 #if defined(IRQn_I2C0)
 #define LIBXR_HPM_I2C_IRQ_0 IRQn_I2C0
 #else
-#define LIBXR_HPM_I2C_IRQ_0 kInvalidIrq
+#define LIBXR_HPM_I2C_IRQ_0 INVALID_IRQ
 #endif
 #if defined(IRQn_I2C1)
 #define LIBXR_HPM_I2C_IRQ_1 IRQn_I2C1
 #else
-#define LIBXR_HPM_I2C_IRQ_1 kInvalidIrq
+#define LIBXR_HPM_I2C_IRQ_1 INVALID_IRQ
 #endif
 #if defined(IRQn_I2C2)
 #define LIBXR_HPM_I2C_IRQ_2 IRQn_I2C2
 #else
-#define LIBXR_HPM_I2C_IRQ_2 kInvalidIrq
+#define LIBXR_HPM_I2C_IRQ_2 INVALID_IRQ
 #endif
 #if defined(IRQn_I2C3)
 #define LIBXR_HPM_I2C_IRQ_3 IRQn_I2C3
 #else
-#define LIBXR_HPM_I2C_IRQ_3 kInvalidIrq
+#define LIBXR_HPM_I2C_IRQ_3 INVALID_IRQ
 #endif
 #if defined(IRQn_I2C4)
 #define LIBXR_HPM_I2C_IRQ_4 IRQn_I2C4
 #else
-#define LIBXR_HPM_I2C_IRQ_4 kInvalidIrq
+#define LIBXR_HPM_I2C_IRQ_4 INVALID_IRQ
 #endif
 #if defined(IRQn_I2C5)
 #define LIBXR_HPM_I2C_IRQ_5 IRQn_I2C5
 #else
-#define LIBXR_HPM_I2C_IRQ_5 kInvalidIrq
+#define LIBXR_HPM_I2C_IRQ_5 INVALID_IRQ
 #endif
 #if defined(IRQn_I2C6)
 #define LIBXR_HPM_I2C_IRQ_6 IRQn_I2C6
 #else
-#define LIBXR_HPM_I2C_IRQ_6 kInvalidIrq
+#define LIBXR_HPM_I2C_IRQ_6 INVALID_IRQ
 #endif
 #if defined(IRQn_I2C7)
 #define LIBXR_HPM_I2C_IRQ_7 IRQn_I2C7
 #else
-#define LIBXR_HPM_I2C_IRQ_7 kInvalidIrq
+#define LIBXR_HPM_I2C_IRQ_7 INVALID_IRQ
 #endif
 
 #define LIBXR_HPM_I2C_RESOURCE_ENTRY(index_value)             \
@@ -126,7 +126,7 @@ struct Resource
    static_cast<uint8_t>(LIBXR_HPM_I2C_DMA_SRC_##index_value), \
    static_cast<int32_t>(LIBXR_HPM_I2C_IRQ_##index_value)}
 
-static const Resource kResources[] = {
+static const Resource RESOURCES[] = {
 #if defined(HPM_I2C0)
     LIBXR_HPM_I2C_RESOURCE_ENTRY(0),
 #endif
@@ -151,7 +151,7 @@ static const Resource kResources[] = {
 #if defined(HPM_I2C7)
     LIBXR_HPM_I2C_RESOURCE_ENTRY(7),
 #endif
-    {nullptr, kInvalidIndex, kInvalidDmaSource, kInvalidIrq},
+    {nullptr, INVALID_INDEX, INVALID_DMA_SOURCE, INVALID_IRQ},
 };
 
 #undef LIBXR_HPM_I2C_RESOURCE_ENTRY
@@ -179,11 +179,11 @@ static const Resource* Find(I2C_Type* i2c)
     return nullptr;
   }
 
-  for (size_t i = 0U; i < (sizeof(kResources) / sizeof(kResources[0])); ++i)
+  for (size_t i = 0U; i < (sizeof(RESOURCES) / sizeof(RESOURCES[0])); ++i)
   {
-    if (i2c == kResources[i].base)
+    if (i2c == RESOURCES[i].base)
     {
-      return &kResources[i];
+      return &RESOURCES[i];
     }
   }
   return nullptr;
@@ -192,19 +192,19 @@ static const Resource* Find(I2C_Type* i2c)
 static uint8_t ResolveI2cDmaSource(I2C_Type* i2c)
 {
   const Resource* resource = Find(i2c);
-  return resource != nullptr ? resource->dma_source : kInvalidDmaSource;
+  return resource != nullptr ? resource->dma_source : INVALID_DMA_SOURCE;
 }
 
 static int32_t ResolveI2cIndex(I2C_Type* i2c)
 {
   const Resource* resource = Find(i2c);
-  return resource != nullptr ? resource->index : kInvalidIndex;
+  return resource != nullptr ? resource->index : INVALID_INDEX;
 }
 
 static int32_t ResolveI2cIrq(I2C_Type* i2c)
 {
   const Resource* resource = Find(i2c);
-  return resource != nullptr ? resource->irq : kInvalidIrq;
+  return resource != nullptr ? resource->irq : INVALID_IRQ;
 }
 
 }  // namespace HPMI2CPlatform

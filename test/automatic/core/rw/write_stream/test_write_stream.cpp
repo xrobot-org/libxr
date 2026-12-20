@@ -30,7 +30,7 @@ void VerifyStreamBlockPendingCompletion(LibXR::ErrorCode finish_result,
   WritePort w(2, 16);
   w = PendingWriteFun;
 
-  static const uint8_t TX[] = {0x41, 0x42, 0x43, 0x44};
+  static const uint8_t tx[] = {0x41, 0x42, 0x43, 0x44};
   Semaphore sem;
   WriteOperation op(sem, SHORT_WAIT_MS);
   Semaphore done;
@@ -41,7 +41,7 @@ void VerifyStreamBlockPendingCompletion(LibXR::ErrorCode finish_result,
 
   {
     WritePort::Stream ws(&w, op);
-    ws << ConstRawData{TX, sizeof(TX)};
+    ws << ConstRawData{tx, sizeof(tx)};
     if (submit_mode == StreamSubmitMode::COMMIT)
     {
       auto ec = ws.Commit();
@@ -64,11 +64,11 @@ void VerifyStreamBlockTimeout()
   WritePort w(2, 16);
   w = PendingWriteFun;
 
-  static const uint8_t TX[] = {0x51, 0x52, 0x53};
+  static const uint8_t tx[] = {0x51, 0x52, 0x53};
   Semaphore sem;
   WriteOperation op(sem, 0);
   WritePort::Stream ws(&w, op);
-  ws << ConstRawData{TX, sizeof(TX)};
+  ws << ConstRawData{tx, sizeof(tx)};
 
   auto ec = ws.Commit();
   TEST_ASSERT(ec == ErrorCode::TIMEOUT);
@@ -94,14 +94,14 @@ void VerifyStreamZeroShiftWithoutOwnership(TestMode mode)
 
   WritePort w(2, 16);
   w = PendingWriteFun;
-  static const uint8_t TX[] = {0x61, 0x62};
-  static const uint8_t OTHER[] = {0x73};
+  static const uint8_t tx[] = {0x61, 0x62};
+  static const uint8_t other[] = {0x73};
 
   // 1) After Commit(), stream no longer owns the port.
   {
     WriteHarness harness(mode);
     WritePort::Stream ws(&w, harness.op);
-    TEST_ASSERT(ws.Write(ConstRawData{TX, sizeof(TX)}) == ErrorCode::OK);
+    TEST_ASSERT(ws.Write(ConstRawData{tx, sizeof(tx)}) == ErrorCode::OK);
     TEST_ASSERT(ws.Commit() == ErrorCode::OK);
     {
       auto queue = w.GetWriteQueue(false);
@@ -112,11 +112,11 @@ void VerifyStreamZeroShiftWithoutOwnership(TestMode mode)
     harness.ExpectFinal(ErrorCode::OK);
     harness.Reset();
 
-    ws << ConstRawData{nullptr, 0} << ConstRawData{TX, 0};
+    ws << ConstRawData{nullptr, 0} << ConstRawData{tx, 0};
     TEST_ASSERT(ws.EmptySize() == 0U);
 
     WriteOperation other_op;
-    TEST_ASSERT(w(ConstRawData{OTHER, sizeof(OTHER)}, other_op) == ErrorCode::OK);
+    TEST_ASSERT(w(ConstRawData{other, sizeof(other)}, other_op) == ErrorCode::OK);
     {
       auto queue = w.GetWriteQueue(false);
       TEST_ASSERT(!queue.Empty());
@@ -146,11 +146,11 @@ void VerifyStreamZeroShiftWithoutOwnership(TestMode mode)
     TEST_ASSERT(ws.EmptySize() == 0U);
     TEST_ASSERT(holder.Commit() == ErrorCode::OK);
 
-    ws << ConstRawData{nullptr, 0} << ConstRawData{TX, 0};
+    ws << ConstRawData{nullptr, 0} << ConstRawData{tx, 0};
     TEST_ASSERT(ws.EmptySize() == 0U);
 
     WriteOperation other_op;
-    TEST_ASSERT(w(ConstRawData{OTHER, sizeof(OTHER)}, other_op) == ErrorCode::OK);
+    TEST_ASSERT(w(ConstRawData{other, sizeof(other)}, other_op) == ErrorCode::OK);
     {
       auto queue = w.GetWriteQueue(false);
       TEST_ASSERT(!queue.Empty());

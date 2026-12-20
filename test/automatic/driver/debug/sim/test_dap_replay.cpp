@@ -45,7 +45,7 @@ constexpr auto LANGUAGE = DescriptorStrings::MakeLanguagePack(
 using Engine = Debug::SwdGeneralGPIO<Debug::Sim::SimSwclkPin, Debug::Sim::SimSwdioPin>;
 
 /// 不一致的条目数 / Mismatching entries
-size_t g_mismatches = 0;
+size_t mismatches = 0;
 
 std::vector<uint8_t> FromHex(const std::string& text)
 {
@@ -186,7 +186,7 @@ size_t Replay(const std::filesystem::path& path)
                    expected.c_str(), got.c_str());
       // DAP_REPLAY_REPORT：列出全部不一致后再失败 / DAP_REPLAY_REPORT: list every
       // mismatch before failing
-      ++g_mismatches;
+      ++mismatches;
       TEST_ASSERT(std::getenv("DAP_REPLAY_REPORT") != nullptr);
     }
   }
@@ -209,7 +209,7 @@ int main()
     const size_t count = Replay(path);
     std::printf("replayed %s: %zu URBs\n", path.filename().c_str(), count);
   }
-  TEST_ASSERT(g_mismatches == 0U);
+  TEST_ASSERT(mismatches == 0U);
   std::puts("dap replay: recorded host sessions match");
   return 0;
 }

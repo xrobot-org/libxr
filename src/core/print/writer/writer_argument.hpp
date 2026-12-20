@@ -63,7 +63,7 @@ constexpr std::string_view Writer::ToStringView(const T& text)
     }
     return std::string_view(text, std::strlen(text));
   }
-  else if constexpr (Traits::is_char_array)
+  else if constexpr (Traits::IS_CHAR_ARRAY)
   {
     return std::string_view(text, BoundedTextLength(text));
   }
@@ -91,14 +91,14 @@ constexpr auto Writer::PackValue(T&& value)
 
   if constexpr (pack == FormatPackKind::I32)
   {
-    if constexpr (Traits::is_signed_integer)
+    if constexpr (Traits::IS_SIGNED_INTEGER)
     {
       return static_cast<int32_t>(static_cast<Normalized>(value));
     }
   }
   else if constexpr (pack == FormatPackKind::I64)
   {
-    if constexpr (Traits::is_signed_integer)
+    if constexpr (Traits::IS_SIGNED_INTEGER)
     {
       return static_cast<int64_t>(static_cast<Normalized>(value));
     }
@@ -127,9 +127,9 @@ constexpr auto Writer::PackValue(T&& value)
           static_cast<std::make_unsigned_t<Normalized>>(static_cast<Normalized>(value)));
     }
   }
-  else if constexpr (pack == FormatPackKind::Pointer)
+  else if constexpr (pack == FormatPackKind::POINTER)
   {
-    if constexpr (Traits::is_pointer_like)
+    if constexpr (Traits::IS_POINTER_LIKE)
     {
       if constexpr (std::is_same_v<typename Traits::Decayed, std::nullptr_t>)
       {
@@ -142,16 +142,16 @@ constexpr auto Writer::PackValue(T&& value)
       }
     }
   }
-  else if constexpr (pack == FormatPackKind::Character)
+  else if constexpr (pack == FormatPackKind::CHARACTER)
   {
-    if constexpr (Traits::is_character_like)
+    if constexpr (Traits::IS_CHARACTER_LIKE)
     {
       return static_cast<char>(static_cast<Normalized>(value));
     }
   }
-  else if constexpr (pack == FormatPackKind::StringView)
+  else if constexpr (pack == FormatPackKind::STRING_VIEW)
   {
-    if constexpr (Traits::is_string_like)
+    if constexpr (Traits::IS_STRING_LIKE)
     {
       return ToStringView(value);
     }
@@ -170,7 +170,7 @@ constexpr auto Writer::PackValue(T&& value)
       return static_cast<double>(value);
     }
   }
-  else if constexpr (pack == FormatPackKind::LongDouble)
+  else if constexpr (pack == FormatPackKind::LONG_DOUBLE)
   {
     if constexpr (std::is_arithmetic_v<Normalized>)
     {

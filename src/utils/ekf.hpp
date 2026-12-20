@@ -613,12 +613,12 @@ class EKF
   template <int Dim>
   static void SymmetrizeInPlace(Eigen::Matrix<Scalar, Dim, Dim>& matrix)
   {
-    constexpr Scalar kHalf = static_cast<Scalar>(0.5);
+    constexpr Scalar HALF = static_cast<Scalar>(0.5);
     for (Eigen::Index r = 0; r < Dim; ++r)
     {
       for (Eigen::Index c = 0; c < r; ++c)
       {
-        const Scalar avg = kHalf * matrix(r, c) + kHalf * matrix(c, r);
+        const Scalar avg = HALF * matrix(r, c) + HALF * matrix(c, r);
         matrix(r, c) = avg;
         matrix(c, r) = avg;
       }

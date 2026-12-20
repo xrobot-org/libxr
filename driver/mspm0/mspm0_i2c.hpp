@@ -123,7 +123,6 @@ class MSPM0I2C : public I2C
   size_t async_tx_lens_[2] = {0U, 0U};
   uint8_t async_tx_seg_idx_ = 0U;
   size_t async_tx_seg_off_ = 0U;
-  size_t async_tx_len_ = 0U;
   uint8_t* async_rx_ptr_ = nullptr;
   size_t async_rx_len_ = 0U;
   size_t async_rx_received_ = 0U;

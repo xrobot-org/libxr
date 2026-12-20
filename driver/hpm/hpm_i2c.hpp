@@ -551,13 +551,13 @@ class HPMI2C final : public I2C
    * @brief 当前 HPM 后端支持的最大 7-bit 从地址 / Maximum 7-bit slave address
    * supported by the current HPM backend.
    */
-  static constexpr uint16_t kMax7BitAddress = 0x7FU;
+  static constexpr uint16_t MAX_7_BIT_ADDRESS = 0x7FU;
 
   /**
    * @brief 当前 HPM 后端支持的最大 10-bit 从地址 / Maximum 10-bit slave address
    * supported by the current HPM backend.
    */
-  static constexpr uint16_t kMax10BitAddress = 0x3FFU;
+  static constexpr uint16_t MAX_10_BIT_ADDRESS = 0x3FFU;
 
   /**
    * @brief 将 HPM SDK I2C 状态码转换为 LibXR 错误码 /

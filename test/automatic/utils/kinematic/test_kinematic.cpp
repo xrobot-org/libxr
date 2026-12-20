@@ -61,10 +61,10 @@ void TestTreeCenterOfMass()
 
   start.CalcForward();
   start.CalcCenterOfMass();
-  TEST_ASSERT(equal(start.cog.mass, 12.0));
-  TEST_ASSERT(equal(start.cog.position(0), 15.5 / 12.0));
-  TEST_ASSERT(equal(start.cog.position(1), 6.0 / 12.0));
-  TEST_ASSERT(equal(start.cog.position(2), 16.0 / 12.0));
+  TEST_ASSERT(Equal(start.cog.mass, 12.0));
+  TEST_ASSERT(Equal(start.cog.position(0), 15.5 / 12.0));
+  TEST_ASSERT(Equal(start.cog.position(1), 6.0 / 12.0));
+  TEST_ASSERT(Equal(start.cog.position(2), 16.0 / 12.0));
 
   Inertia zero_inertia;
   auto i4 = MakeInertia(4.0);
@@ -83,18 +83,18 @@ void TestTreeCenterOfMass()
   TEST_ASSERT(std::isfinite(z_root.cog.position(0)) &&
               std::isfinite(z_root.cog.position(1)) &&
               std::isfinite(z_root.cog.position(2)));
-  TEST_ASSERT(equal(z_root.cog.mass, 4.0));
-  TEST_ASSERT(equal(z_root.cog.position(0), 1.0));
-  TEST_ASSERT(equal(z_root.cog.position(1), 2.0));
-  TEST_ASSERT(equal(z_root.cog.position(2), 1.0));
+  TEST_ASSERT(Equal(z_root.cog.mass, 4.0));
+  TEST_ASSERT(Equal(z_root.cog.position(0), 1.0));
+  TEST_ASSERT(Equal(z_root.cog.position(1), 2.0));
+  TEST_ASSERT(Equal(z_root.cog.position(2), 1.0));
 
   z_leaf.param_.inertia = zero_inertia;
   z_root.CalcCenterOfMass();
   TEST_ASSERT(std::isfinite(z_root.cog.position(0)) &&
               std::isfinite(z_root.cog.position(1)) &&
               std::isfinite(z_root.cog.position(2)));
-  TEST_ASSERT(equal(z_root.cog.mass, 0.0));
-  TEST_ASSERT(equal(z_root.cog.position(2), 1.0));
+  TEST_ASSERT(Equal(z_root.cog.mass, 0.0));
+  TEST_ASSERT(Equal(z_root.cog.position(2), 1.0));
 }
 
 // 兄弟关节、祖先后代链及 Object 拷贝/移动赋值保留原图边且不成环。
@@ -133,10 +133,10 @@ void TestGraphEdgePreservingAssignments()
   TEST_ASSERT(visited == 2U);
   root.CalcForward();
   root.CalcCenterOfMass();
-  TEST_ASSERT(equal(root.cog.mass, 6.0));
-  TEST_ASSERT(equal(root.cog.position(0), 0.0));
-  TEST_ASSERT(equal(root.cog.position(1), 10.0 / 6.0));
-  TEST_ASSERT(equal(root.cog.position(2), 0.0));
+  TEST_ASSERT(Equal(root.cog.mass, 6.0));
+  TEST_ASSERT(Equal(root.cog.position(0), 0.0));
+  TEST_ASSERT(Equal(root.cog.position(1), 10.0 / 6.0));
+  TEST_ASSERT(Equal(root.cog.position(2), 0.0));
 
   Kinematic::StartPoint c_root(i1);
   Kinematic::Object c_mid(i2);
@@ -153,9 +153,9 @@ void TestGraphEdgePreservingAssignments()
   TEST_ASSERT(j2.parent == &c_mid && j2.child == &c_leaf);
   c_root.CalcForward();
   c_root.CalcCenterOfMass();
-  TEST_ASSERT(equal(c_root.cog.mass, 6.0));
-  TEST_ASSERT(equal(c_root.cog.position(0), (2.0 * 1.0 + 3.0 * 2.0) / 6.0));
-  TEST_ASSERT(equal(c_root.cog.position(1), 0.0));
+  TEST_ASSERT(Equal(c_root.cog.mass, 6.0));
+  TEST_ASSERT(Equal(c_root.cog.position(0), (2.0 * 1.0 + 3.0 * 2.0) / 6.0));
+  TEST_ASSERT(Equal(c_root.cog.position(1), 0.0));
 
   Kinematic::Joint detached_j(j1);
   TEST_ASSERT(detached_j.parent == nullptr && detached_j.child == nullptr);
@@ -178,7 +178,7 @@ void TestGraphEdgePreservingAssignments()
   c_root.CalcForward();
   c_root.CalcCenterOfMass();
   TEST_ASSERT(std::isfinite(c_root.cog.position(0)));
-  TEST_ASSERT(equal(c_root.cog.mass, 5.0));
+  TEST_ASSERT(Equal(c_root.cog.mass, 5.0));
 }
 
 // 不同关节数 EndPoint 之间的拷贝/移动构造与赋值不得跨拓扑共享或错用 IK 缓存

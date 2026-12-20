@@ -30,9 +30,9 @@
 namespace
 {
 
-constexpr size_t kFlashSize = 4096U;
-constexpr size_t kEraseSize = 512U;
-constexpr size_t kWriteSize = 16U;
+constexpr size_t FLASH_SIZE = 4096U;
+constexpr size_t ERASE_SIZE = 512U;
+constexpr size_t WRITE_SIZE = 16U;
 
 struct TempDir
 {
@@ -95,8 +95,8 @@ size_t CountTempArtifacts(const std::string& dir_path)
 
 void SeedErasedFlash(const std::string& path)
 {
-  LibXR::LinuxBinaryFileFlash<kFlashSize> seed(path, kEraseSize, kWriteSize);
-  TEST_ASSERT(seed.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+  LibXR::LinuxBinaryFileFlash<FLASH_SIZE> seed(path, ERASE_SIZE, WRITE_SIZE);
+  TEST_ASSERT(seed.Erase(0U, FLASH_SIZE) == LibXR::ErrorCode::OK);
 }
 
 LibXR::ErrorCode WriteFilled(LibXR::Flash& flash, size_t offset, size_t len, uint8_t val)
@@ -105,9 +105,9 @@ LibXR::ErrorCode WriteFilled(LibXR::Flash& flash, size_t offset, size_t len, uin
   return flash.Write(offset, LibXR::ConstRawData{buf.data(), buf.size()});
 }
 
-std::array<uint8_t, kFlashSize> MakeErasedImage()
+std::array<uint8_t, FLASH_SIZE> MakeErasedImage()
 {
-  std::array<uint8_t, kFlashSize> img{};
+  std::array<uint8_t, FLASH_SIZE> img{};
   img.fill(0xFFU);
   return img;
 }
@@ -115,13 +115,13 @@ std::array<uint8_t, kFlashSize> MakeErasedImage()
 void ExpectImageMatches(LibXR::Flash& flash, const std::string& path,
                         const uint8_t* expected)
 {
-  std::array<uint8_t, kFlashSize> mem{};
+  std::array<uint8_t, FLASH_SIZE> mem{};
   TEST_ASSERT(flash.Read(0U, LibXR::RawData{mem.data(), mem.size()}) ==
               LibXR::ErrorCode::OK);
-  TEST_ASSERT(std::memcmp(mem.data(), expected, kFlashSize) == 0);
+  TEST_ASSERT(std::memcmp(mem.data(), expected, FLASH_SIZE) == 0);
   const std::vector<uint8_t> disk = ReadRawDiskFile(path);
-  TEST_ASSERT(disk.size() == kFlashSize);
-  TEST_ASSERT(std::memcmp(disk.data(), expected, kFlashSize) == 0);
+  TEST_ASSERT(disk.size() == FLASH_SIZE);
+  TEST_ASSERT(std::memcmp(disk.data(), expected, FLASH_SIZE) == 0);
 }
 
 void ExpectReadFilled(LibXR::Flash& flash, size_t offset, size_t len, uint8_t val)
@@ -162,12 +162,12 @@ void TestNormalPersistenceAndReopen()
 {
   TempDir dir("persist");
   const std::string path = dir.path + "/flash.bin";
-  std::array<uint8_t, kFlashSize> expected = MakeErasedImage();
+  std::array<uint8_t, FLASH_SIZE> expected = MakeErasedImage();
 
   {
-    LibXR::LinuxBinaryFileFlash<kFlashSize> flash(path, kEraseSize, kWriteSize, false,
+    LibXR::LinuxBinaryFileFlash<FLASH_SIZE> flash(path, ERASE_SIZE, WRITE_SIZE, false,
                                                   true);
-    TEST_ASSERT(flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(flash.Erase(0U, FLASH_SIZE) == LibXR::ErrorCode::OK);
 
     std::array<uint8_t, 64U> block_a{};
     for (size_t i = 0U; i < block_a.size(); ++i)
@@ -185,11 +185,11 @@ void TestNormalPersistenceAndReopen()
   }
 
   {
-    LibXR::LinuxBinaryFileFlash<kFlashSize> reopened(path, kEraseSize, kWriteSize, false,
+    LibXR::LinuxBinaryFileFlash<FLASH_SIZE> reopened(path, ERASE_SIZE, WRITE_SIZE, false,
                                                      true);
     ExpectImageMatches(reopened, path, expected.data());
-    TEST_ASSERT(reopened.Erase(512U, kEraseSize) == LibXR::ErrorCode::OK);
-    std::memset(expected.data() + 512U, 0xFF, kEraseSize);
+    TEST_ASSERT(reopened.Erase(512U, ERASE_SIZE) == LibXR::ErrorCode::OK);
+    std::memset(expected.data() + 512U, 0xFF, ERASE_SIZE);
     ExpectImageMatches(reopened, path, expected.data());
     TEST_ASSERT(CountTempArtifacts(dir.path) == 0U);
   }
@@ -201,62 +201,62 @@ void TestFailuresBoundsAndReadOnlyTarget()
   {
     TempDir dir("bounds");
     const std::string path = dir.path + "/bounds.bin";
-    LibXR::LinuxBinaryFileFlash<kFlashSize> flash(path, kEraseSize, kWriteSize);
-    TEST_ASSERT(flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+    LibXR::LinuxBinaryFileFlash<FLASH_SIZE> flash(path, ERASE_SIZE, WRITE_SIZE);
+    TEST_ASSERT(flash.Erase(0U, FLASH_SIZE) == LibXR::ErrorCode::OK);
 
-    TEST_ASSERT(WriteFilled(flash, std::numeric_limits<size_t>::max() - 8U, kWriteSize,
+    TEST_ASSERT(WriteFilled(flash, std::numeric_limits<size_t>::max() - 8U, WRITE_SIZE,
                             0x5AU) == LibXR::ErrorCode::OUT_OF_RANGE);
-    TEST_ASSERT(flash.Erase(std::numeric_limits<size_t>::max() - kEraseSize + 1U,
-                            kEraseSize) == LibXR::ErrorCode::OUT_OF_RANGE);
-    TEST_ASSERT(flash.Write(0U, LibXR::ConstRawData{nullptr, kWriteSize}) ==
+    TEST_ASSERT(flash.Erase(std::numeric_limits<size_t>::max() - ERASE_SIZE + 1U,
+                            ERASE_SIZE) == LibXR::ErrorCode::OUT_OF_RANGE);
+    TEST_ASSERT(flash.Write(0U, LibXR::ConstRawData{nullptr, WRITE_SIZE}) ==
                 LibXR::ErrorCode::ARG_ERR);
-    TEST_ASSERT(WriteFilled(flash, 1U, kWriteSize, 0x5AU) == LibXR::ErrorCode::FAILED);
-    TEST_ASSERT(WriteFilled(flash, 0U, kWriteSize - 1U, 0x5AU) ==
+    TEST_ASSERT(WriteFilled(flash, 1U, WRITE_SIZE, 0x5AU) == LibXR::ErrorCode::FAILED);
+    TEST_ASSERT(WriteFilled(flash, 0U, WRITE_SIZE - 1U, 0x5AU) ==
                 LibXR::ErrorCode::FAILED);
-    std::array<uint8_t, kWriteSize> rbuf{};
+    std::array<uint8_t, WRITE_SIZE> rbuf{};
     TEST_ASSERT(flash.Read(std::numeric_limits<size_t>::max() - 8U,
-                           LibXR::RawData{rbuf.data(), kWriteSize}) ==
+                           LibXR::RawData{rbuf.data(), WRITE_SIZE}) ==
                 LibXR::ErrorCode::OUT_OF_RANGE);
-    TEST_ASSERT(flash.Read(kFlashSize, LibXR::RawData{rbuf.data(), kWriteSize}) ==
+    TEST_ASSERT(flash.Read(FLASH_SIZE, LibXR::RawData{rbuf.data(), WRITE_SIZE}) ==
                 LibXR::ErrorCode::OUT_OF_RANGE);
-    TEST_ASSERT(flash.Read(0U, LibXR::RawData{nullptr, kWriteSize}) ==
+    TEST_ASSERT(flash.Read(0U, LibXR::RawData{nullptr, WRITE_SIZE}) ==
                 LibXR::ErrorCode::ARG_ERR);
     TEST_ASSERT(flash.Read(0U, LibXR::RawData{nullptr, 0U}) == LibXR::ErrorCode::OK);
 
-    const std::array<uint8_t, kFlashSize> all_ff = MakeErasedImage();
+    const std::array<uint8_t, FLASH_SIZE> all_ff = MakeErasedImage();
     ExpectImageMatches(flash, path, all_ff.data());
 
-    LibXR::LinuxBinaryFileFlash<kFlashSize> bad_flash("/dev/null/flash_bad.bin",
-                                                      kEraseSize, kWriteSize);
+    LibXR::LinuxBinaryFileFlash<FLASH_SIZE> bad_flash("/dev/null/flash_bad.bin",
+                                                      ERASE_SIZE, WRITE_SIZE);
     TEST_ASSERT(bad_flash.Read(0U, LibXR::RawData{rbuf.data(), rbuf.size()}) ==
                 LibXR::ErrorCode::FAILED);
-    TEST_ASSERT(WriteFilled(bad_flash, 0U, kWriteSize, 0x5AU) ==
+    TEST_ASSERT(WriteFilled(bad_flash, 0U, WRITE_SIZE, 0x5AU) ==
                 LibXR::ErrorCode::FAILED);
-    TEST_ASSERT(bad_flash.Erase(0U, kEraseSize) == LibXR::ErrorCode::FAILED);
+    TEST_ASSERT(bad_flash.Erase(0U, ERASE_SIZE) == LibXR::ErrorCode::FAILED);
   }
 
   // 2) RLIMIT_FSIZE 写入中途失败：磁盘与内存均保持回滚前内容且无残留临时文件。
   {
     TempDir dir("rlimit");
     const std::string path = dir.path + "/rlimit.bin";
-    std::array<uint8_t, kFlashSize> baseline = MakeErasedImage();
+    std::array<uint8_t, FLASH_SIZE> baseline = MakeErasedImage();
     SeedErasedFlash(path);
     {
-      LibXR::LinuxBinaryFileFlash<kFlashSize> seed(path, kEraseSize, kWriteSize);
+      LibXR::LinuxBinaryFileFlash<FLASH_SIZE> seed(path, ERASE_SIZE, WRITE_SIZE);
       TEST_ASSERT(WriteFilled(seed, 0U, 64U, 0x42U) == LibXR::ErrorCode::OK);
       std::memset(baseline.data(), 0x42, 64U);
     }
 
-    LibXR::LinuxBinaryFileFlash<kFlashSize> flash(path, kEraseSize, kWriteSize);
+    LibXR::LinuxBinaryFileFlash<FLASH_SIZE> flash(path, ERASE_SIZE, WRITE_SIZE);
     struct rlimit old_limit{};
     TEST_ASSERT(::getrlimit(RLIMIT_FSIZE, &old_limit) == 0);
     void (*old_sigxfsz)(int) = std::signal(SIGXFSZ, SIG_IGN);
     struct rlimit small_limit = old_limit;
-    small_limit.rlim_cur = static_cast<rlim_t>(kFlashSize / 2U);
+    small_limit.rlim_cur = static_cast<rlim_t>(FLASH_SIZE / 2U);
     TEST_ASSERT(::setrlimit(RLIMIT_FSIZE, &small_limit) == 0);
 
     const LibXR::ErrorCode w_rc = WriteFilled(flash, 1024U, 64U, 0x12U);
-    const LibXR::ErrorCode e_rc = flash.Erase(0U, kEraseSize);
+    const LibXR::ErrorCode e_rc = flash.Erase(0U, ERASE_SIZE);
     TEST_ASSERT(::setrlimit(RLIMIT_FSIZE, &old_limit) == 0);
     (void)std::signal(SIGXFSZ, old_sigxfsz);
 
@@ -277,9 +277,9 @@ void TestFailuresBoundsAndReadOnlyTarget()
     const int rc = RunUnprivilegedChild(
         [&]() -> int
         {
-          LibXR::LinuxBinaryFileFlash<kFlashSize> ro_flash(ro_path, kEraseSize,
-                                                           kWriteSize);
-          return (WriteFilled(ro_flash, 0U, kWriteSize, 0x11U) ==
+          LibXR::LinuxBinaryFileFlash<FLASH_SIZE> ro_flash(ro_path, ERASE_SIZE,
+                                                           WRITE_SIZE);
+          return (WriteFilled(ro_flash, 0U, WRITE_SIZE, 0x11U) ==
                   LibXR::ErrorCode::FAILED)
                      ? 0
                      : 1;
@@ -300,8 +300,8 @@ void TestPathsSymlinksAndModes()
     SeedErasedFlash(path);
     TEST_ASSERT(::chmod(path.c_str(), 0640) == 0);
     const mode_t old_mask = ::umask(0077);
-    LibXR::LinuxBinaryFileFlash<kFlashSize> flash(path, kEraseSize, kWriteSize);
-    TEST_ASSERT(WriteFilled(flash, 0U, kWriteSize, 0x2BU) == LibXR::ErrorCode::OK);
+    LibXR::LinuxBinaryFileFlash<FLASH_SIZE> flash(path, ERASE_SIZE, WRITE_SIZE);
+    TEST_ASSERT(WriteFilled(flash, 0U, WRITE_SIZE, 0x2BU) == LibXR::ErrorCode::OK);
     (void)::umask(old_mask);
 
     struct stat st{};
@@ -312,10 +312,10 @@ void TestPathsSymlinksAndModes()
   // 2) 接近 NAME_MAX 的 250 字节长文件名读写与擦除。
   {
     const std::string long_path = dir.path + "/" + std::string(250U, 'a');
-    LibXR::LinuxBinaryFileFlash<kFlashSize> long_flash(long_path, kEraseSize, kWriteSize);
-    TEST_ASSERT(long_flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
-    TEST_ASSERT(WriteFilled(long_flash, 0U, kWriteSize, 0x7DU) == LibXR::ErrorCode::OK);
-    ExpectReadFilled(long_flash, 0U, kWriteSize, 0x7DU);
+    LibXR::LinuxBinaryFileFlash<FLASH_SIZE> long_flash(long_path, ERASE_SIZE, WRITE_SIZE);
+    TEST_ASSERT(long_flash.Erase(0U, FLASH_SIZE) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(WriteFilled(long_flash, 0U, WRITE_SIZE, 0x7DU) == LibXR::ErrorCode::OK);
+    ExpectReadFilled(long_flash, 0U, WRITE_SIZE, 0x7DU);
     TEST_ASSERT(CountTempArtifacts(dir.path) == 0U);
   }
 
@@ -328,18 +328,18 @@ void TestPathsSymlinksAndModes()
     TEST_ASSERT(::symlink(real_path.c_str(), abs_link.c_str()) == 0);
     TEST_ASSERT(::symlink("real.bin", rel_link.c_str()) == 0);
 
-    LibXR::LinuxBinaryFileFlash<kFlashSize> f_abs(abs_link, kEraseSize, kWriteSize);
-    TEST_ASSERT(WriteFilled(f_abs, 0U, kWriteSize, 0x5CU) == LibXR::ErrorCode::OK);
-    LibXR::LinuxBinaryFileFlash<kFlashSize> f_rel(rel_link, kEraseSize, kWriteSize);
-    TEST_ASSERT(WriteFilled(f_rel, kWriteSize, kWriteSize, 0x9EU) ==
+    LibXR::LinuxBinaryFileFlash<FLASH_SIZE> f_abs(abs_link, ERASE_SIZE, WRITE_SIZE);
+    TEST_ASSERT(WriteFilled(f_abs, 0U, WRITE_SIZE, 0x5CU) == LibXR::ErrorCode::OK);
+    LibXR::LinuxBinaryFileFlash<FLASH_SIZE> f_rel(rel_link, ERASE_SIZE, WRITE_SIZE);
+    TEST_ASSERT(WriteFilled(f_rel, WRITE_SIZE, WRITE_SIZE, 0x9EU) ==
                 LibXR::ErrorCode::OK);
 
     struct stat lst{};
     TEST_ASSERT(::lstat(abs_link.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode));
     TEST_ASSERT(::lstat(rel_link.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode));
-    std::array<uint8_t, kFlashSize> expected = MakeErasedImage();
-    std::memset(expected.data(), 0x5C, kWriteSize);
-    std::memset(expected.data() + kWriteSize, 0x9E, kWriteSize);
+    std::array<uint8_t, FLASH_SIZE> expected = MakeErasedImage();
+    std::memset(expected.data(), 0x5C, WRITE_SIZE);
+    std::memset(expected.data() + WRITE_SIZE, 0x9E, WRITE_SIZE);
     ExpectImageMatches(f_rel, real_path, expected.data());
   }
 
@@ -354,9 +354,9 @@ void TestPathsSymlinksAndModes()
     };
     for (const auto& p : bad_paths)
     {
-      LibXR::LinuxBinaryFileFlash<kFlashSize> bad(p, kEraseSize, kWriteSize);
-      TEST_ASSERT(bad.Erase(0U, kFlashSize) == LibXR::ErrorCode::FAILED);
-      TEST_ASSERT(WriteFilled(bad, 0U, kWriteSize, 0x33U) == LibXR::ErrorCode::FAILED);
+      LibXR::LinuxBinaryFileFlash<FLASH_SIZE> bad(p, ERASE_SIZE, WRITE_SIZE);
+      TEST_ASSERT(bad.Erase(0U, FLASH_SIZE) == LibXR::ErrorCode::FAILED);
+      TEST_ASSERT(WriteFilled(bad, 0U, WRITE_SIZE, 0x33U) == LibXR::ErrorCode::FAILED);
     }
     struct stat lst{};
     TEST_ASSERT(::lstat((dir.path + "/missing_target.bin").c_str(), &lst) != 0 &&
@@ -371,15 +371,15 @@ void TestPathsSymlinksAndModes()
     TEST_ASSERT(::getcwd(saved_cwd, sizeof(saved_cwd)) != nullptr);
 
     TEST_ASSERT(::chdir(dir_a.path.c_str()) == 0);
-    LibXR::LinuxBinaryFileFlash<kFlashSize> rel_flash("rel.bin", kEraseSize, kWriteSize);
-    TEST_ASSERT(rel_flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
+    LibXR::LinuxBinaryFileFlash<FLASH_SIZE> rel_flash("rel.bin", ERASE_SIZE, WRITE_SIZE);
+    TEST_ASSERT(rel_flash.Erase(0U, FLASH_SIZE) == LibXR::ErrorCode::OK);
 
     TEST_ASSERT(::chdir(dir_b.path.c_str()) == 0);
-    TEST_ASSERT(WriteFilled(rel_flash, 0U, kWriteSize, 0x83U) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(WriteFilled(rel_flash, 0U, WRITE_SIZE, 0x83U) == LibXR::ErrorCode::OK);
     TEST_ASSERT(::chdir(saved_cwd) == 0);
 
-    std::array<uint8_t, kFlashSize> expected = MakeErasedImage();
-    std::memset(expected.data(), 0x83, kWriteSize);
+    std::array<uint8_t, FLASH_SIZE> expected = MakeErasedImage();
+    std::memset(expected.data(), 0x83, WRITE_SIZE);
     ExpectImageMatches(rel_flash, dir_a.path + "/rel.bin", expected.data());
     struct stat st_b{};
     TEST_ASSERT(::lstat((dir_b.path + "/rel.bin").c_str(), &st_b) != 0 &&
@@ -394,9 +394,9 @@ void TestPathsSymlinksAndModes()
     TEST_ASSERT(::chmod(sgid_dir.path.c_str(), 02755) == 0);
 
     const std::string sgid_file = sgid_dir.path + "/sgid.bin";
-    LibXR::LinuxBinaryFileFlash<kFlashSize> flash(sgid_file, kEraseSize, kWriteSize);
-    TEST_ASSERT(flash.Erase(0U, kFlashSize) == LibXR::ErrorCode::OK);
-    TEST_ASSERT(WriteFilled(flash, 0U, kWriteSize, 0x4DU) == LibXR::ErrorCode::OK);
+    LibXR::LinuxBinaryFileFlash<FLASH_SIZE> flash(sgid_file, ERASE_SIZE, WRITE_SIZE);
+    TEST_ASSERT(flash.Erase(0U, FLASH_SIZE) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(WriteFilled(flash, 0U, WRITE_SIZE, 0x4DU) == LibXR::ErrorCode::OK);
     struct stat f_st{};
     TEST_ASSERT(::stat(sgid_file.c_str(), &f_st) == 0);
     TEST_ASSERT(f_st.st_gid == d_st.st_gid);
@@ -416,9 +416,9 @@ void TestPathsSymlinksAndModes()
     const int rc = RunUnprivilegedChild(
         [&]() -> int
         {
-          LibXR::LinuxBinaryFileFlash<kFlashSize> xw_flash(xw_file, kEraseSize,
-                                                           kWriteSize);
-          std::array<uint8_t, kWriteSize> xw_buf{};
+          LibXR::LinuxBinaryFileFlash<FLASH_SIZE> xw_flash(xw_file, ERASE_SIZE,
+                                                           WRITE_SIZE);
+          std::array<uint8_t, WRITE_SIZE> xw_buf{};
           if (xw_flash.Read(0U, LibXR::RawData{xw_buf.data(), xw_buf.size()}) !=
               LibXR::ErrorCode::OK)
           {
@@ -431,7 +431,7 @@ void TestPathsSymlinksAndModes()
               return 4;
             }
           }
-          return (WriteFilled(xw_flash, 0U, kWriteSize, 0x6AU) == LibXR::ErrorCode::OK)
+          return (WriteFilled(xw_flash, 0U, WRITE_SIZE, 0x6AU) == LibXR::ErrorCode::OK)
                      ? 0
                      : 5;
         });

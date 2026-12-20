@@ -20,74 +20,75 @@ namespace FieldSelection
 [[nodiscard]] consteval FormatType SelectFormatType(const Conversion& conversion,
                                                     FormatArgumentRule rule)
 {
-  if (conversion.length == Length::LongDouble)
+  if (conversion.length == Length::LONG_DOUBLE)
   {
-    if (conversion.type == ValueKind::FloatFixed)
+    if (conversion.type == ValueKind::FLOAT_FIXED)
     {
-      return FormatType::LongDoubleFixed;
+      return FormatType::LONG_DOUBLE_FIXED;
     }
-    if (conversion.type == ValueKind::FloatScientific)
+    if (conversion.type == ValueKind::FLOAT_SCIENTIFIC)
     {
-      return FormatType::LongDoubleScientific;
+      return FormatType::LONG_DOUBLE_SCIENTIFIC;
     }
-    if (conversion.type == ValueKind::FloatGeneral)
+    if (conversion.type == ValueKind::FLOAT_GENERAL)
     {
-      return FormatType::LongDoubleGeneral;
+      return FormatType::LONG_DOUBLE_GENERAL;
     }
   }
 
-  if (conversion.type == ValueKind::Signed)
+  if (conversion.type == ValueKind::SIGNED)
   {
-    return RuleUses64BitStorage(rule) ? FormatType::Signed64 : FormatType::Signed32;
+    return RuleUses64BitStorage(rule) ? FormatType::SIGNED64 : FormatType::SIGNED32;
   }
-  if (conversion.type == ValueKind::Unsigned)
+  if (conversion.type == ValueKind::UNSIGNED)
   {
-    return RuleUses64BitStorage(rule) ? FormatType::Unsigned64 : FormatType::Unsigned32;
+    return RuleUses64BitStorage(rule) ? FormatType::UNSIGNED64 : FormatType::UNSIGNED32;
   }
-  if (conversion.type == ValueKind::Binary)
+  if (conversion.type == ValueKind::BINARY)
   {
-    return RuleUses64BitStorage(rule) ? FormatType::Binary64 : FormatType::Binary32;
+    return RuleUses64BitStorage(rule) ? FormatType::BINARY64 : FormatType::BINARY32;
   }
-  if (conversion.type == ValueKind::Octal)
+  if (conversion.type == ValueKind::OCTAL)
   {
-    return RuleUses64BitStorage(rule) ? FormatType::Octal64 : FormatType::Octal32;
+    return RuleUses64BitStorage(rule) ? FormatType::OCTAL64 : FormatType::OCTAL32;
   }
-  if (conversion.type == ValueKind::HexLower)
+  if (conversion.type == ValueKind::HEX_LOWER)
   {
-    return RuleUses64BitStorage(rule) ? FormatType::HexLower64 : FormatType::HexLower32;
+    return RuleUses64BitStorage(rule) ? FormatType::HEX_LOWER64 : FormatType::HEX_LOWER32;
   }
-  if (conversion.type == ValueKind::HexUpper)
+  if (conversion.type == ValueKind::HEX_UPPER)
   {
-    return RuleUses64BitStorage(rule) ? FormatType::HexUpper64 : FormatType::HexUpper32;
+    return RuleUses64BitStorage(rule) ? FormatType::HEX_UPPER64 : FormatType::HEX_UPPER32;
   }
 
   switch (conversion.type)
   {
-    case ValueKind::Pointer:
-      return FormatType::Pointer;
-    case ValueKind::Character:
-      return FormatType::Character;
-    case ValueKind::String:
-      return FormatType::String;
-    case ValueKind::FloatFixed:
-      return UsesDoubleFloatStorage() ? FormatType::DoubleFixed : FormatType::FloatFixed;
-    case ValueKind::FloatScientific:
-      return UsesDoubleFloatStorage() ? FormatType::DoubleScientific
-                                      : FormatType::FloatScientific;
-    case ValueKind::FloatGeneral:
-      return UsesDoubleFloatStorage() ? FormatType::DoubleGeneral
-                                      : FormatType::FloatGeneral;
-    case ValueKind::None:
-    case ValueKind::Signed:
-    case ValueKind::Unsigned:
-    case ValueKind::Binary:
-    case ValueKind::Octal:
-    case ValueKind::HexLower:
-    case ValueKind::HexUpper:
-      return FormatType::End;
+    case ValueKind::POINTER:
+      return FormatType::POINTER;
+    case ValueKind::CHARACTER:
+      return FormatType::CHARACTER;
+    case ValueKind::STRING:
+      return FormatType::STRING;
+    case ValueKind::FLOAT_FIXED:
+      return UsesDoubleFloatStorage() ? FormatType::DOUBLE_FIXED
+                                      : FormatType::FLOAT_FIXED;
+    case ValueKind::FLOAT_SCIENTIFIC:
+      return UsesDoubleFloatStorage() ? FormatType::DOUBLE_SCIENTIFIC
+                                      : FormatType::FLOAT_SCIENTIFIC;
+    case ValueKind::FLOAT_GENERAL:
+      return UsesDoubleFloatStorage() ? FormatType::DOUBLE_GENERAL
+                                      : FormatType::FLOAT_GENERAL;
+    case ValueKind::NONE:
+    case ValueKind::SIGNED:
+    case ValueKind::UNSIGNED:
+    case ValueKind::BINARY:
+    case ValueKind::OCTAL:
+    case ValueKind::HEX_LOWER:
+    case ValueKind::HEX_UPPER:
+      return FormatType::END;
   }
 
-  return FormatType::End;
+  return FormatType::END;
 }
 
 /**
@@ -108,44 +109,44 @@ inline void InvalidPackKindType() noexcept {}
 {
   switch (type)
   {
-    case FormatType::Signed32:
+    case FormatType::SIGNED32:
       return FormatPackKind::I32;
-    case FormatType::Signed64:
+    case FormatType::SIGNED64:
       return FormatPackKind::I64;
-    case FormatType::Unsigned32:
-    case FormatType::Binary32:
-    case FormatType::Octal32:
-    case FormatType::HexLower32:
-    case FormatType::HexUpper32:
+    case FormatType::UNSIGNED32:
+    case FormatType::BINARY32:
+    case FormatType::OCTAL32:
+    case FormatType::HEX_LOWER32:
+    case FormatType::HEX_UPPER32:
       return FormatPackKind::U32;
-    case FormatType::Unsigned64:
-    case FormatType::Binary64:
-    case FormatType::Octal64:
-    case FormatType::HexLower64:
-    case FormatType::HexUpper64:
+    case FormatType::UNSIGNED64:
+    case FormatType::BINARY64:
+    case FormatType::OCTAL64:
+    case FormatType::HEX_LOWER64:
+    case FormatType::HEX_UPPER64:
       return FormatPackKind::U64;
-    case FormatType::Pointer:
-      return FormatPackKind::Pointer;
-    case FormatType::Character:
-      return FormatPackKind::Character;
-    case FormatType::String:
-      return FormatPackKind::StringView;
-    case FormatType::FloatFixed:
-    case FormatType::FloatScientific:
-    case FormatType::FloatGeneral:
+    case FormatType::POINTER:
+      return FormatPackKind::POINTER;
+    case FormatType::CHARACTER:
+      return FormatPackKind::CHARACTER;
+    case FormatType::STRING:
+      return FormatPackKind::STRING_VIEW;
+    case FormatType::FLOAT_FIXED:
+    case FormatType::FLOAT_SCIENTIFIC:
+    case FormatType::FLOAT_GENERAL:
       return FormatPackKind::F32;
-    case FormatType::DoubleFixed:
-    case FormatType::DoubleScientific:
-    case FormatType::DoubleGeneral:
+    case FormatType::DOUBLE_FIXED:
+    case FormatType::DOUBLE_SCIENTIFIC:
+    case FormatType::DOUBLE_GENERAL:
       return FormatPackKind::F64;
-    case FormatType::LongDoubleFixed:
-    case FormatType::LongDoubleScientific:
-    case FormatType::LongDoubleGeneral:
-      return FormatPackKind::LongDouble;
-    case FormatType::End:
-    case FormatType::TextInline:
-    case FormatType::TextRef:
-    case FormatType::TextSpace:
+    case FormatType::LONG_DOUBLE_FIXED:
+    case FormatType::LONG_DOUBLE_SCIENTIFIC:
+    case FormatType::LONG_DOUBLE_GENERAL:
+      return FormatPackKind::LONG_DOUBLE;
+    case FormatType::END:
+    case FormatType::TEXT_INLINE:
+    case FormatType::TEXT_REF:
+    case FormatType::TEXT_SPACE:
       InvalidPackKindType();
       return FormatPackKind::U32;
   }
@@ -164,68 +165,68 @@ inline void InvalidPackKindType() noexcept {}
 [[nodiscard]] consteval FormatArgumentRule SelectArgumentRule(
     const Conversion& conversion)
 {
-  if (conversion.type == ValueKind::Signed)
+  if (conversion.type == ValueKind::SIGNED)
   {
-    return RuleFromTable(signed_rules, conversion.length);
+    return RuleFromTable(SIGNED_RULES, conversion.length);
   }
 
   if (IsUnsignedType(conversion.type))
   {
-    return RuleFromTable(unsigned_rules, conversion.length);
+    return RuleFromTable(UNSIGNED_RULES, conversion.length);
   }
 
   switch (conversion.type)
   {
-    case ValueKind::Pointer:
-      return FormatArgumentRule::Pointer;
-    case ValueKind::Character:
-      return FormatArgumentRule::Character;
-    case ValueKind::String:
-      return FormatArgumentRule::String;
-    case ValueKind::FloatFixed:
-    case ValueKind::FloatScientific:
-    case ValueKind::FloatGeneral:
-      return (conversion.length == Length::LongDouble) ? FormatArgumentRule::LongDouble
-                                                       : FormatArgumentRule::Float;
-    case ValueKind::None:
-    case ValueKind::Signed:
-    case ValueKind::Unsigned:
-    case ValueKind::Binary:
-    case ValueKind::Octal:
-    case ValueKind::HexLower:
-    case ValueKind::HexUpper:
+    case ValueKind::POINTER:
+      return FormatArgumentRule::POINTER;
+    case ValueKind::CHARACTER:
+      return FormatArgumentRule::CHARACTER;
+    case ValueKind::STRING:
+      return FormatArgumentRule::STRING;
+    case ValueKind::FLOAT_FIXED:
+    case ValueKind::FLOAT_SCIENTIFIC:
+    case ValueKind::FLOAT_GENERAL:
+      return (conversion.length == Length::LONG_DOUBLE) ? FormatArgumentRule::LONG_DOUBLE
+                                                        : FormatArgumentRule::FLOAT;
+    case ValueKind::NONE:
+    case ValueKind::SIGNED:
+    case ValueKind::UNSIGNED:
+    case ValueKind::BINARY:
+    case ValueKind::OCTAL:
+    case ValueKind::HEX_LOWER:
+    case ValueKind::HEX_UPPER:
       break;
   }
 
-  return FormatArgumentRule::None;
+  return FormatArgumentRule::NONE;
 }
 
 /**
  * @brief 在解析后校验与目标相关的格式选择约束 / Validates target-dependent
  * format-selection constraints after parsing.
  * @param conversion 已解析的 printf 转换项 / Parsed printf conversion.
- * @return 当前目标与配置允许该转换时返回 `Error::None`；否则返回首个目标相关错误。
- *         Returns `Error::None` when the conversion is legal on the current
+ * @return 当前目标与配置允许该转换时返回 `Error::NONE`；否则返回首个目标相关错误。
+ *         Returns `Error::NONE` when the conversion is legal on the current
  *         target/profile, otherwise the first target-dependent error.
  */
 [[nodiscard]] consteval Error ValidateConversion(const Conversion& conversion)
 {
-  if ((conversion.type == ValueKind::FloatFixed ||
-       conversion.type == ValueKind::FloatScientific ||
-       conversion.type == ValueKind::FloatGeneral) &&
-      conversion.has_precision && conversion.precision > Config::max_float_precision)
+  if ((conversion.type == ValueKind::FLOAT_FIXED ||
+       conversion.type == ValueKind::FLOAT_SCIENTIFIC ||
+       conversion.type == ValueKind::FLOAT_GENERAL) &&
+      conversion.has_precision && conversion.precision > Config::MAX_FLOAT_PRECISION)
   {
-    return Error::FloatPrecisionLimitExceeded;
+    return Error::FLOAT_PRECISION_LIMIT_EXCEEDED;
   }
 
-  if ((conversion.type == ValueKind::Signed || IsUnsignedType(conversion.type)) &&
+  if ((conversion.type == ValueKind::SIGNED || IsUnsignedType(conversion.type)) &&
       RuleUses64BitStorage(SelectArgumentRule(conversion)) &&
-      !Config::enable_integer_64bit)
+      !Config::ENABLE_INTEGER_64BIT)
   {
-    return Error::InvalidLength;
+    return Error::INVALID_LENGTH;
   }
 
-  return Error::None;
+  return Error::NONE;
 }
 
 /**

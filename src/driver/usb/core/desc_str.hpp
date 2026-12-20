@@ -300,7 +300,7 @@ class DescriptorStrings
     return true;
   }
 
-  const size_t LANG_NUM;              ///< 已注册语言数量 / Registered language count
+  const size_t lang_num_;             ///< 已注册语言数量 / Registered language count
   uint16_t* header_;                  ///< 语言ID描述符头部 / LangID descriptor header
   uint16_t* land_id_;                 ///< 语言ID数组 / LangID array
   const LanguagePack** string_list_;  ///< 多语言包指针表 / LanguagePack pointer table

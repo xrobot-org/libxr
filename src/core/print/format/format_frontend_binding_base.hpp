@@ -23,45 +23,45 @@ template <typename Arg>
 
   if constexpr (std::is_same_v<Decayed, bool>)
   {
-    return ArgumentSummary{.kind = ArgumentKind::Bool};
+    return ArgumentSummary{.kind = ArgumentKind::BOOL};
   }
   else if constexpr (std::is_same_v<Decayed, char>)
   {
-    return ArgumentSummary{.kind = ArgumentKind::Character};
+    return ArgumentSummary{.kind = ArgumentKind::CHARACTER};
   }
-  else if constexpr (Traits::is_string_like)
+  else if constexpr (Traits::IS_STRING_LIKE)
   {
-    return ArgumentSummary{.kind = ArgumentKind::String};
+    return ArgumentSummary{.kind = ArgumentKind::STRING};
   }
-  else if constexpr (Traits::is_pointer_like)
+  else if constexpr (Traits::IS_POINTER_LIKE)
   {
-    return ArgumentSummary{.kind = ArgumentKind::Pointer};
+    return ArgumentSummary{.kind = ArgumentKind::POINTER};
   }
-  else if constexpr (Traits::is_signed_integer)
+  else if constexpr (Traits::IS_SIGNED_INTEGER)
   {
     return ArgumentSummary{
-        .kind = ArgumentKind::Signed,
+        .kind = ArgumentKind::SIGNED,
         .uses_64bit_storage = sizeof(Normalized) > sizeof(int32_t),
     };
   }
-  else if constexpr (Traits::is_unsigned_integer)
+  else if constexpr (Traits::IS_UNSIGNED_INTEGER)
   {
     return ArgumentSummary{
-        .kind = ArgumentKind::Unsigned,
+        .kind = ArgumentKind::UNSIGNED,
         .uses_64bit_storage = sizeof(Normalized) > sizeof(uint32_t),
     };
   }
   else if constexpr (std::is_same_v<Decayed, float>)
   {
-    return ArgumentSummary{.kind = ArgumentKind::Float32};
+    return ArgumentSummary{.kind = ArgumentKind::FLOAT32};
   }
   else if constexpr (std::is_same_v<Decayed, double>)
   {
-    return ArgumentSummary{.kind = ArgumentKind::Float64};
+    return ArgumentSummary{.kind = ArgumentKind::FLOAT64};
   }
   else if constexpr (std::is_same_v<Decayed, long double>)
   {
-    return ArgumentSummary{.kind = ArgumentKind::LongDouble};
+    return ArgumentSummary{.kind = ArgumentKind::LONG_DOUBLE};
   }
   else
   {
@@ -117,33 +117,33 @@ template <typename... Args>
 [[nodiscard]] constexpr uint8_t BuildFlags(const ParsedField& parsed, bool upper_case)
 {
   uint8_t flags = 0;
-  if (parsed.align == Align::Left)
+  if (parsed.align == Align::LEFT)
   {
-    flags |= static_cast<uint8_t>(FormatFlag::LeftAlign);
+    flags |= static_cast<uint8_t>(FormatFlag::LEFT_ALIGN);
   }
-  if (parsed.align == Align::Center)
+  if (parsed.align == Align::CENTER)
   {
-    flags |= static_cast<uint8_t>(FormatFlag::CenterAlign);
+    flags |= static_cast<uint8_t>(FormatFlag::CENTER_ALIGN);
   }
   if (parsed.force_sign)
   {
-    flags |= static_cast<uint8_t>(FormatFlag::ForceSign);
+    flags |= static_cast<uint8_t>(FormatFlag::FORCE_SIGN);
   }
   if (parsed.space_sign)
   {
-    flags |= static_cast<uint8_t>(FormatFlag::SpaceSign);
+    flags |= static_cast<uint8_t>(FormatFlag::SPACE_SIGN);
   }
   if (parsed.alternate)
   {
-    flags |= static_cast<uint8_t>(FormatFlag::Alternate);
+    flags |= static_cast<uint8_t>(FormatFlag::ALTERNATE);
   }
-  if (parsed.zero_pad && parsed.align == Align::None)
+  if (parsed.zero_pad && parsed.align == Align::NONE)
   {
-    flags |= static_cast<uint8_t>(FormatFlag::ZeroPad);
+    flags |= static_cast<uint8_t>(FormatFlag::ZERO_PAD);
   }
   if (upper_case)
   {
-    flags |= static_cast<uint8_t>(FormatFlag::UpperCase);
+    flags |= static_cast<uint8_t>(FormatFlag::UPPER_CASE);
   }
   return flags;
 }
@@ -166,7 +166,7 @@ template <typename... Args>
   return FormatField{
       .type = type,
       .pack = pack,
-      .rule = FormatArgumentRule::None,
+      .rule = FormatArgumentRule::NONE,
       .flags = BuildFlags(parsed, upper_case),
       .fill = parsed.fill,
       .width = parsed.width,
@@ -209,15 +209,15 @@ template <typename... Args>
  */
 [[nodiscard]] constexpr char DefaultFloatPresentation()
 {
-  if (Config::enable_float_general)
+  if (Config::ENABLE_FLOAT_GENERAL)
   {
     return 'g';
   }
-  if (Config::enable_float_fixed)
+  if (Config::ENABLE_FLOAT_FIXED)
   {
     return 'f';
   }
-  if (Config::enable_float_scientific)
+  if (Config::ENABLE_FLOAT_SCIENTIFIC)
   {
     return 'e';
   }

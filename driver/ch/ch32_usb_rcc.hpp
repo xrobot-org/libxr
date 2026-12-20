@@ -103,7 +103,7 @@ constexpr bool TryGetUsbHsPllConfigForHse(uint32_t hse_hz, UsbHsPllConfig& cfg)
   // USBHS 合法参考时钟是离散集合，精确表更容易审计。
   // Keep this as an explicit lookup table instead of inferring combinations dynamically;
   // legal USBHS reference clocks are discrete and easier to audit in table form.
-  constexpr UsbHsPllTableEntry table[] = {
+  constexpr UsbHsPllTableEntry TABLE[] = {
       {3000000u, RCC_USBPLL_Div1, RCC_USBHSPLLCKREFCLK_3M},
       {4000000u, RCC_USBPLL_Div1, RCC_USBHSPLLCKREFCLK_4M},
       {5000000u, RCC_USBPLL_Div1, RCC_USBHSPLLCKREFCLK_5M},
@@ -129,7 +129,7 @@ constexpr bool TryGetUsbHsPllConfigForHse(uint32_t hse_hz, UsbHsPllConfig& cfg)
       {64000000u, RCC_USBPLL_Div8, RCC_USBHSPLLCKREFCLK_8M},
   };
 
-  for (const auto& entry : table)
+  for (const auto& entry : TABLE)
   {
     if (entry.hse_hz != hse_hz)
     {
@@ -150,14 +150,14 @@ inline void ConfigureUsbHsPhyFromHse()
   // The USBHS PHY path uses an HSE -> (divider, ref clock) lookup so the
   // legal combinations stay explicit and auditable.
   UsbHsPllConfig cfg = {};
-  constexpr uint32_t hse_hz = static_cast<uint32_t>(HSE_VALUE);
-  constexpr bool hse_supported = []
+  constexpr uint32_t HSE_HZ = static_cast<uint32_t>(HSE_VALUE);
+  constexpr bool HSE_SUPPORTED = []
   {
     UsbHsPllConfig probe = {};
-    return TryGetUsbHsPllConfigForHse(hse_hz, probe);
+    return TryGetUsbHsPllConfigForHse(HSE_HZ, probe);
   }();
-  static_assert(hse_supported, "HSE_VALUE is not a legal USBHS PHY PLL reference clock");
-  (void)TryGetUsbHsPllConfigForHse(hse_hz, cfg);
+  static_assert(HSE_SUPPORTED, "HSE_VALUE is not a legal USBHS PHY PLL reference clock");
+  (void)TryGetUsbHsPllConfigForHse(HSE_HZ, cfg);
 
   RCC_USBHSPLLCLKConfig(RCC_HSBHSPLLCLKSource_HSE);
   RCC_USBHSConfig(cfg.divider_cfg);

@@ -79,8 +79,8 @@ class PID
     }
 
     // Compute error
-    const Scalar ERR = param_.cycle ? (CycleValue<Scalar>(sp) - fb) : (sp - fb);
-    const Scalar E_K = ERR * param_.k;
+    const Scalar err = param_.cycle ? (CycleValue<Scalar>(sp) - fb) : (sp - fb);
+    const Scalar e_k = err * param_.k;
 
     // Derivative from feedback change (scaled by k)
     Scalar fb_dot = (fb - last_fb_) / dt;
@@ -96,7 +96,7 @@ class PID
     }
 
     // Compute PD
-    const Scalar OUTPUT_PD = (E_K * param_.p) - (fb_d_k * param_.d);
+    const Scalar output_pd = (e_k * param_.p) - (fb_d_k * param_.d);
 
     // -------------------------------
     // Integrator update: anti-windup + allow unwind
@@ -104,7 +104,7 @@ class PID
     // -------------------------------
     if (param_.i > PID_SIGMA && param_.i_limit > PID_SIGMA)
     {
-      Scalar i_candidate = i_ + E_K * dt;
+      Scalar i_candidate = i_ + e_k * dt;
 
       if (std::isfinite(i_candidate))
       {
@@ -116,22 +116,22 @@ class PID
         // Output-limit-aware gating (windup prevention + unwind)
         if (param_.out_limit > PID_SIGMA)
         {
-          const Scalar OUT_BEFORE = OUTPUT_PD + (i_ * param_.i) + feed_forward_;
-          const Scalar OUT_AFTER = OUTPUT_PD + (i_candidate * param_.i) + feed_forward_;
+          const Scalar out_before = output_pd + (i_ * param_.i) + feed_forward_;
+          const Scalar out_after = output_pd + (i_candidate * param_.i) + feed_forward_;
 
-          if (std::isfinite(OUT_BEFORE) && std::isfinite(OUT_AFTER))
+          if (std::isfinite(out_before) && std::isfinite(out_after))
           {
-            const bool BEFORE_SAT = (std::abs(OUT_BEFORE) > param_.out_limit);
-            const bool AFTER_SAT = (std::abs(OUT_AFTER) > param_.out_limit);
+            const bool before_sat = (std::abs(out_before) > param_.out_limit);
+            const bool after_sat = (std::abs(out_after) > param_.out_limit);
 
-            if (AFTER_SAT)
+            if (after_sat)
             {
               // If saturated (or would be), only allow integral update if it reduces
               // saturation magnitude
               // - If not saturated before but would saturate after: reject (prevent
               // windup)
               // - If already saturated: allow only if |out_after| < |out_before| (unwind)
-              accept = BEFORE_SAT && (std::abs(OUT_AFTER) < std::abs(OUT_BEFORE));
+              accept = before_sat && (std::abs(out_after) < std::abs(out_before));
             }
           }
           else
@@ -152,17 +152,17 @@ class PID
       i_ = Scalar(0);
     }
 
-    const Scalar I_OUT = i_ * param_.i;
+    const Scalar i_out = i_ * param_.i;
 
     // Apply output limits
-    Scalar output = OUTPUT_PD + I_OUT + feed_forward_;
+    Scalar output = output_pd + i_out + feed_forward_;
     if (std::isfinite(output) && param_.out_limit > PID_SIGMA)
     {
       output = std::clamp(output, -param_.out_limit, param_.out_limit);
     }
 
     // Store states
-    last_err_ = ERR;
+    last_err_ = err;
     last_fb_ = fb;  // store raw feedback
     last_out_ = output;
     last_der_ = fb_d_k;  // store scaled derivative: k * d(fb)/dt
@@ -195,8 +195,8 @@ class PID
     }
 
     // Compute error
-    const Scalar ERR = param_.cycle ? (CycleValue<Scalar>(sp) - fb) : (sp - fb);
-    const Scalar E_K = ERR * param_.k;
+    const Scalar err = param_.cycle ? (CycleValue<Scalar>(sp) - fb) : (sp - fb);
+    const Scalar e_k = err * param_.k;
 
     // Use externally provided derivative (scaled by k)
     Scalar fb_d_k = fb_dot * param_.k;
@@ -206,7 +206,7 @@ class PID
     }
 
     // Compute PD
-    const Scalar OUTPUT_PD = (E_K * param_.p) - (fb_d_k * param_.d);
+    const Scalar output_pd = (e_k * param_.p) - (fb_d_k * param_.d);
 
     // -------------------------------
     // Integrator update: anti-windup + allow unwind
@@ -214,7 +214,7 @@ class PID
     // -------------------------------
     if (param_.i > PID_SIGMA && param_.i_limit > PID_SIGMA)
     {
-      Scalar i_candidate = i_ + E_K * dt;
+      Scalar i_candidate = i_ + e_k * dt;
 
       if (std::isfinite(i_candidate))
       {
@@ -225,17 +225,17 @@ class PID
 
         if (param_.out_limit > PID_SIGMA)
         {
-          const Scalar OUT_BEFORE = OUTPUT_PD + (i_ * param_.i) + feed_forward_;
-          const Scalar OUT_AFTER = OUTPUT_PD + (i_candidate * param_.i) + feed_forward_;
+          const Scalar out_before = output_pd + (i_ * param_.i) + feed_forward_;
+          const Scalar out_after = output_pd + (i_candidate * param_.i) + feed_forward_;
 
-          if (std::isfinite(OUT_BEFORE) && std::isfinite(OUT_AFTER))
+          if (std::isfinite(out_before) && std::isfinite(out_after))
           {
-            const bool BEFORE_SAT = (std::abs(OUT_BEFORE) > param_.out_limit);
-            const bool AFTER_SAT = (std::abs(OUT_AFTER) > param_.out_limit);
+            const bool before_sat = (std::abs(out_before) > param_.out_limit);
+            const bool after_sat = (std::abs(out_after) > param_.out_limit);
 
-            if (AFTER_SAT)
+            if (after_sat)
             {
-              accept = BEFORE_SAT && (std::abs(OUT_AFTER) < std::abs(OUT_BEFORE));
+              accept = before_sat && (std::abs(out_after) < std::abs(out_before));
             }
           }
           else
@@ -256,17 +256,17 @@ class PID
       i_ = Scalar(0);
     }
 
-    const Scalar I_OUT = i_ * param_.i;
+    const Scalar i_out = i_ * param_.i;
 
     // Apply output limits
-    Scalar output = OUTPUT_PD + I_OUT + feed_forward_;
+    Scalar output = output_pd + i_out + feed_forward_;
     if (std::isfinite(output) && param_.out_limit > PID_SIGMA)
     {
       output = std::clamp(output, -param_.out_limit, param_.out_limit);
     }
 
     // Store states
-    last_err_ = ERR;
+    last_err_ = err;
     last_fb_ = fb;  // store raw feedback
     last_out_ = output;
     last_der_ = fb_d_k;  // store scaled derivative: k * d(fb)/dt

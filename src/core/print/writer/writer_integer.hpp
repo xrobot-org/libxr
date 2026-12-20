@@ -36,13 +36,13 @@ consteval size_t Writer::UnsignedDigitCapacity()
 template <uint8_t Base, bool UpperCase, size_t N, std::unsigned_integral UInt>
 size_t Writer::AppendUnsigned(char (&out)[N], UInt value)
 {
-  constexpr char lower_digits[] = "0123456789abcdef";
-  constexpr char upper_digits[] = "0123456789ABCDEF";
+  constexpr char LOWER_DIGITS[] = "0123456789abcdef";
+  constexpr char UPPER_DIGITS[] = "0123456789ABCDEF";
   static_assert(
       N >= UnsignedDigitCapacity<UInt, Base>(),
       "LibXR::Print::Writer digit buffer is too small for the selected integer type");
 
-  const char* digits = UpperCase ? upper_digits : lower_digits;
+  const char* digits = UpperCase ? UPPER_DIGITS : LOWER_DIGITS;
   char reverse[UnsignedDigitCapacity<UInt, Base>()];
   size_t count = 0;
 
@@ -121,15 +121,15 @@ constexpr std::string_view Writer::IntegerPrefix(FormatType type, const Spec& sp
   {
     return {};
   }
-  if (type == FormatType::HexLower32 || type == FormatType::HexLower64)
+  if (type == FormatType::HEX_LOWER32 || type == FormatType::HEX_LOWER64)
   {
     return "0x";
   }
-  if (type == FormatType::HexUpper32 || type == FormatType::HexUpper64)
+  if (type == FormatType::HEX_UPPER32 || type == FormatType::HEX_UPPER64)
   {
     return "0X";
   }
-  if (type == FormatType::Binary32 || type == FormatType::Binary64)
+  if (type == FormatType::BINARY32 || type == FormatType::BINARY64)
   {
     return spec.UpperCase() ? "0B" : "0b";
   }

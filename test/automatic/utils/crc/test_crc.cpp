@@ -80,17 +80,18 @@ constexpr uint64_t CHECK_CRC64 = 0x66A2364420E6C605ULL;
 
 // 查找表在编译期生成；这里核对几项与公开的 CRC-32、CRC-64/XZ 等表一致的值。
 // The tables are built at compile time; spot-check entries against the published tables.
-static_assert(LibXR::CRC8::tab_.size() == 256 && LibXR::CRC8::tab_[1] == 0x5E &&
-              LibXR::CRC8::tab_[128] == 0x8C && LibXR::CRC8::tab_[255] == 0x35);
-static_assert(LibXR::CRC16::tab_.size() == 256 && LibXR::CRC16::tab_[1] == 0x1189 &&
-              LibXR::CRC16::tab_[128] == 0x8408 && LibXR::CRC16::tab_[255] == 0x0F78);
-static_assert(LibXR::CRC32::tab_.size() == 256 && LibXR::CRC32::tab_[1] == 0x77073096U &&
-              LibXR::CRC32::tab_[128] == 0xEDB88320U &&
-              LibXR::CRC32::tab_[255] == 0x2D02EF8DU);
-static_assert(LibXR::CRC64::tab_.size() == 256 &&
-              LibXR::CRC64::tab_[1] == 0xB32E4CBE03A75F6FULL &&
-              LibXR::CRC64::tab_[128] == 0xC96C5795D7870F42ULL &&
-              LibXR::CRC64::tab_[255] == 0xE0ADA17364673F59ULL);
+static_assert(LibXR::CRC8::TABLE.size() == 256 && LibXR::CRC8::TABLE[1] == 0x5E &&
+              LibXR::CRC8::TABLE[128] == 0x8C && LibXR::CRC8::TABLE[255] == 0x35);
+static_assert(LibXR::CRC16::TABLE.size() == 256 && LibXR::CRC16::TABLE[1] == 0x1189 &&
+              LibXR::CRC16::TABLE[128] == 0x8408 && LibXR::CRC16::TABLE[255] == 0x0F78);
+static_assert(LibXR::CRC32::TABLE.size() == 256 &&
+              LibXR::CRC32::TABLE[1] == 0x77073096U &&
+              LibXR::CRC32::TABLE[128] == 0xEDB88320U &&
+              LibXR::CRC32::TABLE[255] == 0x2D02EF8DU);
+static_assert(LibXR::CRC64::TABLE.size() == 256 &&
+              LibXR::CRC64::TABLE[1] == 0xB32E4CBE03A75F6FULL &&
+              LibXR::CRC64::TABLE[128] == 0xC96C5795D7870F42ULL &&
+              LibXR::CRC64::TABLE[255] == 0xE0ADA17364673F59ULL);
 
 struct CrcResults
 {

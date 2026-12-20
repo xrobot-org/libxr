@@ -73,12 +73,12 @@ inline constexpr uint8_t WHOLE_FRAME = 0xFFU;  ///< 只报整帧 / Whole frames 
 
 /// 仅测试用：记账期间暂停零分配断言计数 / Test-only: suspend allocation counting while
 /// recording test bookkeeping
-inline thread_local bool* g_alloc_counting_flag = nullptr;
+inline thread_local bool* alloc_counting_flag = nullptr;
 
 struct ScopedNoAllocCount
 {
   ScopedNoAllocCount()
-      : flag_(g_alloc_counting_flag), saved_(flag_ != nullptr ? *flag_ : false)
+      : flag_(alloc_counting_flag), saved_(flag_ != nullptr ? *flag_ : false)
   {
     if (flag_ != nullptr)
     {

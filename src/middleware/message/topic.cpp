@@ -17,23 +17,23 @@ consteval uint32_t ComputeDomainCrc32(const char* name)
   uint32_t crc = 0xFFFFFFFFU;
   for (size_t i = 0; name[i] != '\0'; ++i)
   {
-    crc = CRC32::tab_[(crc ^ static_cast<uint8_t>(name[i])) & 0xFFU] ^ (crc >> 8);
+    crc = CRC32::TABLE[(crc ^ static_cast<uint8_t>(name[i])) & 0xFFU] ^ (crc >> 8);
   }
   return crc;
 }
 
 constinit Topic::DomainNode default_domain_node{ComputeDomainCrc32("libxr_def_domain")};
-constinit std::atomic<Topic::DomainNode*> domains_{&default_domain_node};
+constinit std::atomic<Topic::DomainNode*> domains{&default_domain_node};
 
 static_assert(std::is_trivially_destructible_v<Topic::DomainNode>);
 static_assert(std::is_trivially_destructible_v<decltype(default_domain_node)>);
-static_assert(std::is_trivially_destructible_v<decltype(domains_)>);
+static_assert(std::is_trivially_destructible_v<decltype(domains)>);
 
 Topic::DomainNode* FindOrAddDomainNode(const char* name)
 {
   const uint32_t crc32 = CRC32::Calculate(name, strlen(name));
   return LockFreeList::FindOrAddFromHead<Topic::DomainNode>(
-      domains_, [crc32](const Topic::DomainNode& node) { return node.key == crc32; },
+      domains, [crc32](const Topic::DomainNode& node) { return node.key == crc32; },
       [crc32]() { return new Topic::DomainNode(crc32); });
 }
 }  // namespace

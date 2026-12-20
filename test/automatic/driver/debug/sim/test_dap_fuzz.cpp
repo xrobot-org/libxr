@@ -51,16 +51,17 @@ constexpr uint32_t RAM_WORDS = 64u * 1024u / 4u;
 constexpr uint8_t OUT_EP = 2, IN_EP = 1;
 constexpr size_t USB_PACKET = 64;
 
-unsigned g_seed = 0;
+unsigned current_seed = 0;
 
-#define FUZZ_ASSERT(cond)                                                              \
-  do                                                                                   \
-  {                                                                                    \
-    if (!(cond))                                                                       \
-    {                                                                                  \
-      std::fprintf(stderr, "%s:%d: seed %u: %s\n", __FILE__, __LINE__, g_seed, #cond); \
-      std::abort();                                                                    \
-    }                                                                                  \
+#define FUZZ_ASSERT(cond)                                                            \
+  do                                                                                 \
+  {                                                                                  \
+    if (!(cond))                                                                     \
+    {                                                                                \
+      std::fprintf(stderr, "%s:%d: seed %u: %s\n", __FILE__, __LINE__, current_seed, \
+                   #cond);                                                           \
+      std::abort();                                                                  \
+    }                                                                                \
   } while (0)
 
 void Put32(Bytes& b, uint32_t v)
@@ -231,7 +232,7 @@ class Session
     if (rx_ != want)
     {
       std::fprintf(stderr, "seed %u: response mismatch (%zu bytes, want %zu)\n  got ",
-                   g_seed, rx_.size(), want.size());
+                   current_seed, rx_.size(), want.size());
       for (size_t i = 0; i < rx_.size() && i < 24; ++i)
         std::fprintf(stderr, "%02X ", rx_[i]);
       std::fprintf(stderr, "\n  want ");
@@ -593,7 +594,7 @@ unsigned EnvOr(const char* name, unsigned fallback)
 
 void RunSeed(unsigned seed, unsigned commands)
 {
-  g_seed = seed;
+  current_seed = seed;
   LibXR::Timer::thread_started_.store(1U, std::memory_order_relaxed);
   LibXR::Timer::head_.store(&LibXR::Timer::tail_sentinel_, std::memory_order_relaxed);
   std::mt19937 rng(seed);
@@ -614,7 +615,7 @@ void RunSeed(unsigned seed, unsigned commands)
 /// then re-enumerate and reconnect; everything works as before
 void RunUnplugSeed(unsigned seed, unsigned commands)
 {
-  g_seed = seed;
+  current_seed = seed;
   LibXR::Timer::thread_started_.store(1U, std::memory_order_relaxed);
   LibXR::Timer::head_.store(&LibXR::Timer::tail_sentinel_, std::memory_order_relaxed);
   std::mt19937 rng(seed);

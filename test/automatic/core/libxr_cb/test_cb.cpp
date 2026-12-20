@@ -15,8 +15,8 @@
 
 namespace
 {
-constinit LibXR::Callback<int> g_constinit_callback;
-constinit LibXR::Thread g_constinit_thread;
+constinit LibXR::Callback<int> constinit_callback;
+constinit LibXR::Thread constinit_thread;
 
 struct DirectCallbackProbe
 {
@@ -174,9 +174,9 @@ void TestGuardedAndLambdaCallbacks()
 
 void test_cb()
 {
-  TEST_ASSERT(g_constinit_callback.Empty());
-  g_constinit_callback.Run(false, 42);
-  UNUSED(g_constinit_thread);
+  TEST_ASSERT(constinit_callback.Empty());
+  constinit_callback.Run(false, 42);
+  UNUSED(constinit_thread);
   TestEmptyAndDirectCallbacks();
   TestGuardedAndLambdaCallbacks();
 }

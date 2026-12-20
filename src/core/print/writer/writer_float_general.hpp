@@ -28,7 +28,7 @@ bool Writer::FormatScientificText(Float value, uint8_t precision, bool alternate
 
   out_size = 0;
   if (!AppendBufferChar(
-          out, float_buffer_capacity, out_size,
+          out, FLOAT_BUFFER_CAPACITY, out_size,
           static_cast<char>('0' + ExtractDigit(rounded_digits, digit_scale))))
   {
     return false;
@@ -36,7 +36,7 @@ bool Writer::FormatScientificText(Float value, uint8_t precision, bool alternate
 
   if (precision != 0 || alternate)
   {
-    if (!AppendBufferChar(out, float_buffer_capacity, out_size, '.'))
+    if (!AppendBufferChar(out, FLOAT_BUFFER_CAPACITY, out_size, '.'))
     {
       return false;
     }
@@ -46,7 +46,7 @@ bool Writer::FormatScientificText(Float value, uint8_t precision, bool alternate
   for (uint8_t i = 0; i < precision; ++i)
   {
     if (!AppendBufferChar(
-            out, float_buffer_capacity, out_size,
+            out, FLOAT_BUFFER_CAPACITY, out_size,
             static_cast<char>('0' + ExtractDigit(rounded_digits, digit_scale))))
     {
       return false;
@@ -77,34 +77,34 @@ bool Writer::FormatFloatText(FormatType type, const Spec& spec, Float value, cha
 
   if (std::isnan(value))
   {
-    return AppendBufferText(out, float_buffer_capacity, out_size,
+    return AppendBufferText(out, FLOAT_BUFFER_CAPACITY, out_size,
                             spec.UpperCase() ? "NAN" : "nan");
   }
   if (std::isinf(value))
   {
-    return AppendBufferText(out, float_buffer_capacity, out_size,
+    return AppendBufferText(out, FLOAT_BUFFER_CAPACITY, out_size,
                             spec.UpperCase() ? "INF" : "inf");
   }
 
   uint8_t precision = spec.HasPrecision() ? spec.precision : DefaultFloatPrecision();
   switch (type)
   {
-    case FormatType::FloatFixed:
-    case FormatType::DoubleFixed:
-    case FormatType::LongDoubleFixed:
+    case FormatType::FLOAT_FIXED:
+    case FormatType::DOUBLE_FIXED:
+    case FormatType::LONG_DOUBLE_FIXED:
       if (ExceedsFixedIntegerDigits(value, precision))
       {
         return false;
       }
       return FormatFixedText(value, precision, spec.Alternate(), out, out_size);
-    case FormatType::FloatScientific:
-    case FormatType::DoubleScientific:
-    case FormatType::LongDoubleScientific:
+    case FormatType::FLOAT_SCIENTIFIC:
+    case FormatType::DOUBLE_SCIENTIFIC:
+    case FormatType::LONG_DOUBLE_SCIENTIFIC:
       return FormatScientificText(value, precision, spec.Alternate(), spec.UpperCase(),
                                   out, out_size);
-    case FormatType::FloatGeneral:
-    case FormatType::DoubleGeneral:
-    case FormatType::LongDoubleGeneral:
+    case FormatType::FLOAT_GENERAL:
+    case FormatType::DOUBLE_GENERAL:
+    case FormatType::LONG_DOUBLE_GENERAL:
     {
       uint8_t significant = precision == 0 ? 1 : precision;
       // TODO(perf): RoundScientificDigits is called here only to read .exponent,

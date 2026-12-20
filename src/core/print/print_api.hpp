@@ -87,8 +87,8 @@ template <OutputSink Sink, typename Format, typename... Args>
 template <Text Source, OutputSink Sink, typename... Args>
 [[nodiscard]] inline ErrorCode FormatTo(Sink& sink, Args&&... args)
 {
-  constexpr LibXR::Format<Source> format{};
-  return FormatTo(sink, format, std::forward<Args>(args)...);
+  constexpr LibXR::Format<Source> FORMAT{};
+  return FormatTo(sink, FORMAT, std::forward<Args>(args)...);
 }
 
 /**
@@ -105,8 +105,8 @@ template <Text Source, OutputSink Sink, typename... Args>
 template <Text Source, OutputSink Sink, typename... Args>
 [[nodiscard]] inline ErrorCode PrintfTo(Sink& sink, Args&&... args)
 {
-  constexpr auto format = Printf::Build<Source>();
-  return FormatTo(sink, format, std::forward<Args>(args)...);
+  constexpr auto FORMAT = Printf::Build<Source>();
+  return FormatTo(sink, FORMAT, std::forward<Args>(args)...);
 }
 
 /**
@@ -216,8 +216,8 @@ template <Text Source, OutputSink Sink, typename... Args>
 template <Text Source, typename... Args>
 [[nodiscard]] inline int FormatIntoBuffer(char* buffer, size_t capacity, Args&&... args)
 {
-  constexpr LibXR::Format<Source> format{};
-  return FormatIntoBuffer(buffer, capacity, format, std::forward<Args>(args)...);
+  constexpr LibXR::Format<Source> FORMAT{};
+  return FormatIntoBuffer(buffer, capacity, FORMAT, std::forward<Args>(args)...);
 }
 
 /**
@@ -237,8 +237,8 @@ template <Text Source, typename... Args>
 template <Text Source, typename... Args>
 [[nodiscard]] inline int PrintfIntoBuffer(char* buffer, size_t capacity, Args&&... args)
 {
-  constexpr auto format = Printf::Build<Source>();
-  return FormatIntoBuffer(buffer, capacity, format, std::forward<Args>(args)...);
+  constexpr auto FORMAT = Printf::Build<Source>();
+  return FormatIntoBuffer(buffer, capacity, FORMAT, std::forward<Args>(args)...);
 }
 
 /**
@@ -285,8 +285,8 @@ template <Text Source, typename... Args>
 template <Text Source, typename... Args>
 [[nodiscard]] inline int SNPrintf(char* buffer, size_t capacity, Args&&... args)
 {
-  constexpr auto format = Printf::Build<Source>();
-  return SNPrintf(buffer, capacity, format, std::forward<Args>(args)...);
+  constexpr auto FORMAT = Printf::Build<Source>();
+  return SNPrintf(buffer, capacity, FORMAT, std::forward<Args>(args)...);
 }
 
 }  // namespace LibXR::Print

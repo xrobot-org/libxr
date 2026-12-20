@@ -33,19 +33,19 @@
 #include "webusb.hpp"
 #include "winusb_msos20.hpp"
 
-// 分配计数：只在 g_counting 为真的线程上计数；假后端和测试类的记账用 NoCount 关掉它。
-// Allocation count: only on a thread whose g_counting is set; the fake backend's and
+// 分配计数：只在 counting 为真的线程上计数；假后端和测试类的记账用 NoCount 关掉它。
+// Allocation count: only on a thread whose counting is set; the fake backend's and
 // the test class's bookkeeping switch it off with NoCount.
 namespace
 {
-thread_local bool g_counting = false;
-std::atomic<size_t> g_allocations{0U};
+thread_local bool counting = false;
+std::atomic<size_t> allocations{0U};
 
 void* CountedAlloc(std::size_t size)
 {
-  if (g_counting)
+  if (counting)
   {
-    g_allocations.fetch_add(1U, std::memory_order_relaxed);
+    allocations.fetch_add(1U, std::memory_order_relaxed);
   }
   if (void* p = std::malloc(size != 0U ? size : 1U))
   {
@@ -88,12 +88,12 @@ struct Hw : FakeHw
 };
 
 /// 共享的事件记录，检查先后 / Shared event log for ordering checks
-std::vector<std::string> g_log;
+std::vector<std::string> log;
 
 void Log(const std::string& entry)
 {
   NoCount quiet;
-  g_log.push_back(entry);
+  log.push_back(entry);
 }
 
 /// 测试类的请求码 / Request codes of the test class
@@ -324,16 +324,16 @@ class TestClass final : public DeviceClass
   void CollectDeviceFeatures(
       const LibXR::USB::DeviceFeatureCollector& collector) const override
   {
-    TEST_ASSERT(!in_collect_features);
-    in_collect_features = true;
+    TEST_ASSERT(!in_collect_features_);
+    in_collect_features_ = true;
     LibXR::USB::WinUsbMsOs20::ContributeInterfaceGuid(collector, guid);
     if (extra_builder != nullptr)
     {
       collector.Add(extra_builder, extra_payload);
     }
-    in_collect_features = false;
+    in_collect_features_ = false;
   }
-  mutable bool in_collect_features = false;
+  mutable bool in_collect_features_ = false;
   size_t GetControlReceiveCapacity() const override { return 128U; }
   size_t GetBosCapabilityCount() override { return bos_cap != nullptr ? 1U : 0U; }
   LibXR::USB::BosCapability* GetBosCapability(size_t index) override
@@ -489,7 +489,7 @@ uint8_t Configuration(FakeUsb& dev, Hw& hw) { return GetConfiguration(dev, hw); 
 size_t Count(const std::string& entry)
 {
   size_t n = 0;
-  for (const std::string& e : g_log)
+  for (const std::string& e : log)
   {
     n += (e == entry) ? 1U : 0U;
   }
@@ -1117,7 +1117,7 @@ void TestStopFailure()
     Enumerate(dev, hw);
     TEST_ASSERT(hw.ep2_out.inflight);
     hw.ep2_out.stuck = true;
-    g_log.clear();
+    log.clear();
     // 不等停止：请求当场以 ABORTED 回调，状态 IN 照发，STALL 推迟。
     // No waiting for the stop: the request is called back ABORTED at once, the status
     // IN goes out and the stall is deferred.
@@ -1384,7 +1384,7 @@ void TestStartDuringStopDetach()
     StartStopUsb dev(hw, {{&cls}});
     dev.Init(false);
     Enumerate(dev, hw);
-    g_log.clear();
+    log.clear();
     hw.ep2_out.stuck = true;
     dev.Stop(false);
     TEST_ASSERT(dev.stops.load() == 0U && dev.starts.load() == 0U);
@@ -1393,8 +1393,8 @@ void TestStartDuringStopDetach()
     hw.ep2_out.stuck = false;
     dev.Irq([&hw](bool isr) { hw.ep2_out.Done(isr, 0U, ErrorCode::ABORTED); });
     TEST_ASSERT(dev.stops.load() == 1U && dev.starts.load() == 1U);
-    TEST_ASSERT(g_log.size() >= 2U && g_log[g_log.size() - 2U] == "ctrl-stop" &&
-                g_log[g_log.size() - 1U] == "ctrl-start");
+    TEST_ASSERT(log.size() >= 2U && log[log.size() - 2U] == "ctrl-stop" &&
+                log[log.size() - 1U] == "ctrl-start");
   }
 
   // Start 后在 FinishDetach 前再次 Stop：撤销待补启动，仅执行 StopController /
@@ -1782,14 +1782,14 @@ void TestLateCompletion()
   // the new request is served.
   dev.Setup(Make(0x00U, 5U, 9U, 0U, 0U));
   TEST_ASSERT(hw.in0.inflight && hw.in0.LastLength() == 0U);
-  g_log.clear();
+  log.clear();
   dev.Irq(
       [&](bool isr)
       {
         hw.in0.Done(isr, 0U);
         dev.HwSetup(isr, Make(0x80U, 8U, 0U, 0U, 1U));
       });
-  TEST_ASSERT((g_log == std::vector<std::string>{"address-after", "ready", "setup"}));
+  TEST_ASSERT((log == std::vector<std::string>{"address-after", "ready", "setup"}));
   TEST_ASSERT(hw.in0.inflight && hw.in0.starts.back().bytes == Bytes{0U});
   (void)TakeIn(dev, hw);
   StatusOut(dev, hw);
@@ -1800,9 +1800,9 @@ void TestLateCompletion()
   // flush with stop outcome OK: no OnControlReady.
   dev.Setup(Make(0x00U, 5U, 10U, 0U, 0U));
   hw.in0.stop_outcomes.push_back({ErrorCode::OK, 0U});
-  g_log.clear();
+  log.clear();
   dev.Setup(Make(0x80U, 8U, 0U, 0U, 1U));
-  TEST_ASSERT((g_log == std::vector<std::string>{"setup"}));
+  TEST_ASSERT((log == std::vector<std::string>{"setup"}));
   TEST_ASSERT(hw.in0.inflight && hw.in0.starts.back().bytes == Bytes{0U});
   (void)TakeIn(dev, hw);
   StatusOut(dev, hw);
@@ -1815,7 +1815,7 @@ void TestLateCompletion()
   ControlNone(dev, hw, Make(0x00U, 9U, 1U, 0U, 0U));
   cls.response.assign(6U, 3U);
   dev.Setup(Make(0xA1U, REQ_IN, 0U, 0U, 6U));
-  g_log.clear();
+  log.clear();
   dev.Irq(
       [&](bool isr)
       {
@@ -1823,7 +1823,7 @@ void TestLateCompletion()
         hw.out0.HostSends(isr, {});
         dev.HwSetup(isr, Make(0x80U, 8U, 0U, 0U, 1U));
       });
-  TEST_ASSERT((g_log == std::vector<std::string>{"complete", "ready", "setup"}));
+  TEST_ASSERT((log == std::vector<std::string>{"complete", "ready", "setup"}));
   TEST_ASSERT(cls.completes.size() == 1U && cls.aborts.empty());
   TEST_ASSERT(hw.in0.starts.back().bytes == Bytes{1U});
 }
@@ -1857,9 +1857,9 @@ void TestNoAllocation()
   TestClass good;
   TestClass bad(EPNumber::EP5, EPNumber::EP4);  // EP5 没有登记 / EP5 is not registered
   FakeUsb dev(hw, {{&good}, {&bad}});
-  const size_t before = g_allocations.load();
-  FakeUsbTest::g_alloc_counting_flag = &g_counting;
-  g_counting = true;
+  const size_t before = allocations.load();
+  FakeUsbTest::alloc_counting_flag = &counting;
+  counting = true;
   dev.Init(false);
   dev.Reset();
   dev.Setup(Make(0x80U, 6U, 0x0201U, 0U, 255U));
@@ -1879,9 +1879,9 @@ void TestNoAllocation()
   dev.Deinit(false);
   dev.Init(false);
   good.RequestService(false);
-  g_counting = false;
-  FakeUsbTest::g_alloc_counting_flag = nullptr;
-  TEST_ASSERT(g_allocations.load() == before);
+  counting = false;
+  FakeUsbTest::alloc_counting_flag = nullptr;
+  TEST_ASSERT(allocations.load() == before);
   TEST_ASSERT(dev.Inited() && good.binds == 1U && bad.binds == 0U && good.unbinds == 1U);
 }
 
@@ -1907,7 +1907,7 @@ void TestSetupLatchedBeforeStart(bool wire)
   hw.in0.retract_on_wire = wire;
   hw.out0.retract_on_wire = wire;
   const size_t starts = hw.in0.starts.size();
-  g_log.clear();
+  log.clear();
   dev.Irq(
       [&](bool isr)
       {
@@ -2488,9 +2488,9 @@ void TestBosAndCompositionEdgeCases()
     const Bytes expected_default_bos = {5U,    0x0FU, 12U, 0U, 1U, 7U,
                                         0x10U, 0x02U, 0U,  0U, 0U, 0U};
 
-    const bool prev_counting = g_counting;
-    g_allocations.store(0U, std::memory_order_relaxed);
-    g_counting = true;
+    const bool prev_counting = counting;
+    allocations.store(0U, std::memory_order_relaxed);
+    counting = true;
     LibXR::USB::BosManager default_mgr;
     LibXR::USB::BosManager zero_mgr(0U, 0U);
     const bool add_default = default_mgr.AddCapability(&cap);
@@ -2499,8 +2499,8 @@ void TestBosAndCompositionEdgeCases()
     const ConstRawData z_bos = zero_mgr.GetBosDescriptor();
     const ErrorCode d_vr = default_mgr.ProcessVendorRequest(false, &vendor_setup, vres);
     const ErrorCode z_vr = zero_mgr.ProcessVendorRequest(false, &vendor_setup, vres);
-    g_counting = prev_counting;
-    const size_t allocs = g_allocations.load(std::memory_order_relaxed);
+    counting = prev_counting;
+    const size_t allocs = allocations.load(std::memory_order_relaxed);
 
     TEST_ASSERT(allocs == 0U && !add_default && !add_zero);
     TEST_ASSERT(d_bos.size_ == 12U);
@@ -2533,11 +2533,11 @@ void TestBosAndCompositionEdgeCases()
       }
     } vendor_slot_cap;
 
-    g_allocations.store(0U, std::memory_order_relaxed);
-    g_counting = true;
+    allocations.store(0U, std::memory_order_relaxed);
+    counting = true;
     LibXR::USB::BosManager zero_with_slot(0U, 1U);
-    g_counting = prev_counting;
-    const size_t zero_slot_allocs = g_allocations.load(std::memory_order_relaxed);
+    counting = prev_counting;
+    const size_t zero_slot_allocs = allocations.load(std::memory_order_relaxed);
     TEST_ASSERT(zero_slot_allocs == 1U);
     TEST_ASSERT(zero_with_slot.GetBosDescriptor().addr_ == nullptr);
     TEST_ASSERT(zero_with_slot.AddCapability(&vendor_slot_cap));
@@ -2593,17 +2593,17 @@ void TestBosAndCompositionEdgeCases()
       }
     };
 
-    static CustomFeatureCap* g_custom_cap = nullptr;
+    static CustomFeatureCap* builder_cap = nullptr;
     CustomFeatureCap custom_cap{};
-    g_custom_cap = &custom_cap;
+    builder_cap = &custom_cap;
 
     auto custom_builder =
         [](const LibXR::USB::DeviceFeatureBuildContext& ctx) -> LibXR::USB::BosCapability*
     {
       NoCount quiet;
-      ++g_custom_cap->builds;
+      ++builder_cap->builds;
       TEST_ASSERT(ctx.ConfigCount() == 2U && ctx.IsComposite());
-      g_custom_cap->count = 0U;
+      builder_cap->count = 0U;
       ctx.ForEachEntry(
           [](const LibXR::USB::DeviceFeatureEntry& entry, void* raw)
           {
@@ -2614,8 +2614,8 @@ void TestBosAndCompositionEdgeCases()
             cap->seen_vals[cap->count] = *static_cast<const uint8_t*>(entry.payload);
             ++cap->count;
           },
-          g_custom_cap);
-      return g_custom_cap;
+          builder_cap);
+      return builder_cap;
     };
 
     static const uint8_t payload1 = 0x11U;

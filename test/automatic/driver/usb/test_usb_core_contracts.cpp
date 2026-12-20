@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <type_traits>
 
+#include "desc_cfg.hpp"
 #include "desc_str.hpp"
 #include "device_class.hpp"
 #include "device_composition.hpp"
@@ -166,6 +167,49 @@ void RejectWinUsbTotalOverflow()
   (void)comp;
 }
 
+class StubConfigItem final : public LibXR::USB::ConfigDescriptorItem
+{
+ public:
+  explicit StubConfigItem(size_t max_size) : max_size_(max_size) {}
+
+  void BindEndpoints(LibXR::USB::EndpointPool& endpoint_pool, uint8_t start_itf_num,
+                     bool in_isr) override
+  {
+    UNUSED(endpoint_pool);
+    UNUSED(start_itf_num);
+    UNUSED(in_isr);
+  }
+
+  void UnbindEndpoints(LibXR::USB::EndpointPool& endpoint_pool, bool in_isr) override
+  {
+    UNUSED(endpoint_pool);
+    UNUSED(in_isr);
+  }
+
+  size_t GetMaxConfigSize() override { return max_size_; }
+  size_t GetInterfaceCount() override { return 1U; }
+  bool HasIAD() override { return false; }
+
+ private:
+  size_t max_size_;
+};
+
+void VerifyCalcMaxConfigSize()
+{
+  using LibXR::USB::ConfigDescriptor;
+  using LibXR::USB::ConfigDescriptorItem;
+
+  StubConfigItem small(16U);
+  StubConfigItem large(32U);
+
+  TEST_ASSERT(ConfigDescriptor::CalcMaxConfigSize({}) == 0U);
+  TEST_ASSERT(ConfigDescriptor::CalcMaxConfigSize({{}}) ==
+              sizeof(ConfigDescriptorItem::Header));
+  TEST_ASSERT(
+      ConfigDescriptor::CalcMaxConfigSize({{&small, nullptr}, {&small, &large}}) ==
+      sizeof(ConfigDescriptorItem::Header) + 16U + 32U);
+}
+
 #undef XR_REP_256
 #undef XR_REP_255
 #undef XR_REP_127
@@ -178,6 +222,7 @@ void RejectWinUsbTotalOverflow()
 
 int main()
 {
+  VerifyCalcMaxConfigSize();
   ExpectRequireFailure(&RejectEmptyOuterConfigs);
   ExpectRequireFailure(&RejectNullClassInConfig);
   ExpectRequireFailure(&RejectTooManyConfigs);

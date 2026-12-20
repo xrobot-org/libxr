@@ -39,14 +39,17 @@ static_assert(LibXR::Format<"{:d}">::Matches<unsigned int>());
 static_assert(!LibXR::Format<"{:b}">::Matches<unsigned int>());
 static_assert(!LibXR::Format<"{:o}">::Matches<unsigned int>());
 static_assert(!LibXR::Format<"{:x}">::Matches<unsigned int>());
-static_assert(FormatCompileError<"{:b}", unsigned int>() == Error::ArgumentTypeMismatch);
-static_assert(FormatCompileError<"{:o}", unsigned int>() == Error::ArgumentTypeMismatch);
-static_assert(FormatCompileError<"{:x}", unsigned int>() == Error::ArgumentTypeMismatch);
+static_assert(FormatCompileError<"{:b}", unsigned int>() ==
+              Error::ARGUMENT_TYPE_MISMATCH);
+static_assert(FormatCompileError<"{:o}", unsigned int>() ==
+              Error::ARGUMENT_TYPE_MISMATCH);
+static_assert(FormatCompileError<"{:x}", unsigned int>() ==
+              Error::ARGUMENT_TYPE_MISMATCH);
 
 // Printf 前端：对应说明符在 source analysis 阶段不可用。
 // Printf frontend: matching specifiers are unavailable during source analysis.
-static_assert(PrintfSourceError<"%d">() == Printf::Error::None);
-static_assert(PrintfSourceError<"%u">() == Printf::Error::None);
-static_assert(PrintfSourceError<"%b">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%o">() == Printf::Error::InvalidSpecifier);
-static_assert(PrintfSourceError<"%x">() == Printf::Error::InvalidSpecifier);
+static_assert(PrintfSourceError<"%d">() == Printf::Error::NONE);
+static_assert(PrintfSourceError<"%u">() == Printf::Error::NONE);
+static_assert(PrintfSourceError<"%b">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%o">() == Printf::Error::INVALID_SPECIFIER);
+static_assert(PrintfSourceError<"%x">() == Printf::Error::INVALID_SPECIFIER);

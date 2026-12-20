@@ -102,7 +102,7 @@ void test_timer_semantics()
 
 void test_timer_scheduler()
 {
-  constexpr unsigned kWorkers = 4U;
+  constexpr unsigned WORKERS = 4U;
 
   struct SharedState
   {
@@ -128,8 +128,8 @@ void test_timer_scheduler()
   // 调度线程常驻；上下文保留到隔离进程退出，不能在回调可能使用它时释放。
   // The scheduler persists; keep its context until the isolated process exits.
   auto* shared = new SharedState;
-  auto* states = new WorkerState[kWorkers];
-  for (unsigned i = 0U; i < kWorkers; ++i)
+  auto* states = new WorkerState[WORKERS];
+  for (unsigned i = 0U; i < WORKERS; ++i)
   {
     states[i].shared = shared;
     states[i].handle = LibXR::Timer::CreateTask<WorkerState*>(
@@ -149,7 +149,7 @@ void test_timer_scheduler()
             if (worker->shared->finished_workers.fetch_add(1U,
                                                            std::memory_order_acq_rel) +
                     1U ==
-                kWorkers)
+                WORKERS)
             {
               worker->shared->all_completed.Post();
             }
@@ -163,8 +163,8 @@ void test_timer_scheduler()
     LibXR::Timer::Start(states[i].handle);
   }
 
-  std::thread workers[kWorkers];
-  for (unsigned i = 0U; i < kWorkers; ++i)
+  std::thread workers[WORKERS];
+  for (unsigned i = 0U; i < WORKERS; ++i)
   {
     workers[i] = std::thread(
         [shared, handle = states[i].handle]()
@@ -177,11 +177,11 @@ void test_timer_scheduler()
         });
   }
 
-  while (shared->ready.load(std::memory_order_acquire) < kWorkers)
+  while (shared->ready.load(std::memory_order_acquire) < WORKERS)
   {
   }
   shared->go.store(true, std::memory_order_release);
-  for (unsigned i = 0U; i < kWorkers; ++i)
+  for (unsigned i = 0U; i < WORKERS; ++i)
   {
     workers[i].join();
   }
@@ -197,7 +197,7 @@ void test_timer_scheduler()
        pos = pos->next_.load(std::memory_order_acquire))
   {
     ++list_nodes;
-    for (unsigned i = 0U; i < kWorkers; ++i)
+    for (unsigned i = 0U; i < WORKERS; ++i)
     {
       if (pos == states[i].handle)
       {
@@ -205,10 +205,10 @@ void test_timer_scheduler()
       }
     }
   }
-  TEST_ASSERT(list_nodes == kWorkers);
-  TEST_ASSERT(seen_mask == ((1U << kWorkers) - 1U));
+  TEST_ASSERT(list_nodes == WORKERS);
+  TEST_ASSERT(seen_mask == ((1U << WORKERS) - 1U));
 
-  for (unsigned i = 0U; i < kWorkers; ++i)
+  for (unsigned i = 0U; i < WORKERS; ++i)
   {
     TEST_ASSERT(states[i].callbacks.load(std::memory_order_acquire) == 3U);
   }

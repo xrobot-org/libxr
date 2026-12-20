@@ -96,10 +96,10 @@ class STM32Watchdog : public Watchdog
 
   enum class SyncStage : uint8_t
   {
-    kIdle = 0U,
-    kWaitRlr,
-    kWritePr,
-    kWaitCommit
+    IDLE = 0U,
+    WAIT_RLR,
+    WRITE_PR,
+    WAIT_COMMIT
   };
 
   PendingConfig pending_{};
@@ -108,8 +108,8 @@ class STM32Watchdog : public Watchdog
   uint32_t syncing_gen_ = 0;
   uint32_t applied_gen_ = 0;
   bool started_ = false;  ///< IWDG 已启动标志 / Whether IWDG has started
-  SyncStage sync_stage_ = SyncStage::kIdle;  ///< 非阻塞 PR/RLR 过渡阶段 / Non-blocking
-                                             ///< PR/RLR transition stage
+  SyncStage sync_stage_ = SyncStage::IDLE;  ///< 非阻塞 PR/RLR 过渡阶段 / Non-blocking
+                                            ///< PR/RLR transition stage
 };
 
 }  // namespace LibXR

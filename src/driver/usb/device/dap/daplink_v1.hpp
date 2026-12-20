@@ -293,16 +293,110 @@ class DapLinkV1Class : public DeviceClass
   static constexpr uint8_t DAP_OK = 0x00u;     ///< DAP_OK
   static constexpr uint8_t DAP_ERROR = 0xFFu;  ///< DAP_ERROR
 
+  /// 写入传输响应并推进游标 / Append transfer response data and advance the cursor.
+  struct TransferResponse
+  {
+    uint8_t* data_;
+    uint16_t capacity_;
+    uint16_t& offset_;
+
+    bool HasSpace(uint16_t bytes) const { return offset_ + bytes <= capacity_; }
+
+    static constexpr uint16_t BytesForRead(bool need_ts) { return need_ts ? 8u : 4u; }
+
+    bool PushU32(uint32_t value)
+    {
+      if (!HasSpace(4u))
+      {
+        return false;
+      }
+      Memory::FastCopy(&data_[offset_], &value, sizeof(value));
+      offset_ = static_cast<uint16_t>(offset_ + 4u);
+      return true;
+    }
+
+    bool PushTimestamp()
+    {
+      return PushU32(static_cast<uint32_t>(Timebase::GetMicroseconds()));
+    }
+
+    bool EmitReadWithTimestamp(bool need_ts, uint32_t data, uint8_t& count)
+    {
+      if ((need_ts && !PushTimestamp()) || !PushU32(data))
+      {
+        return false;
+      }
+      ++count;
+      return true;
+    }
+  };
+
+  /// 每次尝试后输出空闲时钟，按 WAIT 与中止状态决定重试。
+  /// Clock idle cycles after each attempt and retry according to WAIT and abort state.
+  struct JtagTransferRetry
+  {
+    Debug::JtagDp& dp_;
+    Debug::Jtag& jtag_;
+    const DapLinkV1Def::State& state_;
+
+    ErrorCode DpReadRetry(uint8_t addr2b, uint32_t& value, Debug::JtagProtocol::Ack& ack)
+    {
+      return Run<&Debug::JtagDp::DpReadTxn>(addr2b, value, ack);
+    }
+
+    ErrorCode DpWriteRetry(uint8_t addr2b, uint32_t value, Debug::JtagProtocol::Ack& ack)
+    {
+      return Run<&Debug::JtagDp::DpWriteTxn>(addr2b, value, ack);
+    }
+
+    ErrorCode ApReadRetry(uint8_t addr2b, uint32_t& value, Debug::JtagProtocol::Ack& ack)
+    {
+      return Run<&Debug::JtagDp::ApReadTxn>(addr2b, value, ack);
+    }
+
+    ErrorCode ApWriteRetry(uint8_t addr2b, uint32_t value, Debug::JtagProtocol::Ack& ack)
+    {
+      return Run<&Debug::JtagDp::ApWriteTxn>(addr2b, value, ack);
+    }
+
+    ErrorCode CheckPostedApWrite(Debug::JtagProtocol::Ack& ack)
+    {
+      uint32_t ctrl_stat = 0u;
+      return DpReadRetry(static_cast<uint8_t>(Debug::SwdProtocol::DpReadReg::CTRL_STAT),
+                         ctrl_stat, ack);
+    }
+
+   private:
+    template <auto Transaction>
+    ErrorCode Run(uint8_t addr2b, uint32_t& value, Debug::JtagProtocol::Ack& ack)
+    {
+      uint32_t retry = state_.transfer_cfg.retry_count;
+      while (true)
+      {
+        const ErrorCode ec = (dp_.*Transaction)(addr2b, value, ack);
+        if (state_.transfer_cfg.idle_cycles != 0u)
+        {
+          jtag_.IdleClocks(state_.transfer_cfg.idle_cycles);
+        }
+        if (ack != Debug::JtagProtocol::Ack::WAIT || retry == 0u || state_.transfer_abort)
+        {
+          return ec;
+        }
+        --retry;
+      }
+    }
+  };
+
   /// 将枚举或整数转为 uint8_t / Cast an enum or integer to uint8_t
   template <typename E>
-  static constexpr uint8_t to_u8(E e)
+  static constexpr uint8_t ToU8(E e)
   {
     return static_cast<uint8_t>(e);
   }
 
   /// 未知命令响应：单字节 0xFF / Unknown command response: one byte 0xFF
-  static inline ErrorCode build_unknown_cmd_response(uint8_t* resp, uint16_t cap,
-                                                     uint16_t& out_len)
+  static inline ErrorCode BuildUnknownCmdResponse(uint8_t* resp, uint16_t cap,
+                                                  uint16_t& out_len)
   {
     if (!resp || cap < 1u)
     {
@@ -315,9 +409,9 @@ class DapLinkV1Class : public DeviceClass
   }
 
   /// 命令状态响应 [cmd, status] / Command status response [cmd, status]
-  static inline ErrorCode build_cmd_status_response(uint8_t cmd, uint8_t status,
-                                                    uint8_t* resp, uint16_t cap,
-                                                    uint16_t& out_len)
+  static inline ErrorCode BuildCmdStatusResponse(uint8_t cmd, uint8_t status,
+                                                 uint8_t* resp, uint16_t cap,
+                                                 uint16_t& out_len)
   {
     if (!resp || cap < 2u)
     {
@@ -934,69 +1028,69 @@ ErrorCode DapLinkV1Class<SwdPort>::ProcessOneCommand(bool in_isr, const uint8_t*
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t CMD = req[0];
+  const uint8_t cmd = req[0];
 
-  switch (CMD)
+  switch (cmd)
   {
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::INFO):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::INFO):
       return HandleInfo(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::HOST_STATUS):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::HOST_STATUS):
       return HandleHostStatus(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::CONNECT):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::CONNECT):
       return HandleConnect(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::DISCONNECT):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::DISCONNECT):
       return HandleDisconnect(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_CONFIGURE):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_CONFIGURE):
       return HandleTransferConfigure(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER):
       return HandleTransfer(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_BLOCK):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_BLOCK):
       return HandleTransferBlock(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_ABORT):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_ABORT):
       return HandleTransferAbort(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::WRITE_ABORT):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::WRITE_ABORT):
       return HandleWriteABORT(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::DELAY):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::DELAY):
       return HandleDelay(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::RESET_TARGET):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::RESET_TARGET):
       return HandleResetTarget(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::SWJ_PINS):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::SWJ_PINS):
       return HandleSWJPins(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::SWJ_CLOCK):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::SWJ_CLOCK):
       return HandleSWJClock(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::SWJ_SEQUENCE):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::SWJ_SEQUENCE):
       return HandleSWJSequence(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::SWD_CONFIGURE):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::SWD_CONFIGURE):
       return HandleSWDConfigure(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::SWD_SEQUENCE):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::SWD_SEQUENCE):
       return HandleSWDSequence(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::JTAG_SEQUENCE):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::JTAG_SEQUENCE):
       if constexpr (JTAG_ENABLED)
       {
         return HandleJTAGSequence(in_isr, req, req_len, resp, resp_cap, out_len);
       }
       BuildNotSupportResponse(resp, resp_cap, out_len);
       return ErrorCode::NOT_SUPPORT;
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::JTAG_CONFIGURE):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::JTAG_CONFIGURE):
       if constexpr (JTAG_ENABLED)
       {
         return HandleJTAGConfigure(in_isr, req, req_len, resp, resp_cap, out_len);
       }
       BuildNotSupportResponse(resp, resp_cap, out_len);
       return ErrorCode::NOT_SUPPORT;
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::JTAG_IDCODE):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::JTAG_IDCODE):
       if constexpr (JTAG_ENABLED)
       {
         return HandleJTAGIdCode(in_isr, req, req_len, resp, resp_cap, out_len);
       }
       BuildNotSupportResponse(resp, resp_cap, out_len);
       return ErrorCode::NOT_SUPPORT;
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::QUEUE_COMMANDS):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::QUEUE_COMMANDS):
       return HandleQueueCommands(in_isr, req, req_len, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::CommandId::EXECUTE_COMMANDS):
+    case ToU8(LibXR::USB::DapLinkV1Def::CommandId::EXECUTE_COMMANDS):
       return HandleExecuteCommands(in_isr, req, req_len, resp, resp_cap, out_len);
     default:
-      (void)build_unknown_cmd_response(resp, resp_cap, out_len);
+      (void)BuildUnknownCmdResponse(resp, resp_cap, out_len);
       return ErrorCode::NOT_SUPPORT;
   }
 }
@@ -1021,41 +1115,41 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleInfo(bool /*in_isr*/, const uint8_t* re
 {
   if (req_len < 2u)
   {
-    resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::INFO);
+    resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::INFO);
     resp[1] = 0u;
     out_len = 2u;
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t INFO_ID = req[1];
+  const uint8_t info_id = req[1];
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::INFO);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::INFO);
 
-  switch (INFO_ID)
+  switch (info_id)
   {
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::VENDOR):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::VENDOR):
       return BuildInfoStringResponse(resp[0], info_.vendor, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::PRODUCT):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::PRODUCT):
       return BuildInfoStringResponse(resp[0], info_.product, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::SERIAL_NUMBER):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::SERIAL_NUMBER):
       return BuildInfoStringResponse(resp[0], info_.serial, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::FIRMWARE_VERSION):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::FIRMWARE_VERSION):
       return BuildInfoStringResponse(resp[0], info_.firmware_ver, resp, resp_cap,
                                      out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::DEVICE_VENDOR):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::DEVICE_VENDOR):
       return BuildInfoStringResponse(resp[0], info_.device_vendor, resp, resp_cap,
                                      out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::DEVICE_NAME):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::DEVICE_NAME):
       return BuildInfoStringResponse(resp[0], info_.device_name, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::BOARD_VENDOR):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::BOARD_VENDOR):
       return BuildInfoStringResponse(resp[0], info_.board_vendor, resp, resp_cap,
                                      out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::BOARD_NAME):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::BOARD_NAME):
       return BuildInfoStringResponse(resp[0], info_.board_name, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::PRODUCT_FIRMWARE_VERSION):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::PRODUCT_FIRMWARE_VERSION):
       return BuildInfoStringResponse(resp[0], info_.product_fw_ver, resp, resp_cap,
                                      out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::CAPABILITIES):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::CAPABILITIES):
     {
       uint8_t caps = LibXR::USB::DapLinkV1Def::DAP_CAP_SWD;
       if constexpr (JTAG_ENABLED)
@@ -1067,11 +1161,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleInfo(bool /*in_isr*/, const uint8_t* re
       }
       return BuildInfoU8Response(resp[0], caps, resp, resp_cap, out_len);
     }
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::PACKET_COUNT):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::PACKET_COUNT):
       return BuildInfoU8Response(resp[0], 1, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::PACKET_SIZE):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::PACKET_SIZE):
       return BuildInfoU16Response(resp[0], MAX_RESP, resp, resp_cap, out_len);
-    case to_u8(LibXR::USB::DapLinkV1Def::InfoId::TIMESTAMP_CLOCK):
+    case ToU8(LibXR::USB::DapLinkV1Def::InfoId::TIMESTAMP_CLOCK):
       return BuildInfoU32Response(resp[0], 1000000U, resp, resp_cap, out_len);
     default:
       resp[1] = 0u;
@@ -1095,18 +1189,18 @@ ErrorCode DapLinkV1Class<SwdPort>::BuildInfoStringResponse(uint8_t cmd, const ch
     return ErrorCode::OK;
   }
 
-  const size_t N_WITH_NUL = std::strlen(str) + 1;
-  const size_t MAX_PAYLOAD = (resp_cap >= 2u) ? (resp_cap - 2u) : 0u;
-  if (MAX_PAYLOAD == 0u)
+  const size_t n_with_nul = std::strlen(str) + 1;
+  const size_t max_payload = (resp_cap >= 2u) ? (resp_cap - 2u) : 0u;
+  if (max_payload == 0u)
   {
     out_len = 2u;
     return ErrorCode::OK;
   }
 
-  const size_t COPY_N = (N_WITH_NUL > MAX_PAYLOAD) ? MAX_PAYLOAD : N_WITH_NUL;
-  Memory::FastCopy(&resp[2], str, COPY_N);
-  resp[1] = static_cast<uint8_t>(COPY_N);
-  out_len = static_cast<uint16_t>(COPY_N + 2u);
+  const size_t copy_n = (n_with_nul > max_payload) ? max_payload : n_with_nul;
+  Memory::FastCopy(&resp[2], str, copy_n);
+  resp[1] = static_cast<uint8_t>(copy_n);
+  out_len = static_cast<uint16_t>(copy_n + 2u);
   return ErrorCode::OK;
 }
 
@@ -1172,8 +1266,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleHostStatus(bool /*in_isr*/,
     out_len = 0u;
     return ErrorCode::NOT_FOUND;
   }
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::HOST_STATUS);
-  resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::OK);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::HOST_STATUS);
+  resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::OK);
   out_len = 2u;
   return ErrorCode::OK;
 }
@@ -1189,7 +1283,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleConnect(bool /*in_isr*/, const uint8_t*
     return ErrorCode::NOT_FOUND;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::CONNECT);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::CONNECT);
 
   uint8_t port = 0u;
   if (req_len >= 2u)
@@ -1199,10 +1293,10 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleConnect(bool /*in_isr*/, const uint8_t*
 
   if (port == 0u)
   {
-    port = to_u8(LibXR::USB::DapLinkV1Def::Port::SWD);
+    port = ToU8(LibXR::USB::DapLinkV1Def::Port::SWD);
   }
 
-  if (port == to_u8(LibXR::USB::DapLinkV1Def::Port::SWD))
+  if (port == ToU8(LibXR::USB::DapLinkV1Def::Port::SWD))
   {
     (void)swd_.EnterSwd();
     (void)swd_.SetClockHz(swj_clock_hz_);
@@ -1210,19 +1304,19 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleConnect(bool /*in_isr*/, const uint8_t*
     dap_state_.debug_port = LibXR::USB::DapLinkV1Def::DebugPort::SWD;
     dap_state_.transfer_abort = false;
 
-    resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Port::SWD);
+    resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Port::SWD);
   }
-  else if (port == to_u8(LibXR::USB::DapLinkV1Def::Port::JTAG))
+  else if (port == ToU8(LibXR::USB::DapLinkV1Def::Port::JTAG))
   {
     if constexpr (!JTAG_ENABLED)
     {
-      resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Port::DISABLED);
+      resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Port::DISABLED);
     }
     else
     {
       if (jtag_ == nullptr)
       {
-        resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Port::DISABLED);
+        resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Port::DISABLED);
       }
       else
       {
@@ -1237,13 +1331,13 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleConnect(bool /*in_isr*/, const uint8_t*
         dap_state_.debug_port = LibXR::USB::DapLinkV1Def::DebugPort::JTAG;
         dap_state_.transfer_abort = false;
         ResetJtagChainState();
-        resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Port::JTAG);
+        resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Port::JTAG);
       }
     }
   }
   else
   {
-    resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Port::DISABLED);
+    resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Port::DISABLED);
   }
 
   out_len = 2u;
@@ -1273,8 +1367,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleDisconnect(bool /*in_isr*/,
   dap_state_.debug_port = LibXR::USB::DapLinkV1Def::DebugPort::DISABLED;
   dap_state_.transfer_abort = false;
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::DISCONNECT);
-  resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::OK);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::DISCONNECT);
+  resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::OK);
   out_len = 2u;
   return ErrorCode::OK;
 }
@@ -1290,32 +1384,32 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferConfigure(
     return ErrorCode::NOT_FOUND;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_CONFIGURE);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_CONFIGURE);
 
   if (req_len < 6u)
   {
-    resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::ERROR);
+    resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::ERROR);
     out_len = 2u;
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t IDLE = req[1];
+  const uint8_t idle = req[1];
 
   uint16_t wait_retry = 0u;
   uint16_t match_retry = 0u;
   Memory::FastCopy(&wait_retry, &req[2], sizeof(wait_retry));
   Memory::FastCopy(&match_retry, &req[4], sizeof(match_retry));
 
-  dap_state_.transfer_cfg.idle_cycles = IDLE;
+  dap_state_.transfer_cfg.idle_cycles = idle;
   dap_state_.transfer_cfg.retry_count = wait_retry;
   dap_state_.transfer_cfg.match_retry = match_retry;
 
   LibXR::Debug::Swd::TransferPolicy pol = swd_.GetTransferPolicy();
-  pol.idle_cycles = IDLE;
+  pol.idle_cycles = idle;
   pol.wait_retry = wait_retry;
   swd_.SetTransferPolicy(pol);
 
-  resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::OK);
+  resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::OK);
   out_len = 2u;
   return ErrorCode::OK;
 }
@@ -1335,8 +1429,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferAbort(bool /*in_isr*/,
 
   SetTransferAbortFlag(true);
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_ABORT);
-  resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::OK);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_ABORT);
+  resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::OK);
   out_len = 2u;
   return ErrorCode::OK;
 }
@@ -1360,11 +1454,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleWriteABORT(bool /*in_isr*/, const uint8
     }
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::WRITE_ABORT);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::WRITE_ABORT);
 
   if (req_len < 6u)
   {
-    resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::ERROR);
+    resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::ERROR);
     out_len = 2u;
     return ErrorCode::ARG_ERR;
   }
@@ -1373,10 +1467,10 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleWriteABORT(bool /*in_isr*/, const uint8
   Memory::FastCopy(&flags, &req[2], sizeof(flags));
 
   LibXR::Debug::SwdProtocol::Ack ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
-  const ErrorCode EC = swd_.WriteAbortTxn(flags, ack);
-  resp[1] = (EC == ErrorCode::OK && ack == LibXR::Debug::SwdProtocol::Ack::OK)
-                ? to_u8(LibXR::USB::DapLinkV1Def::Status::OK)
-                : to_u8(LibXR::USB::DapLinkV1Def::Status::ERROR);
+  const ErrorCode ec = swd_.WriteAbortTxn(flags, ack);
+  resp[1] = (ec == ErrorCode::OK && ack == LibXR::Debug::SwdProtocol::Ack::OK)
+                ? ToU8(LibXR::USB::DapLinkV1Def::Status::OK)
+                : ToU8(LibXR::USB::DapLinkV1Def::Status::ERROR);
 
   out_len = 2u;
   return ErrorCode::OK;
@@ -1393,11 +1487,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleDelay(bool /*in_isr*/, const uint8_t* r
     return ErrorCode::NOT_FOUND;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::DELAY);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::DELAY);
 
   if (req_len < 3u)
   {
-    resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::ERROR);
+    resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::ERROR);
     out_len = 2u;
     return ErrorCode::ARG_ERR;
   }
@@ -1407,7 +1501,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleDelay(bool /*in_isr*/, const uint8_t* r
 
   LibXR::Timebase::DelayMicroseconds(us);
 
-  resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::OK);
+  resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::OK);
   out_len = 2u;
   return ErrorCode::OK;
 }
@@ -1423,7 +1517,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleResetTarget(bool in_isr, const uint8_t*
     return ErrorCode::NOT_FOUND;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::RESET_TARGET);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::RESET_TARGET);
 
   uint8_t execute = 0u;
   if (nreset_gpio_ != nullptr)
@@ -1452,7 +1546,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWJPins(bool /*in_isr*/, const uint8_t*
     return ErrorCode::NOT_FOUND;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::SWJ_PINS);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::SWJ_PINS);
 
   if (!req || req_len < 7u)
   {
@@ -1461,19 +1555,19 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWJPins(bool /*in_isr*/, const uint8_t*
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t PIN_OUT = req[1];
-  const uint8_t PIN_SEL = req[2];
+  const uint8_t pin_out = req[1];
+  const uint8_t pin_sel = req[2];
 
   uint32_t wait_us = 0u;
   Memory::FastCopy(&wait_us, &req[3], sizeof(wait_us));
 
-  swj_shadow_ = static_cast<uint8_t>((swj_shadow_ & static_cast<uint8_t>(~PIN_SEL)) |
-                                     (PIN_OUT & PIN_SEL));
+  swj_shadow_ = static_cast<uint8_t>((swj_shadow_ & static_cast<uint8_t>(~pin_sel)) |
+                                     (pin_out & pin_sel));
 
-  if ((PIN_SEL & LibXR::USB::DapLinkV1Def::DAP_SWJ_NRESET) != 0u)
+  if ((pin_sel & LibXR::USB::DapLinkV1Def::DAP_SWJ_NRESET) != 0u)
   {
-    const bool LEVEL_HIGH = ((PIN_OUT & LibXR::USB::DapLinkV1Def::DAP_SWJ_NRESET) != 0u);
-    DriveReset(LEVEL_HIGH);
+    const bool level_high = ((pin_out & LibXR::USB::DapLinkV1Def::DAP_SWJ_NRESET) != 0u);
+    DriveReset(level_high);
   }
 
   auto read_pins = [&]() -> uint8_t
@@ -1497,23 +1591,23 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWJPins(bool /*in_isr*/, const uint8_t*
   };
 
   uint8_t pin_in = 0u;
-  if (wait_us == 0u || PIN_SEL == 0u)
+  if (wait_us == 0u || pin_sel == 0u)
   {
     pin_in = read_pins();
   }
   else
   {
-    const uint64_t START = LibXR::Timebase::GetMicroseconds();
-    const uint8_t EXPECT = static_cast<uint8_t>(PIN_OUT & PIN_SEL);
+    const uint64_t start = LibXR::Timebase::GetMicroseconds();
+    const uint8_t expect = static_cast<uint8_t>(pin_out & pin_sel);
 
     do
     {
       pin_in = read_pins();
-      if ((pin_in & PIN_SEL) == EXPECT)
+      if ((pin_in & pin_sel) == expect)
       {
         break;
       }
-    } while ((static_cast<uint64_t>(LibXR::Timebase::GetMicroseconds()) - START) <
+    } while ((static_cast<uint64_t>(LibXR::Timebase::GetMicroseconds()) - start) <
              wait_us);
   }
 
@@ -1533,11 +1627,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWJClock(bool /*in_isr*/, const uint8_t
     return ErrorCode::NOT_FOUND;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::SWJ_CLOCK);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::SWJ_CLOCK);
 
   if (req_len < 5u)
   {
-    resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::ERROR);
+    resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::ERROR);
     out_len = 2u;
     return ErrorCode::ARG_ERR;
   }
@@ -1555,7 +1649,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWJClock(bool /*in_isr*/, const uint8_t
     }
   }
 
-  resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::OK);
+  resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::OK);
   out_len = 2u;
   return ErrorCode::OK;
 }
@@ -1571,13 +1665,13 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWJSequence(bool /*in_isr*/, const uint
     return ErrorCode::NOT_FOUND;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::SWJ_SEQUENCE);
-  resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::OK);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::SWJ_SEQUENCE);
+  resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::OK);
   out_len = 2u;
 
   if (!req || req_len < 2u)
   {
-    resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::ERROR);
+    resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::ERROR);
     return ErrorCode::ARG_ERR;
   }
 
@@ -1587,14 +1681,14 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWJSequence(bool /*in_isr*/, const uint
     bit_count = 256u;
   }
 
-  const uint32_t BYTE_COUNT = (bit_count + 7u) / 8u;
-  if (req_len < (2u + BYTE_COUNT))
+  const uint32_t byte_count = (bit_count + 7u) / 8u;
+  if (req_len < (2u + byte_count))
   {
-    resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::ERROR);
+    resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::ERROR);
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t* DATA = &req[2];
+  const uint8_t* data = &req[2];
   ErrorCode ec = ErrorCode::OK;
   if constexpr (JTAG_ENABLED)
   {
@@ -1604,19 +1698,19 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWJSequence(bool /*in_isr*/, const uint
       uint32_t bit_idx = 0u;
       while (bit_idx < bit_count)
       {
-        const bool TMS_BIT = (((DATA[bit_idx / 8u] >> (bit_idx & 7u)) & 0x01u) != 0u);
+        const bool tms_bit = (((data[bit_idx / 8u] >> (bit_idx & 7u)) & 0x01u) != 0u);
         uint32_t run = 1u;
         while ((bit_idx + run) < bit_count)
         {
-          const uint32_t NEXT_I = bit_idx + run;
-          const bool NEXT_BIT = (((DATA[NEXT_I / 8u] >> (NEXT_I & 7u)) & 0x01u) != 0u);
-          if (NEXT_BIT != TMS_BIT)
+          const uint32_t next_i = bit_idx + run;
+          const bool next_bit = (((data[next_i / 8u] >> (next_i & 7u)) & 0x01u) != 0u);
+          if (next_bit != tms_bit)
           {
             break;
           }
           ++run;
         }
-        ec = jtag_->Sequence(run, TMS_BIT, nullptr, nullptr);
+        ec = jtag_->Sequence(run, tms_bit, nullptr, nullptr);
         if (ec != ErrorCode::OK)
         {
           break;
@@ -1626,16 +1720,16 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWJSequence(bool /*in_isr*/, const uint
     }
     else
     {
-      ec = swd_.SeqWriteBits(bit_count, DATA);
+      ec = swd_.SeqWriteBits(bit_count, data);
     }
   }
   else
   {
-    ec = swd_.SeqWriteBits(bit_count, DATA);
+    ec = swd_.SeqWriteBits(bit_count, data);
   }
   if (ec != ErrorCode::OK)
   {
-    resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::ERROR);
+    resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::ERROR);
     return ErrorCode::OK;
   }
 
@@ -1645,8 +1739,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWJSequence(bool /*in_isr*/, const uint
   bool last_swdio = false;
   if (bit_count != 0u)
   {
-    const uint32_t LAST_I = bit_count - 1u;
-    last_swdio = (((DATA[LAST_I / 8u] >> (LAST_I & 7u)) & 0x01u) != 0u);
+    const uint32_t last_i = bit_count - 1u;
+    last_swdio = (((data[last_i / 8u] >> (last_i & 7u)) & 0x01u) != 0u);
   }
 
   if (last_swdio)
@@ -1675,8 +1769,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWDConfigure(bool /*in_isr*/,
     return ErrorCode::NOT_FOUND;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::SWD_CONFIGURE);
-  resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::OK);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::SWD_CONFIGURE);
+  resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::OK);
   out_len = 2u;
   return ErrorCode::OK;
 }
@@ -1692,7 +1786,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWDSequence(bool /*in_isr*/, const uint
     return ErrorCode::ARG_ERR;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::SWD_SEQUENCE);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::SWD_SEQUENCE);
   resp[1] = DAP_OK;
   out_len = 2u;
 
@@ -1703,11 +1797,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWDSequence(bool /*in_isr*/, const uint
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t SEQ_CNT = req[1];
+  const uint8_t seq_cnt = req[1];
   uint16_t req_off = 2u;
   uint16_t resp_off = 2u;
 
-  for (uint32_t s = 0; s < SEQ_CNT; ++s)
+  for (uint32_t s = 0; s < seq_cnt; ++s)
   {
     if (req_off >= req_len)
     {
@@ -1716,30 +1810,30 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWDSequence(bool /*in_isr*/, const uint
       return ErrorCode::ARG_ERR;
     }
 
-    const uint8_t INFO = req[req_off++];
-    uint32_t cycles = static_cast<uint32_t>(INFO & 0x3Fu);
+    const uint8_t info = req[req_off++];
+    uint32_t cycles = static_cast<uint32_t>(info & 0x3Fu);
     if (cycles == 0u)
     {
       cycles = 64u;
     }
 
-    const bool MODE_IN = ((INFO & 0x80u) != 0u);
-    const uint16_t BYTES = static_cast<uint16_t>((cycles + 7u) / 8u);
+    const bool mode_in = ((info & 0x80u) != 0u);
+    const uint16_t bytes = static_cast<uint16_t>((cycles + 7u) / 8u);
 
-    if (!MODE_IN)
+    if (!mode_in)
     {
-      if (req_off + BYTES > req_len)
+      if (req_off + bytes > req_len)
       {
         resp[1] = DAP_ERROR;
         out_len = 2u;
         return ErrorCode::ARG_ERR;
       }
 
-      const uint8_t* DATA = &req[req_off];
-      req_off = static_cast<uint16_t>(req_off + BYTES);
+      const uint8_t* data = &req[req_off];
+      req_off = static_cast<uint16_t>(req_off + bytes);
 
-      const ErrorCode EC = swd_.SeqWriteBits(cycles, DATA);
-      if (EC != ErrorCode::OK)
+      const ErrorCode ec = swd_.SeqWriteBits(cycles, data);
+      if (ec != ErrorCode::OK)
       {
         resp[1] = DAP_ERROR;
         out_len = 2u;
@@ -1748,23 +1842,23 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleSWDSequence(bool /*in_isr*/, const uint
     }
     else
     {
-      if (resp_off + BYTES > resp_cap)
+      if (resp_off + bytes > resp_cap)
       {
         resp[1] = DAP_ERROR;
         out_len = 2u;
         return ErrorCode::NOT_FOUND;
       }
 
-      Memory::FastSet(&resp[resp_off], 0, BYTES);
-      const ErrorCode EC = swd_.SeqReadBits(cycles, &resp[resp_off]);
-      if (EC != ErrorCode::OK)
+      Memory::FastSet(&resp[resp_off], 0, bytes);
+      const ErrorCode ec = swd_.SeqReadBits(cycles, &resp[resp_off]);
+      if (ec != ErrorCode::OK)
       {
         resp[1] = DAP_ERROR;
         out_len = 2u;
         return ErrorCode::OK;
       }
 
-      resp_off = static_cast<uint16_t>(resp_off + BYTES);
+      resp_off = static_cast<uint16_t>(resp_off + bytes);
     }
   }
 
@@ -1784,7 +1878,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJTAGSequence(bool /*in_isr*/, const uin
     return ErrorCode::ARG_ERR;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::JTAG_SEQUENCE);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::JTAG_SEQUENCE);
   resp[1] = DAP_OK;
   out_len = 2u;
 
@@ -1800,11 +1894,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJTAGSequence(bool /*in_isr*/, const uin
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t SEQ_CNT = req[1];
+  const uint8_t seq_cnt = req[1];
   uint16_t req_off = 2u;
   uint16_t resp_off = 2u;
 
-  for (uint32_t s = 0; s < SEQ_CNT; ++s)
+  for (uint32_t s = 0; s < seq_cnt; ++s)
   {
     if (req_off >= req_len)
     {
@@ -1813,50 +1907,50 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJTAGSequence(bool /*in_isr*/, const uin
       return ErrorCode::ARG_ERR;
     }
 
-    const uint8_t INFO = req[req_off++];
-    uint32_t cycles = static_cast<uint32_t>(INFO & 0x3Fu);
+    const uint8_t info = req[req_off++];
+    uint32_t cycles = static_cast<uint32_t>(info & 0x3Fu);
     if (cycles == 0u)
     {
       cycles = 64u;
     }
 
-    const bool TMS = ((INFO & LibXR::Debug::JtagProtocol::JTAG_SEQUENCE_TMS) != 0u);
-    const bool CAPTURE = ((INFO & LibXR::Debug::JtagProtocol::JTAG_SEQUENCE_TDO) != 0u);
-    const uint16_t BYTES = static_cast<uint16_t>((cycles + 7u) / 8u);
+    const bool tms = ((info & LibXR::Debug::JtagProtocol::JTAG_SEQUENCE_TMS) != 0u);
+    const bool capture = ((info & LibXR::Debug::JtagProtocol::JTAG_SEQUENCE_TDO) != 0u);
+    const uint16_t bytes = static_cast<uint16_t>((cycles + 7u) / 8u);
 
-    if (req_off + BYTES > req_len)
+    if (req_off + bytes > req_len)
     {
       resp[1] = DAP_ERROR;
       out_len = 2u;
       return ErrorCode::ARG_ERR;
     }
 
-    if (CAPTURE && (resp_off + BYTES > resp_cap))
+    if (capture && (resp_off + bytes > resp_cap))
     {
       resp[1] = DAP_ERROR;
       out_len = 2u;
       return ErrorCode::NOT_FOUND;
     }
 
-    const uint8_t* DATA = &req[req_off];
-    uint8_t* OUT = CAPTURE ? &resp[resp_off] : nullptr;
-    if (CAPTURE)
+    const uint8_t* data = &req[req_off];
+    uint8_t* out = capture ? &resp[resp_off] : nullptr;
+    if (capture)
     {
-      Memory::FastSet(OUT, 0, BYTES);
+      Memory::FastSet(out, 0, bytes);
     }
 
-    const ErrorCode EC = jtag_->Sequence(cycles, TMS, DATA, OUT);
-    if (EC != ErrorCode::OK)
+    const ErrorCode ec = jtag_->Sequence(cycles, tms, data, out);
+    if (ec != ErrorCode::OK)
     {
       resp[1] = DAP_ERROR;
       out_len = 2u;
       return ErrorCode::OK;
     }
 
-    req_off = static_cast<uint16_t>(req_off + BYTES);
-    if (CAPTURE)
+    req_off = static_cast<uint16_t>(req_off + bytes);
+    if (capture)
     {
-      resp_off = static_cast<uint16_t>(resp_off + BYTES);
+      resp_off = static_cast<uint16_t>(resp_off + bytes);
     }
   }
 
@@ -1877,7 +1971,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJTAGConfigure(bool /*in_isr*/,
     return ErrorCode::ARG_ERR;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::JTAG_CONFIGURE);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::JTAG_CONFIGURE);
   resp[1] = DAP_OK;
   out_len = 2u;
 
@@ -1893,8 +1987,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJTAGConfigure(bool /*in_isr*/,
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t COUNT = req[1];
-  if (COUNT > JTAG_MAX_DEVICES || req_len < static_cast<uint16_t>(2u + COUNT))
+  const uint8_t count = req[1];
+  if (count > JTAG_MAX_DEVICES || req_len < static_cast<uint16_t>(2u + count))
   {
     resp[1] = DAP_ERROR;
     return ErrorCode::ARG_ERR;
@@ -1902,15 +1996,12 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJTAGConfigure(bool /*in_isr*/,
 
   Memory::FastSet(jtag_ir_len_, 0, sizeof(jtag_ir_len_));
 
-  uint32_t bits = 0u;
-  for (uint32_t i = 0; i < COUNT; ++i)
+  for (uint32_t i = 0; i < count; ++i)
   {
-    const uint8_t LEN = req[static_cast<uint16_t>(2u + i)];
-    jtag_ir_len_[i] = LEN;
-    bits += LEN;
+    jtag_ir_len_[i] = req[static_cast<uint16_t>(2u + i)];
   }
 
-  jtag_chain_.count = COUNT;
+  jtag_chain_.count = count;
   if (jtag_chain_.index >= jtag_chain_.count)
   {
     jtag_chain_.index = 0u;
@@ -1940,7 +2031,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJTAGIdCode(bool /*in_isr*/, const uint8
     return ErrorCode::NOT_FOUND;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::JTAG_IDCODE);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::JTAG_IDCODE);
   resp[1] = DAP_ERROR;
   out_len = 2u;
 
@@ -1955,27 +2046,27 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJTAGIdCode(bool /*in_isr*/, const uint8
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t INDEX = req[1];
-  if (INDEX >= jtag_chain_.count)
+  const uint8_t index = req[1];
+  if (index >= jtag_chain_.count)
   {
     return ErrorCode::OK;
   }
 
-  jtag_chain_.index = INDEX;
+  jtag_chain_.index = index;
   LibXR::Debug::JtagProtocol::UpdateChainCache(jtag_chain_);
 
   LibXR::Debug::JtagDp dp(*jtag_, &jtag_chain_);
   uint32_t idcode = 0u;
-  ErrorCode EC = dp.ReadIdCode(idcode);
-  if (EC == ErrorCode::OK &&
+  ErrorCode ec = dp.ReadIdCode(idcode);
+  if (ec == ErrorCode::OK &&
       (idcode == 0u || idcode == 0xFFFF'FFFFu || ((idcode & 0x1u) == 0u)) &&
-      jtag_ir_len_[INDEX] != 4u)
+      jtag_ir_len_[index] != 4u)
   {
     uint32_t fallback_idcode = 0u;
-    EC = dp.ReadIdCodeWithIr(0x01u, fallback_idcode);
-    if (EC != ErrorCode::OK)
+    ec = dp.ReadIdCodeWithIr(0x01u, fallback_idcode);
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
     if (fallback_idcode != 0u && fallback_idcode != 0xFFFF'FFFFu &&
         ((fallback_idcode & 0x1u) != 0u))
@@ -1983,9 +2074,9 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJTAGIdCode(bool /*in_isr*/, const uint8
       idcode = fallback_idcode;
     }
   }
-  if (EC != ErrorCode::OK)
+  if (ec != ErrorCode::OK)
   {
-    return EC;
+    return ec;
   }
 
   resp[1] = DAP_OK;
@@ -2004,9 +2095,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleQueueCommands(bool /*in_isr*/,
                                                        uint8_t* resp, uint16_t resp_cap,
                                                        uint16_t& out_len)
 {
-  return build_cmd_status_response(
-      to_u8(LibXR::USB::DapLinkV1Def::CommandId::QUEUE_COMMANDS), DAP_ERROR, resp,
-      resp_cap, out_len);
+  return BuildCmdStatusResponse(ToU8(LibXR::USB::DapLinkV1Def::CommandId::QUEUE_COMMANDS),
+                                DAP_ERROR, resp, resp_cap, out_len);
 }
 
 template <typename SwdPort>
@@ -2016,8 +2106,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleExecuteCommands(bool /*in_isr*/,
                                                          uint8_t* resp, uint16_t resp_cap,
                                                          uint16_t& out_len)
 {
-  return build_cmd_status_response(
-      to_u8(LibXR::USB::DapLinkV1Def::CommandId::EXECUTE_COMMANDS), DAP_ERROR, resp,
+  return BuildCmdStatusResponse(
+      ToU8(LibXR::USB::DapLinkV1Def::CommandId::EXECUTE_COMMANDS), DAP_ERROR, resp,
       resp_cap, out_len);
 }
 
@@ -2083,7 +2173,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
     }
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER);
   resp[1] = 0u;
   resp[2] = 0u;
   uint16_t resp_off = 3u;
@@ -2103,7 +2193,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
     return ErrorCode::OK;
   }
 
-  const uint8_t COUNT = req[2];
+  const uint8_t count = req[2];
   uint16_t req_off = 3u;
 
   auto ack_to_dap = [&](LibXR::Debug::SwdProtocol::Ack ack) -> uint8_t
@@ -2121,28 +2211,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
     }
   };
 
-  auto push_u32 = [&](uint32_t VALUE) -> bool
-  {
-    if (resp_off + 4u > resp_cap)
-    {
-      return false;
-    }
-    Memory::FastCopy(&resp[resp_off], &VALUE, sizeof(VALUE));
-    resp_off = static_cast<uint16_t>(resp_off + 4u);
-    return true;
-  };
-
-  auto push_timestamp = [&]() -> bool
-  {
-    const uint32_t T = static_cast<uint32_t>(LibXR::Timebase::GetMicroseconds());
-    return push_u32(T);
-  };
-
-  auto ensure_space = [&](uint16_t bytes) -> bool
-  { return (resp_off + bytes) <= resp_cap; };
-
-  auto bytes_for_read = [&](bool need_ts) -> uint16_t
-  { return static_cast<uint16_t>(need_ts ? 8u : 4u); };
+  TransferResponse response{resp, resp_cap, resp_off};
 
   uint8_t response_count = 0u;
   uint8_t response_value = 0u;
@@ -2154,23 +2223,6 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
     bool need_ts = false;
   } pending;
 
-  auto emit_read_with_ts = [&](bool need_ts, uint32_t data) -> bool
-  {
-    if (need_ts)
-    {
-      if (!push_timestamp())
-      {
-        return false;
-      }
-    }
-    if (!push_u32(data))
-    {
-      return false;
-    }
-    response_count++;
-    return true;
-  };
-
   auto complete_pending_by_rdbuff = [&]() -> bool
   {
     if (!pending.valid)
@@ -2178,7 +2230,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
       return true;
     }
 
-    if (!ensure_space(bytes_for_read(pending.need_ts)))
+    if (!response.HasSpace(TransferResponse::BytesForRead(pending.need_ts)))
     {
       response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
       return false;
@@ -2186,21 +2238,21 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
 
     uint32_t rdata = 0u;
     LibXR::Debug::SwdProtocol::Ack ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
-    const ErrorCode EC = swd_.DpReadRdbuffTxn(rdata, ack);
+    const ErrorCode ec = swd_.DpReadRdbuffTxn(rdata, ack);
 
-    const uint8_t V = ack_to_dap(ack);
-    if (V != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
+    const uint8_t v = ack_to_dap(ack);
+    if (v != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
     {
-      response_value = V;
+      response_value = v;
       return false;
     }
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
       response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
       return false;
     }
 
-    if (!emit_read_with_ts(pending.need_ts, rdata))
+    if (!response.EmitReadWithTimestamp(pending.need_ts, rdata, response_count))
     {
       response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
       return false;
@@ -2216,7 +2268,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
   auto flush_pending_if_any = [&]() -> bool
   { return pending.valid ? complete_pending_by_rdbuff() : true; };
 
-  for (uint32_t i = 0; i < COUNT; ++i)
+  for (uint32_t i = 0; i < count; ++i)
   {
     if (req_off >= req_len)
     {
@@ -2224,28 +2276,28 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
       break;
     }
 
-    const uint8_t RQ = req[req_off++];
+    const uint8_t rq = req[req_off++];
 
-    const bool AP = LibXR::USB::DapLinkV1Def::req_is_ap(RQ);
-    const bool RNW = LibXR::USB::DapLinkV1Def::req_is_read(RQ);
-    const uint8_t ADDR2B = LibXR::USB::DapLinkV1Def::req_addr2b(RQ);
+    const bool ap = LibXR::USB::DapLinkV1Def::ReqIsAp(rq);
+    const bool rnw = LibXR::USB::DapLinkV1Def::ReqIsRead(rq);
+    const uint8_t addr2b = LibXR::USB::DapLinkV1Def::ReqAddr2b(rq);
 
-    const bool TS = LibXR::USB::DapLinkV1Def::req_need_timestamp(RQ);
-    const bool MATCH_VALUE =
-        ((RQ & LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_VALUE) != 0u);
-    const bool MATCH_MASK =
-        ((RQ & LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_MASK) != 0u);
+    const bool ts = LibXR::USB::DapLinkV1Def::ReqNeedTimestamp(rq);
+    const bool match_value =
+        ((rq & LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_VALUE) != 0u);
+    const bool match_mask =
+        ((rq & LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_MASK) != 0u);
 
-    if (TS && (MATCH_VALUE || MATCH_MASK))
+    if (ts && (match_value || match_mask))
     {
       response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
       break;
     }
 
     LibXR::Debug::SwdProtocol::Ack ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
-    ErrorCode EC = ErrorCode::OK;
+    ErrorCode ec = ErrorCode::OK;
 
-    if (!RNW)
+    if (!rnw)
     {
       if (!flush_pending_if_any())
       {
@@ -2262,7 +2314,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
       Memory::FastCopy(&wdata, &req[req_off], sizeof(wdata));
       req_off = static_cast<uint16_t>(req_off + 4u);
 
-      if (MATCH_MASK)
+      if (match_mask)
       {
         match_mask_ = wdata;
         response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK;
@@ -2270,13 +2322,13 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
         continue;
       }
 
-      if (AP)
+      if (ap)
       {
-        EC = swd_.ApWriteTxn(ADDR2B, wdata, ack);
+        ec = swd_.ApWriteTxn(addr2b, wdata, ack);
       }
       else
       {
-        EC = swd_.DpWriteTxn(static_cast<LibXR::Debug::SwdProtocol::DpWriteReg>(ADDR2B),
+        ec = swd_.DpWriteTxn(static_cast<LibXR::Debug::SwdProtocol::DpWriteReg>(addr2b),
                              wdata, ack);
       }
 
@@ -2285,15 +2337,15 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
       {
         break;
       }
-      if (EC != ErrorCode::OK)
+      if (ec != ErrorCode::OK)
       {
         response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
         break;
       }
 
-      if (TS)
+      if (ts)
       {
-        if (!push_timestamp())
+        if (!response.PushTimestamp())
         {
           response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
           break;
@@ -2305,7 +2357,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
     }
     else
     {
-      if (MATCH_VALUE)
+      if (match_value)
       {
         if (!flush_pending_if_any())
         {
@@ -2328,17 +2380,17 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
 
         while (true)
         {
-          if (AP)
+          if (ap)
           {
-            EC = swd_.ApReadTxn(ADDR2B, rdata, ack);
-            if (EC == ErrorCode::OK && ack == LibXR::Debug::SwdProtocol::Ack::OK)
+            ec = swd_.ApReadTxn(addr2b, rdata, ack);
+            if (ec == ErrorCode::OK && ack == LibXR::Debug::SwdProtocol::Ack::OK)
             {
               check_write = false;
             }
           }
           else
           {
-            EC = swd_.DpReadTxn(static_cast<LibXR::Debug::SwdProtocol::DpReadReg>(ADDR2B),
+            ec = swd_.DpReadTxn(static_cast<LibXR::Debug::SwdProtocol::DpReadReg>(addr2b),
                                 rdata, ack);
           }
 
@@ -2347,7 +2399,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
           {
             break;
           }
-          if (EC != ErrorCode::OK)
+          if (ec != ErrorCode::OK)
           {
             response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
             break;
@@ -2384,7 +2436,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
         continue;
       }
 
-      if (!AP)
+      if (!ap)
       {
         if (!flush_pending_if_any())
         {
@@ -2392,7 +2444,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
         }
 
         uint32_t rdata = 0u;
-        EC = swd_.DpReadTxn(static_cast<LibXR::Debug::SwdProtocol::DpReadReg>(ADDR2B),
+        ec = swd_.DpReadTxn(static_cast<LibXR::Debug::SwdProtocol::DpReadReg>(addr2b),
                             rdata, ack);
 
         response_value = ack_to_dap(ack);
@@ -2400,19 +2452,19 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
         {
           break;
         }
-        if (EC != ErrorCode::OK)
+        if (ec != ErrorCode::OK)
         {
           response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
           break;
         }
 
-        if (!ensure_space(bytes_for_read(TS)))
+        if (!response.HasSpace(TransferResponse::BytesForRead(ts)))
         {
           response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
           break;
         }
 
-        if (!emit_read_with_ts(TS, rdata))
+        if (!response.EmitReadWithTimestamp(ts, rdata, response_count))
         {
           response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
           break;
@@ -2425,39 +2477,39 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
       if (!pending.valid)
       {
         uint32_t dummy_posted = 0u;
-        EC = swd_.ApReadPostedTxn(ADDR2B, dummy_posted, ack);
+        ec = swd_.ApReadPostedTxn(addr2b, dummy_posted, ack);
 
         response_value = ack_to_dap(ack);
         if (response_value != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
         {
           break;
         }
-        if (EC != ErrorCode::OK)
+        if (ec != ErrorCode::OK)
         {
           response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
           break;
         }
 
         pending.valid = true;
-        pending.need_ts = TS;
+        pending.need_ts = ts;
         response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK;
       }
       else
       {
-        if (!ensure_space(bytes_for_read(pending.need_ts)))
+        if (!response.HasSpace(TransferResponse::BytesForRead(pending.need_ts)))
         {
           response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
           break;
         }
 
         uint32_t posted_prev = 0u;
-        EC = swd_.ApReadPostedTxn(ADDR2B, posted_prev, ack);
+        ec = swd_.ApReadPostedTxn(addr2b, posted_prev, ack);
 
-        const uint8_t CUR_V = ack_to_dap(ack);
-        if (CUR_V != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK || EC != ErrorCode::OK)
+        const uint8_t cur_v = ack_to_dap(ack);
+        if (cur_v != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK || ec != ErrorCode::OK)
         {
-          const uint8_t PRIOR_FAIL = (CUR_V != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
-                                         ? CUR_V
+          const uint8_t prior_fail = (cur_v != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
+                                         ? cur_v
                                          : LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
 
           if (!complete_pending_by_rdbuff())
@@ -2465,18 +2517,18 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
             break;
           }
 
-          response_value = PRIOR_FAIL;
+          response_value = prior_fail;
           break;
         }
 
-        if (!emit_read_with_ts(pending.need_ts, posted_prev))
+        if (!response.EmitReadWithTimestamp(pending.need_ts, posted_prev, response_count))
         {
           response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
           break;
         }
 
         pending.valid = true;
-        pending.need_ts = TS;
+        pending.need_ts = ts;
         response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK;
       }
     }
@@ -2490,17 +2542,12 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
 
   if (pending.valid)
   {
-    const uint8_t PRIOR_FAIL = response_value;
+    const uint8_t prior_fail = response_value;
 
-    if (!complete_pending_by_rdbuff())
+    if (complete_pending_by_rdbuff() && prior_fail != 0u &&
+        prior_fail != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
     {
-    }
-    else
-    {
-      if (PRIOR_FAIL != 0u && PRIOR_FAIL != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
-      {
-        response_value = PRIOR_FAIL;
-      }
+      response_value = prior_fail;
     }
   }
 
@@ -2508,14 +2555,14 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
   {
     uint32_t dummy = 0u;
     LibXR::Debug::SwdProtocol::Ack ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
-    const ErrorCode EC = swd_.DpReadRdbuffTxn(dummy, ack);
-    const uint8_t V = ack_to_dap(ack);
+    const ErrorCode ec = swd_.DpReadRdbuffTxn(dummy, ack);
+    const uint8_t v = ack_to_dap(ack);
 
-    if (V != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
+    if (v != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
     {
-      response_value = V;
+      response_value = v;
     }
-    else if (EC != ErrorCode::OK)
+    else if (ec != ErrorCode::OK)
     {
       response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
     }
@@ -2548,7 +2595,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
     return ErrorCode::NOT_FOUND;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_BLOCK);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_BLOCK);
   resp[1] = 0u;
   resp[2] = 0u;
   resp[3] = 0u;
@@ -2570,15 +2617,15 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
   uint16_t count = 0u;
   Memory::FastCopy(&count, &req[2], sizeof(count));
 
-  const uint8_t DAP_RQ = req[4];
+  const uint8_t dap_rq = req[4];
 
-  if ((DAP_RQ & (LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_VALUE |
+  if ((dap_rq & (LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_VALUE |
                  LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_MASK)) != 0u)
   {
     resp[3] = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
     return ErrorCode::NOT_SUPPORT;
   }
-  if (LibXR::USB::DapLinkV1Def::req_need_timestamp(DAP_RQ))
+  if (LibXR::USB::DapLinkV1Def::ReqNeedTimestamp(dap_rq))
   {
     resp[3] = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
     return ErrorCode::NOT_SUPPORT;
@@ -2586,16 +2633,16 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
 
   if (count == 0u)
   {
-    const uint16_t DONE0 = 0u;
-    Memory::FastCopy(&resp[1], &DONE0, sizeof(DONE0));
+    const uint16_t don_e0 = 0u;
+    Memory::FastCopy(&resp[1], &don_e0, sizeof(don_e0));
     resp[3] = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK;
     out_len = 4u;
     return ErrorCode::OK;
   }
 
-  const bool AP = LibXR::USB::DapLinkV1Def::req_is_ap(DAP_RQ);
-  const bool RNW = LibXR::USB::DapLinkV1Def::req_is_read(DAP_RQ);
-  const uint8_t ADDR2B = LibXR::USB::DapLinkV1Def::req_addr2b(DAP_RQ);
+  const bool ap = LibXR::USB::DapLinkV1Def::ReqIsAp(dap_rq);
+  const bool rnw = LibXR::USB::DapLinkV1Def::ReqIsRead(dap_rq);
+  const uint8_t addr2b = LibXR::USB::DapLinkV1Def::ReqAddr2b(dap_rq);
 
   uint16_t done = 0u;
   uint8_t xresp = 0u;
@@ -2603,12 +2650,12 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
   uint16_t req_off = 5u;
   uint16_t resp_off = 4u;
 
-  if (!RNW)
+  if (!rnw)
   {
     for (uint32_t i = 0; i < count; ++i)
     {
       LibXR::Debug::SwdProtocol::Ack ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
-      ErrorCode EC = ErrorCode::OK;
+      ErrorCode ec = ErrorCode::OK;
 
       if (req_off + 4u > req_len)
       {
@@ -2620,13 +2667,13 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
       Memory::FastCopy(&wdata, &req[req_off], sizeof(wdata));
       req_off = static_cast<uint16_t>(req_off + 4u);
 
-      if (AP)
+      if (ap)
       {
-        EC = swd_.ApWriteTxn(ADDR2B, wdata, ack);
+        ec = swd_.ApWriteTxn(addr2b, wdata, ack);
       }
       else
       {
-        EC = swd_.DpWriteTxn(static_cast<LibXR::Debug::SwdProtocol::DpWriteReg>(ADDR2B),
+        ec = swd_.DpWriteTxn(static_cast<LibXR::Debug::SwdProtocol::DpWriteReg>(addr2b),
                              wdata, ack);
       }
 
@@ -2642,7 +2689,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
         break;
       }
 
-      if (EC != ErrorCode::OK)
+      if (ec != ErrorCode::OK)
       {
         xresp |= LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
         break;
@@ -2657,12 +2704,12 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
     return ErrorCode::OK;
   }
 
-  if (!AP)
+  if (!ap)
   {
     for (uint32_t i = 0; i < count; ++i)
     {
       LibXR::Debug::SwdProtocol::Ack ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
-      ErrorCode EC = ErrorCode::OK;
+      ErrorCode ec = ErrorCode::OK;
       uint32_t rdata = 0u;
 
       if (resp_off + 4u > resp_cap)
@@ -2671,7 +2718,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
         break;
       }
 
-      EC = swd_.DpReadTxn(static_cast<LibXR::Debug::SwdProtocol::DpReadReg>(ADDR2B),
+      ec = swd_.DpReadTxn(static_cast<LibXR::Debug::SwdProtocol::DpReadReg>(addr2b),
                           rdata, ack);
 
       xresp = MapAckToDapResp(ack);
@@ -2686,7 +2733,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
         break;
       }
 
-      if (EC != ErrorCode::OK)
+      if (ec != ErrorCode::OK)
       {
         xresp |= LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
         break;
@@ -2705,10 +2752,10 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
 
   {
     LibXR::Debug::SwdProtocol::Ack ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
-    ErrorCode EC = ErrorCode::OK;
+    ErrorCode ec = ErrorCode::OK;
 
     uint32_t dummy_posted = 0u;
-    EC = swd_.ApReadPostedTxn(ADDR2B, dummy_posted, ack);
+    ec = swd_.ApReadPostedTxn(addr2b, dummy_posted, ack);
     xresp = MapAckToDapResp(ack);
 
     if (xresp == 0u)
@@ -2720,7 +2767,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
     {
       goto out_ap_read;  // NOLINT
     }
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
       xresp |= LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
       goto out_ap_read;  // NOLINT
@@ -2735,25 +2782,25 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
       }
 
       uint32_t posted_prev = 0u;
-      EC = swd_.ApReadPostedTxn(ADDR2B, posted_prev, ack);
-      const uint8_t CUR = MapAckToDapResp(ack);
+      ec = swd_.ApReadPostedTxn(addr2b, posted_prev, ack);
+      const uint8_t cur = MapAckToDapResp(ack);
 
-      if (CUR == 0u)
+      if (cur == 0u)
       {
-        xresp = CUR | LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
+        xresp = cur | LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
         goto out_ap_read;  // NOLINT
       }
 
-      if (ack != LibXR::Debug::SwdProtocol::Ack::OK || EC != ErrorCode::OK)
+      if (ack != LibXR::Debug::SwdProtocol::Ack::OK || ec != ErrorCode::OK)
       {
         if (resp_off + 4u <= resp_cap)
         {
           uint32_t last = 0u;
           LibXR::Debug::SwdProtocol::Ack ack2 = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
-          const ErrorCode EC2 = swd_.DpReadRdbuffTxn(last, ack2);
-          const uint8_t V2 = MapAckToDapResp(ack2);
+          const ErrorCode e_c2 = swd_.DpReadRdbuffTxn(last, ack2);
+          const uint8_t v2 = MapAckToDapResp(ack2);
 
-          if (V2 == 1u && EC2 == ErrorCode::OK)
+          if (v2 == 1u && e_c2 == ErrorCode::OK)
           {
             Memory::FastCopy(&resp[resp_off], &last, sizeof(last));
             resp_off = static_cast<uint16_t>(resp_off + 4u);
@@ -2761,8 +2808,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
           }
           else
           {
-            xresp = V2;
-            if (EC2 != ErrorCode::OK)
+            xresp = v2;
+            if (e_c2 != ErrorCode::OK)
             {
               xresp |= LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
             }
@@ -2770,8 +2817,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
           }
         }
 
-        xresp = CUR;
-        if (EC != ErrorCode::OK)
+        xresp = cur;
+        if (ec != ErrorCode::OK)
         {
           xresp |= LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
         }
@@ -2781,7 +2828,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
       Memory::FastCopy(&resp[resp_off], &posted_prev, sizeof(posted_prev));
       resp_off = static_cast<uint16_t>(resp_off + 4u);
       done = static_cast<uint16_t>(i);
-      xresp = CUR;
+      xresp = cur;
     }
 
     if (resp_off + 4u > resp_cap)
@@ -2793,15 +2840,15 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
     {
       uint32_t last = 0u;
       LibXR::Debug::SwdProtocol::Ack ack2 = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
-      const ErrorCode EC2 = swd_.DpReadRdbuffTxn(last, ack2);
-      const uint8_t V2 = MapAckToDapResp(ack2);
+      const ErrorCode e_c2 = swd_.DpReadRdbuffTxn(last, ack2);
+      const uint8_t v2 = MapAckToDapResp(ack2);
 
-      xresp = V2;
-      if (V2 != 1u)
+      xresp = v2;
+      if (v2 != 1u)
       {
         goto out_ap_read;  // NOLINT
       }
-      if (EC2 != ErrorCode::OK)
+      if (e_c2 != ErrorCode::OK)
       {
         xresp |= LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
         goto out_ap_read;  // NOLINT
@@ -2832,7 +2879,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
     return ErrorCode::ARG_ERR;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER);
   resp[1] = 0u;
   resp[2] = 0u;
   uint16_t resp_off = 3u;
@@ -2852,128 +2899,25 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
     return ErrorCode::OK;
   }
 
-  const uint8_t TAP_INDEX = req[1];
-  if (TAP_INDEX >= jtag_chain_.count)
+  const uint8_t tap_index = req[1];
+  if (tap_index >= jtag_chain_.count)
   {
     resp[2] = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
     out_len = 3u;
     return ErrorCode::OK;
   }
 
-  jtag_chain_.index = TAP_INDEX;
+  jtag_chain_.index = tap_index;
   LibXR::Debug::JtagProtocol::UpdateChainCache(jtag_chain_);
 
   LibXR::Debug::JtagDp dp(*jtag_, &jtag_chain_);
 
-  const uint8_t COUNT = req[2];
+  const uint8_t count = req[2];
   uint16_t req_off = 3u;
 
-  auto push_u32 = [&](uint32_t VALUE) -> bool
-  {
-    if (resp_off + 4u > resp_cap)
-    {
-      return false;
-    }
-    Memory::FastCopy(&resp[resp_off], &VALUE, sizeof(VALUE));
-    resp_off = static_cast<uint16_t>(resp_off + 4u);
-    return true;
-  };
+  TransferResponse response{resp, resp_cap, resp_off};
 
-  auto push_timestamp = [&]() -> bool
-  {
-    const uint32_t T = static_cast<uint32_t>(LibXR::Timebase::GetMicroseconds());
-    return push_u32(T);
-  };
-
-  auto ensure_space = [&](uint16_t bytes) -> bool
-  { return (resp_off + bytes) <= resp_cap; };
-
-  auto bytes_for_read = [&](bool need_ts) -> uint16_t
-  { return static_cast<uint16_t>(need_ts ? 8u : 4u); };
-
-  auto idle_after_attempt = [&]()
-  {
-    if (dap_state_.transfer_cfg.idle_cycles != 0u)
-    {
-      jtag_->IdleClocks(dap_state_.transfer_cfg.idle_cycles);
-    }
-  };
-
-  auto dp_read_retry = [&](uint8_t addr2b, uint32_t& val,
-                           LibXR::Debug::JtagProtocol::Ack& ack) -> ErrorCode
-  {
-    uint32_t retry = dap_state_.transfer_cfg.retry_count;
-    while (true)
-    {
-      const ErrorCode EC = dp.DpReadTxn(addr2b, val, ack);
-      idle_after_attempt();
-      if (ack != LibXR::Debug::JtagProtocol::Ack::WAIT || retry == 0u ||
-          dap_state_.transfer_abort)
-      {
-        return EC;
-      }
-      --retry;
-    }
-  };
-
-  auto dp_write_retry = [&](uint8_t addr2b, uint32_t val,
-                            LibXR::Debug::JtagProtocol::Ack& ack) -> ErrorCode
-  {
-    uint32_t retry = dap_state_.transfer_cfg.retry_count;
-    while (true)
-    {
-      const ErrorCode EC = dp.DpWriteTxn(addr2b, val, ack);
-      idle_after_attempt();
-      if (ack != LibXR::Debug::JtagProtocol::Ack::WAIT || retry == 0u ||
-          dap_state_.transfer_abort)
-      {
-        return EC;
-      }
-      --retry;
-    }
-  };
-
-  auto ap_read_retry = [&](uint8_t addr2b, uint32_t& val,
-                           LibXR::Debug::JtagProtocol::Ack& ack) -> ErrorCode
-  {
-    uint32_t retry = dap_state_.transfer_cfg.retry_count;
-    while (true)
-    {
-      const ErrorCode EC = dp.ApReadTxn(addr2b, val, ack);
-      idle_after_attempt();
-      if (ack != LibXR::Debug::JtagProtocol::Ack::WAIT || retry == 0u ||
-          dap_state_.transfer_abort)
-      {
-        return EC;
-      }
-      --retry;
-    }
-  };
-
-  auto ap_write_retry = [&](uint8_t addr2b, uint32_t val,
-                            LibXR::Debug::JtagProtocol::Ack& ack) -> ErrorCode
-  {
-    uint32_t retry = dap_state_.transfer_cfg.retry_count;
-    while (true)
-    {
-      const ErrorCode EC = dp.ApWriteTxn(addr2b, val, ack);
-      idle_after_attempt();
-      if (ack != LibXR::Debug::JtagProtocol::Ack::WAIT || retry == 0u ||
-          dap_state_.transfer_abort)
-      {
-        return EC;
-      }
-      --retry;
-    }
-  };
-
-  auto check_posted_ap_write_jtag = [&](LibXR::Debug::JtagProtocol::Ack& ack) -> ErrorCode
-  {
-    uint32_t ctrl_stat = 0u;
-    return dp_read_retry(
-        static_cast<uint8_t>(LibXR::Debug::SwdProtocol::DpReadReg::CTRL_STAT), ctrl_stat,
-        ack);
-  };
+  JtagTransferRetry retry_transfer{dp, *jtag_, dap_state_};
 
   uint8_t response_count = 0u;
   uint8_t response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK;
@@ -2987,15 +2931,15 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
     }
 
     LibXR::Debug::JtagProtocol::Ack ack = LibXR::Debug::JtagProtocol::Ack::PROTOCOL;
-    const ErrorCode EC = check_posted_ap_write_jtag(ack);
-    const uint8_t V = MapAckToDapResp(ack);
+    const ErrorCode ec = retry_transfer.CheckPostedApWrite(ack);
+    const uint8_t v = MapAckToDapResp(ack);
 
-    if (V != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
+    if (v != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
     {
-      response_value = V;
+      response_value = v;
       return false;
     }
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
       response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
       return false;
@@ -3013,24 +2957,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
                                     LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MISMATCH);
   };
 
-  auto emit_read_with_ts = [&](bool need_ts, uint32_t data) -> bool
-  {
-    if (need_ts)
-    {
-      if (!push_timestamp())
-      {
-        return false;
-      }
-    }
-    if (!push_u32(data))
-    {
-      return false;
-    }
-    response_count++;
-    return true;
-  };
-
-  for (uint32_t i = 0; i < COUNT; ++i)
+  for (uint32_t i = 0; i < count; ++i)
   {
     if (req_off >= req_len)
     {
@@ -3038,27 +2965,27 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
       break;
     }
 
-    const uint8_t RQ = req[req_off++];
-    const bool AP = LibXR::USB::DapLinkV1Def::req_is_ap(RQ);
-    const bool RNW = LibXR::USB::DapLinkV1Def::req_is_read(RQ);
-    const uint8_t ADDR2B = LibXR::USB::DapLinkV1Def::req_addr2b(RQ);
+    const uint8_t rq = req[req_off++];
+    const bool ap = LibXR::USB::DapLinkV1Def::ReqIsAp(rq);
+    const bool rnw = LibXR::USB::DapLinkV1Def::ReqIsRead(rq);
+    const uint8_t addr2b = LibXR::USB::DapLinkV1Def::ReqAddr2b(rq);
 
-    const bool TS = LibXR::USB::DapLinkV1Def::req_need_timestamp(RQ);
-    const bool MATCH_VALUE =
-        ((RQ & LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_VALUE) != 0u);
-    const bool MATCH_MASK =
-        ((RQ & LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_MASK) != 0u);
+    const bool ts = LibXR::USB::DapLinkV1Def::ReqNeedTimestamp(rq);
+    const bool match_value =
+        ((rq & LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_VALUE) != 0u);
+    const bool match_mask =
+        ((rq & LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_MASK) != 0u);
 
-    if (TS && (MATCH_VALUE || MATCH_MASK))
+    if (ts && (match_value || match_mask))
     {
       response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
       break;
     }
 
     LibXR::Debug::JtagProtocol::Ack ack = LibXR::Debug::JtagProtocol::Ack::PROTOCOL;
-    ErrorCode EC = ErrorCode::OK;
+    ErrorCode ec = ErrorCode::OK;
 
-    if (!RNW)
+    if (!rnw)
     {
       if (req_off + 4u > req_len)
       {
@@ -3070,7 +2997,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
       Memory::FastCopy(&wdata, &req[req_off], sizeof(wdata));
       req_off = static_cast<uint16_t>(req_off + 4u);
 
-      if (MATCH_MASK)
+      if (match_mask)
       {
         match_mask_ = wdata;
         response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK;
@@ -3078,13 +3005,13 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
         continue;
       }
 
-      if (AP)
+      if (ap)
       {
-        EC = ap_write_retry(ADDR2B, wdata, ack);
+        ec = retry_transfer.ApWriteRetry(addr2b, wdata, ack);
       }
       else
       {
-        EC = dp_write_retry(ADDR2B, wdata, ack);
+        ec = retry_transfer.DpWriteRetry(addr2b, wdata, ack);
       }
 
       response_value = MapAckToDapResp(ack);
@@ -3092,15 +3019,15 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
       {
         break;
       }
-      if (EC != ErrorCode::OK)
+      if (ec != ErrorCode::OK)
       {
         response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
         break;
       }
 
-      if (TS)
+      if (ts)
       {
-        if (!push_timestamp())
+        if (!response.PushTimestamp())
         {
           response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
           break;
@@ -3108,14 +3035,14 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
       }
 
       response_count++;
-      if (AP)
+      if (ap)
       {
         pending_ap_write = true;
       }
     }
     else
     {
-      if (MATCH_VALUE)
+      if (match_value)
       {
         if (!check_posted_ap_write_if_pending())
         {
@@ -3138,13 +3065,13 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
 
         while (true)
         {
-          if (AP)
+          if (ap)
           {
-            EC = ap_read_retry(ADDR2B, rdata, ack);
+            ec = retry_transfer.ApReadRetry(addr2b, rdata, ack);
           }
           else
           {
-            EC = dp_read_retry(ADDR2B, rdata, ack);
+            ec = retry_transfer.DpReadRetry(addr2b, rdata, ack);
           }
 
           response_value = MapAckToDapResp(ack);
@@ -3152,7 +3079,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
           {
             break;
           }
-          if (EC != ErrorCode::OK)
+          if (ec != ErrorCode::OK)
           {
             response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
             break;
@@ -3195,13 +3122,13 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
         break;
       }
 
-      if (AP)
+      if (ap)
       {
-        EC = ap_read_retry(ADDR2B, rdata, ack);
+        ec = retry_transfer.ApReadRetry(addr2b, rdata, ack);
       }
       else
       {
-        EC = dp_read_retry(ADDR2B, rdata, ack);
+        ec = retry_transfer.DpReadRetry(addr2b, rdata, ack);
       }
 
       response_value = MapAckToDapResp(ack);
@@ -3209,19 +3136,19 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
       {
         break;
       }
-      if (EC != ErrorCode::OK)
+      if (ec != ErrorCode::OK)
       {
         response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
         break;
       }
 
-      if (!ensure_space(bytes_for_read(TS)))
+      if (!response.HasSpace(TransferResponse::BytesForRead(ts)))
       {
         response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
         break;
       }
 
-      if (!emit_read_with_ts(TS, rdata))
+      if (!response.EmitReadWithTimestamp(ts, rdata, response_count))
       {
         response_value = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
         break;
@@ -3239,10 +3166,10 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
 
   if (pending_ap_write && should_check_pending_ap_write_at_tail())
   {
-    const uint8_t PRIOR_RESPONSE = response_value;
+    const uint8_t prior_response = response_value;
     if (check_posted_ap_write_if_pending())
     {
-      response_value = PRIOR_RESPONSE;
+      response_value = prior_response;
     }
   }
 
@@ -3263,7 +3190,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
     return ErrorCode::NOT_FOUND;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_BLOCK);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::TRANSFER_BLOCK);
   resp[1] = 0u;
   resp[2] = 0u;
   resp[3] = 0u;
@@ -3282,28 +3209,28 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
     return ErrorCode::OK;
   }
 
-  const uint8_t TAP_INDEX = req[1];
-  if (TAP_INDEX >= jtag_chain_.count)
+  const uint8_t tap_index = req[1];
+  if (tap_index >= jtag_chain_.count)
   {
     resp[3] = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
     return ErrorCode::OK;
   }
 
-  jtag_chain_.index = TAP_INDEX;
+  jtag_chain_.index = tap_index;
   LibXR::Debug::JtagProtocol::UpdateChainCache(jtag_chain_);
 
   uint16_t count = 0u;
   Memory::FastCopy(&count, &req[2], sizeof(count));
 
-  const uint8_t DAP_RQ = req[4];
+  const uint8_t dap_rq = req[4];
 
-  if ((DAP_RQ & (LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_VALUE |
+  if ((dap_rq & (LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_VALUE |
                  LibXR::USB::DapLinkV1Def::DAP_TRANSFER_MATCH_MASK)) != 0u)
   {
     resp[3] = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
     return ErrorCode::NOT_SUPPORT;
   }
-  if (LibXR::USB::DapLinkV1Def::req_need_timestamp(DAP_RQ))
+  if (LibXR::USB::DapLinkV1Def::ReqNeedTimestamp(dap_rq))
   {
     resp[3] = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
     return ErrorCode::NOT_SUPPORT;
@@ -3311,8 +3238,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
 
   if (count == 0u)
   {
-    const uint16_t DONE0 = 0u;
-    Memory::FastCopy(&resp[1], &DONE0, sizeof(DONE0));
+    const uint16_t don_e0 = 0u;
+    Memory::FastCopy(&resp[1], &don_e0, sizeof(don_e0));
     resp[3] = LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK;
     out_len = 4u;
     return ErrorCode::OK;
@@ -3320,93 +3247,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
 
   LibXR::Debug::JtagDp dp(*jtag_, &jtag_chain_);
 
-  auto idle_after_attempt = [&]()
-  {
-    if (dap_state_.transfer_cfg.idle_cycles != 0u)
-    {
-      jtag_->IdleClocks(dap_state_.transfer_cfg.idle_cycles);
-    }
-  };
+  JtagTransferRetry retry_transfer{dp, *jtag_, dap_state_};
 
-  auto dp_read_retry = [&](uint8_t addr2b, uint32_t& val,
-                           LibXR::Debug::JtagProtocol::Ack& ack) -> ErrorCode
-  {
-    uint32_t retry = dap_state_.transfer_cfg.retry_count;
-    while (true)
-    {
-      const ErrorCode EC = dp.DpReadTxn(addr2b, val, ack);
-      idle_after_attempt();
-      if (ack != LibXR::Debug::JtagProtocol::Ack::WAIT || retry == 0u ||
-          dap_state_.transfer_abort)
-      {
-        return EC;
-      }
-      --retry;
-    }
-  };
-
-  auto dp_write_retry = [&](uint8_t addr2b, uint32_t val,
-                            LibXR::Debug::JtagProtocol::Ack& ack) -> ErrorCode
-  {
-    uint32_t retry = dap_state_.transfer_cfg.retry_count;
-    while (true)
-    {
-      const ErrorCode EC = dp.DpWriteTxn(addr2b, val, ack);
-      idle_after_attempt();
-      if (ack != LibXR::Debug::JtagProtocol::Ack::WAIT || retry == 0u ||
-          dap_state_.transfer_abort)
-      {
-        return EC;
-      }
-      --retry;
-    }
-  };
-
-  auto ap_read_retry = [&](uint8_t addr2b, uint32_t& val,
-                           LibXR::Debug::JtagProtocol::Ack& ack) -> ErrorCode
-  {
-    uint32_t retry = dap_state_.transfer_cfg.retry_count;
-    while (true)
-    {
-      const ErrorCode EC = dp.ApReadTxn(addr2b, val, ack);
-      idle_after_attempt();
-      if (ack != LibXR::Debug::JtagProtocol::Ack::WAIT || retry == 0u ||
-          dap_state_.transfer_abort)
-      {
-        return EC;
-      }
-      --retry;
-    }
-  };
-
-  auto ap_write_retry = [&](uint8_t addr2b, uint32_t val,
-                            LibXR::Debug::JtagProtocol::Ack& ack) -> ErrorCode
-  {
-    uint32_t retry = dap_state_.transfer_cfg.retry_count;
-    while (true)
-    {
-      const ErrorCode EC = dp.ApWriteTxn(addr2b, val, ack);
-      idle_after_attempt();
-      if (ack != LibXR::Debug::JtagProtocol::Ack::WAIT || retry == 0u ||
-          dap_state_.transfer_abort)
-      {
-        return EC;
-      }
-      --retry;
-    }
-  };
-
-  auto check_posted_ap_write_jtag = [&](LibXR::Debug::JtagProtocol::Ack& ack) -> ErrorCode
-  {
-    uint32_t ctrl_stat = 0u;
-    return dp_read_retry(
-        static_cast<uint8_t>(LibXR::Debug::SwdProtocol::DpReadReg::CTRL_STAT), ctrl_stat,
-        ack);
-  };
-
-  const bool AP = LibXR::USB::DapLinkV1Def::req_is_ap(DAP_RQ);
-  const bool RNW = LibXR::USB::DapLinkV1Def::req_is_read(DAP_RQ);
-  const uint8_t ADDR2B = LibXR::USB::DapLinkV1Def::req_addr2b(DAP_RQ);
+  const bool ap = LibXR::USB::DapLinkV1Def::ReqIsAp(dap_rq);
+  const bool rnw = LibXR::USB::DapLinkV1Def::ReqIsRead(dap_rq);
+  const uint8_t addr2b = LibXR::USB::DapLinkV1Def::ReqAddr2b(dap_rq);
 
   uint16_t done = 0u;
   uint8_t xresp = 0u;
@@ -3414,12 +3259,12 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
   uint16_t req_off = 5u;
   uint16_t resp_off = 4u;
 
-  if (!RNW)
+  if (!rnw)
   {
     for (uint32_t i = 0; i < count; ++i)
     {
       LibXR::Debug::JtagProtocol::Ack ack = LibXR::Debug::JtagProtocol::Ack::PROTOCOL;
-      ErrorCode EC = ErrorCode::OK;
+      ErrorCode ec = ErrorCode::OK;
 
       if (req_off + 4u > req_len)
       {
@@ -3431,13 +3276,13 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
       Memory::FastCopy(&wdata, &req[req_off], sizeof(wdata));
       req_off = static_cast<uint16_t>(req_off + 4u);
 
-      if (AP)
+      if (ap)
       {
-        EC = ap_write_retry(ADDR2B, wdata, ack);
+        ec = retry_transfer.ApWriteRetry(addr2b, wdata, ack);
       }
       else
       {
-        EC = dp_write_retry(ADDR2B, wdata, ack);
+        ec = retry_transfer.DpWriteRetry(addr2b, wdata, ack);
       }
 
       xresp = MapAckToDapResp(ack);
@@ -3452,7 +3297,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
         break;
       }
 
-      if (EC != ErrorCode::OK)
+      if (ec != ErrorCode::OK)
       {
         xresp |= LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
         break;
@@ -3461,16 +3306,16 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
       done = static_cast<uint16_t>(i + 1u);
     }
 
-    if (AP && xresp == LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK && done > 0u)
+    if (ap && xresp == LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK && done > 0u)
     {
       LibXR::Debug::JtagProtocol::Ack ack = LibXR::Debug::JtagProtocol::Ack::PROTOCOL;
-      const ErrorCode EC = check_posted_ap_write_jtag(ack);
-      const uint8_t V = MapAckToDapResp(ack);
-      if (V != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
+      const ErrorCode ec = retry_transfer.CheckPostedApWrite(ack);
+      const uint8_t v = MapAckToDapResp(ack);
+      if (v != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
       {
-        xresp = V;
+        xresp = v;
       }
-      else if (EC != ErrorCode::OK)
+      else if (ec != ErrorCode::OK)
       {
         xresp |= LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
       }
@@ -3485,7 +3330,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
   for (uint32_t i = 0; i < count; ++i)
   {
     LibXR::Debug::JtagProtocol::Ack ack = LibXR::Debug::JtagProtocol::Ack::PROTOCOL;
-    ErrorCode EC = ErrorCode::OK;
+    ErrorCode ec = ErrorCode::OK;
     uint32_t rdata = 0u;
 
     if (resp_off + 4u > resp_cap)
@@ -3494,13 +3339,13 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
       break;
     }
 
-    if (AP)
+    if (ap)
     {
-      EC = ap_read_retry(ADDR2B, rdata, ack);
+      ec = retry_transfer.ApReadRetry(addr2b, rdata, ack);
     }
     else
     {
-      EC = dp_read_retry(ADDR2B, rdata, ack);
+      ec = retry_transfer.DpReadRetry(addr2b, rdata, ack);
     }
 
     xresp = MapAckToDapResp(ack);
@@ -3515,7 +3360,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
       break;
     }
 
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
       xresp |= LibXR::USB::DapLinkV1Def::DAP_TRANSFER_ERROR;
       break;
@@ -3545,8 +3390,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagWriteAbort(bool /*in_isr*/,
     return ErrorCode::ARG_ERR;
   }
 
-  resp[0] = to_u8(LibXR::USB::DapLinkV1Def::CommandId::WRITE_ABORT);
-  resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::ERROR);
+  resp[0] = ToU8(LibXR::USB::DapLinkV1Def::CommandId::WRITE_ABORT);
+  resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::ERROR);
   out_len = 2u;
 
   if (!req || req_len < 6u || jtag_ == nullptr || jtag_chain_.count == 0u)
@@ -3554,13 +3399,13 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagWriteAbort(bool /*in_isr*/,
     return ErrorCode::ARG_ERR;
   }
 
-  const uint8_t TAP_INDEX = req[1];
-  if (TAP_INDEX >= jtag_chain_.count)
+  const uint8_t tap_index = req[1];
+  if (tap_index >= jtag_chain_.count)
   {
     return ErrorCode::OK;
   }
 
-  jtag_chain_.index = TAP_INDEX;
+  jtag_chain_.index = tap_index;
   LibXR::Debug::JtagProtocol::UpdateChainCache(jtag_chain_);
 
   uint32_t flags = 0u;
@@ -3568,12 +3413,12 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagWriteAbort(bool /*in_isr*/,
 
   LibXR::Debug::JtagDp dp(*jtag_, &jtag_chain_);
   LibXR::Debug::JtagProtocol::Ack ack = LibXR::Debug::JtagProtocol::Ack::PROTOCOL;
-  const ErrorCode EC = dp.WriteAbort(flags, ack);
-  const uint8_t V = MapAckToDapResp(ack);
+  const ErrorCode ec = dp.WriteAbort(flags, ack);
+  const uint8_t v = MapAckToDapResp(ack);
 
-  if (EC == ErrorCode::OK && V == LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
+  if (ec == ErrorCode::OK && v == LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
   {
-    resp[1] = to_u8(LibXR::USB::DapLinkV1Def::Status::OK);
+    resp[1] = ToU8(LibXR::USB::DapLinkV1Def::Status::OK);
   }
 
   return ErrorCode::OK;

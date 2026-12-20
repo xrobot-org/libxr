@@ -28,13 +28,13 @@ DatabaseRawSequential::~DatabaseRawSequential() { delete[] buffer_; }
 
 DatabaseRawSequential::KeyInfo::KeyInfo() : raw_data(0xFFFFFFFF) {}
 
-DatabaseRawSequential::KeyInfo::KeyInfo(bool nextKey, uint8_t nameLength,
-                                        uint32_t dataSize)
+DatabaseRawSequential::KeyInfo::KeyInfo(bool next_key, uint8_t name_length,
+                                        uint32_t data_size)
     : raw_data(0)
 {
-  SetNextKeyExist(nextKey);
-  SetNameLength(nameLength);
-  SetDataSize(dataSize);
+  SetNextKeyExist(next_key);
+  SetNameLength(name_length);
+  SetDataSize(data_size);
 }
 
 void DatabaseRawSequential::KeyInfo::SetNextKeyExist(bool value)
@@ -88,9 +88,9 @@ void DatabaseRawSequential::EraseFlashOrExit(size_t offset, size_t size)
 void DatabaseRawSequential::Init()
 {
   Memory::FastSet(buffer_, 0xFF, max_buffer_size_);
-  FlashInfo* flash_data_ = reinterpret_cast<FlashInfo*>(buffer_);
-  flash_data_->header = FLASH_HEADER;
-  flash_data_->key = {0, 0, 0};
+  FlashInfo* flash_data = reinterpret_cast<FlashInfo*>(buffer_);
+  flash_data->header = FLASH_HEADER;
+  flash_data->key = {0, 0, 0};
   buffer_[max_buffer_size_ - 1] = CHECKSUM_BYTE;
 
   if (!IsBlockValid(BlockType::BACKUP))
@@ -129,9 +129,9 @@ void DatabaseRawSequential::Load() { ReadFlashOrExit(0, {buffer_, max_buffer_siz
 void DatabaseRawSequential::Restore()
 {
   Memory::FastSet(buffer_, 0xFF, max_buffer_size_);
-  FlashInfo* flash_data_ = reinterpret_cast<FlashInfo*>(buffer_);
-  flash_data_->header = FLASH_HEADER;
-  flash_data_->key = {0, 0, 0};
+  FlashInfo* flash_data = reinterpret_cast<FlashInfo*>(buffer_);
+  flash_data->header = FLASH_HEADER;
+  flash_data->key = {0, 0, 0};
   buffer_[max_buffer_size_ - 1] = CHECKSUM_BYTE;
   EraseFlashOrExit(0, block_size_);
   EraseFlashOrExit(block_size_, block_size_);
@@ -194,9 +194,9 @@ bool DatabaseRawSequential::IsBlockEmpty(BlockType block)
   {
     offset = block_size_;
   }
-  FlashInfo flash_data_;
-  ReadFlashOrExit(offset, flash_data_);
-  return flash_data_.key.GetNameLength() == 0;
+  FlashInfo flash_data;
+  ReadFlashOrExit(offset, flash_data);
+  return flash_data.key.GetNameLength() == 0;
 }
 
 bool DatabaseRawSequential::IsBlockValid(BlockType block)
@@ -353,22 +353,22 @@ ErrorCode DatabaseRawSequential::AddKey(const char* name, const void* data, size
     return SetKey(ans, data, size);
   }
 
-  const uint32_t NAME_LEN = static_cast<uint32_t>(name_str_len + 1U);
+  const uint32_t name_len = static_cast<uint32_t>(name_str_len + 1U);
   size_t last_key_offset = GetLastKey(BlockType::MAIN);
   size_t key_buf_offset =
       last_key_offset ? GetNextKey(last_key_offset) : LibXR::OffsetOf(&FlashInfo::key);
 
-  const size_t entry_prefix = key_buf_offset + sizeof(KeyInfo) + NAME_LEN;
+  const size_t entry_prefix = key_buf_offset + sizeof(KeyInfo) + name_len;
   if (entry_prefix >= max_buffer_size_ || size > (max_buffer_size_ - 1U) - entry_prefix)
   {
     return ErrorCode::FULL;
   }
 
   size_t data_ptr_offset = key_buf_offset + sizeof(KeyInfo);
-  LibXR::Memory::FastCopy(buffer_ + data_ptr_offset, name, NAME_LEN);
-  LibXR::Memory::FastCopy(buffer_ + data_ptr_offset + NAME_LEN, data, size);
+  LibXR::Memory::FastCopy(buffer_ + data_ptr_offset, name, name_len);
+  LibXR::Memory::FastCopy(buffer_ + data_ptr_offset + name_len, data, size);
 
-  KeyInfo key_buf = {0, static_cast<uint8_t>(NAME_LEN), static_cast<uint32_t>(size)};
+  KeyInfo key_buf = {0, static_cast<uint8_t>(name_len), static_cast<uint32_t>(size)};
   LibXR::Memory::FastCopy(buffer_ + key_buf_offset, &key_buf, sizeof(KeyInfo));
   if (last_key_offset)
   {

@@ -83,13 +83,13 @@ constexpr DL_DMA_Config MSPM0_I2C_DMA_RX_CONFIG_BASE = {
     .destIncrement = DL_DMA_ADDR_INCREMENT,
 };
 
-constexpr uint32_t mspm0_i2c_dma_channel_mask(uint8_t channel_id)
+constexpr uint32_t Mspm0I2CDmaChannelMask(uint8_t channel_id)
 {
   return (1UL << channel_id);
 }
 
-bool mspm0_i2c_resolve_dma_triggers(I2C_Regs* instance, uint8_t& tx_trigger,
-                                    uint8_t& rx_trigger)
+bool Mspm0I2CResolveDmaTriggers(I2C_Regs* instance, uint8_t& tx_trigger,
+                                uint8_t& rx_trigger)
 {
 #if defined(I2C0_BASE) && defined(DMA_I2C0_TX_TRIG) && defined(DMA_I2C0_RX_TRIG)
   if (instance == I2C0)
@@ -126,12 +126,9 @@ bool mspm0_i2c_resolve_dma_triggers(I2C_Regs* instance, uint8_t& tx_trigger,
   return false;
 }
 
-constexpr bool mspm0_i2c_is_valid_addr7(uint16_t slave_addr)
-{
-  return slave_addr <= 0x7FU;
-}
+constexpr bool Mspm0I2CIsValidAddr7(uint16_t slave_addr) { return slave_addr <= 0x7FU; }
 
-void mspm0_i2c_stop_dma(bool dma_enabled, I2C_Regs* instance)
+void Mspm0I2CStopDma(bool dma_enabled, I2C_Regs* instance)
 {
   if (I2C_DMA_CONFIGURED && dma_enabled)
   {
@@ -141,14 +138,14 @@ void mspm0_i2c_stop_dma(bool dma_enabled, I2C_Regs* instance)
                            DL_I2C_DMA_INTERRUPT_CONTROLLER_RXFIFO_TRIGGER);
     DL_DMA_disableChannel(DMA, I2C_DMA_TX_CHANNEL);
     DL_DMA_disableChannel(DMA, I2C_DMA_RX_CHANNEL);
-    DL_DMA_clearInterruptStatus(DMA, mspm0_i2c_dma_channel_mask(I2C_DMA_TX_CHANNEL) |
-                                         mspm0_i2c_dma_channel_mask(I2C_DMA_RX_CHANNEL));
+    DL_DMA_clearInterruptStatus(DMA, Mspm0I2CDmaChannelMask(I2C_DMA_TX_CHANNEL) |
+                                         Mspm0I2CDmaChannelMask(I2C_DMA_RX_CHANNEL));
   }
 }
 
-void mspm0_i2c_recover_controller(I2C_Regs* instance, bool dma_enabled)
+void Mspm0I2CRecoverController(I2C_Regs* instance, bool dma_enabled)
 {
-  mspm0_i2c_stop_dma(dma_enabled, instance);
+  Mspm0I2CStopDma(dma_enabled, instance);
   DL_I2C_disableTimeoutA(instance);
   DL_I2C_disableInterrupt(instance, 0xFFFFFFFFU);
   DL_I2C_clearInterruptStatus(instance, 0xFFFFFFFFU);
@@ -181,7 +178,7 @@ MSPM0I2C::MSPM0I2C(Resources res, RawData stage_buffer, I2C::Configuration confi
   uint8_t dma_tx_trigger = 0U;
   uint8_t dma_rx_trigger = 0U;
   if (I2C_DMA_CONFIGURED &&
-      mspm0_i2c_resolve_dma_triggers(res_.instance, dma_tx_trigger, dma_rx_trigger))
+      Mspm0I2CResolveDmaTriggers(res_.instance, dma_tx_trigger, dma_rx_trigger))
   {
     MSPM0DmaShared::ClaimChannel(I2C_DMA_TX_CHANNEL);
     MSPM0DmaShared::ClaimChannel(I2C_DMA_RX_CHANNEL);
@@ -240,7 +237,7 @@ ErrorCode MSPM0I2C::SetConfig(Configuration config)
   uint8_t dma_rx_trigger = 0U;
   const bool USE_DMA =
       I2C_DMA_CONFIGURED &&
-      mspm0_i2c_resolve_dma_triggers(res_.instance, dma_tx_trigger, dma_rx_trigger);
+      Mspm0I2CResolveDmaTriggers(res_.instance, dma_tx_trigger, dma_rx_trigger);
 
   {
     PrimaskGuard guard;
@@ -273,9 +270,8 @@ ErrorCode MSPM0I2C::SetConfig(Configuration config)
     {
       DL_DMA_disableChannel(DMA, I2C_DMA_TX_CHANNEL);
       DL_DMA_disableChannel(DMA, I2C_DMA_RX_CHANNEL);
-      DL_DMA_clearInterruptStatus(DMA,
-                                  mspm0_i2c_dma_channel_mask(I2C_DMA_TX_CHANNEL) |
-                                      mspm0_i2c_dma_channel_mask(I2C_DMA_RX_CHANNEL));
+      DL_DMA_clearInterruptStatus(DMA, Mspm0I2CDmaChannelMask(I2C_DMA_TX_CHANNEL) |
+                                           Mspm0I2CDmaChannelMask(I2C_DMA_RX_CHANNEL));
 
       DL_DMA_Config dma_tx_config = MSPM0_I2C_DMA_TX_CONFIG_BASE;
       DL_DMA_Config dma_rx_config = MSPM0_I2C_DMA_RX_CONFIG_BASE;
@@ -357,7 +353,7 @@ void MSPM0I2C::StartRxStage(uint16_t addr7, uint8_t* rx_ptr, size_t rx_len, bool
   if (use_dma && I2C_DMA_CONFIGURED)
   {
     DL_DMA_disableChannel(DMA, I2C_DMA_RX_CHANNEL);
-    DL_DMA_clearInterruptStatus(DMA, mspm0_i2c_dma_channel_mask(I2C_DMA_RX_CHANNEL));
+    DL_DMA_clearInterruptStatus(DMA, Mspm0I2CDmaChannelMask(I2C_DMA_RX_CHANNEL));
     DL_DMA_setSrcAddr(DMA, I2C_DMA_RX_CHANNEL,
                       static_cast<uint32_t>(
                           reinterpret_cast<uintptr_t>(&res_.instance->MASTER.MRXDATA)));
@@ -412,7 +408,7 @@ ErrorCode MSPM0I2C::StartAsyncTransfer(uint16_t addr7, ConstRawData prefix,
     completion_ = {};
     DL_I2C_disableInterrupt(res_.instance, 0xFFFFFFFFU);
     DL_I2C_clearInterruptStatus(res_.instance, 0xFFFFFFFFU);
-    mspm0_i2c_stop_dma(dma_enabled_, res_.instance);
+    Mspm0I2CStopDma(dma_enabled_, res_.instance);
     NVIC_ClearPendingIRQ(res_.irqn);
   }
 
@@ -451,7 +447,6 @@ ErrorCode MSPM0I2C::StartAsyncTransfer(uint16_t addr7, ConstRawData prefix,
     async_tx_lens_[1] = write_data.size_;
     async_tx_seg_idx_ = 0U;
     async_tx_seg_off_ = 0U;
-    async_tx_len_ = tx_total;
     async_dma_tx_ = (dma_tx_src != nullptr);
     completion_ = callback;
 
@@ -515,7 +510,7 @@ ErrorCode MSPM0I2C::Read(uint16_t slave_addr, RawData read_data, Callback callba
                          bool in_isr)
 {
   if ((read_data.size_ > 0U && read_data.addr_ == nullptr) ||
-      !mspm0_i2c_is_valid_addr7(slave_addr))
+      !Mspm0I2CIsValidAddr7(slave_addr))
   {
     return ErrorCode::ARG_ERR;
   }
@@ -531,7 +526,7 @@ ErrorCode MSPM0I2C::Write(uint16_t slave_addr, ConstRawData prefix,
 {
   if ((prefix.size_ > 0U && prefix.addr_ == nullptr) ||
       (write_data.size_ > 0U && write_data.addr_ == nullptr) ||
-      !mspm0_i2c_is_valid_addr7(slave_addr))
+      !Mspm0I2CIsValidAddr7(slave_addr))
   {
     return ErrorCode::ARG_ERR;
   }
@@ -549,7 +544,7 @@ ErrorCode MSPM0I2C::WriteRead(uint16_t slave_addr, ConstRawData write_data,
 {
   if ((write_data.size_ > 0U && write_data.addr_ == nullptr) ||
       (read_data.size_ > 0U && read_data.addr_ == nullptr) ||
-      !mspm0_i2c_is_valid_addr7(slave_addr))
+      !Mspm0I2CIsValidAddr7(slave_addr))
   {
     return ErrorCode::ARG_ERR;
   }
@@ -583,10 +578,10 @@ void MSPM0I2C::FinishAsync(bool in_isr, ErrorCode result)
     PrimaskGuard guard;
     DL_I2C_disableTimeoutA(res_.instance);
     DL_I2C_disableInterrupt(res_.instance, 0xFFFFFFFFU);
-    mspm0_i2c_stop_dma(dma_enabled_, res_.instance);
+    Mspm0I2CStopDma(dma_enabled_, res_.instance);
     if (result != ErrorCode::OK)
     {
-      mspm0_i2c_recover_controller(res_.instance, dma_enabled_);
+      Mspm0I2CRecoverController(res_.instance, dma_enabled_);
     }
     if (async_busy_)
     {
@@ -599,7 +594,6 @@ void MSPM0I2C::FinishAsync(bool in_isr, ErrorCode result)
       async_tx_lens_[1] = 0U;
       async_tx_seg_idx_ = 0U;
       async_tx_seg_off_ = 0U;
-      async_tx_len_ = 0U;
       async_rx_ptr_ = nullptr;
       async_rx_len_ = 0U;
       async_rx_received_ = 0U;
@@ -695,7 +689,7 @@ void MSPM0I2C::HandleInterrupt()
             async_dma_tx_ ? (I2C_DMA_CONFIGURED &&
                              DL_DMA_getTransferSize(DMA, I2C_DMA_TX_CHANNEL) == 0U)
                           : !HasMoreTxBytes();
-        mspm0_i2c_stop_dma(dma_enabled_, res_.instance);
+        Mspm0I2CStopDma(dma_enabled_, res_.instance);
         if (!tx_complete)
         {
           FinishAsync(true, ErrorCode::FAILED);

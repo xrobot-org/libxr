@@ -38,7 +38,7 @@ int CountCommand(CommandState* state, int argc, char** argv)
   return 0;
 }
 
-size_t CountSubstring(std::string_view text, std::string_view needle)
+inline size_t CountSubstring(std::string_view text, std::string_view needle)
 {
   size_t count = 0;
   size_t pos = 0;
