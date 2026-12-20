@@ -11,8 +11,36 @@
 #include "test.hpp"
 #include "test_assert.hpp"
 
+namespace
+{
+void TestSleepUntilDeadline()
+{
+  constexpr uint64_t WRAP = uint64_t{1} << 32;
+  constexpr uint32_t HALF_WRAP = uint32_t{1} << 31;
+  using LibXR::Detail::ResolveSleepUntilDeadline;
+
+  TEST_ASSERT(ResolveSleepUntilDeadline(1000, 995, 10) == 1005);
+  TEST_ASSERT(ResolveSleepUntilDeadline(1000, 980, 10) == 990);
+  TEST_ASSERT(ResolveSleepUntilDeadline(1000, 990, 10) == 1000);
+  TEST_ASSERT(ResolveSleepUntilDeadline(1000, 990, 0) == 990);
+  TEST_ASSERT(ResolveSleepUntilDeadline(WRAP - 2, UINT32_MAX - 1, 3) == WRAP + 1);
+  TEST_ASSERT(ResolveSleepUntilDeadline(WRAP + 2, UINT32_MAX, 5) == WRAP + 4);
+  TEST_ASSERT(ResolveSleepUntilDeadline(WRAP + 10, 10, 1) == WRAP + 11);
+  TEST_ASSERT(ResolveSleepUntilDeadline(WRAP + 10, 10, UINT32_MAX) == 2 * WRAP + 9);
+  TEST_ASSERT(ResolveSleepUntilDeadline(WRAP + 100, HALF_WRAP + 93, HALF_WRAP + 8) ==
+              WRAP + 101);
+  TEST_ASSERT(ResolveSleepUntilDeadline(2 * WRAP - 1, UINT32_MAX, 1) == 2 * WRAP);
+  TEST_ASSERT(ResolveSleepUntilDeadline(2 * WRAP + 2, 0, 1) == 2 * WRAP + 1);
+  TEST_ASSERT(ResolveSleepUntilDeadline(3 * WRAP + 10, 10, 1) == 3 * WRAP + 11);
+  TEST_ASSERT(ResolveSleepUntilDeadline(100, 150, 20) == 170);
+  TEST_ASSERT(ResolveSleepUntilDeadline(100, UINT32_MAX - 1, 3) == WRAP + 1);
+  TEST_ASSERT(ResolveSleepUntilDeadline(UINT32_MAX - 5, UINT32_MAX, 10) == WRAP + 9);
+}
+}  // namespace
+
 void test_thread()
 {
+  TestSleepUntilDeadline();
   LibXR::Thread thread;
   LibXR::Semaphore sem(0);
 

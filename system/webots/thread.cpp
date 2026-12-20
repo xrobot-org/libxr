@@ -54,12 +54,14 @@ void Thread::Sleep(uint32_t milliseconds)
 
 void Thread::SleepUntil(MillisecondTimestamp& last_wakeup_time, uint32_t time_to_sleep)
 {
-  last_wakeup_time = last_wakeup_time + time_to_sleep;
+  const uint64_t deadline_ms = Detail::ResolveSleepUntilDeadline(
+      MonotonicTime::NowMilliseconds(), last_wakeup_time, time_to_sleep);
+  last_wakeup_time = MillisecondTimestamp(static_cast<uint32_t>(deadline_ms));
 
-  while (MonotonicTime::NowMilliseconds() < last_wakeup_time)
+  while (MonotonicTime::NowMilliseconds() < deadline_ms)
   {
     ConditionVarWait(MonotonicTime::WaitSliceMilliseconds(
-        MonotonicTime::RemainingMilliseconds(last_wakeup_time)));
+        MonotonicTime::RemainingMilliseconds(deadline_ms)));
   }
 }
 
