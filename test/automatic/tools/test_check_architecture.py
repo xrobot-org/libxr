@@ -278,29 +278,37 @@ class CheckArchitectureTests(unittest.TestCase):
             "// kOldComment g_comment\n"
             'const char* s = "kString s_string";\n'
             "constexpr uint32_t MAX_HZ = 100;\n"
-            "int kHz = 1;\n",
+            "int kHz = 1;\n"
+            "int m_0 = 0;\n"
+            "int s_1 = 0;\n",
         )
         self.write(
             "src/core/bad.hpp",
             "#pragma once\n"
             "constexpr int kBadConst = 1;\n"
             "constexpr int kSplit\\\nConst = 2;\n"
-            "int g_global = 0;\n",
+            "int g_global = 0;\n"
+            "int g_Count = 0;\n"
+            "int g_fooBar = 0;\n",
         )
         self.write(
             "test/bad_test.cpp",
             "int s_local = 0;\n"
             "int m_field = 0;\n"
+            "int m_Field = 0;\n"
             "int g_\\\nsplit = 0;\n"
             "void f() { g_error_free(); }\n",
         )
         self.assertEqual(
             self.keys(),
             {
+                ("no-forbidden-naming", "src/core/bad.hpp", "g_Count"): 1,
+                ("no-forbidden-naming", "src/core/bad.hpp", "g_fooBar"): 1,
                 ("no-forbidden-naming", "src/core/bad.hpp", "g_global"): 1,
                 ("no-forbidden-naming", "src/core/bad.hpp", "kBadConst"): 1,
                 ("no-forbidden-naming", "src/core/bad.hpp", "kSplitConst"): 1,
                 ("no-forbidden-naming", "test/bad_test.cpp", "g_split"): 1,
+                ("no-forbidden-naming", "test/bad_test.cpp", "m_Field"): 1,
                 ("no-forbidden-naming", "test/bad_test.cpp", "m_field"): 1,
                 ("no-forbidden-naming", "test/bad_test.cpp", "s_local"): 1,
             },

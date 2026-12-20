@@ -42,7 +42,7 @@ struct FakeSPIStorage
   std::array<uint8_t, 64> rx_storage{}, tx_storage{};
 };
 
-struct FakeSPI : private FakeSPIStorage, SPI
+struct FakeSPI : private FakeSPIStorage, public SPI
 {
   explicit FakeSPI()
       : SPI({rx_storage.data(), rx_storage.size()},

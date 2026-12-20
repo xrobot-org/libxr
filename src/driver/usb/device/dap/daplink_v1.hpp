@@ -2280,7 +2280,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
 
     const bool ap = LibXR::USB::DapLinkV1Def::ReqIsAp(rq);
     const bool rnw = LibXR::USB::DapLinkV1Def::ReqIsRead(rq);
-    const uint8_t add_r2_b = LibXR::USB::DapLinkV1Def::ReqAddr2b(rq);
+    const uint8_t addr2b = LibXR::USB::DapLinkV1Def::ReqAddr2b(rq);
 
     const bool ts = LibXR::USB::DapLinkV1Def::ReqNeedTimestamp(rq);
     const bool match_value =
@@ -2324,11 +2324,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
 
       if (ap)
       {
-        ec = swd_.ApWriteTxn(add_r2_b, wdata, ack);
+        ec = swd_.ApWriteTxn(addr2b, wdata, ack);
       }
       else
       {
-        ec = swd_.DpWriteTxn(static_cast<LibXR::Debug::SwdProtocol::DpWriteReg>(add_r2_b),
+        ec = swd_.DpWriteTxn(static_cast<LibXR::Debug::SwdProtocol::DpWriteReg>(addr2b),
                              wdata, ack);
       }
 
@@ -2382,7 +2382,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
         {
           if (ap)
           {
-            ec = swd_.ApReadTxn(add_r2_b, rdata, ack);
+            ec = swd_.ApReadTxn(addr2b, rdata, ack);
             if (ec == ErrorCode::OK && ack == LibXR::Debug::SwdProtocol::Ack::OK)
             {
               check_write = false;
@@ -2390,8 +2390,8 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
           }
           else
           {
-            ec = swd_.DpReadTxn(
-                static_cast<LibXR::Debug::SwdProtocol::DpReadReg>(add_r2_b), rdata, ack);
+            ec = swd_.DpReadTxn(static_cast<LibXR::Debug::SwdProtocol::DpReadReg>(addr2b),
+                                rdata, ack);
           }
 
           response_value = ack_to_dap(ack);
@@ -2444,7 +2444,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
         }
 
         uint32_t rdata = 0u;
-        ec = swd_.DpReadTxn(static_cast<LibXR::Debug::SwdProtocol::DpReadReg>(add_r2_b),
+        ec = swd_.DpReadTxn(static_cast<LibXR::Debug::SwdProtocol::DpReadReg>(addr2b),
                             rdata, ack);
 
         response_value = ack_to_dap(ack);
@@ -2477,7 +2477,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
       if (!pending.valid)
       {
         uint32_t dummy_posted = 0u;
-        ec = swd_.ApReadPostedTxn(add_r2_b, dummy_posted, ack);
+        ec = swd_.ApReadPostedTxn(addr2b, dummy_posted, ack);
 
         response_value = ack_to_dap(ack);
         if (response_value != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK)
@@ -2503,7 +2503,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransfer(bool /*in_isr*/, const uint8_t
         }
 
         uint32_t posted_prev = 0u;
-        ec = swd_.ApReadPostedTxn(add_r2_b, posted_prev, ack);
+        ec = swd_.ApReadPostedTxn(addr2b, posted_prev, ack);
 
         const uint8_t cur_v = ack_to_dap(ack);
         if (cur_v != LibXR::USB::DapLinkV1Def::DAP_TRANSFER_OK || ec != ErrorCode::OK)
@@ -2642,7 +2642,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
 
   const bool ap = LibXR::USB::DapLinkV1Def::ReqIsAp(dap_rq);
   const bool rnw = LibXR::USB::DapLinkV1Def::ReqIsRead(dap_rq);
-  const uint8_t add_r2_b = LibXR::USB::DapLinkV1Def::ReqAddr2b(dap_rq);
+  const uint8_t addr2b = LibXR::USB::DapLinkV1Def::ReqAddr2b(dap_rq);
 
   uint16_t done = 0u;
   uint8_t xresp = 0u;
@@ -2669,11 +2669,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
 
       if (ap)
       {
-        ec = swd_.ApWriteTxn(add_r2_b, wdata, ack);
+        ec = swd_.ApWriteTxn(addr2b, wdata, ack);
       }
       else
       {
-        ec = swd_.DpWriteTxn(static_cast<LibXR::Debug::SwdProtocol::DpWriteReg>(add_r2_b),
+        ec = swd_.DpWriteTxn(static_cast<LibXR::Debug::SwdProtocol::DpWriteReg>(addr2b),
                              wdata, ack);
       }
 
@@ -2718,7 +2718,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
         break;
       }
 
-      ec = swd_.DpReadTxn(static_cast<LibXR::Debug::SwdProtocol::DpReadReg>(add_r2_b),
+      ec = swd_.DpReadTxn(static_cast<LibXR::Debug::SwdProtocol::DpReadReg>(addr2b),
                           rdata, ack);
 
       xresp = MapAckToDapResp(ack);
@@ -2755,7 +2755,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
     ErrorCode ec = ErrorCode::OK;
 
     uint32_t dummy_posted = 0u;
-    ec = swd_.ApReadPostedTxn(add_r2_b, dummy_posted, ack);
+    ec = swd_.ApReadPostedTxn(addr2b, dummy_posted, ack);
     xresp = MapAckToDapResp(ack);
 
     if (xresp == 0u)
@@ -2782,7 +2782,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleTransferBlock(bool /*in_isr*/,
       }
 
       uint32_t posted_prev = 0u;
-      ec = swd_.ApReadPostedTxn(add_r2_b, posted_prev, ack);
+      ec = swd_.ApReadPostedTxn(addr2b, posted_prev, ack);
       const uint8_t cur = MapAckToDapResp(ack);
 
       if (cur == 0u)
@@ -2968,7 +2968,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
     const uint8_t rq = req[req_off++];
     const bool ap = LibXR::USB::DapLinkV1Def::ReqIsAp(rq);
     const bool rnw = LibXR::USB::DapLinkV1Def::ReqIsRead(rq);
-    const uint8_t add_r2_b = LibXR::USB::DapLinkV1Def::ReqAddr2b(rq);
+    const uint8_t addr2b = LibXR::USB::DapLinkV1Def::ReqAddr2b(rq);
 
     const bool ts = LibXR::USB::DapLinkV1Def::ReqNeedTimestamp(rq);
     const bool match_value =
@@ -3007,11 +3007,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
 
       if (ap)
       {
-        ec = retry_transfer.ApWriteRetry(add_r2_b, wdata, ack);
+        ec = retry_transfer.ApWriteRetry(addr2b, wdata, ack);
       }
       else
       {
-        ec = retry_transfer.DpWriteRetry(add_r2_b, wdata, ack);
+        ec = retry_transfer.DpWriteRetry(addr2b, wdata, ack);
       }
 
       response_value = MapAckToDapResp(ack);
@@ -3067,11 +3067,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
         {
           if (ap)
           {
-            ec = retry_transfer.ApReadRetry(add_r2_b, rdata, ack);
+            ec = retry_transfer.ApReadRetry(addr2b, rdata, ack);
           }
           else
           {
-            ec = retry_transfer.DpReadRetry(add_r2_b, rdata, ack);
+            ec = retry_transfer.DpReadRetry(addr2b, rdata, ack);
           }
 
           response_value = MapAckToDapResp(ack);
@@ -3124,11 +3124,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransfer(bool /*in_isr*/, const uin
 
       if (ap)
       {
-        ec = retry_transfer.ApReadRetry(add_r2_b, rdata, ack);
+        ec = retry_transfer.ApReadRetry(addr2b, rdata, ack);
       }
       else
       {
-        ec = retry_transfer.DpReadRetry(add_r2_b, rdata, ack);
+        ec = retry_transfer.DpReadRetry(addr2b, rdata, ack);
       }
 
       response_value = MapAckToDapResp(ack);
@@ -3251,7 +3251,7 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
 
   const bool ap = LibXR::USB::DapLinkV1Def::ReqIsAp(dap_rq);
   const bool rnw = LibXR::USB::DapLinkV1Def::ReqIsRead(dap_rq);
-  const uint8_t add_r2_b = LibXR::USB::DapLinkV1Def::ReqAddr2b(dap_rq);
+  const uint8_t addr2b = LibXR::USB::DapLinkV1Def::ReqAddr2b(dap_rq);
 
   uint16_t done = 0u;
   uint8_t xresp = 0u;
@@ -3278,11 +3278,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
 
       if (ap)
       {
-        ec = retry_transfer.ApWriteRetry(add_r2_b, wdata, ack);
+        ec = retry_transfer.ApWriteRetry(addr2b, wdata, ack);
       }
       else
       {
-        ec = retry_transfer.DpWriteRetry(add_r2_b, wdata, ack);
+        ec = retry_transfer.DpWriteRetry(addr2b, wdata, ack);
       }
 
       xresp = MapAckToDapResp(ack);
@@ -3341,11 +3341,11 @@ ErrorCode DapLinkV1Class<SwdPort>::HandleJtagTransferBlock(
 
     if (ap)
     {
-      ec = retry_transfer.ApReadRetry(add_r2_b, rdata, ack);
+      ec = retry_transfer.ApReadRetry(addr2b, rdata, ack);
     }
     else
     {
-      ec = retry_transfer.DpReadRetry(add_r2_b, rdata, ack);
+      ec = retry_transfer.DpReadRetry(addr2b, rdata, ack);
     }
 
     xresp = MapAckToDapResp(ack);

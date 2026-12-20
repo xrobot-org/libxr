@@ -1,5 +1,11 @@
 #pragma once
 
+#include <stdint.h>
+
+/* 需在平台 CMSIS 头文件之后包含，以提供 __get_PRIMASK / __set_PRIMASK / __disable_irq /
+ * __DMB。 Include after the platform CMSIS header providing __get_PRIMASK, __set_PRIMASK,
+ * __disable_irq, and __DMB. */
+
 /**
  * @brief 保存中断状态并进入原子操作 / Save interrupt state and enter an atomic operation.
  * @return 进入前的 PRIMASK / PRIMASK before entry.

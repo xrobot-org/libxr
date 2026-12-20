@@ -121,7 +121,7 @@ FLASH_MIDDLEWARE_FILES = frozenset(
 ALLOWED_SYSTEM_DRIVER_HEADERS = frozenset({"src/driver/timebase.hpp"})
 
 FORBIDDEN_KCAMEL_RE = re.compile(r"\bk[A-Z][A-Za-z0-9_]*\b")
-FORBIDDEN_HUNGARIAN_RE = re.compile(r"\b[gsm]_[a-z][a-z0-9_]*\b")
+FORBIDDEN_HUNGARIAN_RE = re.compile(r"\b[gsm]_[A-Za-z][A-Za-z0-9_]*\b")
 EXEMPT_KCAMEL_UNITS = frozenset(
     {"kHz", "kB", "kV", "kW", "kWh", "kPa", "kOhm", "kBit", "kBps", "kSps", "kM", "kN"}
 )

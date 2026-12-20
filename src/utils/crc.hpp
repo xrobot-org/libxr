@@ -59,10 +59,8 @@ class CRC8
  public:
   /// CRC8 查找表，编译期生成并存放在只读数据段 /
   /// CRC8 lookup table, generated at compile time and kept in read-only data
-  static constexpr std::array<uint8_t, 256> tab_ =
+  static constexpr std::array<uint8_t, 256> TABLE =
       Detail::GenerateReflectedCrcTable<uint8_t, 0x8C>();
-  /// CRC 查找表 / CRC lookup table.
-  static constexpr const auto& TABLE = tab_;
 
   CRC8() {}
 
@@ -110,10 +108,8 @@ class CRC16
  public:
   /// CRC16 查找表，编译期生成并存放在只读数据段 /
   /// CRC16 lookup table, generated at compile time and kept in read-only data
-  static constexpr std::array<uint16_t, 256> tab_ =
+  static constexpr std::array<uint16_t, 256> TABLE =
       Detail::GenerateReflectedCrcTable<uint16_t, 0x8408>();
-  /// CRC 查找表 / CRC lookup table.
-  static constexpr const auto& TABLE = tab_;
 
   CRC16() {}
 
@@ -165,10 +161,8 @@ class CRC32
  public:
   /// CRC32 查找表，编译期生成并存放在只读数据段 /
   /// CRC32 lookup table, generated at compile time and kept in read-only data
-  static constexpr std::array<uint32_t, 256> tab_ =
+  static constexpr std::array<uint32_t, 256> TABLE =
       Detail::GenerateReflectedCrcTable<uint32_t, 0xEDB88320U>();
-  /// CRC 查找表 / CRC lookup table.
-  static constexpr const auto& TABLE = tab_;
 
   CRC32() {}
 
@@ -221,10 +215,8 @@ class CRC64
  public:
   /// CRC64 查找表，编译期生成并存放在只读数据段 /
   /// CRC64 lookup table, generated at compile time and kept in read-only data
-  static constexpr std::array<uint64_t, 256> tab_ =
+  static constexpr std::array<uint64_t, 256> TABLE =
       Detail::GenerateReflectedCrcTable<uint64_t, 0xC96C5795D7870F42ULL>();
-  /// CRC 查找表 / CRC lookup table.
-  static constexpr const auto& TABLE = tab_;
 
   CRC64() {}
 

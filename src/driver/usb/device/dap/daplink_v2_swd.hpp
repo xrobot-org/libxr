@@ -311,18 +311,18 @@ class DapLinkV2Swd
 
     const bool ap = DapLinkV2Def::ReqIsAp(dap_rq);
     const bool rnw = DapLinkV2Def::ReqIsRead(dap_rq);
-    const uint8_t add_r2_b = DapLinkV2Def::ReqAddr2b(dap_rq);
+    const uint8_t addr2b = DapLinkV2Def::ReqAddr2b(dap_rq);
 
     if (!rnw)
     {
-      return ExecuteBlockWrite(abort_state, req, req_len, count, ap, add_r2_b, resp,
+      return ExecuteBlockWrite(abort_state, req, req_len, count, ap, addr2b, resp,
                                out_len);
     }
     if (!ap)
     {
-      return ExecuteBlockDpRead(abort_state, count, add_r2_b, resp, resp_cap, out_len);
+      return ExecuteBlockDpRead(abort_state, count, addr2b, resp, resp_cap, out_len);
     }
-    return ExecuteBlockApRead(abort_state, count, add_r2_b, resp, resp_cap, out_len);
+    return ExecuteBlockApRead(abort_state, count, addr2b, resp, resp_cap, out_len);
   }
 
  private:
