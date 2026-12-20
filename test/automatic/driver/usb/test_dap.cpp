@@ -6533,6 +6533,790 @@ void TestV2CommandPostHook()
   }
 }
 
+// 验证 Stage-2 JTAG AP 块读管线、响应容量预检、WAIT 重试、粘性错误、取消契约与边界。
+// Verify Stage-2 JTAG AP block-read pipelining, upfront capacity check, WAIT retries,
+// sticky errors, abort contract, and error/boundary handling.
+void TestV2JtagTransferBlockPipelined()
+{
+  namespace JSim = LibXR::Debug::Sim;
+  namespace DDef = LibXR::USB::DapLinkV2Def;
+
+  struct CountingJtag : LibXR::Debug::Jtag
+  {
+    explicit CountingJtag(LibXR::Debug::Jtag& inner) : inner_(inner) {}
+    ErrorCode SetClockHz(uint32_t hz) override { return inner_.SetClockHz(hz); }
+    void Close() override { inner_.Close(); }
+    ErrorCode ResetTap() override { return inner_.ResetTap(); }
+    ErrorCode GotoState(LibXR::Debug::TapState t) override { return inner_.GotoState(t); }
+    ErrorCode ShiftIR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+    {
+      ++shift_ir_calls_;
+      if (in_lsb != nullptr && bits >= 4U)
+      {
+        const uint32_t nbytes = (bits + 7U) / 8U;
+        uint64_t word = 0U;
+        for (uint32_t i = 0; i < nbytes && i < 8U; ++i)
+        {
+          word |= static_cast<uint64_t>(in_lsb[i]) << (i * 8U);
+        }
+        last_ir_val_ = static_cast<uint32_t>((word >> ir_offset_) & 0x0FU);
+      }
+      return inner_.ShiftIR(bits, in_lsb, out_lsb);
+    }
+    ErrorCode ShiftDR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+    {
+      ++shift_dr_calls_;
+      if (fail_dr_call_ != 0U && shift_dr_calls_ == fail_dr_call_)
+      {
+        return ErrorCode::FAILED;
+      }
+      if (on_shift_dr_ && on_shift_dr_(shift_dr_calls_, bits, in_lsb, out_lsb))
+      {
+        return ErrorCode::OK;
+      }
+      return inner_.ShiftDR(bits, in_lsb, out_lsb);
+    }
+    ErrorCode Sequence(uint32_t c, bool tms, const uint8_t* tdi, uint8_t* tdo) override
+    {
+      return inner_.Sequence(c, tms, tdi, tdo);
+    }
+    void IdleClocks(uint32_t c) override { inner_.IdleClocks(c); }
+
+    void ResetCounts()
+    {
+      shift_ir_calls_ = 0U;
+      shift_dr_calls_ = 0U;
+      fail_dr_call_ = 0U;
+      on_shift_dr_ = nullptr;
+    }
+
+    LibXR::Debug::Jtag& inner_;
+    uint32_t ir_offset_ = 0U;
+    uint32_t last_ir_val_ = 0U;
+    unsigned shift_ir_calls_ = 0U;
+    unsigned shift_dr_calls_ = 0U;
+    unsigned fail_dr_call_ = 0U;
+    std::function<bool(unsigned, uint32_t, const uint8_t*, uint8_t*)> on_shift_dr_;
+  };
+
+  auto write_sram_words = [](DapLinkV2Class<FakeSwd>& dap, uint8_t tap_idx,
+                             uint32_t base_addr, uint16_t count, uint32_t seed)
+  {
+    uint8_t resp[128] = {};
+    uint16_t out_len = 0U;
+    Bytes setup{TRANSFER, tap_idx, 3U};
+    setup.push_back(DDef::DAP_TRANSFER_A3);  // DP SELECT = 0
+    AppendLe32(setup, 0x00000000U);
+    setup.push_back(DDef::DAP_TRANSFER_APNDP);  // AP CSW = 0x23000012 (字自增 / auto-inc)
+    AppendLe32(setup, 0x23000012U);
+    setup.push_back(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_A2);  // AP TAR
+    AppendLe32(setup, base_addr);
+    TEST_ASSERT(dap.ExecuteExternal(setup.data(), static_cast<uint16_t>(setup.size()),
+                                    resp, sizeof(resp), out_len) == ErrorCode::OK);
+    TEST_ASSERT(resp[2] == DDef::DAP_TRANSFER_OK);
+
+    Bytes blk_w{TRANSFER_BLOCK, tap_idx, static_cast<uint8_t>(count),
+                static_cast<uint8_t>(count >> 8),
+                static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_A3 |
+                                     DDef::DAP_TRANSFER_A2)};
+    for (uint16_t i = 0; i < count; ++i)
+    {
+      AppendLe32(blk_w, seed + i);
+    }
+    TEST_ASSERT(dap.ExecuteExternal(blk_w.data(), static_cast<uint16_t>(blk_w.size()),
+                                    resp, sizeof(resp), out_len) == ErrorCode::OK);
+    TEST_ASSERT(resp[0] == TRANSFER_BLOCK && (resp[1] | (resp[2] << 8)) == count &&
+                resp[3] == DDef::DAP_TRANSFER_OK);
+  };
+
+  auto set_tar = [](DapLinkV2Class<FakeSwd>& dap, uint8_t tap_idx, uint32_t addr)
+  {
+    uint8_t resp[32] = {};
+    uint16_t out_len = 0U;
+    Bytes req{TRANSFER, tap_idx, 1U,
+              static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_A2)};
+    AppendLe32(req, addr);
+    TEST_ASSERT(dap.ExecuteExternal(req.data(), static_cast<uint16_t>(req.size()), resp,
+                                    sizeof(resp), out_len) == ErrorCode::OK);
+    TEST_ASSERT(resp[2] == DDef::DAP_TRANSFER_OK);
+  };
+
+  auto read_ctrl_stat = [](DapLinkV2Class<FakeSwd>& dap, uint8_t tap_idx) -> uint32_t
+  {
+    uint8_t resp[32] = {};
+    uint16_t out_len = 0U;
+    const uint8_t req[] = {
+        TRANSFER, tap_idx, 1U,
+        static_cast<uint8_t>(DDef::DAP_TRANSFER_RNW | DDef::DAP_TRANSFER_A2)};
+    TEST_ASSERT(dap.ExecuteExternal(req, sizeof(req), resp, sizeof(resp), out_len) ==
+                ErrorCode::OK);
+    TEST_ASSERT(out_len == 7U && resp[1] == 1U && resp[2] == DDef::DAP_TRANSFER_OK);
+    return ReadLe32(Bytes(resp, resp + out_len), 3U);
+  };
+
+  auto write_ctrl_stat = [](DapLinkV2Class<FakeSwd>& dap, uint8_t tap_idx, uint32_t value)
+  {
+    uint8_t resp[32] = {};
+    uint16_t out_len = 0U;
+    Bytes req{TRANSFER, tap_idx, 1U, DDef::DAP_TRANSFER_A2};
+    AppendLe32(req, value);
+    TEST_ASSERT(dap.ExecuteExternal(req.data(), static_cast<uint16_t>(req.size()), resp,
+                                    sizeof(resp), out_len) == ErrorCode::OK);
+    TEST_ASSERT(resp[2] == DDef::DAP_TRANSFER_OK);
+  };
+
+  // A 部分：3-TAP 菊花链（TAP_INDEX=1，前后非零 BYPASS/IR 填充）。
+  // Part A: 3-TAP chain (TAP_INDEX=1, non-zero IR/DR pre/post padding).
+  {
+    JSim::JtagTarget target({
+        JSim::JtagTapSpec{5U, 0x1BA00477U, 0x01U, false},
+        JSim::JtagTapSpec{4U, JSim::JtagDebugPort::JTAG_DP_IDCODE,
+                          LibXR::Debug::JtagProtocol::JTAG_IR_IDCODE, true},
+        JSim::JtagTapSpec{4U, 0x2BA00477U, LibXR::Debug::JtagProtocol::JTAG_IR_IDCODE,
+                          false},
+    });
+    JSim::SimTckPin tck(target.wire);
+    JSim::SimTmsPin tms(target.wire);
+    JSim::SimTdiPin tdi(target.wire);
+    JSim::SimTdoPin tdo(target.wire);
+    LibXR::Debug::JtagGeneralGPIO<JSim::SimTckPin, JSim::SimTmsPin, JSim::SimTdiPin,
+                                  JSim::SimTdoPin>
+        base_jtag(tck, tms, tdi, tdo, 0U);
+    CountingJtag jtag(base_jtag);
+    jtag.ir_offset_ = 5U;
+
+    FakeSwd swd;
+    DapLinkV2Class<FakeSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    dap.SetJtag(&jtag);
+
+    uint8_t resp[128] = {};
+    uint16_t out_len = 0U;
+    const uint8_t conn[] = {CONNECT, static_cast<uint8_t>(Port::JTAG)};
+    TEST_ASSERT(dap.ExecuteExternal(conn, sizeof(conn), resp, sizeof(resp), out_len) ==
+                ErrorCode::OK);
+    const uint8_t jcfg[] = {static_cast<uint8_t>(CommandId::JTAG_CONFIGURE), 3U, 5U, 4U,
+                            4U};
+    TEST_ASSERT(dap.ExecuteExternal(jcfg, sizeof(jcfg), resp, sizeof(resp), out_len) ==
+                ErrorCode::OK);
+    const uint8_t tcfg[] = {
+        static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 4U, 0U, 0U, 0U};
+    TEST_ASSERT(dap.ExecuteExternal(tcfg, sizeof(tcfg), resp, sizeof(resp), out_len) ==
+                ErrorCode::OK);
+
+    // 上电 DP / Power up DP.
+    write_ctrl_stat(dap, 1U, 0x50000000U);
+
+    constexpr uint32_t BASE = 0x20000300U;
+    constexpr uint32_t SEED = 0xC1000000U;
+    write_sram_words(dap, 1U, BASE, 8U, SEED);
+
+    const uint8_t ap_drw_rd =
+        static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
+                             DDef::DAP_TRANSFER_A3 | DDef::DAP_TRANSFER_A2);
+    const uint8_t req_0w[] = {TRANSFER_BLOCK, 1U, 0U, 0U, ap_drw_rd};
+    const uint8_t req_1w[] = {TRANSFER_BLOCK, 1U, 1U, 0U, ap_drw_rd};
+    const uint8_t req_2w[] = {TRANSFER_BLOCK, 1U, 2U, 0U, ap_drw_rd};
+    const uint8_t req_8w[] = {TRANSFER_BLOCK, 1U, 8U, 0U, ap_drw_rd};
+    const uint8_t req_max[] = {TRANSFER_BLOCK, 1U, 0xFFU, 0xFFU, ap_drw_rd};
+    const uint8_t dp_req_8w[] = {
+        TRANSFER_BLOCK, 1U, 8U, 0U,
+        static_cast<uint8_t>(DDef::DAP_TRANSFER_RNW | DDef::DAP_TRANSFER_A2)};
+
+    // count=0 零扫描返回 OK / count=0 returns OK with zero JTAG shifts.
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_0w, sizeof(req_0w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 4U && (resp[1] | (resp[2] << 8)) == 0U &&
+                resp[3] == DDef::DAP_TRANSFER_OK && jtag.shift_ir_calls_ == 0U &&
+                jtag.shift_dr_calls_ == 0U);
+
+    // count=1 与 count=2 均只需 2 次 ShiftIR 和 count+1 次 ShiftDR。
+    // count=1 and count=2 each use 2 ShiftIR calls and count+1 ShiftDR calls.
+    set_tar(dap, 1U, BASE);
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_1w, sizeof(req_1w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 8U && (resp[1] | (resp[2] << 8)) == 1U &&
+                resp[3] == DDef::DAP_TRANSFER_OK);
+    TEST_ASSERT(ReadLe32(Bytes(resp, resp + out_len), 4U) == SEED);
+    TEST_ASSERT(jtag.shift_ir_calls_ == 2U && jtag.shift_dr_calls_ == 2U);
+
+    set_tar(dap, 1U, BASE);
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_2w, sizeof(req_2w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 12U && (resp[1] | (resp[2] << 8)) == 2U &&
+                resp[3] == DDef::DAP_TRANSFER_OK);
+    TEST_ASSERT(ReadLe32(Bytes(resp, resp + out_len), 4U) == SEED + 0U &&
+                ReadLe32(Bytes(resp, resp + out_len), 8U) == SEED + 1U);
+    TEST_ASSERT(jtag.shift_ir_calls_ == 2U && jtag.shift_dr_calls_ == 3U);
+
+    // count=8 精确容量（36 B）通过 / count=8 with exact response capacity (36 B) passes.
+    set_tar(dap, 1U, BASE);
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, 36U, out_len) ==
+                ErrorCode::OK);
+    TEST_ASSERT(out_len == 36U && (resp[1] | (resp[2] << 8)) == 8U &&
+                resp[3] == DDef::DAP_TRANSFER_OK);
+    for (uint32_t i = 0; i < 8U; ++i)
+    {
+      TEST_ASSERT(ReadLe32(Bytes(resp, resp + out_len), 4U + 4U * i) == SEED + i);
+    }
+    TEST_ASSERT(jtag.shift_ir_calls_ == 2U && jtag.shift_dr_calls_ == 9U);
+
+    // 响应容量不足（cap-1、16 B、count=65535）均须零副作用立即返回 0x08，AP 与 DP 一致。
+    // Insufficient response capacity (cap-1, 16 B, count=65535) must fail upfront with
+    // 0x08 and zero JTAG shifts for both AP and DP reads (matching SWD).
+    set_tar(dap, 1U, BASE);
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, 35U, out_len) ==
+                ErrorCode::OK);
+    TEST_ASSERT(out_len == 4U && (resp[1] | (resp[2] << 8)) == 0U &&
+                resp[3] == DDef::DAP_TRANSFER_ERROR && jtag.shift_ir_calls_ == 0U &&
+                jtag.shift_dr_calls_ == 0U && target.dp.Tar() == BASE);
+
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, 16U, out_len) ==
+                ErrorCode::OK);
+    TEST_ASSERT(out_len == 4U && (resp[1] | (resp[2] << 8)) == 0U &&
+                resp[3] == DDef::DAP_TRANSFER_ERROR && jtag.shift_ir_calls_ == 0U &&
+                jtag.shift_dr_calls_ == 0U && target.dp.Tar() == BASE);
+
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_max, sizeof(req_max), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 4U && (resp[1] | (resp[2] << 8)) == 0U &&
+                resp[3] == DDef::DAP_TRANSFER_ERROR && jtag.shift_ir_calls_ == 0U &&
+                jtag.shift_dr_calls_ == 0U);
+
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(dp_req_8w, sizeof(dp_req_8w), resp, 35U, out_len) ==
+                ErrorCode::OK);
+    TEST_ASSERT(out_len == 4U && (resp[1] | (resp[2] << 8)) == 0U &&
+                resp[3] == DDef::DAP_TRANSFER_ERROR && jtag.shift_ir_calls_ == 0U &&
+                jtag.shift_dr_calls_ == 0U);
+
+    // 周期性 WAIT 重试必须完整恢复 8 字且不重复提交 / Periodic WAIT retries recover
+    // all 8.
+    set_tar(dap, 1U, BASE);
+    target.dp.wait_every = 2U;
+    target.dp.wait_burst = 2U;
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 36U && (resp[1] | (resp[2] << 8)) == 8U &&
+                resp[3] == DDef::DAP_TRANSFER_OK);
+    for (uint32_t i = 0; i < 8U; ++i)
+    {
+      TEST_ASSERT(ReadLe32(Bytes(resp, resp + out_len), 4U + 4U * i) == SEED + i);
+    }
+    TEST_ASSERT(jtag.shift_ir_calls_ == 2U && jtag.shift_dr_calls_ > 9U);
+    target.dp.wait_every = 0U;
+
+    // 确定性 WAIT 耗尽精确断言 / Exact assertion for deterministic mid-block WAIT
+    // exhaust.
+    const uint8_t tcfg_low_retry[] = {
+        static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 1U, 0U, 0U, 0U};
+    TEST_ASSERT(dap.ExecuteExternal(tcfg_low_retry, sizeof(tcfg_low_retry), resp,
+                                    sizeof(resp), out_len) == ErrorCode::OK);
+    set_tar(dap, 1U, BASE);
+    target.dp.wait_every = 2U;
+    target.dp.wait_burst = 5U;
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(resp[3] == DDef::DAP_TRANSFER_WAIT && (resp[1] | (resp[2] << 8)) == 1U &&
+                out_len == 8U && jtag.shift_ir_calls_ == 1U &&
+                jtag.shift_dr_calls_ == 4U);
+    TEST_ASSERT(ReadLe32(Bytes(resp, resp + out_len), 4U) == SEED);
+    // 清除挂起 WAIT 后校验无协议错误 / Clear pending WAIT before checking wire errors.
+    Bytes abort_cmd{static_cast<uint8_t>(CommandId::WRITE_ABORT), 1U};
+    AppendLe32(abort_cmd, 0x00000001U);
+    TEST_ASSERT(dap.ExecuteExternal(abort_cmd.data(),
+                                    static_cast<uint16_t>(abort_cmd.size()), resp,
+                                    sizeof(resp), out_len) == ErrorCode::OK);
+    target.dp.wait_every = 0U;
+    TEST_ASSERT(target.wire.protocol_errors == 0U);
+  }
+
+  // B 部分：1-TAP 合成三阶段异常、取消契约与真实引脚级粘性错误回归。
+  // Part B: 1-TAP 3-stage errors, abort contract, and real sticky-error regressions.
+  {
+    JSim::JtagTarget target({
+        JSim::JtagTapSpec{4U, JSim::JtagDebugPort::JTAG_DP_IDCODE,
+                          LibXR::Debug::JtagProtocol::JTAG_IR_IDCODE, true},
+    });
+    JSim::SimTckPin tck(target.wire);
+    JSim::SimTmsPin tms(target.wire);
+    JSim::SimTdiPin tdi(target.wire);
+    JSim::SimTdoPin tdo(target.wire);
+    LibXR::Debug::JtagGeneralGPIO<JSim::SimTckPin, JSim::SimTmsPin, JSim::SimTdiPin,
+                                  JSim::SimTdoPin>
+        base_jtag(tck, tms, tdi, tdo, 0U);
+    CountingJtag jtag(base_jtag);
+
+    FakeSwd swd;
+    DapLinkV2Class<FakeSwd> dap(EPNumber::EP1, EPNumber::EP2, swd);
+    dap.SetJtag(&jtag);
+
+    uint8_t resp[128] = {};
+    uint16_t out_len = 0U;
+    const uint8_t conn[] = {CONNECT, static_cast<uint8_t>(Port::JTAG)};
+    TEST_ASSERT(dap.ExecuteExternal(conn, sizeof(conn), resp, sizeof(resp), out_len) ==
+                ErrorCode::OK);
+    const uint8_t jcfg[] = {static_cast<uint8_t>(CommandId::JTAG_CONFIGURE), 1U, 4U};
+    TEST_ASSERT(dap.ExecuteExternal(jcfg, sizeof(jcfg), resp, sizeof(resp), out_len) ==
+                ErrorCode::OK);
+    const uint8_t tcfg[] = {
+        static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 4U, 0U, 0U, 0U};
+    TEST_ASSERT(dap.ExecuteExternal(tcfg, sizeof(tcfg), resp, sizeof(resp), out_len) ==
+                ErrorCode::OK);
+
+    write_ctrl_stat(dap, 0U, 0x50000000U);
+
+    constexpr uint32_t BASE = 0x20000400U;
+    constexpr uint32_t SEED = 0xD2000000U;
+    write_sram_words(dap, 0U, BASE, 8U, SEED);
+
+    const uint8_t req_8w[] = {
+        TRANSFER_BLOCK, 0U, 8U, 0U,
+        static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
+                             DDef::DAP_TRANSFER_A3 | DDef::DAP_TRANSFER_A2)};
+
+    // 尾部 RDBUFF WAIT 重试成功 / Tail RDBUFF WAIT retry succeeds.
+    set_tar(dap, 0U, BASE);
+    jtag.ResetCounts();
+    unsigned tail_waits = 2U;
+    jtag.on_shift_dr_ = [&](unsigned, uint32_t bits, const uint8_t* in_lsb,
+                            uint8_t* out_lsb) -> bool
+    {
+      if (bits == 35U && in_lsb != nullptr && out_lsb != nullptr &&
+          jtag.last_ir_val_ == LibXR::Debug::JtagProtocol::JTAG_IR_DPACC &&
+          (in_lsb[0] & 0x07U) == 0x07U && tail_waits > 0U)
+      {
+        --tail_waits;
+        std::memset(out_lsb, 0, 5U);
+        out_lsb[0] = 0x01U;  // WAIT
+        return true;
+      }
+      return false;
+    };
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(tail_waits == 0U && out_len == 36U && (resp[1] | (resp[2] << 8)) == 8U &&
+                resp[3] == DDef::DAP_TRANSFER_OK);
+    for (uint32_t i = 0; i < 8U; ++i)
+    {
+      TEST_ASSERT(ReadLe32(Bytes(resp, resp + out_len), 4U + 4U * i) == SEED + i);
+    }
+
+    // 尾部 RDBUFF WAIT 耗尽应停在 done=7 / Tail RDBUFF WAIT exhaust stops at done=7.
+    const uint8_t tcfg_tail_retry[] = {
+        static_cast<uint8_t>(CommandId::TRANSFER_CONFIGURE), 0U, 1U, 0U, 0U, 0U};
+    TEST_ASSERT(dap.ExecuteExternal(tcfg_tail_retry, sizeof(tcfg_tail_retry), resp,
+                                    sizeof(resp), out_len) == ErrorCode::OK);
+    set_tar(dap, 0U, BASE);
+    jtag.ResetCounts();
+    jtag.on_shift_dr_ = [](unsigned call, uint32_t, const uint8_t*,
+                           uint8_t* out_lsb) -> bool
+    {
+      if (call >= 9U && out_lsb != nullptr)
+      {
+        std::memset(out_lsb, 0, 5U);
+        out_lsb[0] = 0x01U;  // WAIT
+        return true;
+      }
+      return false;
+    };
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 32U && (resp[1] | (resp[2] << 8)) == 7U &&
+                resp[3] == DDef::DAP_TRANSFER_WAIT && jtag.shift_dr_calls_ == 10U);
+    jtag.on_shift_dr_ = nullptr;
+    TEST_ASSERT(dap.ExecuteExternal(tcfg, sizeof(tcfg), resp, sizeof(resp), out_len) ==
+                ErrorCode::OK);
+
+    // 三阶段合成 FAULT / NO_ACK / 底层失败断言 / Synthetic FAULT, NO_ACK, ErrorCode
+    // fails.
+    set_tar(dap, 0U, BASE);
+    jtag.ResetCounts();
+    jtag.on_shift_dr_ = [](unsigned call, uint32_t, const uint8_t*,
+                           uint8_t* out_lsb) -> bool
+    {
+      if (call == 1U && out_lsb != nullptr)
+      {
+        std::memset(out_lsb, 0, 5U);
+        out_lsb[0] = 0x04U;  // FAULT
+        return true;
+      }
+      return false;
+    };
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 4U && (resp[1] | (resp[2] << 8)) == 0U &&
+                resp[3] == DDef::DAP_TRANSFER_FAULT && jtag.shift_dr_calls_ == 1U);
+
+    set_tar(dap, 0U, BASE);
+    jtag.ResetCounts();
+    jtag.on_shift_dr_ = [](unsigned call, uint32_t, const uint8_t*,
+                           uint8_t* out_lsb) -> bool
+    {
+      if (call == 4U && out_lsb != nullptr)
+      {
+        std::memset(out_lsb, 0, 5U);
+        out_lsb[0] = 0x04U;  // FAULT
+        return true;
+      }
+      return false;
+    };
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 12U && (resp[1] | (resp[2] << 8)) == 2U &&
+                resp[3] == DDef::DAP_TRANSFER_FAULT && jtag.shift_dr_calls_ == 4U);
+    TEST_ASSERT(ReadLe32(Bytes(resp, resp + out_len), 4U) == SEED + 0U &&
+                ReadLe32(Bytes(resp, resp + out_len), 8U) == SEED + 1U);
+
+    set_tar(dap, 0U, BASE);
+    jtag.ResetCounts();
+    jtag.on_shift_dr_ = [](unsigned call, uint32_t, const uint8_t*,
+                           uint8_t* out_lsb) -> bool
+    {
+      if (call == 9U && out_lsb != nullptr)
+      {
+        std::memset(out_lsb, 0, 5U);
+        out_lsb[0] = 0x04U;  // Tail FAULT
+        return true;
+      }
+      return false;
+    };
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 32U && (resp[1] | (resp[2] << 8)) == 7U &&
+                resp[3] == DDef::DAP_TRANSFER_FAULT && jtag.shift_dr_calls_ == 9U);
+    jtag.on_shift_dr_ = nullptr;
+
+    for (auto [fail_call, exp_done] :
+         {std::pair<unsigned, uint16_t>{1U, 0U}, {4U, 2U}, {9U, 7U}})
+    {
+      set_tar(dap, 0U, BASE);
+      jtag.ResetCounts();
+      jtag.on_shift_dr_ = [fail_call](unsigned call, uint32_t, const uint8_t*,
+                                      uint8_t* out_lsb) -> bool
+      {
+        if (call == fail_call && out_lsb != nullptr)
+        {
+          std::memset(out_lsb, 0, 5U);
+          out_lsb[0] = 0x00U;  // NO_ACK -> DAP 7
+          return true;
+        }
+        return false;
+      };
+      TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                      out_len) == ErrorCode::OK);
+      TEST_ASSERT(out_len == static_cast<uint16_t>(4U + 4U * exp_done) &&
+                  (resp[1] | (resp[2] << 8)) == exp_done && resp[3] == 7U);
+    }
+    jtag.on_shift_dr_ = nullptr;
+
+    // 底层 ShiftDR 返回 ErrorCode::FAILED 应映射为 0x0F（PROTOCOL|ERROR）。
+    // Underlying ShiftDR ErrorCode failure maps to 0x0F (PROTOCOL|ERROR).
+    set_tar(dap, 0U, BASE);
+    jtag.ResetCounts();
+    jtag.fail_dr_call_ = 4U;
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 12U && (resp[1] | (resp[2] << 8)) == 2U && resp[3] == 0x0FU);
+    jtag.fail_dr_call_ = 0U;
+
+    // 取消契约：预取阶段取消 / 中段 WAIT 取消 / 中段 OK 取消（显式验证 posted 读与续读）/
+    // 尾部取消（RequestExternalAbort 仅在执行期间生效）。
+    // Abort contract: prime abort, mid WAIT abort, mid OK abort (verify posted read &
+    // un-reset continuation), and tail abort (RequestExternalAbort acts while active).
+    set_tar(dap, 0U, BASE);
+    jtag.ResetCounts();
+    jtag.on_shift_dr_ = [&](unsigned call, uint32_t, const uint8_t*, uint8_t*) -> bool
+    {
+      if (call == 1U)
+      {
+        dap.RequestExternalAbort();
+      }
+      return false;
+    };
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 4U && (resp[1] | (resp[2] << 8)) == 0U &&
+                resp[3] == DDef::DAP_TRANSFER_OK && jtag.shift_dr_calls_ == 1U);
+    jtag.on_shift_dr_ = nullptr;
+
+    set_tar(dap, 0U, BASE);
+    jtag.ResetCounts();
+    jtag.on_shift_dr_ = [&](unsigned call, uint32_t, const uint8_t*,
+                            uint8_t* out_lsb) -> bool
+    {
+      if (call == 4U && out_lsb != nullptr)
+      {
+        dap.RequestExternalAbort();
+        std::memset(out_lsb, 0, 5U);
+        out_lsb[0] = 0x01U;  // WAIT
+        return true;
+      }
+      return false;
+    };
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 12U && (resp[1] | (resp[2] << 8)) == 2U &&
+                resp[3] == DDef::DAP_TRANSFER_OK && jtag.shift_dr_calls_ == 4U);
+
+    // 中段 OK 取消：返回 done=3，目标已完成 W3 的 posted 读（TAR=BASE+16）。
+    // Mid-block OK abort: done=3 delivered while target already posted W3 (TAR=BASE+16).
+    set_tar(dap, 0U, BASE);
+    jtag.ResetCounts();
+    jtag.on_shift_dr_ = [&](unsigned call, uint32_t, const uint8_t*, uint8_t*) -> bool
+    {
+      if (call == 4U)
+      {
+        dap.RequestExternalAbort();
+      }
+      return false;
+    };
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 16U && (resp[1] | (resp[2] << 8)) == 3U &&
+                resp[3] == DDef::DAP_TRANSFER_OK && jtag.shift_dr_calls_ == 4U);
+    TEST_ASSERT(target.dp.Tar() == BASE + 16U);
+
+    // 不重置 TAR 直接续读：下一次 prime 会丢弃未交付的 W3，首字为 W4。
+    // Un-reset sequential read discards uncollected W3 on next prime, starting at W4.
+    const uint8_t req_2w_c[] = {
+        TRANSFER_BLOCK, 0U, 2U, 0U,
+        static_cast<uint8_t>(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
+                             DDef::DAP_TRANSFER_A3 | DDef::DAP_TRANSFER_A2)};
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_2w_c, sizeof(req_2w_c), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 12U && (resp[1] | (resp[2] << 8)) == 2U &&
+                resp[3] == DDef::DAP_TRANSFER_OK);
+    TEST_ASSERT(ReadLe32(Bytes(resp, resp + out_len), 4U) == SEED + 4U &&
+                ReadLe32(Bytes(resp, resp + out_len), 8U) == SEED + 5U);
+
+    // 重新定位 TAR 后应逐字完整读回 W0..W7 / After resetting TAR, all 8 words match.
+    set_tar(dap, 0U, BASE);
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 36U && (resp[1] | (resp[2] << 8)) == 8U &&
+                resp[3] == DDef::DAP_TRANSFER_OK);
+    for (uint32_t i = 0; i < 8U; ++i)
+    {
+      TEST_ASSERT(ReadLe32(Bytes(resp, resp + out_len), 4U + 4U * i) == SEED + i);
+    }
+
+    // 尾部取消（RDBUFF 前）：返回 done=7，跳过尾随 RDBUFF。
+    // Tail abort before RDBUFF returns done=7 without running trailing RDBUFF.
+    set_tar(dap, 0U, BASE);
+    jtag.ResetCounts();
+    jtag.on_shift_dr_ = [&](unsigned call, uint32_t, const uint8_t*, uint8_t*) -> bool
+    {
+      if (call == 8U)
+      {
+        dap.RequestExternalAbort();
+      }
+      return false;
+    };
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 32U && (resp[1] | (resp[2] << 8)) == 7U &&
+                resp[3] == DDef::DAP_TRANSFER_OK && jtag.shift_dr_calls_ == 8U);
+    jtag.on_shift_dr_ = nullptr;
+
+    // 真实引脚级粘性错误（STICKYERR）：inject_bus_error -> 置位 -> W1C 清除 -> 恢复 8
+    // 字。 Real pin-level STICKYERR via inject_bus_error, W1C clear, and full 8-word
+    // recovery.
+    set_tar(dap, 0U, BASE);
+    target.dp.inject_bus_error = 1U;
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT((read_ctrl_stat(dap, 0U) & JSim::JtagDebugPort::STICKYERR) != 0U);
+    TEST_ASSERT(target.dp.Tar() == BASE);
+    write_ctrl_stat(dap, 0U, 0x50000020U);
+    TEST_ASSERT((read_ctrl_stat(dap, 0U) & JSim::JtagDebugPort::STICKYERR) == 0U);
+    set_tar(dap, 0U, BASE);
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 36U && (resp[1] | (resp[2] << 8)) == 8U &&
+                resp[3] == DDef::DAP_TRANSFER_OK);
+    for (uint32_t i = 0; i < 8U; ++i)
+    {
+      TEST_ASSERT(ReadLe32(Bytes(resp, resp + out_len), 4U + 4U * i) == SEED + i);
+    }
+
+    // 真实引脚级溢出检测（ORUNDETECT -> STICKYORUN）：置位 -> TAR 停滞 -> W1C 清除 ->
+    // 恢复。 Real pin-level ORUNDETECT (STICKYORUN), TAR stop, W1C clear, and full
+    // recovery.
+    write_ctrl_stat(dap, 0U, 0x50000001U);
+    set_tar(dap, 0U, BASE);
+    target.dp.wait_every = 2U;
+    target.dp.wait_burst = 2U;
+    jtag.ResetCounts();
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    target.dp.wait_every = 0U;
+    TEST_ASSERT((read_ctrl_stat(dap, 0U) & JSim::JtagDebugPort::STICKYORUN) != 0U);
+    TEST_ASSERT(target.dp.Tar() == BASE + 8U);
+    write_ctrl_stat(dap, 0U, 0x50000002U);
+    TEST_ASSERT((read_ctrl_stat(dap, 0U) & JSim::JtagDebugPort::STICKYORUN) == 0U);
+    set_tar(dap, 0U, BASE);
+    TEST_ASSERT(dap.ExecuteExternal(req_8w, sizeof(req_8w), resp, sizeof(resp),
+                                    out_len) == ErrorCode::OK);
+    TEST_ASSERT(out_len == 36U && (resp[1] | (resp[2] << 8)) == 8U &&
+                resp[3] == DDef::DAP_TRANSFER_OK);
+    for (uint32_t i = 0; i < 8U; ++i)
+    {
+      TEST_ASSERT(ReadLe32(Bytes(resp, resp + out_len), 4U + 4U * i) == SEED + i);
+    }
+
+    TEST_ASSERT(target.wire.protocol_errors == 0U);
+  }
+}
+
+// 验证 JtagDp 快路径（<=64 位）与慢路径（>64 位）的逐位打包与解包一致性。
+// Verify JtagDp fast-path (<=64 bits) vs slow-path (>64 bits) packing and RX parity.
+void TestJtagDpFastAndLongChainParity()
+{
+  struct RecordingJtag : LibXR::Debug::Jtag
+  {
+    ErrorCode SetClockHz(uint32_t) override { return ErrorCode::OK; }
+    void Close() override {}
+    ErrorCode ResetTap() override { return ErrorCode::OK; }
+    ErrorCode GotoState(LibXR::Debug::TapState) override { return ErrorCode::OK; }
+    ErrorCode Sequence(uint32_t, bool, const uint8_t*, uint8_t*) override
+    {
+      return ErrorCode::OK;
+    }
+    void IdleClocks(uint32_t) override {}
+
+    ErrorCode ShiftIR(uint32_t bits, const uint8_t* in_lsb, uint8_t*) override
+    {
+      last_ir_bits_ = bits;
+      last_ir_tx_.assign(in_lsb, in_lsb + ((bits + 7U) / 8U));
+      return ErrorCode::OK;
+    }
+    ErrorCode ShiftDR(uint32_t bits, const uint8_t* in_lsb, uint8_t* out_lsb) override
+    {
+      last_dr_bits_ = bits;
+      last_dr_tx_.assign(in_lsb, in_lsb + ((bits + 7U) / 8U));
+      if (out_lsb != nullptr)
+      {
+        const uint32_t nbytes = (bits + 7U) / 8U;
+        std::memset(out_lsb, 0xFF, nbytes);
+        for (uint32_t i = 0; i < rx_value_bits_; ++i)
+        {
+          const uint32_t idx = rx_offset_ + i;
+          const uint8_t bit = static_cast<uint8_t>((rx_value_ >> i) & 1U);
+          if (bit != 0U)
+          {
+            out_lsb[idx / 8U] =
+                static_cast<uint8_t>(out_lsb[idx / 8U] | (1U << (idx & 7U)));
+          }
+          else
+          {
+            out_lsb[idx / 8U] =
+                static_cast<uint8_t>(out_lsb[idx / 8U] & ~(1U << (idx & 7U)));
+          }
+        }
+      }
+      return ErrorCode::OK;
+    }
+
+    uint32_t last_ir_bits_ = 0U;
+    uint32_t last_dr_bits_ = 0U;
+    Bytes last_ir_tx_;
+    Bytes last_dr_tx_;
+    uint32_t rx_offset_ = 0U;
+    uint32_t rx_value_bits_ = 35U;
+    uint64_t rx_value_ = 0U;
+  };
+
+  auto get_bit = [](const Bytes& buf, uint32_t idx) -> uint8_t
+  { return static_cast<uint8_t>((buf[idx / 8U] >> (idx & 7U)) & 1U); };
+
+  auto check_chain = [&](const std::vector<uint8_t>& ir_lens, uint8_t index)
+  {
+    RecordingJtag jtag;
+    LibXR::Debug::JtagProtocol::ChainConfig cfg{};
+    cfg.count = static_cast<uint8_t>(ir_lens.size());
+    cfg.index = index;
+    cfg.ir_length = ir_lens.data();
+    LibXR::Debug::JtagProtocol::UpdateChainCache(cfg);
+
+    const uint32_t ir_bits = ir_lens[index];
+    const uint32_t ir_pre = cfg.ir_before_bits_len;
+    const uint32_t ir_post = cfg.ir_after_bits_len;
+    const uint32_t dr_pre = cfg.dr_before_bits_len;
+    const uint32_t dr_post = cfg.dr_after_bits_len;
+
+    const auto req = LibXR::Debug::JtagProtocol::MakeApRequest(false, 2U, 0x13579BDFU);
+    const uint64_t packed_dr = LibXR::Debug::JtagProtocol::PackDpDr(req);
+    constexpr uint32_t EXPECTED_RDATA = 0xA5C35A3CU;
+    jtag.rx_offset_ = dr_pre;
+    jtag.rx_value_bits_ = 35U;
+    jtag.rx_value_ = (uint64_t{EXPECTED_RDATA} << 3) | 0x02U;  // Ack::OK
+
+    LibXR::Debug::JtagDp dp(jtag, &cfg);
+    LibXR::Debug::JtagProtocol::Response resp{};
+    TEST_ASSERT(dp.Transfer(req, resp) == ErrorCode::OK);
+    TEST_ASSERT(resp.ack == LibXR::Debug::JtagProtocol::Ack::OK &&
+                resp.rdata == EXPECTED_RDATA);
+
+    TEST_ASSERT(jtag.last_ir_bits_ == ir_pre + ir_bits + ir_post);
+    for (uint32_t i = 0; i < ir_pre; ++i)
+    {
+      TEST_ASSERT(get_bit(jtag.last_ir_tx_, i) == 1U);
+    }
+    for (uint32_t i = 0; i < ir_bits; ++i)
+    {
+      TEST_ASSERT(get_bit(jtag.last_ir_tx_, ir_pre + i) ==
+                  ((LibXR::Debug::JtagProtocol::JTAG_IR_APACC >> i) & 1U));
+    }
+    for (uint32_t i = 0; i < ir_post; ++i)
+    {
+      TEST_ASSERT(get_bit(jtag.last_ir_tx_, ir_pre + ir_bits + i) == 1U);
+    }
+
+    TEST_ASSERT(jtag.last_dr_bits_ == dr_pre + 35U + dr_post);
+    for (uint32_t i = 0; i < dr_pre; ++i)
+    {
+      TEST_ASSERT(get_bit(jtag.last_dr_tx_, i) == 1U);
+    }
+    for (uint32_t i = 0; i < 35U; ++i)
+    {
+      TEST_ASSERT(get_bit(jtag.last_dr_tx_, dr_pre + i) == ((packed_dr >> i) & 1U));
+    }
+    for (uint32_t i = 0; i < dr_post; ++i)
+    {
+      TEST_ASSERT(get_bit(jtag.last_dr_tx_, dr_pre + 35U + i) == 1U);
+    }
+
+    // 校验 ReadIdCode 在快慢路径下的一致性 / ReadIdCode parity across fast/slow paths.
+    jtag.rx_offset_ = dr_pre;
+    jtag.rx_value_bits_ = 32U;
+    jtag.rx_value_ = 0x4BA00477U;
+    uint32_t idcode = 0U;
+    TEST_ASSERT(dp.ReadIdCode(idcode) == ErrorCode::OK && idcode == 0x4BA00477U);
+    TEST_ASSERT(jtag.last_dr_bits_ == dr_pre + 32U + dr_post);
+  };
+
+  check_chain({4U}, 0U);                            // 1-TAP：ir=4, dr=35
+  check_chain({5U, 4U, 4U}, 1U);                    // 3-TAP：ir=13, dr=37
+  check_chain({30U, 4U, 30U}, 1U);                  // 边界：ir=64 (fast, 4-bit 目标 IR)
+  check_chain({30U, 4U, 31U}, 1U);                  // 边界：ir=65 (slow, 4-bit 目标 IR)
+  check_chain({16U, 32U, 16U}, 1U);                 // 边界：ir=64 (fast, 32-bit 目标 IR)
+  check_chain({16U, 32U, 17U}, 1U);                 // 边界：ir=65 (slow, 32-bit 目标 IR)
+  check_chain(std::vector<uint8_t>(30U, 2U), 29U);  // 边界：ir=60, dr=64 (fast)
+  check_chain(std::vector<uint8_t>(40U, 2U), 35U);  // 长链：ir=80, dr=74 (slow)
+}
+
 }  // namespace
 
 void test_usb_dap()
@@ -6589,4 +7373,6 @@ void test_usb_dap()
   TestV2AbortOutcomeAndFaultPreservation();
   TestV2RequestExternalAbort();
   TestV2CommandPostHook();
+  TestV2JtagTransferBlockPipelined();
+  TestJtagDpFastAndLongChainParity();
 }

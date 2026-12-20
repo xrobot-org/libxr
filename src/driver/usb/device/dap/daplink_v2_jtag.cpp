@@ -76,54 +76,44 @@ struct JtagTxnEnv
     }
   }
 
-  ErrorCode ReadWithStage2Retry(const LibXR::Debug::JtagProtocol::Request& stage1_req,
-                                bool is_dp0, uint32_t& val,
-                                LibXR::Debug::JtagProtocol::Ack& ack) const
+  ErrorCode TransferRetry(const LibXR::Debug::JtagProtocol::Request& req,
+                          LibXR::Debug::JtagProtocol::Response& resp,
+                          LibXR::Debug::JtagProtocol::Ack& ack) const
   {
     if (IsAbortRequested(abort_flag))
     {
       ack = LibXR::Debug::JtagProtocol::Ack::WAIT;
       return ErrorCode::OK;
     }
-    LibXR::Debug::JtagProtocol::Response resp{};
     ErrorCode ec = ErrorCode::OK;
     uint32_t retry = cfg.retry_count;
     while (true)
     {
-      ec = dp.Transfer(stage1_req, resp);
+      ec = dp.Transfer(req, resp);
       ack = resp.ack;
       IdleAfterAttempt();
       if (ec != ErrorCode::OK || ack != LibXR::Debug::JtagProtocol::Ack::WAIT ||
           retry == 0u || IsAbortRequested(abort_flag))
       {
-        break;
+        return ec;
       }
       --retry;
     }
+  }
+
+  ErrorCode ReadWithStage2Retry(const LibXR::Debug::JtagProtocol::Request& stage1_req,
+                                bool is_dp0, uint32_t& val,
+                                LibXR::Debug::JtagProtocol::Ack& ack) const
+  {
+    LibXR::Debug::JtagProtocol::Response resp{};
+    ErrorCode ec = TransferRetry(stage1_req, resp, ack);
     if (ec != ErrorCode::OK || ack != LibXR::Debug::JtagProtocol::Ack::OK)
     {
       return ec;
     }
-    if (IsAbortRequested(abort_flag))
-    {
-      ack = LibXR::Debug::JtagProtocol::Ack::WAIT;
-      return ErrorCode::OK;
-    }
 
     const auto rdbuff_req = LibXR::Debug::JtagProtocol::MakeDpRequest(true, 3u, 0u);
-    retry = cfg.retry_count;
-    while (true)
-    {
-      ec = dp.Transfer(rdbuff_req, resp);
-      ack = resp.ack;
-      IdleAfterAttempt();
-      if (ec != ErrorCode::OK || ack != LibXR::Debug::JtagProtocol::Ack::WAIT ||
-          retry == 0u || IsAbortRequested(abort_flag))
-      {
-        break;
-      }
-      --retry;
-    }
+    ec = TransferRetry(rdbuff_req, resp, ack);
     if (ec != ErrorCode::OK)
     {
       return ec;
@@ -953,6 +943,96 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
     return ErrorCode::OK;
   }
 
+  // 读操作先做整包响应容量预检（与 SWD 一致）：容量不足时零目标副作用返回 0x08。
+  // Upfront response-capacity check for reads (matches SWD): return 0x08 with zero
+  // target side effects when the buffer cannot hold the full block.
+  const uint32_t resp_need =
+      static_cast<uint32_t>(resp_off) + (static_cast<uint32_t>(count) * 4u);
+  if (resp_need > resp_cap)
+  {
+    StoreU16Le(&resp[1], 0u);
+    resp[3] = DapLinkV2Def::DAP_TRANSFER_ERROR;
+    out_len = resp_off;
+    return ErrorCode::OK;
+  }
+
+  if (ap)
+  {
+    if (IsAbortRequested(abort_state))
+    {
+      StoreU16Le(&resp[1], 0u);
+      resp[3] = DapLinkV2Def::DAP_TRANSFER_OK;
+      out_len = resp_off;
+      return ErrorCode::OK;
+    }
+
+    // 管线化 AP 块读：先发 1 次预取 APACC（丢弃旧数据），再连续发 count-1 次
+    // APACC（零 IR 切换），最后发 1 次 DPACC RDBUFF 取回末字。
+    // 取消契约：done 为已交付字数；若在已接受的 APACC 后取消，目标可能多完成 1 次
+    // posted 读，此处不无条件追加 RDBUFF 以保证及时取消，后续由主机重新同步 TAR。
+    // Pipeline AP block reads: 1 prime APACC shift (discards stale data),
+    // count-1 back-to-back APACC shifts (0 IR switches), and 1 trailing DPACC RDBUFF.
+    // Abort contract: done counts delivered words; aborting after an accepted APACC may
+    // leave one posted read on the target (no unconditional trailing RDBUFF so abort
+    // stays timely; host re-syncs TAR/RDBUFF afterwards).
+    const auto ap_read_req = LibXR::Debug::JtagProtocol::MakeApRequest(true, addr2b, 0u);
+    LibXR::Debug::JtagProtocol::Response jresp{};
+    LibXR::Debug::JtagProtocol::Ack ack = LibXR::Debug::JtagProtocol::Ack::PROTOCOL;
+    bool read_aborted = false;
+    ErrorCode ec = env.TransferRetry(ap_read_req, jresp, ack);
+    if (!EvalJtagOutcome(abort_state, ack, ec, xresp, read_aborted))
+    {
+      StoreU16Le(&resp[1], done);
+      resp[3] = xresp;
+      out_len = resp_off;
+      return ErrorCode::OK;
+    }
+
+    for (uint32_t i = 1; i < count; ++i)
+    {
+      if (IsAbortRequested(abort_state))
+      {
+        StoreU16Le(&resp[1], done);
+        resp[3] = DapLinkV2Def::DAP_TRANSFER_OK;
+        out_len = resp_off;
+        return ErrorCode::OK;
+      }
+      ec = env.TransferRetry(ap_read_req, jresp, ack);
+      if (!EvalJtagOutcome(abort_state, ack, ec, xresp, read_aborted))
+      {
+        StoreU16Le(&resp[1], done);
+        resp[3] = xresp;
+        out_len = resp_off;
+        return ErrorCode::OK;
+      }
+      StoreU32Le(&resp[resp_off], jresp.rdata);
+      resp_off = static_cast<uint16_t>(resp_off + 4u);
+      done = static_cast<uint16_t>(i);
+    }
+
+    if (IsAbortRequested(abort_state))
+    {
+      StoreU16Le(&resp[1], done);
+      resp[3] = DapLinkV2Def::DAP_TRANSFER_OK;
+      out_len = resp_off;
+      return ErrorCode::OK;
+    }
+
+    ec = env.TransferRetry(LibXR::Debug::JtagProtocol::MakeDpRequest(true, 3u, 0u), jresp,
+                           ack);
+    if (EvalJtagOutcome(abort_state, ack, ec, xresp, read_aborted))
+    {
+      StoreU32Le(&resp[resp_off], jresp.rdata);
+      resp_off = static_cast<uint16_t>(resp_off + 4u);
+      done = count;
+    }
+
+    StoreU16Le(&resp[1], done);
+    resp[3] = xresp;
+    out_len = resp_off;
+    return ErrorCode::OK;
+  }
+
   bool read_aborted = false;
   for (uint32_t i = 0; i < count; ++i)
   {
@@ -961,15 +1041,9 @@ ErrorCode DapLinkV2Jtag::HandleTransferBlock(
       xresp = DapLinkV2Def::DAP_TRANSFER_OK;
       break;
     }
-    if (resp_off + 4u > resp_cap)
-    {
-      xresp |= DapLinkV2Def::DAP_TRANSFER_ERROR;
-      break;
-    }
     Debug::JtagProtocol::Ack ack = Debug::JtagProtocol::Ack::PROTOCOL;
     uint32_t rdata = 0u;
-    const ErrorCode ec =
-        ap ? env.ApReadRetry(addr2b, rdata, ack) : env.DpReadRetry(addr2b, rdata, ack);
+    const ErrorCode ec = env.DpReadRetry(addr2b, rdata, ack);
     if (!EvalJtagOutcome(abort_state, ack, ec, xresp, read_aborted))
     {
       break;
