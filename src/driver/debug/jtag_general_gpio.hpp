@@ -143,9 +143,9 @@ class JtagGeneralGPIO final : public Jtag
     }
     else
     {
-      // 构造时限制了乘积与偏置之和 / The constructor bounds the product plus bias.
+      const uint64_t loops_ceil = (loops_scaled + CEIL_BIAS) / LOOPS_SCALE;
       half_period_loops_ =
-          static_cast<uint32_t>((loops_scaled + CEIL_BIAS) / LOOPS_SCALE);
+          (loops_ceil > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(loops_ceil);
     }
 
     return ErrorCode::OK;

@@ -1,14 +1,14 @@
 set(${PROJECT_NAME}_SYSTEM_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/libxr_system.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/../common/mutex.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/../common/semaphore.cpp"
-    "${CMAKE_CURRENT_LIST_DIR}/../common/thread.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../none/mutex.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../none/semaphore.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../none/thread.cpp"
 )
 
 target_sources(${PROJECT_NAME} PRIVATE ${${PROJECT_NAME}_SYSTEM_SOURCES})
 
 target_include_directories(
-  ${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../common
+  ${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_LIST_DIR} ${CMAKE_CURRENT_LIST_DIR}/../none
 )
 
 target_compile_definitions(${PROJECT_NAME} PUBLIC LIBXR_NOT_SUPPORT_MUTI_THREAD=1)

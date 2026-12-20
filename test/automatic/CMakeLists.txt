@@ -156,10 +156,10 @@ add_executable(
   test_none_semaphore
   system/semaphore/test_none_semaphore.cpp ../../src/system/timer.cpp
   ../../src/structure/lockfree_list.cpp ../../system/none/libxr_system.cpp
-  ../../system/common/semaphore.cpp ../../system/common/thread.cpp
+  ../../system/none/semaphore.cpp ../../system/none/thread.cpp
 )
 target_include_directories(
-  test_none_semaphore PRIVATE . .. ../../system/none ../../system/common
+  test_none_semaphore PRIVATE . .. ../../system/none
                               $<TARGET_PROPERTY:xr,INTERFACE_INCLUDE_DIRECTORIES>
 )
 get_target_property(_xr_none_sem_test_definitions xr INTERFACE_COMPILE_DEFINITIONS)
