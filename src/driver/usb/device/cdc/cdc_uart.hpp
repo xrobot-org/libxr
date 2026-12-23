@@ -137,45 +137,13 @@ class CDCUart : public CDCBase, public LibXR::UART
   /**
    * @brief 回填暂存数据并重新启动 OUT 接收 / Enqueue saved data and restart OUT reception
    * @param in_isr 是否在中断中调用 / Whether called in an ISR
-   * @return 是否成功启动接收 / Whether reception was started
+   * @return 端点是否处于接收中 / Whether the endpoint is armed for reception
    */
   bool TryRearmOut(bool in_isr)
   {
+    RequestRx(in_isr);
     auto* ep = GetDataOutEndpoint();
-    if (ep == nullptr || ep->MaxPacketSize() == 0U || !read_port_cdc_.Readable())
-    {
-      return false;
-    }
-
-    if (read_port_cdc_.recv_pause_ && read_port_cdc_.pending_data_.size_ != 0U)
-    {
-      auto queue = read_port_cdc_.GetReadQueue(in_isr);
-      if (queue.EmptySize() < read_port_cdc_.pending_data_.size_)
-      {
-        queue.Publish();
-        return false;
-      }
-
-      [[maybe_unused]] const auto ans =
-          queue.PushBatch(static_cast<const uint8_t*>(read_port_cdc_.pending_data_.addr_),
-                          read_port_cdc_.pending_data_.size_);
-      DEV_ASSERT_FROM_CALLBACK(ans == ErrorCode::OK, in_isr);
-      read_port_cdc_.pending_data_ = {nullptr, 0};
-      queue.Publish();
-    }
-
-    if (ep->GetState() != Endpoint::State::IDLE)
-    {
-      return false;
-    }
-
-    [[maybe_unused]] const auto ans = ep->Transfer(ep->MaxPacketSize());
-    if (ans == ErrorCode::OK)
-    {
-      read_port_cdc_.recv_pause_ = false;
-      return true;
-    }
-    return false;
+    return Inited() && ep != nullptr && ep->GetState() == Endpoint::State::BUSY;
   }
 
  protected:
@@ -217,7 +185,7 @@ class CDCUart : public CDCBase, public LibXR::UART
   static void WriteFun(WritePort& port, bool in_isr);
 
   /**
-   * @brief 将 OUT 数据放入接收队列 / Enqueue completed OUT data
+   * @brief 将 OUT 数据交给接收消费者 / Hand completed OUT data to the RX consumer
    * @param in_isr 是否在中断中调用 / Whether called in an ISR
    * @param data 收到的端点数据 / Received endpoint data
    */
@@ -225,21 +193,10 @@ class CDCUart : public CDCBase, public LibXR::UART
   {
     if (data.size_ != 0U)
     {
-      auto queue = read_port_cdc_.GetReadQueue(in_isr);
-      if (queue.EmptySize() < data.size_)
-      {
-        read_port_cdc_.recv_pause_ = true;
-        read_port_cdc_.pending_data_ = data;
-        queue.Publish();
-        return;
-      }
-
-      [[maybe_unused]] const auto ans =
-          queue.PushBatch(static_cast<const uint8_t*>(data.addr_), data.size_);
-      DEV_ASSERT_FROM_CALLBACK(ans == ErrorCode::OK, in_isr);
-      queue.Publish();
+      DEV_ASSERT_FROM_CALLBACK(read_port_cdc_.pending_data_.size_ == 0U, in_isr);
+      read_port_cdc_.pending_data_ = data;
     }
-    (void)TryRearmOut(in_isr);
+    RequestRx(in_isr);
   }
 
   /**
@@ -261,6 +218,20 @@ class CDCUart : public CDCBase, public LibXR::UART
    *       context, so completion callbacks observe the same in_isr.
    */
   void RequestTx(bool in_isr);
+
+  /**
+   * @brief 发布接收推进请求并尝试取得执行权 / Publish an RX progress request and try to
+   * claim execution
+   * @param in_isr 当前调用上下文 / Context of this call
+   */
+  void RequestRx(bool in_isr);
+
+  /**
+   * @brief 在唯一消费者中搬运暂存数据并重挂 OUT 接收 / Drain pending data and rearm OUT
+   * reception in the sole consumer
+   * @param in_isr 取得执行权的上下文 / Context of the claimer
+   */
+  void ServiceRx(bool in_isr);
 
   /**
    * @brief 在唯一消费者中处理待发 ZLP 与续发 / Handle the pending ZLP and further
@@ -296,15 +267,14 @@ class CDCUart : public CDCBase, public LibXR::UART
   LibXR::WritePort write_port_cdc_;  ///< CDC 发送端口 / CDC transmit port
   SerializedService tx_service_;     ///< 发送消费者与唤醒合并 / TX consumer and wakeup
                                      ///< coalescing
+  SerializedService rx_service_;     ///< 接收消费者与唤醒合并 / RX consumer and wakeup
+                                     ///< coalescing
   bool need_write_zlp_ = false;      ///< 待发送零长度包 / Pending zero-length packet
 };
 
 inline void CDCUartReadPort::OnReadQueueSpaceAvailable(bool in_isr)
 {
-  if (recv_pause_)
-  {
-    (void)owner_.TryRearmOut(in_isr);
-  }
+  (void)owner_.TryRearmOut(in_isr);
 }
 
 }  // namespace LibXR::USB

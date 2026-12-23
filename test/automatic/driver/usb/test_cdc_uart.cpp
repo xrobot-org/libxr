@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
+#include <deque>
 #include <vector>
 
 #include "cdc_uart.hpp"
@@ -57,6 +59,12 @@ class MockEndpoint : public Endpoint
   {
     TEST_ASSERT(GetState() == State::IDLE);
     TEST_ASSERT(size <= GetBuffer().size_);
+    if (GetDirection() == Direction::OUT && next_out_transfer_result != ErrorCode::OK)
+    {
+      const auto result = next_out_transfer_result;
+      next_out_transfer_result = ErrorCode::OK;
+      return result;
+    }
     ++transfer_depth;
     max_transfer_depth = std::max(max_transfer_depth, transfer_depth);
     if (GetDirection() == Direction::IN)
@@ -81,8 +89,32 @@ class MockEndpoint : public Endpoint
       complete_once = false;
       OnTransferCompleteCallback(true, size);
     }
+    else if (complete_out_inline && GetDirection() == Direction::OUT &&
+             !queued_out_packets.empty())
+    {
+      auto packet = std::move(queued_out_packets.front());
+      queued_out_packets.pop_front();
+      TEST_ASSERT(packet.size() <= size);
+      if (!packet.empty())
+      {
+        std::memcpy(GetBuffer().addr_, packet.data(), packet.size());
+      }
+      OnTransferCompleteCallback(true, packet.size());
+    }
     --transfer_depth;
     return ErrorCode::OK;
+  }
+
+  void DeliverOut(const std::vector<uint8_t>& packet)
+  {
+    TEST_ASSERT(GetDirection() == Direction::OUT);
+    TEST_ASSERT(GetState() == State::BUSY);
+    TEST_ASSERT(packet.size() <= transfer_size);
+    if (!packet.empty())
+    {
+      std::memcpy(GetBuffer().addr_, packet.data(), packet.size());
+    }
+    OnTransferCompleteCallback(true, packet.size());
   }
 
   void Drain()
@@ -98,12 +130,15 @@ class MockEndpoint : public Endpoint
   bool complete_once = false;
   bool complete_inline = false;
   bool complete_inline_zlp = false;
+  bool complete_out_inline = false;
   bool enable_double_buffer = true;
+  ErrorCode next_out_transfer_result = ErrorCode::OK;
   unsigned transfer_depth = 0U;
   unsigned max_transfer_depth = 0U;
   size_t transfer_size = 0U;
   std::vector<size_t> transfer_lengths;
   std::vector<uint8_t> transmitted;
+  std::deque<std::vector<uint8_t>> queued_out_packets;
 };
 
 class TestCDC : public CDCUart
@@ -420,6 +455,265 @@ void CheckCallbackContextMatchesCaller()
   TEST_ASSERT(context.seen_isr[0] == false);
   TEST_ASSERT(context.seen_isr[1] == true);
 }
+std::vector<uint8_t> RxPacket(size_t size, uint8_t seed)
+{
+  std::vector<uint8_t> packet(size);
+  for (size_t i = 0; i < size; ++i)
+  {
+    packet[i] = static_cast<uint8_t>(seed + i);
+  }
+  return packet;
+}
+
+/**
+ * 线程重挂期间若内联完成的新 OUT 包再次触发背压，暂停状态和暂存包均不得丢失，
+ * 后续出队必须自动补收并重新武装端点。
+ * When an inline OUT completion during thread-side rearm hits backpressure again,
+ * both the paused state and pending packet must survive and drain on subsequent reads.
+ */
+void CheckRxInlineBackpressureOnRearm(bool double_buffer)
+{
+  Fixture fixture;
+  fixture.out.enable_double_buffer = double_buffer;
+  fixture.cdc.Bind(fixture.pool, false);
+
+  const auto p0 = RxPacket(53U, 0x10U);
+  const auto p1 = RxPacket(53U, 0x40U);
+  const auto p2 = RxPacket(53U, 0x70U);
+  const auto p3 = RxPacket(53U, 0xA0U);
+  std::vector<uint8_t> expected;
+  for (const auto* pkt : {&p0, &p1, &p2, &p3})
+  {
+    expected.insert(expected.end(), pkt->begin(), pkt->end());
+  }
+
+  fixture.out.DeliverOut(p0);
+  fixture.out.DeliverOut(p1);
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 106U);
+  fixture.out.DeliverOut(p2);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::IDLE);
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 106U);
+
+  fixture.out.queued_out_packets.push_back(p3);
+  fixture.out.complete_out_inline = true;
+
+  std::vector<uint8_t> received;
+  std::array<uint8_t, 53> buf{};
+  LibXR::ReadOperation read_op;
+  TEST_ASSERT(fixture.cdc.Read({buf.data(), buf.size()}, read_op) == ErrorCode::OK);
+  received.insert(received.end(), buf.begin(), buf.end());
+  // p2 已入队 (106 B)，内联到达的 p3 再次放不下，端点停在 IDLE 等待下一次出队。
+  // p2 filled the queue back to 106 B, so inline p3 paused at IDLE for the next read.
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::IDLE);
+  TEST_ASSERT(fixture.out.queued_out_packets.empty());
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 106U);
+
+  fixture.out.complete_out_inline = false;
+  for (unsigned i = 0; i < 3U; ++i)
+  {
+    TEST_ASSERT(fixture.cdc.Read({buf.data(), buf.size()}, read_op) == ErrorCode::OK);
+    received.insert(received.end(), buf.begin(), buf.end());
+  }
+
+  TEST_ASSERT(received == expected);
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 0U);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::BUSY);
+  TEST_ASSERT(fixture.out.max_transfer_depth == 1U);
+}
+
+/**
+ * 暂存数据 Publish() 同步唤醒挂起读回调并再次触发空间通知时，
+ * 接收服务不得递归进入 Transfer，且数据不重不漏。
+ * When Publish() wakes a callback read that reenters read-space notification,
+ * RX servicing must not recurse into Transfer and must deliver all bytes once.
+ */
+void CheckRxPublishReentrantRead(bool double_buffer)
+{
+  Fixture fixture;
+  fixture.out.enable_double_buffer = double_buffer;
+  fixture.cdc.Bind(fixture.pool, false);
+
+  const auto p0 = RxPacket(64U, 0x01U);
+  const auto p1 = RxPacket(64U, 0x41U);
+  const auto p2 = RxPacket(18U, 0x81U);
+  std::vector<uint8_t> expected;
+  for (const auto* pkt : {&p0, &p1, &p2})
+  {
+    expected.insert(expected.end(), pkt->begin(), pkt->end());
+  }
+
+  fixture.out.DeliverOut(p0);
+  fixture.out.DeliverOut(p1);
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 128U);
+  fixture.out.DeliverOut(p2);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::IDLE);
+
+  struct ReadContext
+  {
+    TestCDC* cdc;
+    std::array<uint8_t, 64> chunk{};
+    std::vector<uint8_t> received;
+    unsigned callbacks = 0U;
+  } ctx{&fixture.cdc};
+
+  std::array<uint8_t, 64> first_chunk{};
+  LibXR::ReadOperation sync_read;
+  TEST_ASSERT(fixture.cdc.Read({first_chunk.data(), first_chunk.size()}, sync_read) ==
+              ErrorCode::OK);
+  ctx.received.insert(ctx.received.end(), first_chunk.begin(), first_chunk.end());
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::BUSY);
+
+  // 此时队列为 p1(64) + p2(18) = 82 B，再送 p3(64) 触发第二次背压暂停。
+  // Queue now holds p1(64) + p2(18) = 82 B; p3(64) pauses again at IDLE.
+  const auto p3 = RxPacket(64U, 0x20U);
+  const auto p4 = RxPacket(18U, 0x60U);
+  expected.insert(expected.end(), p3.begin(), p3.end());
+  expected.insert(expected.end(), p4.begin(), p4.end());
+  fixture.out.DeliverOut(p3);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::IDLE);
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 82U);
+
+  auto cb = LibXR::Callback<ErrorCode>::Create(
+      [](bool in_isr, ReadContext* self, ErrorCode result)
+      {
+        TEST_ASSERT(result == ErrorCode::OK);
+        ++self->callbacks;
+        self->received.insert(self->received.end(), self->chunk.begin(),
+                              self->chunk.begin() + 18U);
+        // 在 Publish() 同步回调中重入 TryRearmOut，验证 rx_service_ 不递归。
+        // Reenter TryRearmOut from inside Publish()'s callback; must not recurse.
+        (void)self->cdc->TryRearmOut(in_isr);
+      },
+      &ctx);
+  LibXR::ReadOperation cb_op(cb);
+
+  // 读走 p1(64) 自动补入 p3(64)，再读空 p2(18) + p3(64)。
+  // Read p1(64) to drain p3(64), then read p2(18) and p3(64).
+  std::array<uint8_t, 64> tmp64{};
+  TEST_ASSERT(fixture.cdc.Read({tmp64.data(), tmp64.size()}, sync_read) == ErrorCode::OK);
+  ctx.received.insert(ctx.received.end(), tmp64.begin(), tmp64.end());
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::BUSY);
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 82U);
+  std::array<uint8_t, 18> tmp18{};
+  TEST_ASSERT(fixture.cdc.Read({tmp18.data(), tmp18.size()}, sync_read) == ErrorCode::OK);
+  ctx.received.insert(ctx.received.end(), tmp18.begin(), tmp18.end());
+  TEST_ASSERT(fixture.cdc.Read({tmp64.data(), tmp64.size()}, sync_read) == ErrorCode::OK);
+  ctx.received.insert(ctx.received.end(), tmp64.begin(), tmp64.end());
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 0U);
+
+  TEST_ASSERT(fixture.cdc.Read({ctx.chunk.data(), 18U}, cb_op) == ErrorCode::OK);
+  TEST_ASSERT(ctx.callbacks == 0U);
+  fixture.out.DeliverOut(p4);
+  TEST_ASSERT(ctx.callbacks == 1U);
+  TEST_ASSERT(ctx.received == expected);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::BUSY);
+  TEST_ASSERT(fixture.out.max_transfer_depth == 1U);
+}
+
+/**
+ * 端点 Transfer() 返回失败时保持可恢复，后续读取或显式 TryRearmOut 能重新武装端点。
+ * A failed OUT Transfer() must leave reception recoverable by a later read or rearm.
+ */
+void CheckRxTransferFailureRecovery()
+{
+  Fixture fixture;
+  fixture.cdc.Bind(fixture.pool, false);
+
+  const auto p0 = RxPacket(64U, 0x05U);
+  const auto p1 = RxPacket(64U, 0x15U);
+  const auto p2 = RxPacket(18U, 0x25U);
+  fixture.out.DeliverOut(p0);
+  fixture.out.DeliverOut(p1);
+  fixture.out.DeliverOut(p2);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::IDLE);
+
+  fixture.out.next_out_transfer_result = ErrorCode::FAILED;
+  std::array<uint8_t, 64> buf{};
+  LibXR::ReadOperation read_op;
+  TEST_ASSERT(fixture.cdc.Read({buf.data(), buf.size()}, read_op) == ErrorCode::OK);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::IDLE);
+
+  TEST_ASSERT(fixture.cdc.TryRearmOut(false));
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::BUSY);
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 82U);
+}
+
+/**
+ * 零长度 OUT 包保持端点武装；64 B 满包与 18 B 短包边界字节准确。
+ * Zero-length OUT packets keep the endpoint armed; 64 B / 18 B boundaries stay exact.
+ */
+void CheckRxZlpAndBoundaries()
+{
+  Fixture fixture;
+  fixture.cdc.Bind(fixture.pool, false);
+
+  fixture.out.DeliverOut({});
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::BUSY);
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 0U);
+
+  const auto p0 = RxPacket(64U, 0x00U);
+  const auto p1 = RxPacket(64U, 0x40U);
+  const auto p2 = RxPacket(18U, 0x80U);
+  fixture.out.DeliverOut(p0);
+  fixture.out.DeliverOut(p1);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::BUSY);
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 128U);
+  fixture.out.DeliverOut(p2);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::IDLE);
+
+  std::vector<uint8_t> received(146U);
+  std::array<uint8_t, 64> buf{};
+  LibXR::ReadOperation read_op;
+  TEST_ASSERT(fixture.cdc.Read({buf.data(), 64U}, read_op) == ErrorCode::OK);
+  std::memcpy(received.data(), buf.data(), 64U);
+  TEST_ASSERT(fixture.cdc.Read({buf.data(), 64U}, read_op) == ErrorCode::OK);
+  std::memcpy(received.data() + 64U, buf.data(), 64U);
+  TEST_ASSERT(fixture.cdc.Read({buf.data(), 18U}, read_op) == ErrorCode::OK);
+  std::memcpy(received.data() + 128U, buf.data(), 18U);
+
+  std::vector<uint8_t> expected;
+  expected.insert(expected.end(), p0.begin(), p0.end());
+  expected.insert(expected.end(), p1.begin(), p1.end());
+  expected.insert(expected.end(), p2.begin(), p2.end());
+  TEST_ASSERT(received == expected);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::BUSY);
+}
+
+/**
+ * 解绑并重新绑定后旧的暂停态和暂存包必须清空，新包正常接收。
+ * Unbind followed by Bind clears stale paused/pending state and accepts new packets.
+ */
+void CheckRxRebindClearsPausedState()
+{
+  Fixture fixture;
+  fixture.cdc.Bind(fixture.pool, false);
+
+  const auto p0 = RxPacket(64U, 0x11U);
+  const auto p1 = RxPacket(64U, 0x22U);
+  const auto p2 = RxPacket(18U, 0x33U);
+  fixture.out.DeliverOut(p0);
+  fixture.out.DeliverOut(p1);
+  fixture.out.DeliverOut(p2);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::IDLE);
+
+  fixture.cdc.Unbind(fixture.pool, false);
+  std::array<uint8_t, 128> drain_buf{};
+  LibXR::ReadOperation read_op;
+  TEST_ASSERT(fixture.cdc.Read({drain_buf.data(), drain_buf.size()}, read_op) ==
+              ErrorCode::OK);
+
+  fixture.cdc.Bind(fixture.pool, false);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::BUSY);
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 0U);
+
+  const auto fresh = RxPacket(18U, 0x55U);
+  fixture.out.DeliverOut(fresh);
+  TEST_ASSERT(fixture.cdc.read_port_->Size() == 18U);
+  std::vector<uint8_t> got(18U);
+  TEST_ASSERT(fixture.cdc.Read({got.data(), got.size()}, read_op) == ErrorCode::OK);
+  TEST_ASSERT(got == fresh);
+  TEST_ASSERT(fixture.out.GetState() == Endpoint::State::BUSY);
+}
 }  // namespace
 
 void test_usb_cdc_tx()
@@ -441,4 +735,16 @@ void test_usb_cdc_tx()
   CheckRepeatedInlineCompletion();
   CheckInlineZlpStillSent();
   CheckCallbackContextMatchesCaller();
+}
+
+void test_usb_cdc_rx()
+{
+  for (const bool double_buffer : {false, true})
+  {
+    CheckRxInlineBackpressureOnRearm(double_buffer);
+    CheckRxPublishReentrantRead(double_buffer);
+  }
+  CheckRxTransferFailureRecovery();
+  CheckRxZlpAndBoundaries();
+  CheckRxRebindClearsPausedState();
 }

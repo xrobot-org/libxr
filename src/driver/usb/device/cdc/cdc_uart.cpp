@@ -8,6 +8,8 @@ namespace LibXR::USB
 void CDCUart::BindEndpoints(EndpointPool& endpoint_pool, uint8_t start_itf_num,
                             bool in_isr)
 {
+  read_port_cdc_.recv_pause_ = false;
+  read_port_cdc_.pending_data_ = {nullptr, 0};
   CDCBase::BindEndpoints(endpoint_pool, start_itf_num, in_isr);
   RequestTx(in_isr);
 }
@@ -28,6 +30,67 @@ void CDCUart::RequestTx(bool in_isr)
 {
   tx_service_.Invoke(1U, in_isr,
                      [this](uint32_t, bool owner_in_isr) { ServiceTx(owner_in_isr); });
+}
+
+void CDCUart::RequestRx(bool in_isr)
+{
+  rx_service_.Invoke(1U, in_isr,
+                     [this](uint32_t, bool owner_in_isr) { ServiceRx(owner_in_isr); });
+}
+
+void CDCUart::ServiceRx(bool in_isr)
+{
+  auto* ep = GetDataOutEndpoint();
+  if (!Inited() || ep == nullptr || ep->MaxPacketSize() == 0U ||
+      !read_port_cdc_.Readable())
+  {
+    return;
+  }
+
+  const ConstRawData pending = read_port_cdc_.pending_data_;
+  if (pending.size_ != 0U)
+  {
+    auto queue = read_port_cdc_.GetReadQueue(in_isr);
+    if (queue.EmptySize() < pending.size_)
+    {
+      read_port_cdc_.recv_pause_ = true;
+      queue.Publish();
+      return;
+    }
+
+    const auto ans =
+        queue.PushBatch(static_cast<const uint8_t*>(pending.addr_), pending.size_);
+    if (ans != ErrorCode::OK)
+    {
+      DEV_ASSERT_FROM_CALLBACK(false, in_isr);
+      read_port_cdc_.recv_pause_ = true;
+      queue.Publish();
+      return;
+    }
+
+    read_port_cdc_.pending_data_ = {nullptr, 0};
+    read_port_cdc_.recv_pause_ = false;
+    queue.Publish();
+  }
+
+  ep = GetDataOutEndpoint();
+  if (!Inited() || ep == nullptr || ep->MaxPacketSize() == 0U ||
+      ep->GetState() != Endpoint::State::IDLE)
+  {
+    return;
+  }
+
+  if (read_port_cdc_.pending_data_.size_ != 0U)
+  {
+    return;
+  }
+
+  read_port_cdc_.recv_pause_ = false;
+  const auto ans = ep->Transfer(ep->MaxPacketSize());
+  if (ans != ErrorCode::OK && Inited() && ep->GetState() == Endpoint::State::IDLE)
+  {
+    read_port_cdc_.recv_pause_ = true;
+  }
 }
 
 void CDCUart::ServiceTx(bool in_isr)

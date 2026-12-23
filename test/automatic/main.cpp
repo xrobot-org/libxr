@@ -87,6 +87,7 @@ void test_linux_uart_partial_disconnect();
 void test_linux_uart_initial_open_recovery();
 void test_slot_pool();
 void test_usb_cdc_tx();
+void test_usb_cdc_rx();
 
 namespace LinuxSharedTopicBench
 {
@@ -205,6 +206,7 @@ constexpr GroupedTestCase kMainTestCases[] = {
      {"uart_initial_recovery", &RunVoidEntry<test_linux_uart_initial_open_recovery>,
       true}},
     {"usb_tests", {"cdc_tx", &RunVoidEntry<test_usb_cdc_tx>, false}},
+    {"usb_tests", {"cdc_rx", &RunVoidEntry<test_usb_cdc_rx>, false}},
     {"core_tests", {"assert", &RunVoidEntry<test_assert>, false}},
     {"core_tests", {"def", &RunVoidEntry<test_def>, false}},
     {"core_tests", {"callback", &RunVoidEntry<test_cb>, false}},
