@@ -122,7 +122,7 @@ CH32UART::CH32UART(ch32_uart_id_t id, RawData dma_rx, RawData dma_tx,
     gpio_init.GPIO_Pin = tx_gpio_pin;
     gpio_init.GPIO_Mode = GPIO_Mode_AF_PP;
     GPIO_Init(tx_gpio_port, &gpio_init);
-    (*write_port_) = WriteFun;
+    _write_port = WriteFun;
   }
 
   if (rx_enable)

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "linux_uart.hpp"
@@ -27,7 +28,6 @@ namespace
 {
 using namespace LibXR;
 using Clock = std::chrono::steady_clock;
-using PollingStatus = WriteOperation::OperationPollingStatus;
 constexpr auto WAIT_LIMIT = std::chrono::seconds(5);
 
 template <typename Predicate>
@@ -114,20 +114,52 @@ struct Pty
 
 // 通知对象和驱动同寿命，等待与检查使用相同的 acquire 读取。
 // Completion targets live with the driver; waits and checks use acquire loads.
+enum class CompletionState : uint32_t
+{
+  READY = 0U,
+  RUNNING = 1U,
+  DONE = 2U,
+  ERROR = 3U,
+};
+
 struct Completion
 {
-  bool Is(PollingStatus expected) const
+  Completion()
+      : cb(Callback<ErrorCode>::Create(
+            [](bool, Completion* self, ErrorCode result)
+            {
+              self->last_result.store(static_cast<int32_t>(result),
+                                      std::memory_order_release);
+              self->state.store(result == ErrorCode::OK ? CompletionState::DONE
+                                                        : CompletionState::ERROR,
+                                std::memory_order_release);
+            },
+            this))
   {
-    return status.load(std::memory_order_acquire) == expected;
   }
 
-  void Wait(PollingStatus expected = PollingStatus::DONE)
+  Completion(const Completion&) = delete;
+  Completion& operator=(const Completion&) = delete;
+
+  void Begin()
+  {
+    last_result.store(static_cast<int32_t>(ErrorCode::BUSY), std::memory_order_release);
+    state.store(CompletionState::RUNNING, std::memory_order_release);
+  }
+
+  bool Is(CompletionState expected) const
+  {
+    return state.load(std::memory_order_acquire) == expected;
+  }
+
+  void Wait(CompletionState expected = CompletionState::DONE) const
   {
     WaitUntil([&] { return Is(expected); });
   }
 
-  std::atomic<PollingStatus> status{PollingStatus::READY};
-  WriteOperation op{status};
+  std::atomic<CompletionState> state{CompletionState::READY};
+  std::atomic<int32_t> last_result{static_cast<int32_t>(ErrorCode::EMPTY)};
+  Callback<ErrorCode> cb;
 };
 
 // 临时路径可在两台伪终端之间切换，退出测试时移除链接和目录。
@@ -207,20 +239,18 @@ void test_linux_uart_rx_backpressure()
   auto* fixture = new Fixture;
   const auto expected = Pattern(192);
   fixture->pty.Send(expected);
-  WaitUntil([&] { return fixture->uart->read_port_->Size() == 64; });
+  WaitUntil([&] { return fixture->uart->Read->Size() == 64; });
 
   std::vector<uint8_t> received;
-  auto* sem = new Semaphore;
+  auto read_sync = MakeSync(fixture->uart->Read, std::chrono::milliseconds(1000));
   for (size_t i = 0; i < 3; ++i)
   {
     std::array<uint8_t, 64> chunk{};
-    ReadOperation op(*sem, 1000);
-    TEST_ASSERT(fixture->uart->Read(RawData{chunk.data(), chunk.size()}, op) ==
-                ErrorCode::OK);
+    TEST_ASSERT(read_sync(RawData{chunk.data(), chunk.size()}) == ErrorCode::OK);
     received.insert(received.end(), chunk.begin(), chunk.end());
   }
   TEST_ASSERT(received == expected);
-  TEST_ASSERT(fixture->uart->read_port_->Size() == 0);
+  TEST_ASSERT(fixture->uart->Read->Size() == 0);
 }
 
 void test_linux_uart_tx_backpressure()
@@ -228,42 +258,57 @@ void test_linux_uart_tx_backpressure()
   constexpr size_t PAYLOAD_SIZE = 256 * 1024;
   auto* fixture = new Fixture(PAYLOAD_SIZE + 64);
   auto expected = Pattern(PAYLOAD_SIZE);
+  fixture->completion.Begin();
   TEST_ASSERT(fixture->uart->Write(ConstRawData{expected.data(), expected.size()},
-                                   fixture->completion.op) == ErrorCode::OK);
+                                   fixture->completion.cb) == ErrorCode::OK);
   WaitUntil(
       [&]
       {
-        const auto remaining = fixture->uart->write_port_->Size();
+        const auto remaining = fixture->uart->Write->Size();
         return remaining > 0 && remaining < PAYLOAD_SIZE;
       });
-  TEST_ASSERT(fixture->completion.Is(PollingStatus::RUNNING));
+  TEST_ASSERT(fixture->completion.Is(CompletionState::RUNNING));
   const UART::Configuration config{57600, UART::Parity::NO_PARITY, 8, 1};
   TEST_ASSERT(fixture->uart->SetConfig(config) == ErrorCode::OK);
   TEST_ASSERT(fixture->pty.Baudrate() == 115200);
 
   const std::vector<uint8_t> suffix{0, 0xFF, '\r', '\n', 0x11, 0x13};
   auto* suffix_completion = new Completion;
+  suffix_completion->Begin();
   TEST_ASSERT(fixture->uart->Write(ConstRawData{suffix.data(), suffix.size()},
-                                   suffix_completion->op) == ErrorCode::OK);
+                                   suffix_completion->cb) == ErrorCode::OK);
   expected.insert(expected.end(), suffix.begin(), suffix.end());
   TEST_ASSERT(fixture->pty.Receive(expected.size()) == expected);
   suffix_completion->Wait();
-  TEST_ASSERT(fixture->completion.Is(PollingStatus::DONE));
+  TEST_ASSERT(fixture->completion.Is(CompletionState::DONE));
   WaitUntil([&] { return fixture->pty.Baudrate() == config.baudrate; });
 }
 
 void test_linux_uart_block_timeout()
 {
-  auto* fixture = new Fixture(256 * 1024);
+  struct TimeoutContext
+  {
+    Fixture fixture{256 * 1024};
+    decltype(MakeSync(std::declval<UART&>().Write,
+                      std::chrono::milliseconds(30))) write_sync;
+
+    TimeoutContext()
+        : write_sync(MakeSync(fixture.uart->Write, std::chrono::milliseconds(30)))
+    {
+    }
+  };
+  auto* ctx = new TimeoutContext;
   const auto expected = Pattern(256 * 1024);
-  auto* sem = new Semaphore;
-  WriteOperation op(*sem, 30);
-  TEST_ASSERT(fixture->uart->Write(ConstRawData{expected.data(), expected.size()}, op) ==
+  TEST_ASSERT(ctx->write_sync(ConstRawData{expected.data(), expected.size()}) ==
               ErrorCode::TIMEOUT);
-  TEST_ASSERT(fixture->uart->write_port_->Size() > 0);
-  TEST_ASSERT(fixture->pty.Receive(expected.size()) == expected);
-  WaitUntil([&] { return fixture->uart->write_port_->Size() == 0; });
-  TEST_ASSERT(sem->Value() == 0);
+  TEST_ASSERT(ctx->fixture.uart->Write->Size() > 0);
+  TEST_ASSERT(ctx->fixture.pty.Receive(expected.size()) == expected);
+  WaitUntil([&] { return ctx->fixture.uart->Write->Size() == 0; });
+  const std::array<uint8_t, 1> marker{0xA5};
+  TEST_ASSERT(ctx->write_sync.WithTimeout(std::chrono::milliseconds(1000),
+                                          ConstRawData{marker.data(), marker.size()}) ==
+              ErrorCode::OK);
+  TEST_ASSERT(ctx->fixture.pty.Receive(marker.size()) == std::vector<uint8_t>({0xA5}));
 }
 
 void test_linux_uart_callback_write()
@@ -272,35 +317,38 @@ void test_linux_uart_callback_write()
   {
     Fixture fixture;
     std::atomic<int> calls{0};
-    ErrorCode submit_result = ErrorCode::FAILED;
+    std::atomic<int32_t> submit_result{static_cast<int32_t>(ErrorCode::FAILED)};
     std::array<uint8_t, 3> second{4, 5, 6};
   };
   auto* ctx = new Context;
-  auto* callback = new WriteOperation::Callback(WriteOperation::Callback::Create(
+  auto callback = Callback<ErrorCode>::Create(
       [](bool in_isr, Context* self, ErrorCode result)
       {
         TEST_ASSERT(!in_isr && result == ErrorCode::OK);
-        self->submit_result = self->fixture.uart->Write(
-            ConstRawData{self->second.data(), self->second.size()},
-            self->fixture.completion.op);
+        self->fixture.completion.Begin();
+        self->submit_result.store(
+            static_cast<int32_t>(self->fixture.uart->Write(
+                ConstRawData{self->second.data(), self->second.size()},
+                self->fixture.completion.cb)),
+            std::memory_order_release);
         self->calls.fetch_add(1, std::memory_order_release);
       },
-      ctx));
-  WriteOperation op(*callback);
+      ctx);
   const std::array<uint8_t, 3> first{1, 2, 3};
-  TEST_ASSERT(ctx->fixture.uart->Write(ConstRawData{first.data(), first.size()}, op) ==
-              ErrorCode::OK);
+  TEST_ASSERT(ctx->fixture.uart->Write(ConstRawData{first.data(), first.size()},
+                                       callback) == ErrorCode::OK);
   TEST_ASSERT(ctx->fixture.pty.Receive(6) == std::vector<uint8_t>({1, 2, 3, 4, 5, 6}));
   ctx->fixture.completion.Wait();
   TEST_ASSERT(ctx->calls.load(std::memory_order_acquire) == 1);
-  TEST_ASSERT(ctx->submit_result == ErrorCode::OK);
+  TEST_ASSERT(static_cast<ErrorCode>(
+                  ctx->submit_result.load(std::memory_order_acquire)) == ErrorCode::OK);
 }
 
 void test_linux_uart_stream_config()
 {
   auto* fixture = new Fixture;
   auto* stream =
-      new WritePort::Stream(fixture->uart->write_port_, fixture->completion.op);
+      new WritePort::Stream(fixture->uart->Write.Port(), fixture->completion.cb);
   const auto expected = Pattern(32);
   TEST_ASSERT(stream->Write(ConstRawData{expected.data(), expected.size()}) ==
               ErrorCode::OK);
@@ -309,6 +357,7 @@ void test_linux_uart_stream_config()
   TEST_ASSERT(fixture->uart->SetConfig(config) == ErrorCode::OK);
   WaitUntil([&] { return fixture->pty.Baudrate() == config.baudrate; });
   fixture->pty.ExpectNoOutput();
+  fixture->completion.Begin();
   TEST_ASSERT(stream->Commit() == ErrorCode::OK);
   TEST_ASSERT(fixture->pty.Receive(expected.size()) == expected);
   fixture->completion.Wait();
@@ -343,15 +392,18 @@ void test_linux_uart_reconnect()
       });
   auto* completion = new Completion;
   const auto expected = Pattern(48);
+  completion->Begin();
   TEST_ASSERT(uart->Write(ConstRawData{expected.data(), expected.size()},
-                          completion->op) == ErrorCode::OK);
+                          completion->cb) == ErrorCode::OK);
   const UART::Configuration config{38400, UART::Parity::NO_PARITY, 8, 1};
   TEST_ASSERT(uart->SetConfig(config) == ErrorCode::OK);
   TEST_ASSERT(uart->SetConfig(config) == ErrorCode::BUSY);
   auto* received = new std::array<uint8_t, 48>;
   auto* read_completion = new Completion;
-  TEST_ASSERT(uart->Read(RawData{received->data(), received->size()},
-                         read_completion->op) == ErrorCode::OK);
+  read_completion->Begin();
+  const AsyncRequest read_req =
+      uart->Read(RawData{received->data(), received->size()}, read_completion->cb);
+  TEST_ASSERT(read_req.SubmitResult() == ErrorCode::OK);
 
   device.Connect(*next_pty);
   TEST_ASSERT(next_pty->Receive(expected.size()) == expected);
@@ -359,7 +411,7 @@ void test_linux_uart_reconnect()
   next_pty->Send(expected);
   read_completion->Wait();
   TEST_ASSERT(std::memcmp(received->data(), expected.data(), expected.size()) == 0);
-  TEST_ASSERT(completion->Is(PollingStatus::DONE));
+  TEST_ASSERT(completion->Is(CompletionState::DONE));
 }
 
 void test_linux_uart_partial_disconnect()
@@ -372,22 +424,24 @@ void test_linux_uart_partial_disconnect()
                              8, PAYLOAD_SIZE + 64);
   const auto first = Pattern(PAYLOAD_SIZE);
   auto* first_completion = new Completion;
+  first_completion->Begin();
   TEST_ASSERT(uart->Write(ConstRawData{first.data(), first.size()},
-                          first_completion->op) == ErrorCode::OK);
+                          first_completion->cb) == ErrorCode::OK);
   WaitUntil(
       [&]
       {
-        const auto remaining = uart->write_port_->Size();
+        const auto remaining = uart->Write->Size();
         return remaining > 0 && remaining < PAYLOAD_SIZE;
       });
   const auto second = Pattern(32);
   auto* second_completion = new Completion;
+  second_completion->Begin();
   TEST_ASSERT(uart->Write(ConstRawData{second.data(), second.size()},
-                          second_completion->op) == ErrorCode::OK);
+                          second_completion->cb) == ErrorCode::OK);
 
   device.Disconnect(*old_pty);
-  first_completion->Wait(PollingStatus::ERROR);
-  TEST_ASSERT(second_completion->Is(PollingStatus::RUNNING));
+  first_completion->Wait(CompletionState::ERROR);
+  TEST_ASSERT(second_completion->Is(CompletionState::RUNNING));
   device.Connect(*next_pty);
   TEST_ASSERT(next_pty->Receive(second.size()) == second);
   second_completion->Wait();
@@ -401,8 +455,9 @@ void test_linux_uart_initial_open_recovery()
   auto* uart = new LinuxUART(device.path.c_str());
   auto* completion = new Completion;
   const auto expected = Pattern(32);
+  completion->Begin();
   TEST_ASSERT(uart->Write(ConstRawData{expected.data(), expected.size()},
-                          completion->op) == ErrorCode::OK);
+                          completion->cb) == ErrorCode::OK);
   device.Remove();
   device.Connect(*pty);
   TEST_ASSERT(pty->Receive(expected.size()) == expected);

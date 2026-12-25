@@ -1,10 +1,9 @@
 #include "cdc_to_uart.hpp"
 
 using namespace LibXR::USB;
+using LibXR::AsyncRequest;
 using LibXR::ErrorCode;
-using LibXR::ReadOperation;
 using LibXR::UART;
-using LibXR::WriteOperation;
 
 CDCToUart::CDCToUart(Endpoint::EPNumber data_in_ep_num,
                      Endpoint::EPNumber data_out_ep_num, Endpoint::EPNumber comm_ep_num,
@@ -18,7 +17,7 @@ CDCToUart::CDCToUart(Endpoint::EPNumber data_in_ep_num,
 {
   // UART 的写队列至少要装下一次 CDC 读出的量。
   // The UART write queue must hold at least one CDC read.
-  ASSERT(uart_.write_port_->Capacity() >= rx_buffer_size);
+  ASSERT(uart_.Write->Capacity() >= rx_buffer_size);
 
   // 1. CDC 读完成：把读到的写进 UART。回调都是 Guarded，把链压平。
   // 1. CDC read done: write it to the UART. All callbacks are guarded to flatten the
@@ -26,57 +25,53 @@ CDCToUart::CDCToUart(Endpoint::EPNumber data_in_ep_num,
   cb_read_cdc_ = Callback<ErrorCode>::CreateGuarded(
       [](bool in_isr, CDCToUart* self, ErrorCode)
       {
-        const size_t size = LibXR::min(self->read_port_->Size(), self->rx_buffer_.size_);
-        static ReadOperation op_read_cdc_noblock;
-        ErrorCode ans =
-            self->Read({self->rx_buffer_.addr_, size}, op_read_cdc_noblock, in_isr);
+        const size_t size = LibXR::min(self->Read->Size(), self->rx_buffer_.size_);
+        const AsyncRequest req = self->Read({self->rx_buffer_.addr_, size}, {}, in_isr);
+        DEV_ASSERT_FROM_CALLBACK(req.Ok(), in_isr);
+        const ErrorCode ans = self->uart_.Write({self->rx_buffer_.addr_, size},
+                                                self->cb_uart_write_, in_isr);
         DEV_ASSERT_FROM_CALLBACK(ans == ErrorCode::OK, in_isr);
-        ans = self->uart_.Write({self->rx_buffer_.addr_, size}, self->op_write_uart_,
-                                in_isr);
-        DEV_ASSERT_FROM_CALLBACK(ans == ErrorCode::OK, in_isr);
+        UNUSED(req);
         UNUSED(ans);
       },
       this);
-  op_read_cdc_ = ReadOperation(cb_read_cdc_);
 
   // 2. UART 写完成：再读 CDC / 2. UART write done: read CDC again
   cb_uart_write_ = Callback<ErrorCode>::CreateGuarded(
       [](bool in_isr, CDCToUart* self, ErrorCode)
       {
-        const ErrorCode ans = self->Read({nullptr, 0}, self->op_read_cdc_, in_isr);
-        DEV_ASSERT_FROM_CALLBACK(ans == ErrorCode::OK, in_isr);
-        UNUSED(ans);
+        const AsyncRequest req = self->Read({nullptr, 0}, self->cb_read_cdc_, in_isr);
+        DEV_ASSERT_FROM_CALLBACK(req.Ok(), in_isr);
+        UNUSED(req);
       },
       this);
-  op_write_uart_ = WriteOperation(cb_uart_write_);
 
   // 3. UART 读完成：写进 CDC / 3. UART read done: write it to CDC
   cb_uart_read_ = Callback<ErrorCode>::CreateGuarded(
       [](bool in_isr, CDCToUart* self, ErrorCode)
       {
-        const size_t size =
-            LibXR::min(self->uart_.read_port_->Size(), self->tx_buffer_.size_);
-        static ReadOperation op_read_uart_noblock;
-        ErrorCode ans = self->uart_.Read({self->tx_buffer_.addr_, size},
-                                         op_read_uart_noblock, in_isr);
+        const size_t size = LibXR::min(self->uart_.Read->Size(), self->tx_buffer_.size_);
+        const AsyncRequest req =
+            self->uart_.Read({self->tx_buffer_.addr_, size}, {}, in_isr);
+        DEV_ASSERT_FROM_CALLBACK(req.Ok(), in_isr);
+        const ErrorCode ans =
+            self->Write({self->tx_buffer_.addr_, size}, self->cb_cdc_write_, in_isr);
         DEV_ASSERT_FROM_CALLBACK(ans == ErrorCode::OK, in_isr);
-        ans = self->Write({self->tx_buffer_.addr_, size}, self->op_write_cdc_, in_isr);
-        DEV_ASSERT_FROM_CALLBACK(ans == ErrorCode::OK, in_isr);
+        UNUSED(req);
         UNUSED(ans);
       },
       this);
-  op_read_uart_ = ReadOperation(cb_uart_read_);
 
   // 4. CDC 写完成：再读 UART / 4. CDC write done: read the UART again
   cb_cdc_write_ = Callback<ErrorCode>::CreateGuarded(
       [](bool in_isr, CDCToUart* self, ErrorCode)
       {
-        const ErrorCode ans = self->uart_.Read({nullptr, 0}, self->op_read_uart_, in_isr);
-        DEV_ASSERT_FROM_CALLBACK(ans == ErrorCode::OK, in_isr);
-        UNUSED(ans);
+        const AsyncRequest req =
+            self->uart_.Read({nullptr, 0}, self->cb_uart_read_, in_isr);
+        DEV_ASSERT_FROM_CALLBACK(req.Ok(), in_isr);
+        UNUSED(req);
       },
       this);
-  op_write_cdc_ = WriteOperation(cb_cdc_write_);
 }
 
 ErrorCode CDCToUart::BindEndpoints(EndpointPool& pool, uint8_t first_interface,
@@ -88,8 +83,8 @@ ErrorCode CDCToUart::BindEndpoints(EndpointPool& pool, uint8_t first_interface,
     chains_started_ = true;
     // 首次绑定（service_ 已就绪）后再挂两边的读，避免构造时触发 UART 回调早于设备服务赋值
     // Arm both chains once after the first bind so service_ is guaranteed ready
-    (void)Read({nullptr, 0}, op_read_cdc_, in_isr);
-    (void)uart_.Read({nullptr, 0}, op_read_uart_, in_isr);
+    (void)Read({nullptr, 0}, cb_read_cdc_, in_isr);
+    (void)uart_.Read({nullptr, 0}, cb_uart_read_, in_isr);
   }
   return result;
 }

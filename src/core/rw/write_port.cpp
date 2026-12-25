@@ -36,17 +36,13 @@ WritePort& WritePort::operator=(WriteFun fun)
   return *this;
 }
 
-bool WritePort::TryClaimProducer(Phase* failed_phase)
+bool WritePort::TryClaimProducer()
 {
   uint32_t observed = state_.load(std::memory_order_acquire);
   for (;;)
   {
-    if (const Phase phase = GetPhase(observed); phase != Phase::IDLE)
+    if (GetPhase(observed) != Phase::IDLE)
     {
-      if (failed_phase != nullptr)
-      {
-        *failed_phase = phase;
-      }
       return false;
     }
 
@@ -74,7 +70,7 @@ void WritePort::ReleaseProducer(Phase next, [[maybe_unused]] bool in_isr)
   }
 }
 
-void WritePort::PublishQueuedRequest(Phase next, [[maybe_unused]] bool in_isr)
+void WritePort::PublishQueuedRequest([[maybe_unused]] bool in_isr)
 {
   uint32_t observed = state_.load(std::memory_order_acquire);
   for (;;)
@@ -82,7 +78,7 @@ void WritePort::PublishQueuedRequest(Phase next, [[maybe_unused]] bool in_isr)
     DEV_ASSERT_FROM_CALLBACK(GetPhase(observed) == Phase::LOCKED, in_isr);
     const uint32_t released = GetReleasedCount(observed);
     DEV_ASSERT_FROM_CALLBACK(released < MAX_RELEASED_REQUESTS, in_isr);
-    const uint32_t desired = MakeState(next, released + 1U);
+    const uint32_t desired = MakeState(Phase::IDLE, released + 1U);
     if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
                                      std::memory_order_acquire))
     {
@@ -199,225 +195,43 @@ void WritePort::SettleWriteQueue(size_t accepted, ErrorCode result, bool in_isr)
   [[maybe_unused]] const auto pop_result = queue_requests_->Pop(completed);
   DEV_ASSERT_FROM_CALLBACK(pop_result == ErrorCode::OK, in_isr);
   DecrementReleasedRequest(in_isr);
-  CompleteRequest(completed, result, in_isr);
-}
-
-void WritePort::CompleteRequest(Request& request, ErrorCode result, bool in_isr)
-{
-  if (request.op.type != WriteOperation::OperationType::BLOCK)
+  if (!completed.done.Empty())
   {
-    request.op.UpdateStatus(in_isr, result);
-    return;
-  }
-
-  uint32_t observed = state_.load(std::memory_order_acquire);
-  for (;;)
-  {
-    const Phase phase = GetPhase(observed);
-    if (phase == Phase::BLOCK_WAITING)
-    {
-      const uint32_t desired = WithPhase(observed, Phase::BLOCK_CLAIMED);
-      if (!state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
-                                        std::memory_order_acquire))
-      {
-        continue;
-      }
-
-      block_result_ = result;
-      request.op.data.sem_info.sem->PostFromCallback(in_isr);
-      return;
-    }
-
-    if (phase == Phase::BLOCK_DETACHED)
-    {
-      const uint32_t desired = WithPhase(observed, Phase::IDLE);
-      if (!state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
-                                        std::memory_order_acquire))
-      {
-        continue;
-      }
-      return;
-    }
-
-    if (phase == Phase::BLOCK_RETIRE_WAITING)
-    {
-      const uint32_t desired = WithPhase(observed, Phase::LOCKED);
-      if (!state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
-                                        std::memory_order_acquire))
-      {
-        continue;
-      }
-
-      Semaphore* waiter = admission_waiter_;
-      admission_waiter_ = nullptr;
-      DEV_ASSERT_FROM_CALLBACK(waiter != nullptr, in_isr);
-      waiter->PostFromCallback(in_isr);
-      return;
-    }
-
-    DEV_ASSERT_FROM_CALLBACK(false, in_isr);
-    return;
+    completed.done.Run(in_isr, result);
   }
 }
 
-ErrorCode WritePort::CommitQueued(size_t size, WriteOperation& op, bool in_isr)
+ErrorCode WritePort::CommitQueued(size_t size, Callback<ErrorCode> done, bool in_isr)
 {
   DEV_ASSERT_FROM_CALLBACK(queue_requests_ != nullptr, in_isr);
   DEV_ASSERT_FROM_CALLBACK(queue_data_ != nullptr, in_isr);
   DEV_ASSERT_FROM_CALLBACK(size != 0U, in_isr);
 
-  Request request{size, op};
+  Request request{size, done};
   [[maybe_unused]] const auto push_result = queue_requests_->Push(request);
   DEV_ASSERT_FROM_CALLBACK(push_result == ErrorCode::OK, in_isr);
-  request.op.MarkAsRunning();
 
-  const bool is_block = request.op.type == WriteOperation::OperationType::BLOCK;
-  PublishQueuedRequest(is_block ? Phase::BLOCK_WAITING : Phase::IDLE, in_isr);
+  PublishQueuedRequest(in_isr);
   NotifyBackend(in_isr);
-
-  return is_block ? WaitForBlock(request.op) : ErrorCode::OK;
+  return ErrorCode::OK;
 }
 
-ErrorCode WritePort::CommitAdmission([[maybe_unused]] size_t size, WriteOperation& op,
-                                     bool in_isr)
+ErrorCode WritePort::CommitAdmission([[maybe_unused]] size_t size,
+                                     Callback<ErrorCode> done, bool in_isr)
 {
   DEV_ASSERT_FROM_CALLBACK(IsAdmissionMode(), in_isr);
   DEV_ASSERT_FROM_CALLBACK(size != 0U, in_isr);
 
-  WriteOperation completed = op;
-  completed.MarkAsRunning();
   NotifyBackend(in_isr);
   ReleaseProducer(Phase::IDLE, in_isr);
-
-  if (completed.type != WriteOperation::OperationType::BLOCK)
+  if (!done.Empty())
   {
-    completed.UpdateStatus(in_isr, ErrorCode::OK);
+    done.Run(in_isr, ErrorCode::OK);
   }
   return ErrorCode::OK;
 }
 
-bool WritePort::TryRegisterRetirementWait(WriteOperation& op)
-{
-  DEV_ASSERT(op.type == WriteOperation::OperationType::BLOCK);
-  admission_waiter_ = op.data.sem_info.sem;
-  uint32_t observed = state_.load(std::memory_order_acquire);
-  for (;;)
-  {
-    if (GetPhase(observed) != Phase::BLOCK_DETACHED)
-    {
-      admission_waiter_ = nullptr;
-      return false;
-    }
-
-    const uint32_t desired = WithPhase(observed, Phase::BLOCK_RETIRE_WAITING);
-    if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
-                                     std::memory_order_acquire))
-    {
-      return true;
-    }
-  }
-}
-
-ErrorCode WritePort::WaitForRetirement(WriteOperation& op)
-{
-  if (!TryRegisterRetirementWait(op))
-  {
-    if (TryClaimProducer())
-    {
-      return ErrorCode::OK;
-    }
-    return ErrorCode::BUSY;
-  }
-
-  ErrorCode wait_result = op.data.sem_info.sem->Wait(op.data.sem_info.timeout);
-  if (wait_result == ErrorCode::OK)
-  {
-    DEV_ASSERT(LoadPhase() == Phase::LOCKED);
-    return ErrorCode::OK;
-  }
-
-  uint32_t observed = state_.load(std::memory_order_acquire);
-  for (;;)
-  {
-    const Phase phase = GetPhase(observed);
-    if (phase == Phase::BLOCK_RETIRE_WAITING)
-    {
-      const uint32_t desired = WithPhase(observed, Phase::BLOCK_DETACHED);
-      if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
-                                       std::memory_order_acquire))
-      {
-        admission_waiter_ = nullptr;
-        return ErrorCode::TIMEOUT;
-      }
-      continue;
-    }
-
-    DEV_ASSERT(phase == Phase::LOCKED);
-    break;
-  }
-
-  Detail::WaitClaimedNotification(*op.data.sem_info.sem);
-  ReleaseProducer(Phase::IDLE, false);
-  return ErrorCode::TIMEOUT;
-}
-
-ErrorCode WritePort::WaitForBlock(WriteOperation& op)
-{
-  ErrorCode wait_result = op.data.sem_info.sem->Wait(op.data.sem_info.timeout);
-  if (wait_result == ErrorCode::OK)
-  {
-    DEV_ASSERT(LoadPhase() == Phase::BLOCK_CLAIMED);
-    const ErrorCode result = block_result_;
-    uint32_t observed = state_.load(std::memory_order_acquire);
-    for (;;)
-    {
-      DEV_ASSERT(GetPhase(observed) == Phase::BLOCK_CLAIMED);
-      const uint32_t desired = WithPhase(observed, Phase::IDLE);
-      if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
-                                       std::memory_order_acquire))
-      {
-        break;
-      }
-    }
-    return result;
-  }
-
-  uint32_t observed = state_.load(std::memory_order_acquire);
-  for (;;)
-  {
-    const Phase phase = GetPhase(observed);
-    if (phase == Phase::BLOCK_WAITING)
-    {
-      const uint32_t desired = WithPhase(observed, Phase::BLOCK_DETACHED);
-      if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
-                                       std::memory_order_acquire))
-      {
-        return ErrorCode::TIMEOUT;
-      }
-      continue;
-    }
-
-    DEV_ASSERT(phase == Phase::BLOCK_CLAIMED);
-    break;
-  }
-
-  Detail::WaitClaimedNotification(*op.data.sem_info.sem);
-  const ErrorCode result = block_result_;
-  observed = state_.load(std::memory_order_acquire);
-  for (;;)
-  {
-    DEV_ASSERT(GetPhase(observed) == Phase::BLOCK_CLAIMED);
-    const uint32_t desired = WithPhase(observed, Phase::IDLE);
-    if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
-                                     std::memory_order_acquire))
-    {
-      break;
-    }
-  }
-  return result;
-}
-
-ErrorCode WritePort::operator()(ConstRawData data, WriteOperation& op, bool in_isr)
+ErrorCode WritePort::operator()(ConstRawData data, Callback<ErrorCode> done, bool in_isr)
 {
   if (!Writable())
   {
@@ -426,29 +240,16 @@ ErrorCode WritePort::operator()(ConstRawData data, WriteOperation& op, bool in_i
 
   if (data.size_ == 0U)
   {
-    if (op.type != WriteOperation::OperationType::BLOCK)
+    if (!done.Empty())
     {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
+      done.Run(in_isr, ErrorCode::OK);
     }
     return ErrorCode::OK;
   }
 
-  Phase failed_phase = Phase::IDLE;
-  if (!TryClaimProducer(&failed_phase))
+  if (!TryClaimProducer())
   {
-    if (op.type == WriteOperation::OperationType::BLOCK &&
-        failed_phase == Phase::BLOCK_DETACHED && data.size_ <= Capacity())
-    {
-      const ErrorCode retirement = WaitForRetirement(op);
-      if (retirement != ErrorCode::OK)
-      {
-        return retirement;
-      }
-    }
-    else
-    {
-      return ErrorCode::BUSY;
-    }
+    return ErrorCode::BUSY;
   }
 
   ASSERT_FROM_CALLBACK(data.addr_ != nullptr, in_isr);
@@ -464,6 +265,155 @@ ErrorCode WritePort::operator()(ConstRawData data, WriteOperation& op, bool in_i
       queue_data_->PushBatch(reinterpret_cast<const uint8_t*>(data.addr_), data.size_);
   DEV_ASSERT_FROM_CALLBACK(push_batch_result == ErrorCode::OK, in_isr);
 
-  return IsAdmissionMode() ? CommitAdmission(data.size_, op, in_isr)
-                           : CommitQueued(data.size_, op, in_isr);
+  return IsAdmissionMode() ? CommitAdmission(data.size_, done, in_isr)
+                           : CommitQueued(data.size_, done, in_isr);
+}
+
+WritePort::Stream::Stream(WritePort* port, Callback<ErrorCode> done)
+    : port_(port), done_(done)
+{
+  UNUSED(Acquire());
+}
+
+WritePort::Stream::Stream(WritePort& port, Callback<ErrorCode> done)
+    : port_(&port), done_(done)
+{
+  UNUSED(Acquire());
+}
+
+WritePort::Stream::~Stream()
+{
+  if (!owns_port_)
+  {
+    return;
+  }
+
+  if (buffered_size_ != 0U)
+  {
+    UNUSED(SubmitBuffered());
+    return;
+  }
+
+  Release();
+  CompleteEmpty();
+}
+
+ErrorCode WritePort::Stream::Acquire()
+{
+  if (owns_port_)
+  {
+    return ErrorCode::OK;
+  }
+  if (port_ == nullptr)
+  {
+    return ErrorCode::PTR_NULL;
+  }
+  if (!port_->Writable())
+  {
+    return ErrorCode::NOT_SUPPORT;
+  }
+  if (!port_->TryClaimProducer())
+  {
+    return ErrorCode::BUSY;
+  }
+
+  if (!port_->IsAdmissionMode() && port_->queue_requests_->EmptySize() < 1U)
+  {
+    port_->ReleaseProducer(WritePort::Phase::IDLE, false);
+    return ErrorCode::FULL;
+  }
+
+  owns_port_ = true;
+  return ErrorCode::OK;
+}
+
+ErrorCode WritePort::Stream::Write(ConstRawData data)
+{
+  if (port_ == nullptr || !port_->Writable())
+  {
+    return ErrorCode::NOT_SUPPORT;
+  }
+
+  if (data.size_ == 0U)
+  {
+    return ErrorCode::OK;
+  }
+
+  const ErrorCode acquire_result = Acquire();
+  if (acquire_result != ErrorCode::OK)
+  {
+    return acquire_result;
+  }
+
+  ASSERT(data.addr_ != nullptr);
+
+  if (port_->queue_data_->EmptySize() < data.size_)
+  {
+    return ErrorCode::FULL;
+  }
+
+  [[maybe_unused]] const ErrorCode result = port_->queue_data_->PushBatch(
+      reinterpret_cast<const uint8_t*>(data.addr_), data.size_);
+  DEV_ASSERT(result == ErrorCode::OK);
+  buffered_size_ += data.size_;
+  return ErrorCode::OK;
+}
+
+ErrorCode WritePort::Stream::SubmitBuffered()
+{
+  DEV_ASSERT(owns_port_);
+  DEV_ASSERT(buffered_size_ != 0U);
+
+  const size_t size = buffered_size_;
+  buffered_size_ = 0U;
+  owns_port_ = false;
+  DEV_ASSERT(port_->IsAdmissionMode() || port_->queue_requests_->EmptySize() >= 1U);
+  return port_->IsAdmissionMode() ? port_->CommitAdmission(size, done_, false)
+                                  : port_->CommitQueued(size, done_, false);
+}
+
+void WritePort::Stream::Release()
+{
+  if (!owns_port_)
+  {
+    return;
+  }
+  DEV_ASSERT(buffered_size_ == 0U);
+  owns_port_ = false;
+  port_->ReleaseProducer(WritePort::Phase::IDLE, false);
+}
+
+void WritePort::Stream::CompleteEmpty()
+{
+  if (!done_.Empty())
+  {
+    done_.Run(false, ErrorCode::OK);
+  }
+}
+
+WritePort::Stream& WritePort::Stream::operator<<(const ConstRawData& data)
+{
+  UNUSED(Write(data));
+  return *this;
+}
+
+ErrorCode WritePort::Stream::Commit()
+{
+  if (!owns_port_)
+  {
+    return ErrorCode::OK;
+  }
+  if (buffered_size_ != 0U)
+  {
+    return SubmitBuffered();
+  }
+
+  Release();
+  CompleteEmpty();
+  return ErrorCode::OK;
+}
+
+size_t WritePort::Stream::EmptySize() const
+{
+  return owns_port_ ? port_->queue_data_->EmptySize() : 0U;
 }

@@ -38,8 +38,7 @@ struct ScopedStdioCapture
     TEST_ASSERT(avail < sizeof(buf));
     if (avail > 0U)
     {
-      LibXR::ReadOperation op;
-      TEST_ASSERT(pipe.GetReadPort()(LibXR::RawData{buf, avail}, op) ==
+      TEST_ASSERT(pipe.GetReadPort()(LibXR::RawData{buf, avail}).SubmitResult() ==
                   LibXR::ErrorCode::OK);
     }
     buf[avail] = '\0';

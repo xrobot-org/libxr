@@ -1,12 +1,104 @@
 #pragma once
 
+#include "async_request.hpp"
 #include "bus.hpp"
 #include "gpio.hpp"
+#include "libxr_type.hpp"
+#include "make_sync.hpp"
 
 namespace LibXR
 {
 
 class SPIDevice;
+
+namespace Detail
+{
+AsyncRequest SpiReadAndWriteImpl(BusNode* node, RawData rx, ConstRawData tx,
+                                 Callback<ErrorCode> cb, BusLock* lock, bool in_isr);
+AsyncRequest SpiTransferImpl(BusNode* node, bool second, size_t size,
+                             Callback<ErrorCode> cb, BusLock* lock, bool in_isr);
+
+/** @brief SPI 设备只读异步操作句柄 / Async read-only operation handle for SPIDevice. */
+struct SpiReadOp
+{
+  using SyncArgs = OpInputs<RawData>;   ///< 同步必选参数 / Required sync args.
+  using SyncOpts = OpInputs<BusLock*>;  ///< 同步可选参数 / Optional sync args.
+
+  /** @brief 绑定节点构造只读句柄 / Construct read-only handle bound to a bus node. */
+  explicit constexpr SpiReadOp(BusNode* node = nullptr) noexcept : node_(node) {}
+
+  /** @brief 调度只读传输，自动 CS / Schedule read-only transfer with automatic CS. */
+  AsyncRequest operator()(RawData rx, Callback<ErrorCode> cb = {},
+                          BusLock* lock = nullptr, bool in_isr = false) const
+  {
+    return SpiReadAndWriteImpl(node_, rx, {}, cb, lock, in_isr);
+  }
+
+ private:
+  BusNode* node_ = nullptr;  ///< 关联总线节点 / Bound bus node.
+};
+
+/** @brief SPI 设备只写异步操作句柄 / Async write-only operation handle for SPIDevice. */
+struct SpiWriteOp
+{
+  using SyncArgs = OpInputs<ConstRawData>;  ///< 同步必选参数 / Required sync args.
+  using SyncOpts = OpInputs<BusLock*>;      ///< 同步可选参数 / Optional sync args.
+
+  /** @brief 绑定节点构造只写句柄 / Construct write-only handle bound to a bus node. */
+  explicit constexpr SpiWriteOp(BusNode* node = nullptr) noexcept : node_(node) {}
+
+  /** @brief 调度只写传输，自动 CS / Schedule write-only transfer with automatic CS. */
+  AsyncRequest operator()(ConstRawData tx, Callback<ErrorCode> cb = {},
+                          BusLock* lock = nullptr, bool in_isr = false) const
+  {
+    return SpiReadAndWriteImpl(node_, {}, tx, cb, lock, in_isr);
+  }
+
+ private:
+  BusNode* node_ = nullptr;  ///< 关联总线节点 / Bound bus node.
+};
+
+/** @brief SPI 设备全双工异步操作句柄 / Async full-duplex operation handle. */
+struct SpiReadAndWriteOp
+{
+  /// 同步必选参数 / Required sync args.
+  using SyncArgs = OpInputs<RawData, ConstRawData>;
+  using SyncOpts = OpInputs<BusLock*>;  ///< 同步可选参数 / Optional sync args.
+
+  /** @brief 绑定节点构造全双工句柄 / Construct full-duplex handle bound to a bus node. */
+  explicit constexpr SpiReadAndWriteOp(BusNode* node = nullptr) noexcept : node_(node) {}
+
+  /** @brief 调度全双工传输，自动 CS / Schedule full-duplex transfer with automatic CS. */
+  AsyncRequest operator()(RawData rx, ConstRawData tx, Callback<ErrorCode> cb = {},
+                          BusLock* lock = nullptr, bool in_isr = false) const
+  {
+    return SpiReadAndWriteImpl(node_, rx, tx, cb, lock, in_isr);
+  }
+
+ private:
+  BusNode* node_ = nullptr;  ///< 关联总线节点 / Bound bus node.
+};
+
+/** @brief SPI 设备共享槽异步操作句柄 / Async shared-slot operation handle. */
+struct SpiTransferOp
+{
+  using SyncArgs = OpInputs<bool, size_t>;  ///< 同步必选参数 / Required sync args.
+  using SyncOpts = OpInputs<BusLock*>;      ///< 同步可选参数 / Optional sync args.
+
+  /** @brief 绑定节点构造共享槽句柄 / Construct shared-slot handle bound to a bus node. */
+  explicit constexpr SpiTransferOp(BusNode* node = nullptr) noexcept : node_(node) {}
+
+  /** @brief 持锁使用共享槽，自动 CS / Use a shared slot under lock, with automatic CS. */
+  AsyncRequest operator()(bool second, size_t size, Callback<ErrorCode> cb = {},
+                          BusLock* lock = nullptr, bool in_isr = false) const
+  {
+    return SpiTransferImpl(node_, second, size, cb, lock, in_isr);
+  }
+
+ private:
+  BusNode* node_ = nullptr;  ///< 关联总线节点 / Bound bus node.
+};
+}  // namespace Detail
 
 /**
  * @brief SPI 物理传输与设备注册 / SPI physical transfers and device registration.
@@ -59,12 +151,6 @@ class SPI : public Bus
     DIV_65536 = 16,  ///< 分频系数为 65536 / Division factor is 65536.
     UNKNOWN = 0xFF   ///< 未知分频系数 / Unknown prescaler.
   };
-
-  /**
-   * @typedef OperationRW
-   * @brief 定义读写操作类型的别名 / Defines an alias for the read/write operation type.
-   */
-  using OperationRW = WriteOperation;
 
   /**
    * @brief 将分频系数转换为除数 / Converts a prescaler to a divisor.
@@ -330,8 +416,7 @@ class SPI : public Bus
 
  protected:
   /**
-   * @brief 校验 SPI 配置是否与缓冲区布局兼容
-   *        Validate SPI configuration against buffer layout.
+   * @brief 校验 SPI 配置是否与缓冲区布局兼容 / Validate config against buffer layout.
    * @param config 待校验配置 / Configuration to validate.
    * @return 兼容返回 OK，双缓冲下存在奇数长度缓冲区返回 SIZE_ERR
    *         ErrorCode::OK if valid, ErrorCode::SIZE_ERR if double buffering is
@@ -348,8 +433,8 @@ class SPI : public Bus
   }
 
  private:
-  Configuration config_;
-  RawData rx_buffer_, tx_buffer_;
+  Configuration config_{};
+  RawData rx_buffer_{}, tx_buffer_{};
   RawData BufferSlot(RawData storage, bool second) const
   {
     if ((second && !IsDoubleBuffer()) || (IsDoubleBuffer() && (storage.size_ % 2U)))
@@ -368,73 +453,75 @@ class SPI : public Bus
 /**
  * @brief 共享 SPI 的设备句柄 / Device handle on a shared SPI bus.
  * @note 设备层直接借用事务中由调用方提供的缓冲区（`Transfer()` 使用总线共享槽），并
- *       在事务结束前保持借用；若使用 `OperationType::NONE`，返回 `OK` 仅代表已接纳请
- *       求，调用方须确保 TX 缓冲（如静态只读存储）不被修改、RX 缓冲可写且在物理传输
- *       结束前保持存活（不同于内部队列拷贝型通道如 `WritePort`）。BLOCK timeout 只
- *       限排队，开始后等实际终结；跨设备配置切换须持 `BusLock` 手动调
- *       `GetBus().SetConfig()` 并恢复。
+ *       在事务结束前保持借用；若传入空回调，返回 `Ok()` 仅代表已接纳请求，调用方须确保
+ *       TX 缓冲（如静态只读存储）不被修改、RX 缓冲可写且在物理传输结束前保持存活（不同于
+ *       内部队列拷贝型通道如 `WritePort`）。可通过 `MakeSync(dev.Read, timeout)` 等
+ *       适配为同步调用，超时仅限排队期，开始后须等实际终结；跨设备配置切换须持 `BusLock`
+ *       手动调 `GetBus().SetConfig()` 并恢复。
  *       Caller-provided buffers passed to transfers are borrowed directly zero-copy
- *       through completion (`Transfer()` uses the shared bus slots). Under
- *       `OperationType::NONE`, `OK` only means admitted; callers must keep TX buffers
- *       (e.g., static read-only storage) unmodified and RX buffers writable and alive
- *       through physical end (unlike queue-copying channels such as `WritePort`). BLOCK
- *       timeout bounds pending admission only. Heterogeneous per-device `Configuration`
- *       changes must be performed and restored manually under `BusLock`.
+ *       through completion (`Transfer()` uses the shared bus slots). With an empty
+ *       callback, `Ok()` only means admitted; callers must keep TX buffers (e.g., static
+ *       read-only storage) unmodified and RX buffers writable and alive through physical
+ *       end (unlike queue-copying channels such as `WritePort`). Operations can be
+ *       adapted via `MakeSync` (e.g., `MakeSync(dev.Read, timeout)`); timeouts bound
+ *       pending admission only. Heterogeneous per-device `Configuration` changes must
+ *       be performed and restored manually under `BusLock`.
  */
 class SPIDevice : public BusDevice
 {
  public:
-  /** @brief SPI 设备读写操作类型 / Read/write operation type for SPI devices. */
-  using OperationRW = SPI::OperationRW;
-  /** @brief 调度全双工传输，自动 CS / Schedule full-duplex transfer with automatic CS. */
-  ErrorCode ReadAndWrite(RawData rx, ConstRawData tx, OperationRW& op,
-                         BusLock* lock = nullptr, bool in_isr = false);
-  /** @brief 调度只读传输，自动 CS / Schedule read-only transfer with automatic CS. */
-  ErrorCode Read(RawData rx, OperationRW& op, BusLock* lock = nullptr,
-                 bool in_isr = false)
-  {
-    return ReadAndWrite(rx, {}, op, lock, in_isr);
-  }
-  /** @brief 调度只写传输，自动 CS / Schedule write-only transfer with automatic CS. */
-  ErrorCode Write(ConstRawData tx, OperationRW& op, BusLock* lock = nullptr,
-                  bool in_isr = false)
-  {
-    return ReadAndWrite({}, tx, op, lock, in_isr);
-  }
-  /** @brief 持锁使用共享槽，自动 CS / Use a shared slot under lock, with automatic CS. */
-  ErrorCode Transfer(bool second, size_t size, OperationRW& op, BusLock* lock,
-                     bool in_isr = false);
+  Fixed<Detail::SpiReadOp> Read;    ///< 只读异步操作句柄 / Async read-only handle.
+  Fixed<Detail::SpiWriteOp> Write;  ///< 只写异步操作句柄 / Async write-only handle.
+  Fixed<Detail::SpiReadAndWriteOp>
+      ReadAndWrite;                       ///< 全双工异步操作句柄 / Full-duplex handle.
+  Fixed<Detail::SpiTransferOp> Transfer;  ///< 共享槽异步操作句柄 / Shared-slot handle.
+
+  /** @brief 复制 SPI 设备句柄 / Copy SPI device handle. */
+  SPIDevice(const SPIDevice&) = default;
+  SPIDevice& operator=(const SPIDevice&) = delete;
+
   /**
-   * @brief 持锁按注册有效电平断言并保持片选；无 GPIO 返回 NOT_SUPPORT
-   *        Assert and hold CS at registered active level under lock; returns NOT_SUPPORT
-   *        without GPIO.
-   * @note `Select` 与 `Deselect` 具有相同校验边界：无权限返回 `ARG_ERR`；总线存在
-   *       Bus 管理的在途事务、或本节点处于 `PREPARING`/带 `PERMISSION` 排队中返回
-   *       `BUSY`（同节点挂起普通无锁请求不阻塞）。直接调用底层 `SPI::Transfer` 会绕过
-   *       Bus 状态跟踪，调用方须等裸传输完成后再 `Deselect` 或 `Unlock`。
-   *       `Select` and `Deselect` share the same validation: returns `ARG_ERR` if
-   *       unowned, and `BUSY` for Bus-managed active transfers or pending `PERMISSION`
-   *       requests on this node (ordinary unpermitted queued requests do not block). Raw
-   *       `SPI::Transfer` bypasses Bus state and must finish before `Deselect`/`Unlock`.
+   * @brief 持锁断言并保持片选 / Assert and hold CS at active level under lock.
+   * @note 无 GPIO 返回 NOT_SUPPORT。`Select` 与 `Deselect` 具有相同校验边界：无权限返回
+   *       `ARG_ERR`；总线存在 Bus 管理的在途事务、或本节点处于 `PREPARING`/带
+   *       `PERMISSION` 排队中返回 `BUSY`（同节点挂起普通无锁请求不阻塞）。直接调用底层
+   *       `SPI::Transfer` 会绕过 Bus 状态跟踪，调用方须等裸传输完成后再 `Deselect` 或
+   *       `Unlock`。
+   *       Returns NOT_SUPPORT without GPIO. `Select` and `Deselect` share the same
+   *       validation: returns `ARG_ERR` if unowned, and `BUSY` for Bus-managed active
+   *       transfers or pending `PERMISSION` requests on this node (ordinary unpermitted
+   *       queued requests do not block). Raw `SPI::Transfer` bypasses Bus state and must
+   *       finish before `Deselect`/`Unlock`.
    */
   ErrorCode Select(BusLock* lock);
   /**
-   * @brief 持锁撤销手动片选并恢复自动片选；无 GPIO 返回 NOT_SUPPORT
-   *        Deassert manual CS and restore automatic CS toggling under lock; returns
-   *        NOT_SUPPORT without GPIO.
-   * @note 若未调用 `Deselect(lock)` 直接 `lock->Unlock()`，解锁流程会在所有 Bus 管理
-   *       的在途传输结束后、总线置为 `FREE` 并调度下一设备前自动撤销片选。
-   *       If `lock->Unlock()` is called while asserted, CS is automatically deasserted
-   *       after any managed in-flight transfer completes and before the bus becomes
-   * `FREE` or schedules other devices.
+   * @brief 持锁撤销手动片选 / Deassert manual CS and restore automatic CS under lock.
+   * @note 无 GPIO 返回 NOT_SUPPORT。若未调用 `Deselect(lock)` 直接 `lock->Unlock()`，
+   *       解锁流程会在所有 Bus 管理的在途传输结束后、总线置为 `FREE` 并调度下一设备前
+   *       自动撤销片选。
+   *       Returns NOT_SUPPORT without GPIO. If `lock->Unlock()` is called while
+   *       asserted, CS is automatically deasserted after any managed in-flight transfer
+   *       completes and before the bus becomes `FREE` or schedules other devices.
    */
   ErrorCode Deselect(BusLock* lock);
   /** @brief 获取底层 SPI 总线引用 / Get the underlying SPI bus reference. */
-  SPI& GetBus() const { return static_cast<SPI&>(node_->bus_); }
+  SPI& GetBus() const { return static_cast<SPI&>(GetNode()->bus_); }
 
  private:
   friend class SPI;
-  explicit SPIDevice(Detail::BusNode& node) : BusDevice(node) {}
+  friend AsyncRequest Detail::SpiReadAndWriteImpl(Detail::BusNode*, RawData, ConstRawData,
+                                                  SPI::Callback, BusLock*, bool);
+  friend AsyncRequest Detail::SpiTransferImpl(Detail::BusNode*, bool, size_t,
+                                              SPI::Callback, BusLock*, bool);
+
+  explicit SPIDevice(Detail::BusNode& node)
+      : BusDevice(node),
+        Read(Detail::SpiReadOp{&node}),
+        Write(Detail::SpiWriteOp{&node}),
+        ReadAndWrite(Detail::SpiReadAndWriteOp{&node}),
+        Transfer(Detail::SpiTransferOp{&node})
+  {
+  }
 };
 
 }  // namespace LibXR

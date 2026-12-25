@@ -6,13 +6,14 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
-#include <mutex>
-#include <semaphore>
 #include <thread>
 #include <vector>
 
+#include "async_request.hpp"
 #include "i2c.hpp"
+#include "make_sync.hpp"
 #include "spi.hpp"
 #include "test_assert.hpp"
 
@@ -20,7 +21,85 @@ using namespace LibXR;
 namespace
 {
 using namespace std::chrono_literals;
-using Status = Operation<ErrorCode>::OperationPollingStatus;
+
+enum class DoneState : uint32_t
+{
+  READY = 0U,
+  RUNNING = 1U,
+  DONE = 2U,
+  ERROR = 3U
+};
+
+struct AsyncStatus
+{
+  std::atomic<uint32_t> state{static_cast<uint32_t>(DoneState::READY)};
+  std::atomic<unsigned> calls{0U};
+  ErrorCode ec = ErrorCode::EMPTY;
+  bool isr = false;
+
+  void Reset()
+  {
+    state.store(static_cast<uint32_t>(DoneState::READY), std::memory_order_relaxed);
+    calls.store(0U, std::memory_order_relaxed);
+    ec = ErrorCode::EMPTY;
+    isr = false;
+  }
+
+  void MarkRunning()
+  {
+    state.store(static_cast<uint32_t>(DoneState::RUNNING), std::memory_order_release);
+  }
+
+  DoneState State() const
+  {
+    return static_cast<DoneState>(state.load(std::memory_order_acquire));
+  }
+
+  Callback<ErrorCode> MakeCallback()
+  {
+    return Callback<ErrorCode>::Create(
+        [](bool in_isr, AsyncStatus* s, ErrorCode result)
+        {
+          s->ec = result;
+          s->isr = in_isr;
+          s->calls.fetch_add(1U, std::memory_order_release);
+          s->state.store(
+              static_cast<uint32_t>(result == ErrorCode::OK ? DoneState::DONE
+                                                            : DoneState::ERROR),
+              std::memory_order_release);
+        },
+        this);
+  }
+};
+
+struct LockStatus
+{
+  std::atomic<unsigned> calls{0U};
+  ErrorCode ec = ErrorCode::EMPTY;
+  BusLock* permission = nullptr;
+  bool isr = false;
+
+  void Reset()
+  {
+    calls.store(0U, std::memory_order_relaxed);
+    ec = ErrorCode::EMPTY;
+    permission = nullptr;
+    isr = false;
+  }
+
+  Callback<ErrorCode, BusLock*> MakeCallback()
+  {
+    return Callback<ErrorCode, BusLock*>::Create(
+        [](bool in_isr, LockStatus* s, ErrorCode result, BusLock* lock)
+        {
+          s->ec = result;
+          s->permission = lock;
+          s->isr = in_isr;
+          s->calls.fetch_add(1U, std::memory_order_release);
+        },
+        this);
+  }
+};
 
 struct FakeGPIO : GPIO
 {
@@ -245,40 +324,39 @@ void TestRoundRobinAndReentry()
   FakeSPI bus;
   auto a = bus.RegisterDevice(), b = bus.RegisterDevice(), c = bus.RegisterDevice();
   uint8_t av = 1, bv = 2, cv = 3, rx = 0;
-  std::atomic<Status> bs{Status::READY}, cs{Status::READY};
-  WriteOperation bop(bs), cop(cs);
+  AsyncStatus bs, cs;
+  bs.MarkRunning();
+  cs.MarkRunning();
   struct Context
   {
-    SPIDevice* a;
-    uint8_t* tx;
-    uint8_t* rx;
-    WriteOperation* op;
+    SPIDevice* a = nullptr;
+    uint8_t* tx = nullptr;
+    uint8_t* rx = nullptr;
+    Callback<ErrorCode> cb;
     unsigned calls = 0;
-  } ctx{&a, &av, &rx, nullptr};
-  auto cb = Callback<ErrorCode>::Create(
+  } ctx{&a, &av, &rx, {}, 0};
+  ctx.cb = Callback<ErrorCode>::Create(
       [](bool, Context* c, ErrorCode ec)
       {
         TEST_ASSERT(ec == ErrorCode::OK);
         if (++c->calls == 1)
         {
-          TEST_ASSERT(c->a->ReadAndWrite(*c->rx, *c->tx, *c->op) == ErrorCode::OK);
+          TEST_ASSERT(c->a->ReadAndWrite(*c->rx, *c->tx, c->cb).Ok());
         }
       },
       &ctx);
-  WriteOperation aop(cb);
-  ctx.op = &aop;
-  TEST_ASSERT(a.ReadAndWrite(rx, av, aop) == ErrorCode::OK);
-  TEST_ASSERT(a.ReadAndWrite(rx, av, aop) == ErrorCode::BUSY);
-  TEST_ASSERT(c.Write(cv, cop) == ErrorCode::OK);
-  TEST_ASSERT(b.Write(bv, bop) == ErrorCode::OK);
-  TEST_ASSERT(bs.load() == Status::RUNNING && cs.load() == Status::RUNNING);
+  TEST_ASSERT(a.ReadAndWrite(rx, av, ctx.cb).Ok());
+  TEST_ASSERT(a.ReadAndWrite(rx, av, ctx.cb).SubmitResult() == ErrorCode::BUSY);
+  TEST_ASSERT(c.Write(cv, cs.MakeCallback()).Ok());
+  TEST_ASSERT(b.Write(bv, bs.MakeCallback()).Ok());
+  TEST_ASSERT(bs.State() == DoneState::RUNNING && cs.State() == DoneState::RUNNING);
   bus.Finish();
   bus.Finish();
   bus.Finish();
   bus.Finish();
   TEST_ASSERT((bus.order == std::vector<uint8_t>{1, 3, 2, 1}));
-  TEST_ASSERT(ctx.calls == 2 && rx == 1 && bs.load() == Status::DONE &&
-              cs.load() == Status::DONE);
+  TEST_ASSERT(ctx.calls == 2 && rx == 1 && bs.State() == DoneState::DONE &&
+              cs.State() == DoneState::DONE);
 }
 
 void TestInlineAndErrors()
@@ -289,37 +367,43 @@ void TestInlineAndErrors()
   uint8_t data = 7;
   struct Context
   {
-    SPIDevice* d;
-    uint8_t* data;
-    WriteOperation* op;
+    SPIDevice* d = nullptr;
+    uint8_t* data = nullptr;
+    Callback<ErrorCode> cb;
     unsigned count = 0;
-  } ctx{&dev, &data, nullptr};
-  auto cb = Callback<ErrorCode>::Create(
+  } ctx{&dev, &data, {}, 0};
+  ctx.cb = Callback<ErrorCode>::Create(
       [](bool, Context* c, ErrorCode ec)
       {
         TEST_ASSERT(ec == ErrorCode::OK);
         if (++c->count < 2000)
         {
-          TEST_ASSERT(c->d->Write(*c->data, *c->op) == ErrorCode::OK);
+          TEST_ASSERT(c->d->Write(*c->data, c->cb).Ok());
         }
       },
       &ctx);
-  WriteOperation op(cb);
-  ctx.op = &op;
   bus.deferred = false;
-  TEST_ASSERT(dev.Write(data, op) == ErrorCode::OK);
+  TEST_ASSERT(dev.Write(data, ctx.cb).Ok());
   TEST_ASSERT(ctx.count == 2000 && bus.max_depth == 1 && gpio.value);
+
+  AsyncStatus poll;
+  auto poll_cb = poll.MakeCallback();
   bus.start_result = ErrorCode::FAILED;
-  std::atomic<Status> ps{Status::READY};
-  WriteOperation poll(ps);
-  TEST_ASSERT(dev.Write(data, poll) == ErrorCode::OK);
-  TEST_ASSERT(ps.load() == Status::ERROR && gpio.value);
+  TEST_ASSERT(dev.Write(data, poll_cb).Ok());
+  TEST_ASSERT(poll.State() == DoneState::ERROR && poll.ec == ErrorCode::FAILED &&
+              gpio.value);
+
+  poll.Reset();
   bus.start_result = ErrorCode::OK;
   bus.completion_result = ErrorCode::FAILED;
-  TEST_ASSERT(dev.Write(data, poll) == ErrorCode::OK);
-  TEST_ASSERT(ps.load() == Status::ERROR && gpio.value);
+  TEST_ASSERT(dev.Write(data, poll_cb).Ok());
+  TEST_ASSERT(poll.State() == DoneState::ERROR && poll.ec == ErrorCode::FAILED &&
+              gpio.value);
+
+  poll.Reset();
   bus.completion_result = ErrorCode::OK;
-  TEST_ASSERT(dev.Write(data, poll) == ErrorCode::OK && ps.load() == Status::DONE);
+  TEST_ASSERT(dev.Write(data, poll_cb).Ok() && poll.State() == DoneState::DONE &&
+              poll.ec == ErrorCode::OK);
 }
 
 void TestPendingTimeoutAndActiveWait()
@@ -327,21 +411,19 @@ void TestPendingTimeoutAndActiveWait()
   FakeSPI bus;
   auto a = bus.RegisterDevice(), b = bus.RegisterDevice();
   uint8_t x = 1, y = 2, rx = 0;
-  WriteOperation none;
-  TEST_ASSERT(a.Write(x, none) == ErrorCode::OK);
-  Semaphore sem;
-  WriteOperation block(sem, 2);
-  TEST_ASSERT(b.Write(y, block) == ErrorCode::TIMEOUT);
-  TEST_ASSERT(sem.Value() == 0);
+  TEST_ASSERT(a.Write(x).Ok());
+  auto sync_write = MakeSync(b.Write, 2ms);
+  TEST_ASSERT(sync_write(y) == ErrorCode::TIMEOUT);
   bus.Finish();
   TEST_ASSERT(bus.starts.load() == 1 && bus.pending.Empty());
 
+  auto sync_rw = MakeSync(b.ReadAndWrite, 2ms);
   std::atomic<bool> returned{false};
   ErrorCode result = ErrorCode::FAILED;
   std::thread caller(
       [&]
       {
-        result = b.ReadAndWrite(rx, y, block);
+        result = sync_rw(rx, y);
         returned.store(true, std::memory_order_release);
       });
   while (bus.starts.load(std::memory_order_acquire) != 2)
@@ -352,8 +434,96 @@ void TestPendingTimeoutAndActiveWait()
   TEST_ASSERT(!returned.load(std::memory_order_acquire));
   bus.Finish();
   caller.join();
-  TEST_ASSERT(result == ErrorCode::OK && rx == 2 && sem.Value() == 0);
-  TEST_ASSERT(b.Read(rx, block, nullptr, true) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(result == ErrorCode::OK && rx == 2);
+
+  // P1-2 regression: ACTIVE transfer with a finite timeout that finishes with ABORTED
+  // must return ABORTED (never rewritten to TIMEOUT).
+  {
+    auto sync_rw_abort = MakeSync(b.ReadAndWrite, 5ms);
+    std::atomic<uint32_t> abort_returned{0U};
+    ErrorCode abort_result = ErrorCode::FAILED;
+    std::thread abort_caller(
+        [&]
+        {
+          abort_result = sync_rw_abort(rx, y);
+          abort_returned.store(1U, std::memory_order_release);
+        });
+    while (bus.starts.load(std::memory_order_acquire) != 3)
+    {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(15ms);
+    TEST_ASSERT(abort_returned.load(std::memory_order_acquire) == 0U);
+    bus.Finish(ErrorCode::ABORTED);
+    abort_caller.join();
+    TEST_ASSERT(abort_result == ErrorCode::ABORTED);
+  }
+
+  // P1-1 regression: finite timeout budget is deducted across a submit-to-wait delay.
+  // When submit takes longer than timeout_ms while peer A holds the bus, MakeSync must
+  // withdraw immediately on 0 ms remaining budget so B never starts when A finishes
+  // later.
+  {
+    struct DelayedPendingSubmitOp
+    {
+      using SyncArgs = OpInputs<ConstRawData>;
+      SPIDevice* peer = nullptr;
+      std::chrono::milliseconds submit_delay{0};
+      std::atomic<uint32_t>* returning_flag = nullptr;
+
+      AsyncRequest operator()(ConstRawData data, Callback<ErrorCode> cb,
+                              bool in_isr = false) const
+      {
+        const AsyncRequest req = peer->Write(data, cb, nullptr, in_isr);
+        std::this_thread::sleep_for(submit_delay);
+        if (returning_flag != nullptr)
+        {
+          returning_flag->store(1U, std::memory_order_release);
+        }
+        return req;
+      }
+    };
+
+    const unsigned starts_before = bus.starts.load(std::memory_order_acquire);
+    TEST_ASSERT(a.Write(x).Ok());
+    TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == starts_before + 1U);
+
+    constexpr auto TIMEOUT_BUDGET = 60ms;
+    constexpr auto SUBMIT_DELAY = 80ms;
+    constexpr auto PEER_RELEASE_DELAY = 35ms;
+    std::atomic<uint32_t> returning{0U};
+    DelayedPendingSubmitOp delayed_op{&b, SUBMIT_DELAY, &returning};
+    auto sync_delayed = MakeSync(delayed_op, TIMEOUT_BUDGET);
+
+    std::thread peer_finisher(
+        [&]
+        {
+          while (returning.load(std::memory_order_acquire) == 0U)
+          {
+            std::this_thread::yield();
+          }
+          std::this_thread::sleep_for(PEER_RELEASE_DELAY);
+          bus.Finish();
+          // Regression guard: if B unexpectedly started, finish it so the test fails
+          // cleanly on TEST_ASSERT instead of hanging forever.
+          for (int i = 0; i < 20; ++i)
+          {
+            if (bus.starts.load(std::memory_order_acquire) > starts_before + 1U &&
+                !bus.pending.Empty())
+            {
+              bus.Finish();
+              break;
+            }
+            std::this_thread::sleep_for(1ms);
+          }
+        });
+
+    const ErrorCode delayed_ec = sync_delayed(ConstRawData{&y, sizeof(y)});
+    peer_finisher.join();
+    TEST_ASSERT(delayed_ec == ErrorCode::TIMEOUT);
+    TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == starts_before + 1U);
+    TEST_ASSERT(bus.pending.Empty());
+  }
 }
 
 void TestLockMigrationAndSlots()
@@ -364,11 +534,11 @@ void TestLockMigrationAndSlots()
   auto cfg = bus.GetConfig();
   cfg.double_buffer = true;
   TEST_ASSERT(bus.SetConfig(cfg) == ErrorCode::OK);
-  BusLock* permission = nullptr;
-  auto acquired = Callback<BusLock&>::Create(
-      [](bool, BusLock** out, BusLock& lock) { *out = &lock; }, &permission);
-  TEST_ASSERT(a.Lock(acquired) == ErrorCode::OK && permission);
-  TEST_ASSERT(a.Lock(acquired) == ErrorCode::BUSY);
+  LockStatus acquired;
+  TEST_ASSERT(a.Lock(acquired.MakeCallback()).Ok() && acquired.ec == ErrorCode::OK &&
+              acquired.permission != nullptr);
+  BusLock* permission = acquired.permission;
+  TEST_ASSERT(a.Lock(acquired.MakeCallback()).SubmitResult() == ErrorCode::BUSY);
   TEST_ASSERT(a.Select(nullptr) == ErrorCode::ARG_ERR);
   TEST_ASSERT(a.Deselect(nullptr) == ErrorCode::ARG_ERR);
   TEST_ASSERT(a.Select(permission) == ErrorCode::OK && !gpio.value);
@@ -377,32 +547,31 @@ void TestLockMigrationAndSlots()
   TEST_ASSERT(b.Select(permission) == ErrorCode::NOT_SUPPORT);
   TEST_ASSERT(b.Deselect(permission) == ErrorCode::NOT_SUPPORT);
   uint8_t value = 3;
-  WriteOperation none;
-  TEST_ASSERT(c.Write(value, none) == ErrorCode::OK);
+  TEST_ASSERT(c.Write(value).Ok());
   TEST_ASSERT(permission->Migrate(c) == ErrorCode::BUSY);
   auto tx0 = bus.GetTxBuffer(false);
   auto tx1 = bus.GetTxBuffer(true);
   TEST_ASSERT(tx0.addr_ != tx1.addr_ && tx0.size_ == 32 && tx1.size_ == 32);
   *static_cast<uint8_t*>(tx0.addr_) = 11;
-  TEST_ASSERT(a.Transfer(false, 1, none, permission) == ErrorCode::OK && !gpio.value);
+  TEST_ASSERT(a.Transfer(false, 1, {}, permission).Ok() && !gpio.value);
   *static_cast<uint8_t*>(tx1.addr_) = 22;
   TEST_ASSERT(permission->Migrate(b) == ErrorCode::BUSY);
   bus.Finish();
   TEST_ASSERT(gpio.value);
   TEST_ASSERT(*static_cast<uint8_t*>(bus.GetRxBuffer(false).addr_) == 11);
-  TEST_ASSERT(a.Transfer(true, 1, none, permission) == ErrorCode::OK);
+  TEST_ASSERT(a.Transfer(true, 1, {}, permission).Ok());
   bus.Finish();
   TEST_ASSERT(*static_cast<uint8_t*>(bus.GetRxBuffer(true).addr_) == 22);
   TEST_ASSERT(permission->Migrate(b) == ErrorCode::OK);
-  TEST_ASSERT(a.Write(value, none, permission) == ErrorCode::ARG_ERR);
-  TEST_ASSERT(b.Write(value, none, permission) == ErrorCode::OK);
+  TEST_ASSERT(a.Write(value, {}, permission).SubmitResult() == ErrorCode::ARG_ERR);
+  TEST_ASSERT(b.Write(value, {}, permission).Ok());
   permission->Unlock(true);  // defer handoff until physical completion
   TEST_ASSERT(bus.order.size() == 3);
   bus.Finish();
   TEST_ASSERT(bus.order.size() == 4);
   bus.Finish();
   TEST_ASSERT(bus.pending.Empty());
-  auto guard = a.Lock(10);
+  auto guard = MakeSync(a.Lock, 10ms)();
   TEST_ASSERT(guard.Error() == ErrorCode::OK);
   guard.Unlock();
 }
@@ -414,15 +583,15 @@ void TestLockCallbackChain()
   uint8_t data = 1;
   struct Context
   {
-    SPIDevice* a;
-    SPIDevice* b;
+    SPIDevice* a = nullptr;
+    SPIDevice* b = nullptr;
     BusLock* lock = nullptr;
-    WriteOperation* first;
-    WriteOperation* last;
-    uint8_t* data;
+    Callback<ErrorCode> first;
+    Callback<ErrorCode> last;
+    uint8_t* data = nullptr;
     unsigned calls = 0;
-  } ctx{&a, &b, nullptr, nullptr, nullptr, &data};
-  auto last = Callback<ErrorCode>::Create(
+  } ctx{&a, &b, nullptr, {}, {}, &data, 0};
+  ctx.last = Callback<ErrorCode>::Create(
       [](bool isr, Context* c, ErrorCode ec)
       {
         TEST_ASSERT(ec == ErrorCode::OK);
@@ -430,30 +599,28 @@ void TestLockCallbackChain()
         c->lock->Unlock(isr);
       },
       &ctx);
-  auto first = Callback<ErrorCode>::Create(
+  ctx.first = Callback<ErrorCode>::Create(
       [](bool isr, Context* c, ErrorCode ec)
       {
         TEST_ASSERT(ec == ErrorCode::OK);
         ++c->calls;
         TEST_ASSERT(c->lock->Migrate(*c->b) == ErrorCode::OK);
-        TEST_ASSERT(c->b->Write(*c->data, *c->last, c->lock, isr) == ErrorCode::OK);
+        TEST_ASSERT(c->b->Write(*c->data, c->last, c->lock, isr).Ok());
       },
       &ctx);
-  WriteOperation op1(first), op2(last);
-  ctx.first = &op1;
-  ctx.last = &op2;
-  auto acquired = Callback<BusLock&>::Create(
-      [](bool isr, Context* c, BusLock& lock)
+  auto acquired = Callback<ErrorCode, BusLock*>::Create(
+      [](bool isr, Context* c, ErrorCode ec, BusLock* lock)
       {
-        c->lock = &lock;
-        TEST_ASSERT(c->a->Write(*c->data, *c->first, &lock, isr) == ErrorCode::OK);
+        TEST_ASSERT(ec == ErrorCode::OK && lock != nullptr);
+        c->lock = lock;
+        TEST_ASSERT(c->a->Write(*c->data, c->first, lock, isr).Ok());
       },
       &ctx);
-  TEST_ASSERT(a.Lock(acquired, true) == ErrorCode::OK);
+  TEST_ASSERT(a.Lock(acquired, true).Ok());
   bus.Finish();
   bus.Finish();
   TEST_ASSERT(ctx.calls == 2);
-  auto guard = b.Lock(10);
+  auto guard = MakeSync(b.Lock, 10ms)();
   TEST_ASSERT(guard.Error() == ErrorCode::OK);
 }
 
@@ -461,85 +628,87 @@ void TestLockedOrdinaryRequestTimeout()
 {
   FakeSPI bus;
   auto a = bus.RegisterDevice();
-  auto guard = a.Lock(10);
+  auto guard = MakeSync(a.Lock, 10ms)();
   TEST_ASSERT(guard.Error() == ErrorCode::OK);
   uint8_t data = 0;
-  Semaphore sem;
-  WriteOperation op(sem, 1);
   // Same anchor without permission remains ordinary work; it must still be cancelable.
-  TEST_ASSERT(a.Write(data, op) == ErrorCode::TIMEOUT);
-  TEST_ASSERT(bus.starts.load() == 0 && sem.Value() == 0);
+  TEST_ASSERT(MakeSync(a.Write, 1ms)(data) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(bus.starts.load() == 0);
 }
 
 void TestI2CAddressAndMemory()
 {
   FakeI2C bus;
   auto a = bus.RegisterDevice(0x68), b = bus.RegisterDevice(0x1e);
-  Semaphore sem;
-  ReadOperation op(sem, 10);
-  WriteOperation wop(sem, 10);
+  auto a_read = MakeSync(a.Read, 10ms);
+  auto a_write = MakeSync(a.Write, 10ms);
+  auto a_write_read = MakeSync(a.WriteRead, 10ms);
+  auto a_mem_read = MakeSync(a.MemRead, 10ms);
+  auto a_mem_write = MakeSync(a.MemWrite, 10ms);
+  auto b_write = MakeSync(b.Write, 10ms);
+  auto b_write_read = MakeSync(b.WriteRead, 10ms);
+  auto b_mem_read = MakeSync(b.MemRead, 10ms);
+
   uint8_t data[4]{0xAA, 0xBB, 0xCC, 0xDD};
   uint8_t tx_cmd[3]{0x9F, 0x01, 0x02};
-  TEST_ASSERT(a.Read(data, op) == ErrorCode::OK && bus.address == 0x68 &&
-              data[0] == 0x61);
-  TEST_ASSERT(b.Write(ConstRawData{tx_cmd, sizeof(tx_cmd)}, wop) == ErrorCode::OK &&
+  TEST_ASSERT(a_read(data) == ErrorCode::OK && bus.address == 0x68 && data[0] == 0x61);
+  TEST_ASSERT(b_write(ConstRawData{tx_cmd, sizeof(tx_cmd)}) == ErrorCode::OK &&
               bus.kind == 1 && bus.last_prefix.empty() &&
               (bus.last_tx == std::vector<uint8_t>{0x9F, 0x01, 0x02}));
-  TEST_ASSERT(b.WriteRead(ConstRawData{tx_cmd, sizeof(tx_cmd)}, data, op) ==
-                  ErrorCode::OK &&
+  TEST_ASSERT(b_write_read(ConstRawData{tx_cmd, sizeof(tx_cmd)}, data) == ErrorCode::OK &&
               bus.kind == 2 && bus.address == 0x1e && data[0] == 0x62 &&
               (bus.last_tx == std::vector<uint8_t>{0x9F, 0x01, 0x02}));
-  TEST_ASSERT(b.MemRead(0x1234, data, op, I2C::MemAddrLength::BYTE_16) == ErrorCode::OK);
+  TEST_ASSERT(b_mem_read(0x1234, data, I2C::MemAddrLength::BYTE_16) == ErrorCode::OK);
   TEST_ASSERT(bus.address == 0x1e && bus.kind == 2 &&
               (bus.last_tx == std::vector<uint8_t>{0x12, 0x34}));
-  TEST_ASSERT(a.MemWrite(0x23, ConstRawData{data, 2}, wop) == ErrorCode::OK &&
+  TEST_ASSERT(a_mem_write(0x23, ConstRawData{data, 2}) == ErrorCode::OK &&
               bus.kind == 1 && (bus.last_prefix == std::vector<uint8_t>{0x23}) &&
               (bus.last_tx == std::vector<uint8_t>{0x62, 0x62}));
-  TEST_ASSERT(a.MemRead(0x0100, data, op, I2C::MemAddrLength::BYTE_8) ==
+  TEST_ASSERT(a_mem_read(0x0100, data, I2C::MemAddrLength::BYTE_8) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(a_mem_write(0x0100, ConstRawData{data, 2}, I2C::MemAddrLength::BYTE_8) ==
               ErrorCode::ARG_ERR);
-  TEST_ASSERT(a.MemWrite(0x0100, ConstRawData{data, 2}, wop,
-                         I2C::MemAddrLength::BYTE_8) == ErrorCode::ARG_ERR);
 
   // Verify deferred async lifetime: node mem_addr_buf_ stays valid until ISR Finish(),
   // and concurrent reuse on the same I2CDevice returns BUSY without overwriting it.
   bus.deferred = true;
-  std::atomic<Status> async_status{Status::READY};
-  ReadOperation async_op(async_status);
-  TEST_ASSERT(a.MemRead(0xAB, data, async_op, I2C::MemAddrLength::BYTE_8) ==
-                  ErrorCode::OK &&
-              async_status.load() == Status::RUNNING &&
-              (bus.last_tx == std::vector<uint8_t>{0xAB}));
-  TEST_ASSERT(a.MemWrite(0xCD, ConstRawData{tx_cmd, 1}, wop) == ErrorCode::BUSY);
+  AsyncStatus async_status;
+  async_status.MarkRunning();
+  TEST_ASSERT(
+      a.MemRead(0xAB, data, async_status.MakeCallback(), I2C::MemAddrLength::BYTE_8)
+          .Ok() &&
+      async_status.State() == DoneState::RUNNING &&
+      (bus.last_tx == std::vector<uint8_t>{0xAB}));
+  TEST_ASSERT(a.MemWrite(0xCD, ConstRawData{tx_cmd, 1}).SubmitResult() ==
+              ErrorCode::BUSY);
   bus.Finish();
-  TEST_ASSERT(async_status.load() == Status::DONE && data[0] == 0x63 &&
+  TEST_ASSERT(async_status.State() == DoneState::DONE && data[0] == 0x63 &&
               (bus.last_tx == std::vector<uint8_t>{0xAB}));
 
   // Verify I2C::WriteData convenience helper calls Write with empty prefix.
-  std::atomic<Status> wd_status{Status::READY};
-  WriteOperation wd_op(wd_status);
-  auto wd_cb = Callback<ErrorCode>::Create(
-      [](bool, WriteOperation* o, ErrorCode ec) { o->UpdateStatus(false, ec); }, &wd_op);
-  TEST_ASSERT(bus.WriteData(0x42, ConstRawData{tx_cmd, 2}, wd_cb) == ErrorCode::OK &&
+  AsyncStatus wd_status;
+  wd_status.MarkRunning();
+  TEST_ASSERT(bus.WriteData(0x42, ConstRawData{tx_cmd, 2}, wd_status.MakeCallback()) ==
+                  ErrorCode::OK &&
               bus.has_pending && bus.last_prefix.empty() &&
               (bus.last_tx == std::vector<uint8_t>{0x9F, 0x01}));
   bus.Finish();
-  TEST_ASSERT(wd_status.load() == Status::DONE);
+  TEST_ASSERT(wd_status.State() == DoneState::DONE);
 
   // Verify single-sided and zero-length WriteRead / Read / Write / MemWrite with nullptr.
   bus.deferred = false;
   const unsigned before_zero = bus.calls;
-  TEST_ASSERT(a.Read({nullptr, 0}, op) == ErrorCode::OK && bus.calls == before_zero);
-  TEST_ASSERT(a.Write({nullptr, 0}, wop) == ErrorCode::OK && bus.calls == before_zero);
-  TEST_ASSERT(a.WriteRead({nullptr, 0}, {nullptr, 0}, op) == ErrorCode::OK &&
+  TEST_ASSERT(a_read({nullptr, 0}) == ErrorCode::OK && bus.calls == before_zero);
+  TEST_ASSERT(a_write({nullptr, 0}) == ErrorCode::OK && bus.calls == before_zero);
+  TEST_ASSERT(a_write_read({nullptr, 0}, {nullptr, 0}) == ErrorCode::OK &&
               bus.calls == before_zero);
-  TEST_ASSERT(a.WriteRead({nullptr, 0}, {data, 2}, op) == ErrorCode::OK &&
+  TEST_ASSERT(a_write_read({nullptr, 0}, {data, 2}) == ErrorCode::OK &&
               bus.calls == before_zero + 1 && bus.kind == 0 && data[0] == 0x61);
-  TEST_ASSERT(a.WriteRead({tx_cmd, 2}, {nullptr, 0}, op) == ErrorCode::OK &&
+  TEST_ASSERT(a_write_read({tx_cmd, 2}, {nullptr, 0}) == ErrorCode::OK &&
               bus.calls == before_zero + 2 && bus.kind == 1 &&
               (bus.last_tx == std::vector<uint8_t>{0x9F, 0x01}));
-  TEST_ASSERT(a.MemWrite(0x55, {nullptr, 0}, wop) == ErrorCode::OK && bus.kind == 1 &&
+  TEST_ASSERT(a_mem_write(0x55, {nullptr, 0}) == ErrorCode::OK && bus.kind == 1 &&
               (bus.last_prefix == std::vector<uint8_t>{0x55}) && bus.last_tx.empty());
-  TEST_ASSERT(a.MemRead(0x56, {nullptr, 0}, op) == ErrorCode::OK && bus.kind == 1 &&
+  TEST_ASSERT(a_mem_read(0x56, {nullptr, 0}) == ErrorCode::OK && bus.kind == 1 &&
               (bus.last_prefix == std::vector<uint8_t>{0x56}) && bus.last_tx.empty());
 }
 
@@ -556,12 +725,11 @@ void TestConcurrentPublication()
     threads[i] = std::thread(
         [&, i]
         {
-          Semaphore sem;
-          ReadOperation block(sem, UINT32_MAX);
+          auto sync_rw = MakeSync(devices[i]->ReadAndWrite);
           uint8_t tx = static_cast<uint8_t>(i + 1), rx = 0;
           for (unsigned j = 0; j < 1000; ++j)
           {
-            TEST_ASSERT(devices[i]->ReadAndWrite(rx, tx, block) == ErrorCode::OK);
+            TEST_ASSERT(sync_rw(rx, tx) == ErrorCode::OK);
             TEST_ASSERT(rx == tx);
           }
         });
@@ -572,6 +740,7 @@ void TestConcurrentPublication()
   }
   TEST_ASSERT(bus.starts.load() == 4000 && bus.max_depth == 1);
 }
+
 void TestLockAdmissionAndErrorHandoff()
 {
   FakeSPI bus;
@@ -580,41 +749,28 @@ void TestLockAdmissionAndErrorHandoff()
   auto b = bus.RegisterDevice();
   auto c = bus.RegisterDevice();
   uint8_t data = 1;
-  WriteOperation none;
-  TEST_ASSERT(a.Write(data, none) == ErrorCode::OK);
+  TEST_ASSERT(a.Write(data).Ok());
   TEST_ASSERT(high_select.value);
-  auto busy = a.Lock(0);
+  auto busy = MakeSync(a.Lock, 0ms)();
   TEST_ASSERT(busy.Error() == ErrorCode::BUSY);
-  auto timed_out = b.Lock(0);
+  auto timed_out = MakeSync(b.Lock, 0ms)();
   TEST_ASSERT(timed_out.Error() == ErrorCode::TIMEOUT);
 
-  struct Context
-  {
-    BusLock* permission = nullptr;
-    unsigned calls = 0;
-    bool isr = false;
-  } ctx;
-  auto acquired = Callback<BusLock&>::Create(
-      [](bool in_isr, Context* c, BusLock& lock)
-      {
-        c->permission = &lock;
-        ++c->calls;
-        c->isr = in_isr;
-      },
-      &ctx);
-  TEST_ASSERT(c.Lock(acquired) == ErrorCode::OK);
-  TEST_ASSERT(c.Lock(acquired) == ErrorCode::BUSY);
+  LockStatus ctx;
+  TEST_ASSERT(c.Lock(ctx.MakeCallback()).Ok());
+  TEST_ASSERT(c.Lock(ctx.MakeCallback()).SubmitResult() == ErrorCode::BUSY);
   bus.Finish(ErrorCode::FAILED, true);
-  TEST_ASSERT(!high_select.value && ctx.calls == 1 && ctx.isr);
+  TEST_ASSERT(!high_select.value && ctx.calls.load() == 1U && ctx.ec == ErrorCode::OK &&
+              ctx.permission != nullptr && ctx.isr);
   // Granting a lock frees its acquisition slot, but the bus remains reserved.
-  TEST_ASSERT(a.Write(data, none) == ErrorCode::OK);
+  TEST_ASSERT(a.Write(data).Ok());
   TEST_ASSERT(bus.pending.Empty());
   FakeSPI other_bus;
   auto other = other_bus.RegisterDevice();
   TEST_ASSERT(ctx.permission->Migrate(other) == ErrorCode::ARG_ERR);
   TEST_ASSERT(ctx.permission->Migrate(a) == ErrorCode::BUSY);
   TEST_ASSERT(ctx.permission->Migrate(b) == ErrorCode::OK);
-  TEST_ASSERT(b.Write(data, none, ctx.permission) == ErrorCode::OK);
+  TEST_ASSERT(b.Write(data, {}, ctx.permission).Ok());
   bus.Finish(ErrorCode::FAILED);
   ctx.permission->Unlock(true);
   TEST_ASSERT(!bus.pending.Empty());
@@ -622,31 +778,44 @@ void TestLockAdmissionAndErrorHandoff()
   TEST_ASSERT(!high_select.value);
 }
 
-void TestAdmissionDoesNotTouchRejectedOperation()
+void TestAdmissionDoesNotTouchRejectedRequest()
 {
   FakeSPI bus;
   auto a = bus.RegisterDevice();
   uint8_t data = 5;
-  std::atomic<Status> first_status{Status::READY}, rejected_status{Status::READY};
-  WriteOperation first(first_status), rejected(rejected_status);
-  TEST_ASSERT(a.Write(data, first) == ErrorCode::OK);
-  TEST_ASSERT(a.Write(data, rejected) == ErrorCode::BUSY);
-  TEST_ASSERT(rejected_status.load() == Status::READY);
+  AsyncStatus first_status, rejected_status;
+  first_status.MarkRunning();
+  auto rejected_cb = rejected_status.MakeCallback();
+
+  TEST_ASSERT(a.Write(data, first_status.MakeCallback()).Ok());
+  auto busy_req = a.Write(data, rejected_cb);
+  TEST_ASSERT(!busy_req.Ok() && busy_req.SubmitResult() == ErrorCode::BUSY);
+  TEST_ASSERT(rejected_status.State() == DoneState::READY &&
+              rejected_status.calls.load() == 0U);
+  busy_req.Cancel();
   bus.Finish();
-  TEST_ASSERT(first_status.load() == Status::DONE);
-  TEST_ASSERT(a.Read({nullptr, 1}, rejected) == ErrorCode::ARG_ERR);
-  TEST_ASSERT(rejected_status.load() == Status::READY);
-  TEST_ASSERT(a.Transfer(false, 1, rejected, nullptr) == ErrorCode::ARG_ERR);
-  auto guard = a.Lock(0);
+  TEST_ASSERT(first_status.State() == DoneState::DONE);
+
+  auto arg_req = a.Read({nullptr, 1}, rejected_cb);
+  TEST_ASSERT(!arg_req.Ok() && arg_req.SubmitResult() == ErrorCode::ARG_ERR);
+  TEST_ASSERT(rejected_status.State() == DoneState::READY &&
+              rejected_status.calls.load() == 0U);
+  arg_req.Cancel();
+
+  auto null_lock_req = a.Transfer(false, 1, rejected_cb, nullptr);
+  TEST_ASSERT(!null_lock_req.Ok() && null_lock_req.SubmitResult() == ErrorCode::ARG_ERR);
+  TEST_ASSERT(rejected_status.calls.load() == 0U);
+
+  auto guard = MakeSync(a.Lock, 0ms)();
   TEST_ASSERT(guard.Error() == ErrorCode::OK);
-  TEST_ASSERT(a.Transfer(false, 65, rejected, guard.GetLock()) == ErrorCode::SIZE_ERR);
-  TEST_ASSERT(rejected_status.load() == Status::READY);
+  auto size_req = a.Transfer(false, 65, rejected_cb, guard.GetLock());
+  TEST_ASSERT(!size_req.Ok() && size_req.SubmitResult() == ErrorCode::SIZE_ERR);
+  TEST_ASSERT(rejected_status.State() == DoneState::READY &&
+              rejected_status.calls.load() == 0U);
   guard.Unlock();
+
   bus.deferred = false;
-  Semaphore sem;
-  WriteOperation zero_timeout(sem, 0);
-  TEST_ASSERT(a.Write(data, zero_timeout) == ErrorCode::OK);
-  TEST_ASSERT(sem.Value() == 0);
+  TEST_ASSERT(MakeSync(a.Write, 0ms)(data) == ErrorCode::OK);
 }
 
 void TestRawBufferAndManualSelect()
@@ -656,7 +825,7 @@ void TestRawBufferAndManualSelect()
   FakeGPIO other_cs;
   auto dev = bus.RegisterDevice(&cs);
   auto other = bus.RegisterDevice(&other_cs);
-  auto guard = dev.Lock(10);
+  auto guard = MakeSync(dev.Lock, 10ms)();
   TEST_ASSERT(guard.Error() == ErrorCode::OK);
   auto* lock = guard.GetLock();
   TEST_ASSERT(lock != nullptr);
@@ -687,21 +856,20 @@ void TestRawBufferAndManualSelect()
   cs.edges.clear();
   uint8_t w = 0x55;
   uint8_t r = 0x00;
-  std::atomic<Status> w_status{Status::READY};
-  std::atomic<Status> r_status{Status::READY};
-  WriteOperation w_op(w_status);
-  ReadOperation r_op(r_status);
+  AsyncStatus w_status, r_status;
+  w_status.MarkRunning();
+  r_status.MarkRunning();
   TEST_ASSERT(dev.Select(lock) == ErrorCode::OK && cs.edges.size() == 1 && !cs.value);
-  TEST_ASSERT(dev.Write(w, w_op, lock) == ErrorCode::OK && cs.edges.size() == 1);
+  TEST_ASSERT(dev.Write(w, w_status.MakeCallback(), lock).Ok() && cs.edges.size() == 1);
   TEST_ASSERT(dev.Select(lock) == ErrorCode::BUSY);
   TEST_ASSERT(dev.Deselect(lock) == ErrorCode::BUSY);
   TEST_ASSERT(lock->Migrate(other) == ErrorCode::BUSY);
   bus.Finish();
-  TEST_ASSERT(w_status.load() == Status::DONE && cs.edges.size() == 1 && !cs.value);
+  TEST_ASSERT(w_status.State() == DoneState::DONE && cs.edges.size() == 1 && !cs.value);
   TEST_ASSERT(lock->Migrate(other) == ErrorCode::BUSY);
-  TEST_ASSERT(dev.Read(r, r_op, lock) == ErrorCode::OK && cs.edges.size() == 1);
+  TEST_ASSERT(dev.Read(r, r_status.MakeCallback(), lock).Ok() && cs.edges.size() == 1);
   bus.Finish();
-  TEST_ASSERT(r_status.load() == Status::DONE && r == 0x5a && cs.edges.size() == 1 &&
+  TEST_ASSERT(r_status.State() == DoneState::DONE && r == 0x5a && cs.edges.size() == 1 &&
               !cs.value);
   TEST_ASSERT(dev.Deselect(lock) == ErrorCode::OK && cs.edges.size() == 2 && cs.value);
   TEST_ASSERT((cs.edges == std::vector<bool>{false, true}));
@@ -709,35 +877,34 @@ void TestRawBufferAndManualSelect()
   guard.Unlock();
 
   // Auto-release CS on Unlock() while idle or with an active transfer in flight.
-  auto g1 = dev.Lock(10);
+  auto g1 = MakeSync(dev.Lock, 10ms)();
   TEST_ASSERT(g1.Error() == ErrorCode::OK);
   TEST_ASSERT(dev.Select(g1.GetLock()) == ErrorCode::OK && !cs.value);
   g1.Unlock();
   TEST_ASSERT(cs.value);
 
-  auto g2 = dev.Lock(10);
+  auto g2 = MakeSync(dev.Lock, 10ms)();
   TEST_ASSERT(g2.Error() == ErrorCode::OK);
-  std::atomic<Status> active_status{Status::READY};
-  std::atomic<Status> other_status{Status::READY};
-  WriteOperation active_op(active_status);
-  WriteOperation other_op(other_status);
+  AsyncStatus active_status, other_status;
+  active_status.MarkRunning();
+  other_status.MarkRunning();
   uint8_t other_byte = 0x7e;
   other_cs.edges.clear();
   const unsigned base_starts = bus.starts.load(std::memory_order_acquire);
   TEST_ASSERT(dev.Select(g2.GetLock()) == ErrorCode::OK && !cs.value);
-  TEST_ASSERT(dev.Write(w, active_op, g2.GetLock()) == ErrorCode::OK);
+  TEST_ASSERT(dev.Write(w, active_status.MakeCallback(), g2.GetLock()).Ok());
   g2.Unlock();
   // Concurrent submission after Unlock() forces Service() while active transfer is
   // still in flight; CS must stay asserted until physical completion.
-  TEST_ASSERT(other.Write(other_byte, other_op) == ErrorCode::OK);
+  TEST_ASSERT(other.Write(other_byte, other_status.MakeCallback()).Ok());
   TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == base_starts + 1U &&
               !cs.value && other_cs.value);
   bus.Finish();  // Active dev finishes -> Unlock releases CS -> queued other runs.
-  TEST_ASSERT(active_status.load() == Status::DONE && cs.value);
+  TEST_ASSERT(active_status.State() == DoneState::DONE && cs.value);
   TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == base_starts + 2U &&
               !other_cs.value);
   bus.Finish();
-  TEST_ASSERT(other_status.load() == Status::DONE && other_cs.value);
+  TEST_ASSERT(other_status.State() == DoneState::DONE && other_cs.value);
   // Out-of-contract negative check: verify stale BusLock* rejection once bus is free.
   TEST_ASSERT(dev.Select(lock) == ErrorCode::ARG_ERR);
 }
@@ -748,24 +915,20 @@ void TestRepeatedCancelAndSlotReuse()
   auto active = bus.RegisterDevice();
   auto pending = bus.RegisterDevice();
   uint8_t data = 1;
-  WriteOperation none;
-  Semaphore sem;
-  WriteOperation block(sem, 0);
-  TEST_ASSERT(active.Write(data, none) == ErrorCode::OK);
+  auto sync_write = MakeSync(pending.Write, 0ms);
+  TEST_ASSERT(active.Write(data).Ok());
   for (unsigned i = 0; i < 2000; ++i)
   {
-    // Every call reuses the same stack and semaphore; canceled requests must leave
+    // Every call reuses the same wrapper and core; canceled requests must leave
     // neither a callback nor a permit capable of satisfying a future request.
-    TEST_ASSERT(pending.Write(data, block) == ErrorCode::TIMEOUT);
-    TEST_ASSERT(sem.Value() == 0);
+    TEST_ASSERT(sync_write(data) == ErrorCode::TIMEOUT);
   }
   bus.Finish();
   TEST_ASSERT(bus.starts.load() == 1);
   bus.deferred = false;
   for (unsigned i = 0; i < 100; ++i)
   {
-    TEST_ASSERT(pending.Write(data, block) == ErrorCode::OK);
-    TEST_ASSERT(sem.Value() == 0);
+    TEST_ASSERT(sync_write(data) == ErrorCode::OK);
   }
 }
 
@@ -782,15 +945,14 @@ void TestConcurrentLockScopes()
     threads[i] = std::thread(
         [&, i]
         {
-          Semaphore semaphore;
-          ReadOperation operation(semaphore, UINT32_MAX);
+          auto sync_lock = MakeSync(devices[i]->Lock);
+          auto sync_rw = MakeSync(devices[i]->ReadAndWrite);
           uint8_t tx = static_cast<uint8_t>(i + 9), rx = 0;
           for (unsigned j = 0; j < 500; ++j)
           {
-            auto guard = devices[i]->Lock(UINT32_MAX);
+            auto guard = sync_lock();
             TEST_ASSERT(guard.Error() == ErrorCode::OK);
-            TEST_ASSERT(devices[i]->ReadAndWrite(rx, tx, operation, guard.GetLock()) ==
-                        ErrorCode::OK);
+            TEST_ASSERT(sync_rw(rx, tx, guard.GetLock()) == ErrorCode::OK);
             TEST_ASSERT(rx == tx);
           }
         });
@@ -806,25 +968,25 @@ void TestMigrateLeavesOrdinarySourceRequestPending()
 {
   FakeSPI bus;
   auto a = bus.RegisterDevice(), b = bus.RegisterDevice();
-  auto guard = a.Lock(10);
+  auto guard = MakeSync(a.Lock, 10ms)();
   TEST_ASSERT(guard.Error() == ErrorCode::OK);
   uint8_t old_data = 1, owned_data = 2;
-  std::atomic<Status> status{Status::READY};
-  WriteOperation ordinary(status), none;
-  TEST_ASSERT(a.Write(old_data, ordinary) == ErrorCode::OK);
+  AsyncStatus status;
+  status.MarkRunning();
+  TEST_ASSERT(a.Write(old_data, status.MakeCallback()).Ok());
   // Another caller's normal request may wait on the old anchor. It does not
   // prevent the holder moving to an idle target and must not be overwritten.
   TEST_ASSERT(guard.GetLock()->Migrate(b) == ErrorCode::OK);
-  TEST_ASSERT(b.Write(owned_data, none, guard.GetLock()) == ErrorCode::OK);
+  TEST_ASSERT(b.Write(owned_data, {}, guard.GetLock()).Ok());
   bus.Finish();
-  TEST_ASSERT(status.load() == Status::RUNNING);
+  TEST_ASSERT(status.State() == DoneState::RUNNING);
   guard.Unlock();
   bus.Finish();
-  TEST_ASSERT(status.load() == Status::DONE);
+  TEST_ASSERT(status.State() == DoneState::DONE && status.ec == ErrorCode::OK);
   TEST_ASSERT((bus.order == std::vector<uint8_t>{2, 1}));
 }
 
-void TestOperationModeValidationAndNone()
+void TestEmptyCallbackAndLockValidation()
 {
   FakeSPI bus;
   FakeGPIO cs_a, cs_b;
@@ -832,48 +994,280 @@ void TestOperationModeValidationAndNone()
   auto b = bus.RegisterDevice(&cs_b);
   uint8_t tx = 0x33;
 
-  // Invalid operation mode enum value must reject without claiming slot or starting bus.
-  WriteOperation invalid_op;
-  invalid_op.type = static_cast<WriteOperation::OperationType>(99);
-  TEST_ASSERT(a.Write(tx, invalid_op) == ErrorCode::ARG_ERR);
+  // Empty lock callback must reject without claiming slot or starting bus.
+  TEST_ASSERT(a.Lock({}).SubmitResult() == ErrorCode::ARG_ERR);
   TEST_ASSERT(bus.starts.load() == 0 && cs_a.value);
 
-  // BLOCK/POLLING/CALLBACK with null notification targets must return ARG_ERR.
-  WriteOperation null_sem_block;
-  null_sem_block.type = WriteOperation::OperationType::BLOCK;
-  null_sem_block.data.sem_info.sem = nullptr;
-  TEST_ASSERT(a.Write(tx, null_sem_block) == ErrorCode::ARG_ERR);
-
-  Semaphore sem;
-  WriteOperation isr_block(sem, 0);
-  TEST_ASSERT(a.Write(tx, isr_block, nullptr, true) == ErrorCode::ARG_ERR);
-
-  WriteOperation null_poll;
-  null_poll.type = WriteOperation::OperationType::POLLING;
-  null_poll.data.status = nullptr;
-  TEST_ASSERT(a.Write(tx, null_poll) == ErrorCode::ARG_ERR);
-
-  WriteOperation null_cb;
-  null_cb.type = WriteOperation::OperationType::CALLBACK;
-  null_cb.data.callback = nullptr;
-  TEST_ASSERT(a.Write(tx, null_cb) == ErrorCode::ARG_ERR);
-
-  // NONE runs full transfer, restores CS inactive, releases slot, and advances RR.
-  WriteOperation none;
-  std::atomic<Status> b_status{Status::READY};
-  WriteOperation b_op(b_status);
-  TEST_ASSERT(a.Write(tx, none) == ErrorCode::OK);
+  // Empty transfer callback runs full transfer, restores CS, releases slot, advances RR.
+  AsyncStatus b_status;
+  b_status.MarkRunning();
+  TEST_ASSERT(a.Write(tx).Ok());
   TEST_ASSERT(!cs_a.value && bus.starts.load() == 1);
-  TEST_ASSERT(b.Write(tx, b_op) == ErrorCode::OK);
+  TEST_ASSERT(b.Write(tx, b_status.MakeCallback()).Ok());
   bus.Finish();
   TEST_ASSERT(cs_a.value && !cs_b.value && bus.starts.load() == 2);
   bus.Finish();
-  TEST_ASSERT(cs_b.value && b_status.load() == Status::DONE);
+  TEST_ASSERT(cs_b.value && b_status.State() == DoneState::DONE);
 
-  // Reusing device after NONE succeeds cleanly.
-  TEST_ASSERT(a.Write(tx, none) == ErrorCode::OK);
+  // Reusing device after empty-callback request succeeds cleanly.
+  TEST_ASSERT(a.Write(tx).Ok());
   bus.Finish();
   TEST_ASSERT(cs_a.value && bus.starts.load() == 3);
+}
+
+void TestAsyncRequestCancelPending()
+{
+  FakeSPI bus;
+  FakeGPIO cs_a, cs_b;
+  auto a = bus.RegisterDevice(&cs_a);
+  auto b = bus.RegisterDevice(&cs_b);
+  auto c = bus.RegisterDevice();
+  uint8_t tx_a = 0x11, tx_b = 0x22;
+
+  // Default receipt is inert EMPTY; Cancel() is a safe no-op.
+  AsyncRequest empty_req{};
+  TEST_ASSERT(!empty_req.Ok() && empty_req.SubmitResult() == ErrorCode::EMPTY);
+  empty_req.Cancel(CancelReason::ABORTED);
+  empty_req.Cancel(CancelReason::TIMEOUT, true);
+
+  // Start an active request on a; cancelling an ACTIVE request must be a no-op.
+  AsyncStatus st_a;
+  st_a.MarkRunning();
+  auto req_a = a.Write(tx_a, st_a.MakeCallback());
+  TEST_ASSERT(req_a.Ok() && bus.starts.load() == 1 && !cs_a.value);
+  req_a.Cancel(CancelReason::ABORTED);
+  req_a.Cancel(CancelReason::TIMEOUT, true);
+  TEST_ASSERT(st_a.State() == DoneState::RUNNING && st_a.calls.load() == 0U);
+
+  // Cancel PENDING transfer with ABORTED.
+  AsyncStatus st_b;
+  st_b.MarkRunning();
+  auto req_b = b.Write(tx_b, st_b.MakeCallback());
+  TEST_ASSERT(req_b.Ok() && bus.starts.load() == 1 && cs_b.value);
+  req_b.Cancel(CancelReason::ABORTED);
+  TEST_ASSERT(st_b.calls.load() == 1U && st_b.ec == ErrorCode::ABORTED && !st_b.isr &&
+              cs_b.value);
+  // Repeating cancel on an already-cancelled request must be a no-op.
+  req_b.Cancel(CancelReason::TIMEOUT, true);
+  TEST_ASSERT(st_b.calls.load() == 1U && st_b.ec == ErrorCode::ABORTED);
+
+  // Slot b is immediately reusable; cancel PENDING transfer with TIMEOUT + in_isr.
+  st_b.Reset();
+  st_b.MarkRunning();
+  auto req_b2 = b.Write(tx_b, st_b.MakeCallback());
+  TEST_ASSERT(req_b2.Ok());
+  req_b2.Cancel(CancelReason::TIMEOUT, true);
+  TEST_ASSERT(st_b.calls.load() == 1U && st_b.ec == ErrorCode::TIMEOUT && st_b.isr &&
+              cs_b.value);
+
+  // Convenience overload Cancel(bool in_isr) defaults to ABORTED.
+  st_b.Reset();
+  st_b.MarkRunning();
+  auto req_b3 = b.Write(tx_b, st_b.MakeCallback());
+  TEST_ASSERT(req_b3.Ok());
+  req_b3.Cancel(true);
+  TEST_ASSERT(st_b.calls.load() == 1U && st_b.ec == ErrorCode::ABORTED && st_b.isr);
+
+  // Cancel PENDING lock requests with ABORTED and TIMEOUT.
+  LockStatus lk_c;
+  auto lock_req1 = c.Lock(lk_c.MakeCallback());
+  TEST_ASSERT(lock_req1.Ok());
+  lock_req1.Cancel(CancelReason::TIMEOUT);
+  TEST_ASSERT(lk_c.calls.load() == 1U && lk_c.ec == ErrorCode::TIMEOUT &&
+              lk_c.permission == nullptr);
+
+  lk_c.Reset();
+  auto lock_req2 = c.Lock(lk_c.MakeCallback());
+  TEST_ASSERT(lock_req2.Ok());
+  lock_req2.Cancel(CancelReason::ABORTED, true);
+  TEST_ASSERT(lk_c.calls.load() == 1U && lk_c.ec == ErrorCode::ABORTED &&
+              lk_c.permission == nullptr && lk_c.isr);
+
+  // Submit a third lock request and let a finish; c must receive the lock cleanly.
+  lk_c.Reset();
+  auto lock_req3 = c.Lock(lk_c.MakeCallback());
+  TEST_ASSERT(lock_req3.Ok());
+  bus.Finish();
+  TEST_ASSERT(st_a.State() == DoneState::DONE && st_a.ec == ErrorCode::OK && cs_a.value);
+  TEST_ASSERT(bus.starts.load() == 1);
+  TEST_ASSERT(lk_c.calls.load() == 1U && lk_c.ec == ErrorCode::OK &&
+              lk_c.permission != nullptr);
+  lk_c.permission->Unlock();
+
+  // Inline completion returns a receipt where Cancel() is a safe no-op.
+  bus.deferred = false;
+  AsyncStatus st_inline;
+  auto inline_req = a.Write(tx_a, st_inline.MakeCallback());
+  TEST_ASSERT(inline_req.Ok() && st_inline.calls.load() == 1U &&
+              st_inline.ec == ErrorCode::OK);
+  inline_req.Cancel(CancelReason::ABORTED);
+  TEST_ASSERT(st_inline.calls.load() == 1U && st_inline.ec == ErrorCode::OK);
+}
+
+void TestStaleTicketNoCancelOfNewerRequest()
+{
+  FakeSPI bus;
+  auto a = bus.RegisterDevice();
+  auto b = bus.RegisterDevice();
+  uint8_t tx_a = 1, tx1 = 2, tx2 = 3;
+
+  // 1. Cancel-then-reuse: stale req1 must not cancel PENDING req2 on the same node.
+  TEST_ASSERT(a.Write(tx_a).Ok());
+  AsyncStatus st1, st2;
+  st1.MarkRunning();
+  auto req1 = b.Write(tx1, st1.MakeCallback());
+  TEST_ASSERT(req1.Ok());
+  req1.Cancel(CancelReason::ABORTED);
+  TEST_ASSERT(st1.calls.load() == 1U && st1.ec == ErrorCode::ABORTED);
+
+  st2.MarkRunning();
+  auto req2 = b.Write(tx2, st2.MakeCallback());
+  TEST_ASSERT(req2.Ok());
+  req1.Cancel(CancelReason::TIMEOUT);
+  TEST_ASSERT(st1.calls.load() == 1U);
+  TEST_ASSERT(st2.calls.load() == 0U && st2.State() == DoneState::RUNNING);
+
+  bus.Finish();  // a finishes, b req2 starts
+  TEST_ASSERT(bus.starts.load() == 2);
+  bus.Finish();  // b req2 finishes
+  TEST_ASSERT(st2.calls.load() == 1U && st2.ec == ErrorCode::OK);
+
+  // 2. Complete-then-reuse: stale completed req2 must not cancel newer PENDING req3.
+  TEST_ASSERT(a.Write(tx_a).Ok());
+  AsyncStatus st3;
+  st3.MarkRunning();
+  auto req3 = b.Write(tx2, st3.MakeCallback());
+  TEST_ASSERT(req3.Ok());
+  req2.Cancel(CancelReason::ABORTED);
+  TEST_ASSERT(st2.calls.load() == 1U && st2.ec == ErrorCode::OK);
+  TEST_ASSERT(st3.calls.load() == 0U && st3.State() == DoneState::RUNNING);
+  bus.Finish();
+  bus.Finish();
+  TEST_ASSERT(st3.calls.load() == 1U && st3.ec == ErrorCode::OK);
+
+  // 3. Cross-kind reuse (Lock -> Transfer) on same node: stale lock ticket is inert.
+  TEST_ASSERT(a.Write(tx_a).Ok());
+  LockStatus lk_st;
+  auto stale_lock = b.Lock(lk_st.MakeCallback());
+  TEST_ASSERT(stale_lock.Ok());
+  stale_lock.Cancel(CancelReason::ABORTED);
+  TEST_ASSERT(lk_st.calls.load() == 1U && lk_st.ec == ErrorCode::ABORTED);
+
+  AsyncStatus st4;
+  st4.MarkRunning();
+  auto req4 = b.Write(tx1, st4.MakeCallback());
+  TEST_ASSERT(req4.Ok());
+  stale_lock.Cancel(CancelReason::TIMEOUT);
+  TEST_ASSERT(lk_st.calls.load() == 1U && st4.calls.load() == 0U);
+  bus.Finish();
+  bus.Finish();
+  TEST_ASSERT(st4.calls.load() == 1U && st4.ec == ErrorCode::OK);
+
+  // 4. Repeated stale-ticket sweep: keep every older ticket and fire it after new submit.
+  TEST_ASSERT(a.Write(tx_a).Ok());
+  std::vector<AsyncRequest> stale_tickets;
+  stale_tickets.reserve(64);
+  for (unsigned i = 0; i < 64; ++i)
+  {
+    AsyncStatus prev_st;
+    prev_st.MarkRunning();
+    auto req = b.Write(tx1, prev_st.MakeCallback());
+    TEST_ASSERT(req.Ok());
+    for (const auto& old : stale_tickets)
+    {
+      old.Cancel(CancelReason::TIMEOUT);
+    }
+    TEST_ASSERT(prev_st.calls.load() == 0U && prev_st.State() == DoneState::RUNNING);
+    req.Cancel(CancelReason::ABORTED);
+    TEST_ASSERT(prev_st.calls.load() == 1U && prev_st.ec == ErrorCode::ABORTED);
+    stale_tickets.push_back(req);
+  }
+  bus.Finish();
+}
+
+void TestInvalidTimeoutBeforeSubmit()
+{
+  const std::array<std::chrono::milliseconds, 4> invalid_timeouts{
+      -1ms, -100ms, std::chrono::milliseconds{UINT32_MAX},
+      std::chrono::milliseconds{static_cast<int64_t>(UINT32_MAX) + 1}};
+
+  // SPI ops (default invalid policy + WithTimeout override) must fail before submit.
+  FakeSPI spi_bus;
+  FakeGPIO cs;
+  auto spi_a = spi_bus.RegisterDevice(&cs);
+  auto spi_b = spi_bus.RegisterDevice();
+  uint8_t tx = 0x42, rx = 0;
+
+  for (const auto bad : invalid_timeouts)
+  {
+    TEST_ASSERT(MakeSync(spi_a.Read, bad)(rx) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(spi_a.Write, bad)(tx) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(spi_a.ReadAndWrite, bad)(rx, tx) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(spi_a.Read).WithTimeout(bad, rx) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(spi_a.Write).WithTimeout(bad, tx) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(spi_a.ReadAndWrite).WithTimeout(bad, rx, tx) ==
+                ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(spi_a.Transfer, bad)(false, 1) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(spi_a.Transfer).WithTimeout(bad, false, 1) ==
+                ErrorCode::ARG_ERR);
+    auto g1 = MakeSync(spi_a.Lock, bad)();
+    TEST_ASSERT(g1.Error() == ErrorCode::ARG_ERR && g1.GetLock() == nullptr);
+    auto g2 = MakeSync(spi_a.Lock).WithTimeout(bad);
+    TEST_ASSERT(g2.Error() == ErrorCode::ARG_ERR && g2.GetLock() == nullptr);
+  }
+  TEST_ASSERT(spi_bus.starts.load() == 0 && cs.value);
+
+  // Even when Transfer size is invalid (SIZE_ERR), invalid timeout rejects first.
+  auto check_guard = MakeSync(spi_a.Lock, 0ms)();
+  TEST_ASSERT(check_guard.Error() == ErrorCode::OK);
+  TEST_ASSERT(MakeSync(spi_a.Transfer, -1ms)(false, 65, check_guard.GetLock()) ==
+              ErrorCode::ARG_ERR);
+  TEST_ASSERT(MakeSync(spi_a.Transfer)
+                  .WithTimeout(std::chrono::milliseconds{UINT32_MAX}, false, 65,
+                               check_guard.GetLock()) == ErrorCode::ARG_ERR);
+  check_guard.Unlock();
+
+  // Even while another device holds the bus, invalid timeout returns ARG_ERR (not
+  // TIMEOUT).
+  TEST_ASSERT(spi_b.Write(tx).Ok());
+  TEST_ASSERT(MakeSync(spi_a.Write, -1ms)(tx) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(
+      MakeSync(spi_a.Write).WithTimeout(std::chrono::milliseconds{UINT32_MAX}, tx) ==
+      ErrorCode::ARG_ERR);
+  TEST_ASSERT(MakeSync(spi_a.Lock, -1ms)().Error() == ErrorCode::ARG_ERR);
+  // Valid 0ms timeout actually submits and reports TIMEOUT against the busy bus.
+  TEST_ASSERT(MakeSync(spi_a.Write, 0ms)(tx) == ErrorCode::TIMEOUT);
+  spi_bus.Finish();
+
+  // Even when the same device slot is BUSY, invalid timeout returns ARG_ERR (not BUSY).
+  TEST_ASSERT(spi_a.Write(tx).Ok());
+  TEST_ASSERT(MakeSync(spi_a.Write, -1ms)(tx) == ErrorCode::ARG_ERR);
+  TEST_ASSERT(
+      MakeSync(spi_a.Lock).WithTimeout(std::chrono::milliseconds{UINT32_MAX}).Error() ==
+      ErrorCode::ARG_ERR);
+  spi_bus.Finish();
+
+  // I2C ops (default invalid policy + WithTimeout override) must fail before submit.
+  FakeI2C i2c_bus;
+  auto i2c_dev = i2c_bus.RegisterDevice(0x68);
+  uint8_t buf[2]{0x10, 0x20};
+  for (const auto bad : invalid_timeouts)
+  {
+    TEST_ASSERT(MakeSync(i2c_dev.Read, bad)(buf) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(i2c_dev.Write, bad)(buf) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(i2c_dev.WriteRead, bad)(buf, buf) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(i2c_dev.MemRead, bad)(0x01, buf) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(i2c_dev.MemWrite, bad)(0x01, buf) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(i2c_dev.Read).WithTimeout(bad, buf) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(i2c_dev.Write).WithTimeout(bad, buf) == ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(i2c_dev.WriteRead).WithTimeout(bad, buf, buf) ==
+                ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(i2c_dev.MemRead).WithTimeout(bad, 0x01, buf) ==
+                ErrorCode::ARG_ERR);
+    TEST_ASSERT(MakeSync(i2c_dev.MemWrite).WithTimeout(bad, 0x01, buf) ==
+                ErrorCode::ARG_ERR);
+  }
+  TEST_ASSERT(i2c_bus.calls == 0);
 }
 
 void TestDoubleBufferConfigValidation()
@@ -910,16 +1304,16 @@ void TestSameNodePendingAndConcurrentRegister()
     FakeGPIO cs_a, cs_b;
     auto a = bus.RegisterDevice(&cs_a);
     auto b = bus.RegisterDevice(&cs_b);
-    auto guard = a.Lock(10);
+    auto guard = MakeSync(a.Lock, 10ms)();
     TEST_ASSERT(guard.Error() == ErrorCode::OK);
     auto* lock = guard.GetLock();
     TEST_ASSERT(a.Select(lock) == ErrorCode::OK && !cs_a.value);
 
     uint8_t ord_tx = 0x11;
-    std::atomic<Status> ord_status{Status::READY};
-    WriteOperation ord_op(ord_status);
-    TEST_ASSERT(a.Write(ord_tx, ord_op) == ErrorCode::OK);
-    TEST_ASSERT(ord_status.load() == Status::RUNNING && !cs_a.value);
+    AsyncStatus ord_status;
+    ord_status.MarkRunning();
+    TEST_ASSERT(a.Write(ord_tx, ord_status.MakeCallback()).Ok());
+    TEST_ASSERT(ord_status.State() == DoneState::RUNNING && !cs_a.value);
     TEST_ASSERT(a.Deselect(lock) == ErrorCode::OK && cs_a.value);
     TEST_ASSERT(lock->Migrate(b) == ErrorCode::OK);
     TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == 0U);
@@ -927,7 +1321,7 @@ void TestSameNodePendingAndConcurrentRegister()
     guard.Unlock();
     TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == 1U && !cs_a.value);
     bus.Finish();
-    TEST_ASSERT(ord_status.load() == Status::DONE && cs_a.value);
+    TEST_ASSERT(ord_status.State() == DoneState::DONE && cs_a.value);
   }
 
   // 2. Sequential/concurrent RegisterDevice() while another device actively runs
@@ -944,8 +1338,7 @@ void TestSameNodePendingAndConcurrentRegister()
           uint8_t rx = 0;
           while (!stop.load(std::memory_order_acquire))
           {
-            ReadOperation op;
-            a.ReadAndWrite(rx, tx, op);
+            (void)a.ReadAndWrite(rx, tx);
           }
         });
 
@@ -956,14 +1349,14 @@ void TestSameNodePendingAndConcurrentRegister()
       created.push_back(bus.RegisterDevice());
       uint8_t tx = static_cast<uint8_t>(i + 1);
       uint8_t rx = 0;
-      std::atomic<Status> st{Status::READY};
-      ReadOperation op(st);
-      TEST_ASSERT(created.back().ReadAndWrite(rx, tx, op) == ErrorCode::OK);
-      while (st.load(std::memory_order_acquire) == Status::RUNNING)
+      AsyncStatus st;
+      st.MarkRunning();
+      TEST_ASSERT(created.back().ReadAndWrite(rx, tx, st.MakeCallback()).Ok());
+      while (st.State() == DoneState::RUNNING)
       {
         std::this_thread::yield();
       }
-      TEST_ASSERT(st.load(std::memory_order_acquire) == Status::DONE && rx == tx);
+      TEST_ASSERT(st.State() == DoneState::DONE && rx == tx);
     }
 
     stop.store(true, std::memory_order_release);
@@ -1009,12 +1402,15 @@ void test_bus()
   TestI2CAddressAndMemory();
   TestConcurrentPublication();
   TestLockAdmissionAndErrorHandoff();
-  TestAdmissionDoesNotTouchRejectedOperation();
+  TestAdmissionDoesNotTouchRejectedRequest();
   TestRawBufferAndManualSelect();
   TestRepeatedCancelAndSlotReuse();
   TestConcurrentLockScopes();
   TestMigrateLeavesOrdinarySourceRequestPending();
-  TestOperationModeValidationAndNone();
+  TestEmptyCallbackAndLockValidation();
+  TestAsyncRequestCancelPending();
+  TestStaleTicketNoCancelOfNewerRequest();
+  TestInvalidTimeoutBeforeSubmit();
   TestDoubleBufferConfigValidation();
   TestSameNodePendingAndConcurrentRegister();
   TestSpiCalcPrescalerMinBound();

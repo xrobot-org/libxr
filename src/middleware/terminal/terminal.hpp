@@ -11,7 +11,6 @@
 
 #include "libxr_rw.hpp"
 #include "ramfs.hpp"
-#include "semaphore.hpp"
 
 namespace LibXR
 {
@@ -91,8 +90,36 @@ class Terminal
   };
 
   /**
-   * @brief 初始化终端的文件系统和读写端口
-   *        / Initialize the terminal filesystem and ports.
+   * @brief 轮询读状态 / Polling read completion state.
+   */
+  enum class ReadState : uint32_t
+  {
+    READY = 0U,    ///< 尚未发起读请求 / No read request has been started yet.
+    RUNNING = 1U,  ///< 读请求在途 / A read request is in flight.
+    DONE = 2U,     ///< 读请求成功完成 / The read request completed successfully.
+    ERROR = 3U     ///< 读请求失败、被拒绝或已取消 / Read failed, rejected, or cancelled.
+  };
+
+  /**
+   * @brief 异步读完成回调 / Async read completion callback.
+   *
+   * 将异步读完成结果发布到 `read_state_`。
+   * Publishes the async read completion outcome to `read_state_`.
+   * @param self 终端实例 / Terminal instance.
+   * @param result 读操作完成结果 / Read completion result.
+   */
+  static void OnReadComplete(bool, Terminal* self, ErrorCode result) noexcept
+  {
+    self->read_state_.store(
+        (result == ErrorCode::OK) ? ReadState::DONE : ReadState::ERROR,
+        std::memory_order_release);
+  }
+
+  /**
+   * @brief 初始化终端 / Initialize the terminal.
+   *
+   * 初始化终端的文件系统和读写端口。
+   * Initializes the terminal filesystem and read/write ports.
    * @param ramfs 关联的文件系统 / Associated filesystem.
    * @param current_dir 当前目录，默认根目录 / Current directory; defaults to the root.
    * @param read_port 读端口，默认标准输入 / Read port; defaults to standard input.
@@ -109,11 +136,13 @@ class Terminal
   Terminal(LibXR::RamFS& ramfs, RamFS::Dir* current_dir = nullptr,
            ReadPort* read_port = STDIO::read_, WritePort* write_port = STDIO::write_,
            Mode mode = Mode::CRLF)
-      : read_status_(ReadOperation::OperationPollingStatus::READY),
+      : read_state_(ReadState::READY),
+        read_cb_(Callback<ErrorCode>::Create(&OnReadComplete, this)),
+        read_req_{},
         mode_(mode),
         read_port_(read_port),
         write_port_(write_port),
-        write_stream_(write_port_, WriteOperation()),
+        write_stream_(write_port_),
         ramfs_(ramfs),
         current_dir_(current_dir ? current_dir : &ramfs_.root_)
   {
@@ -140,16 +169,22 @@ class Terminal
   }
 
   /**
-   * @brief 销毁终端并在持有写锁时解绑 `STDIO::write_stream_` / Destroy the terminal and
-   *        unbind `STDIO::write_stream_` under the write mutex when still bound
-   * @pre 销毁前须停止 `ThreadFun()` / `TaskFun()`，确保没有仍引用 `read_status_` 的在途
-   *      读请求，且没有外部并发访问本终端或与外部测试重绑 `STDIO::write_mutex_` 竞争。
-   *      Stop `ThreadFun()` / `TaskFun()` and ensure no in-flight read still references
-   *      `read_status_`, with no concurrent terminal access or unsynchronized test
-   *      rebinding of `STDIO::write_mutex_`, before destruction.
+   * @brief 销毁终端 / Destroy the terminal.
+   *
+   * 取消挂起读，并在持有写锁且仍绑定时解绑 `STDIO::write_stream_`。
+   * Cancels any pending read and unbinds `STDIO::write_stream_` under the write mutex
+   * when still bound.
+   * @pre 销毁前须停止 `ThreadFun()` / `TaskFun()`，确保没有仍并发访问 `read_state_` 或
+   *      `read_buff_` 的在途读完成过程，且没有外部并发访问本终端或与外部测试重绑
+   *      `STDIO::write_mutex_` 竞争。
+   *      Stop `ThreadFun()` / `TaskFun()` and ensure no in-flight read completion can
+   *      still access `read_state_` or `read_buff_` concurrently, with no concurrent
+   *      terminal access or unsynchronized test rebinding of `STDIO::write_mutex_`,
+   *      before destruction.
    */
   ~Terminal()
   {
+    read_req_.Cancel();
     if (bound_stdio_ && write_mutex_ != nullptr)
     {
       const bool locked = (write_mutex_->Lock() == ErrorCode::OK);
@@ -166,7 +201,9 @@ class Terminal
   }
 
   /// 读完成方发布、轮询入口读取的状态 / Read completion status used by the polling entry.
-  std::atomic<ReadOperation::OperationPollingStatus> read_status_;
+  std::atomic<ReadState> read_state_{ReadState::READY};
+  Callback<ErrorCode> read_cb_;  ///< 异步读完成回调 / Async read completion callback.
+  AsyncRequest read_req_{};      ///< 当前挂起的异步读句柄 / Current async read handle.
 
   const Mode mode_;                 ///< 终端换行模式 / Terminal line feed mode
   ReadPort* read_port_;             ///< 读取端口 / Read port

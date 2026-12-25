@@ -3882,8 +3882,7 @@ void TestEp0BlindOut()
 /// and OUT share EP1, notification on EP2
 void TestCdcEcho()
 {
-  using LibXR::ReadOperation;
-  using LibXR::WriteOperation;
+  using LibXR::MakeSync;
   using LibXR::USB::CDCUart;
   Ctl::Reset();
   Block ep0_out, ep0_in, ep1_out, ep1_in, ep2_in;
@@ -3901,16 +3900,13 @@ void TestCdcEcho()
   // 主机写 → CDC 读 / The host writes, the CDC reads
   SendOut(1, Pattern(64, 0x55));
   Bytes got(64);
-  std::atomic<ReadOperation::OperationPollingStatus> status{
-      ReadOperation::OperationPollingStatus::READY};
-  ReadOperation read(status);
-  TEST_ASSERT(cdc.Read({got.data(), got.size()}, read) == ErrorCode::OK);
+  TEST_ASSERT(MakeSync(cdc.Read, std::chrono::milliseconds(0))(
+                  {got.data(), got.size()}) == ErrorCode::OK);
   TEST_ASSERT(got == Pattern(64, 0x55));
 
   // CDC 写 → 多个 IN 包 / A CDC write goes out as several IN packets
-  WriteOperation write;
   const Bytes payload = Pattern(150, 0x66);
-  TEST_ASSERT(cdc.Write({payload.data(), payload.size()}, write) == ErrorCode::OK);
+  TEST_ASSERT(cdc.Write({payload.data(), payload.size()}) == ErrorCode::OK);
   Bytes wire;
   while ((Ctl::ep[1] & STAT_TX) == TX_VALID)
   {
@@ -3925,7 +3921,7 @@ void TestCdcEcho()
 /// odd endpoints for BULK IN/OUT without EP_TYPE conflict
 void TestDualCdcSparseOut()
 {
-  using LibXR::ReadOperation;
+  using LibXR::MakeSync;
   using LibXR::USB::CDCUart;
   Ctl::Reset();
   Block ep0_out, ep0_in, ep1_out, ep1_in, ep2_in, ep3_out, ep3_in, ep4_in;
@@ -3951,10 +3947,8 @@ void TestDualCdcSparseOut()
 
   SendOut(3, Pattern(64, 0x77));
   Bytes got(64);
-  std::atomic<ReadOperation::OperationPollingStatus> status{
-      ReadOperation::OperationPollingStatus::READY};
-  ReadOperation read(status);
-  TEST_ASSERT(cdc2.Read({got.data(), got.size()}, read) == ErrorCode::OK);
+  TEST_ASSERT(MakeSync(cdc2.Read, std::chrono::milliseconds(0))(
+                  {got.data(), got.size()}) == ErrorCode::OK);
   TEST_ASSERT(got == Pattern(64, 0x77));
 }
 

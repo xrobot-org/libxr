@@ -81,7 +81,7 @@ correspond as follows:
 | 系统层 System layer | `system/freertos`：`LibXR::Thread`、`Mutex`、`Semaphore` 和 `Timer` 由 FreeRTOS 实现；同一份应用代码在 Linux 上使用 `system/linux` | `system/freertos`: `LibXR::Thread`, `Mutex`, `Semaphore` and `Timer` are implemented on FreeRTOS; the same application code uses `system/linux` on Linux |
 | 驱动层 Driver layer | `driver/st`：`STM32UART`、`STM32SPI` 实现抽象类 `LibXR::UART`、`LibXR::SPI`，应用代码只使用抽象类 | `driver/st`: `STM32UART` and `STM32SPI` implement the abstract classes `LibXR::UART` and `LibXR::SPI`; application code uses only the abstract classes |
 | 时基与平台初始化 Timebase and platform init | `STM32TimerTimebase` 提供毫秒与微秒时间，随后 `PlatformInit()` 完成系统层的初始化，并设置软件定时器线程的优先级和栈大小 | `STM32TimerTimebase` provides millisecond and microsecond time, then `PlatformInit()` initializes the system layer and sets the priority and stack size of the software timer thread |
-| 读写操作 Read/write operation | 串口读写时传入 `ReadOperation` 或 `WriteOperation`，决定调用阻塞等待、轮询状态还是完成时回调 | UART reads and writes take a `ReadOperation` or `WriteOperation`, which selects blocking, polling or a completion callback |
+| 读写操作 Read/write operation | `uart.Read` 与 `uart.Write` 是可调用的异步成员，传入 `Callback<ErrorCode>` 接收完成通知并返回 `AsyncRequest` 句柄（`uart.Read`）或入队结果（`uart.Write`）；需要阻塞等待时用 `MakeSync` 绑定 | `uart.Read` and `uart.Write` are callable async members that take a `Callback<ErrorCode>` and return an `AsyncRequest` handle (`uart.Read`) or admission status (`uart.Write`); bind them with `MakeSync` for blocking calls |
 | Topic | IMU 线程把数据发布到名为 `imu` 的 Topic，订阅者以回调、同步等待或异步拉取的方式接收 | The IMU thread publishes to a Topic named `imu`; subscribers receive by callback, synchronous waiting or asynchronous polling |
 | 终端 Terminal | `LibXR::Terminal` 在 USART1 上提供命令行，命令是 `RamFS` 中的可执行文件 | `LibXR::Terminal` provides a command line on USART1; the commands are executable files in `RamFS` |
 
@@ -129,28 +129,29 @@ The implementations and limits of each system are described in
 抽象类包括 `GPIO`、`UART`、`SPI`、`I2C`、`CAN`/`FDCAN`、`ADC`、`DAC`、`PWM`、`Flash`、`Watchdog`、
 `PowerManager` 和 `Timebase`，平台驱动位于 `driver/` 下的 `st`（STM32）、`ch`（CH32）、`esp`（ESP32）、
 `hpm`（HPMicro）、`mspm0`（TI MSPM0）、`linux`、`webots` 和 `webasm`。应用代码以抽象类的引用使用外设，换
-平台时只替换创建对象的那几行。读写接口带一个操作对象，决定这次调用如何完成，下例传入信号量，`Write`
-阻塞到发送完成或 100 ms 超时：
+平台时只替换创建对象的那几行。异步读写成员接受可选的 `Callback<ErrorCode>`，返回 `AsyncRequest` 句柄（如
+`uart.Read`、`SPIDevice`、`I2CDevice`）或入队结果（`uart.Write`）。需要阻塞等待时用 `MakeSync` 绑定操作对象，
+并将返回的包装对象保存在成员或静态存储中，使其生命周期覆盖在飞调用与超时后的延迟完成。下例在初始化时将
+`usart1.Write` 绑定为 100 ms 默认超时的阻塞调用：
 
 The abstract classes are `GPIO`, `UART`, `SPI`, `I2C`, `CAN`/`FDCAN`, `ADC`, `DAC`, `PWM`, `Flash`,
 `Watchdog`, `PowerManager` and `Timebase`, and the platform drivers are under `driver/`: `st`
 (STM32), `ch` (CH32), `esp` (ESP32), `hpm` (HPMicro), `mspm0` (TI MSPM0), `linux`, `webots` and
 `webasm`. Application code uses peripherals through references to the abstract classes, so
-moving to another platform replaces only the lines that create the objects. Read and write
-calls take an operation object that selects how the call completes; below it is a semaphore,
-and `Write` blocks until the data is sent or 100 ms pass:
+moving to another platform replaces only the lines that create the objects. Async read and write
+members accept an optional `Callback<ErrorCode>` and return an `AsyncRequest` handle (for
+`uart.Read`, `SPIDevice` and `I2CDevice`) or an admission status (`uart.Write`). Bind an operation
+with `MakeSync` for blocking calls, and keep the returned wrapper in member or static storage so
+it outlives in-flight calls and detached completions after a timeout. The example below binds
+`usart1.Write` at initialization with a 100 ms default timeout:
 
 ```cpp
-void Report(LibXR::UART& uart)
-{
-  static LibXR::Semaphore sem;
-  static LibXR::WriteOperation op(sem, 100);
-  uart.Write(LibXR::ConstRawData("ready\r\n"), op);
-}
-
 // STM32 工程的 app_main() 中（节选） / In app_main() of an STM32 project (excerpt)
 static STM32UART usart1(&huart1, usart1_rx_buf, usart1_tx_buf, 5);
-Report(usart1);
+static auto usart1_write =
+    LibXR::MakeSync(usart1.Write, std::chrono::milliseconds(100));
+
+(void)usart1_write(LibXR::ConstRawData("ready\r\n"));
 ```
 
 各平台已支持的外设见 [平台外设支持列表](doc/support.md)，接口说明见

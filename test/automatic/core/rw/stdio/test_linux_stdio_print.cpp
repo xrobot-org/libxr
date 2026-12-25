@@ -68,8 +68,7 @@ void TestStdioPrintWrappers()
     StdioWriteScope stdio_scope(write, mutex);
 
     uint8_t rx[sizeof(EXPECTED) - 1] = {0};
-    LibXR::ReadOperation read_op;
-    if (read(LibXR::RawData{rx, sizeof(rx)}, read_op) != LibXR::ErrorCode::OK)
+    if (!read(LibXR::RawData{rx, sizeof(rx)}).Ok())
     {
       Fail("format frontend stdio read arm failed");
     }
@@ -96,13 +95,11 @@ void TestStdioPrintWrappers()
     LibXR::ReadPort& read = pipe.GetReadPort();
     LibXR::WritePort& write = pipe.GetWritePort();
     LibXR::Mutex mutex;
-    LibXR::WriteOperation stream_op;
-    LibXR::WritePort::Stream stream(&write, stream_op);
+    LibXR::WritePort::Stream stream(&write);
     StdioWriteScope stdio_scope(write, mutex, &stream);
 
     uint8_t rx[sizeof(EXPECTED) - 1] = {0};
-    LibXR::ReadOperation read_op;
-    if (read(LibXR::RawData{rx, sizeof(rx)}, read_op) != LibXR::ErrorCode::OK)
+    if (!read(LibXR::RawData{rx, sizeof(rx)}).Ok())
     {
       Fail("format frontend stdio stream read arm failed");
     }
@@ -131,8 +128,7 @@ void TestStdioPrintWrappers()
     StdioWriteScope stdio_scope(write, mutex);
 
     uint8_t rx[sizeof(EXPECTED) - 1] = {0};
-    LibXR::ReadOperation read_op;
-    if (read(LibXR::RawData{rx, sizeof(rx)}, read_op) != LibXR::ErrorCode::OK)
+    if (!read(LibXR::RawData{rx, sizeof(rx)}).Ok())
     {
       Fail("printf frontend stdio read arm failed");
     }
@@ -158,13 +154,11 @@ void TestStdioPrintWrappers()
     LibXR::ReadPort& read = pipe.GetReadPort();
     LibXR::WritePort& write = pipe.GetWritePort();
     LibXR::Mutex mutex;
-    LibXR::WriteOperation stream_op;
-    LibXR::WritePort::Stream stream(&write, stream_op);
+    LibXR::WritePort::Stream stream(&write);
     StdioWriteScope stdio_scope(write, mutex, &stream);
 
     uint8_t rx[sizeof(EXPECTED) - 1] = {0};
-    LibXR::ReadOperation read_op;
-    if (read(LibXR::RawData{rx, sizeof(rx)}, read_op) != LibXR::ErrorCode::OK)
+    if (!read(LibXR::RawData{rx, sizeof(rx)}).Ok())
     {
       Fail("printf frontend stdio stream read arm failed");
     }
@@ -205,9 +199,7 @@ void TestStdioTruncation()
     StdioWriteScope stdio_scope(write, mutex);
 
     std::array<uint8_t, PAYLOAD_SIZE> rx{};
-    LibXR::ReadOperation read_op;
-    if (read(LibXR::RawData{rx.data(), expected_retained}, read_op) !=
-        LibXR::ErrorCode::OK)
+    if (!read(LibXR::RawData{rx.data(), expected_retained}).Ok())
     {
       Fail("stdio pipe-capacity truncation read arm failed");
     }
@@ -242,15 +234,12 @@ void TestStdioTruncation()
     LibXR::ReadPort& read = pipe.GetReadPort();
     LibXR::WritePort& write = pipe.GetWritePort();
     LibXR::Mutex mutex;
-    LibXR::WriteOperation stream_op;
-    LibXR::WritePort::Stream stream(&write, stream_op);
+    LibXR::WritePort::Stream stream(&write);
     const size_t expected_retained = write.EmptySize();
     StdioWriteScope stdio_scope(write, mutex, &stream);
 
     std::array<uint8_t, PAYLOAD_SIZE> rx{};
-    LibXR::ReadOperation read_op;
-    if (read(LibXR::RawData{rx.data(), expected_retained}, read_op) !=
-        LibXR::ErrorCode::OK)
+    if (!read(LibXR::RawData{rx.data(), expected_retained}).Ok())
     {
       Fail("stdio bound-stream truncation read arm failed");
     }
@@ -284,15 +273,12 @@ void TestStdioTruncation()
     LibXR::ReadPort& read = pipe.GetReadPort();
     LibXR::WritePort& write = pipe.GetWritePort();
     LibXR::Mutex mutex;
-    LibXR::WriteOperation stream_op;
-    LibXR::WritePort::Stream stream(&write, stream_op);
+    LibXR::WritePort::Stream stream(&write);
     const size_t expected_retained = write.EmptySize();
     StdioWriteScope stdio_scope(write, mutex, &stream);
 
     std::array<uint8_t, PAYLOAD_SIZE> rx{};
-    LibXR::ReadOperation read_op;
-    if (read(LibXR::RawData{rx.data(), expected_retained}, read_op) !=
-        LibXR::ErrorCode::OK)
+    if (!read(LibXR::RawData{rx.data(), expected_retained}).Ok())
     {
       Fail("stdio bound-stream small-capacity truncation read arm failed");
     }
@@ -422,9 +408,7 @@ void TestStdioConcurrentLazyMutexInit()
   }
 
   std::string rx(rx_size, '\0');
-  LibXR::ReadOperation read_op;
-  if (pipe.GetReadPort()(LibXR::RawData{rx.data(), rx.size()}, read_op) !=
-      LibXR::ErrorCode::OK)
+  if (!pipe.GetReadPort()(LibXR::RawData{rx.data(), rx.size()}).Ok())
   {
     Fail("concurrent lazy-mutex stdio print read failed");
   }

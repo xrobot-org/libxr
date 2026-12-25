@@ -72,11 +72,7 @@ class CDCToUart : public CDCUart
   Callback<ErrorCode> cb_uart_read_;   ///< UART 读完成 / UART read done
   Callback<ErrorCode> cb_cdc_write_;   ///< CDC 写完成 / CDC write done
 
-  WriteOperation op_write_cdc_;   ///< CDC 写 / CDC write
-  WriteOperation op_write_uart_;  ///< UART 写 / UART write
-  ReadOperation op_read_cdc_;     ///< CDC 读 / CDC read
-  ReadOperation op_read_uart_;    ///< UART 读 / UART read
-  bool chains_started_ = false;   ///< 两条回调链已启动 / Both chains have started
+  bool chains_started_ = false;  ///< 两条回调链已启动 / Both chains have started
 };
 
 }  // namespace LibXR::USB

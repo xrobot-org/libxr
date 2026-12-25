@@ -14,6 +14,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -30,16 +31,15 @@
 namespace
 {
 using namespace FakeUsbTest;
+using LibXR::AsyncRequest;
 using LibXR::Callback;
 using LibXR::ConstRawData;
-using LibXR::ReadOperation;
+using LibXR::MakeSync;
 using LibXR::UART;
-using LibXR::WriteOperation;
 using LibXR::USB::CDCReadTest;
 using LibXR::USB::CDCToUart;
 using LibXR::USB::CDCUart;
 using LibXR::USB::CDCWriteTest;
-using PollStatus = ReadOperation::OperationPollingStatus;
 
 /**
  * @brief 假端点和端点池：EP1 IN 数据，EP2 OUT 数据，EP3 IN 通知 / Fake endpoints and the
@@ -124,21 +124,18 @@ Bytes Pattern(size_t size, uint8_t seed)
 /// 非阻塞写，期望立即接纳 / Non-blocking write that must be admitted at once
 void Write(CDCUart& cdc, const Bytes& bytes)
 {
-  WriteOperation op;
-  TEST_ASSERT(cdc.Write({bytes.data(), bytes.size()}, op) == ErrorCode::OK);
+  TEST_ASSERT(cdc.Write({bytes.data(), bytes.size()}) == ErrorCode::OK);
 }
 
 /// 读出读端口里现有的全部字节 / Read every byte the read port holds now
 Bytes ReadAll(CDCUart& cdc)
 {
-  const size_t size = cdc.read_port_->Size();
+  const size_t size = cdc.Read->Size();
   Bytes bytes(size);
   if (size != 0U)
   {
-    std::atomic<PollStatus> status{PollStatus::READY};
-    ReadOperation op(status);
-    TEST_ASSERT(cdc.Read({bytes.data(), size}, op) == ErrorCode::OK);
-    TEST_ASSERT(status.load() == PollStatus::DONE);
+    auto sync_read = MakeSync(cdc.Read, std::chrono::milliseconds(0));
+    TEST_ASSERT(sync_read({bytes.data(), size}) == ErrorCode::OK);
   }
   return bytes;
 }
@@ -204,20 +201,18 @@ void TestEnumeration()
   TEST_ASSERT(hw.ep1_in.MaxTransferSize() == 512U);
 }
 
+struct LimitedUartPorts
+{
+  LibXR::ReadPort rx{256};
+  LibXR::Pipe tx_pipe{1024};
+};
+
 /// 只支持 8 数据位、1 停止位、9600..115200 的 UART / A UART with 8 data bits, 1 stop
 /// bit and 9600..115200 baud only
-class LimitedUart : public UART
+class LimitedUart : private LimitedUartPorts, public UART
 {
  public:
-  LimitedUart()
-      : UART(static_cast<LibXR::ReadPort*>(nullptr),
-             static_cast<LibXR::WritePort*>(nullptr)),
-        rx(256),
-        tx_pipe(1024)
-  {
-    read_port_ = &rx;
-    write_port_ = &tx_pipe.GetWritePort();
-  }
+  LimitedUart() : UART(&rx, &tx_pipe.GetWritePort()) {}
 
   ErrorCode SetConfig(Configuration config, bool = false) override
   {
@@ -232,27 +227,24 @@ class LimitedUart : public UART
 
   bool reject_all = false;
   Configuration applied{115200, Parity::NO_PARITY, 8, 1};
-  LibXR::ReadPort rx;
-  LibXR::Pipe tx_pipe;
+  using LimitedUartPorts::rx;
+  using LimitedUartPorts::tx_pipe;
+};
+
+struct DelayedWriteUartPorts
+{
+  LibXR::ReadPort rx{256U};
+  LibXR::WritePort tx{16U, 1024U};
 };
 
 /// 延迟完成 Write 的假 UART：写请求入队后暂不消费，直到显式调用 DrainOne，
 /// 用以触发 CDCToUart 下行背压并校验排空恢复与不丢不重。
 /// Fake UART whose queued Write requests stay pending until DrainOne,
 /// driving CDCToUart downstream backpressure and recovery checks.
-class DelayedWriteUart : public UART
+class DelayedWriteUart : private DelayedWriteUartPorts, public UART
 {
  public:
-  DelayedWriteUart()
-      : UART(static_cast<LibXR::ReadPort*>(nullptr),
-             static_cast<LibXR::WritePort*>(nullptr)),
-        rx(256U),
-        tx(16U, 1024U)
-  {
-    tx = OnWrite;
-    read_port_ = &rx;
-    write_port_ = &tx;
-  }
+  DelayedWriteUart() : UART(&rx, &tx) { tx = OnWrite; }
 
   ErrorCode SetConfig(Configuration config, bool = false) override
   {
@@ -277,8 +269,8 @@ class DelayedWriteUart : public UART
   }
 
   Configuration applied{115200U, Parity::NO_PARITY, 8U, 1U};
-  LibXR::ReadPort rx;
-  LibXR::WritePort tx;
+  using DelayedWriteUartPorts::rx;
+  using DelayedWriteUartPorts::tx;
 };
 
 /// 线路编码、控制线、通知、请求检查 / Line coding, control lines, notification, request
@@ -440,9 +432,8 @@ void TestCdcToUart()
   LibXR::ReadPort& uart_out = uart.tx_pipe.GetReadPort();
   TEST_ASSERT(uart_out.Size() == hello.size());
   Bytes got(hello.size());
-  std::atomic<PollStatus> status{PollStatus::READY};
-  ReadOperation op(status);
-  TEST_ASSERT(uart_out({got.data(), got.size()}, op) == ErrorCode::OK);
+  TEST_ASSERT(MakeSync(uart_out, std::chrono::milliseconds(0))(
+                  {got.data(), got.size()}) == ErrorCode::OK);
   TEST_ASSERT(got == hello);
 
   // UART -> CDC -> 主机 / UART -> CDC -> host
@@ -466,9 +457,8 @@ void TestCdcToUart()
     HostOut(dev, hw.ep2_out, again_out);
     TEST_ASSERT(uart_out.Size() == again_out.size());
     Bytes got_out(again_out.size());
-    std::atomic<PollStatus> out_status{PollStatus::READY};
-    ReadOperation out_op(out_status);
-    TEST_ASSERT(uart_out({got_out.data(), got_out.size()}, out_op) == ErrorCode::OK);
+    TEST_ASSERT(MakeSync(uart_out, std::chrono::milliseconds(0))(
+                    {got_out.data(), got_out.size()}) == ErrorCode::OK);
     TEST_ASSERT(got_out == again_out);
   }
   {
@@ -497,9 +487,8 @@ void TestCdcToUart()
     }
     TEST_ASSERT(uart_out.Size() == host_bulk.size());
     Bytes got_bulk(host_bulk.size());
-    std::atomic<PollStatus> bulk_status{PollStatus::READY};
-    ReadOperation bulk_op(bulk_status);
-    TEST_ASSERT(uart_out({got_bulk.data(), got_bulk.size()}, bulk_op) == ErrorCode::OK);
+    TEST_ASSERT(MakeSync(uart_out, std::chrono::milliseconds(0))(
+                    {got_bulk.data(), got_bulk.size()}) == ErrorCode::OK);
     TEST_ASSERT(got_bulk == host_bulk);
 
     const Bytes uart_bulk = Pattern(200U, 55U);
@@ -535,10 +524,10 @@ void TestCdcToUart()
   }
 
   // 下行 UART Write 未完成时的背压与排空恢复：写端口保持首个请求未消费，
-  // 后续 HostOut 填满 CDC read_port_ 并耗尽 EP2 OUT 接收槽；逐次 DrainOne 排空
+  // 后续 HostOut 填满 CDC Read 队列并耗尽 EP2 OUT 接收槽；逐次 DrainOne 排空
   // 后校验字节保序不丢不重、AllReceiving(ep2_out) 恢复且新包正常透传。
   // Downstream UART Write backpressure and recovery: hold UART writes pending
-  // while HostOut fills CDC read_port_ and exhausts EP2 OUT slots; drain and
+  // while HostOut fills CDC Read queue and exhausts EP2 OUT slots; drain and
   // verify order, zero loss/duplication, AllReceiving recovery, and new traffic.
   {
     Hw bp_hw;
@@ -559,14 +548,14 @@ void TestCdcToUart()
     }
     TEST_ASSERT(chunks >= 3U);
     TEST_ASSERT(!bp_hw.ep2_out.inflight);
-    TEST_ASSERT(bp_cdc.read_port_->Size() == bp_cdc.read_port_->Capacity());
+    TEST_ASSERT(bp_cdc.Read->Size() == bp_cdc.Read->Capacity());
 
     Bytes received;
     while (bp_uart.DrainOne(received))
     {
     }
     TEST_ASSERT(received == sent);
-    TEST_ASSERT(bp_cdc.read_port_->Size() == 0U);
+    TEST_ASSERT(bp_cdc.Read->Size() == 0U);
     TEST_ASSERT(bp_hw.ep2_out.inflight && AllReceiving(bp_hw.ep2_out));
 
     const Bytes tail = Pattern(33U, 0xA5U);
@@ -627,7 +616,7 @@ void TestTransmit()
     const std::vector<size_t> tail = hw.ep1_in.Lengths();
     TEST_ASSERT((std::vector<size_t>(tail.end() - 3, tail.end()) ==
                  std::vector<size_t>{64U, 0U, 10U}));
-    TEST_ASSERT(cdc.write_port_->Size() == 0U);
+    TEST_ASSERT(cdc.Write->Size() == 0U);
   }
 
   // 绑定之前写入的数据在绑定后发出 / Data written before the bind goes out after it
@@ -640,15 +629,14 @@ void TestTransmit()
     for (uint8_t i = 0; i < 3U; ++i)
     {
       const Bytes packet = Pattern(33, i);
-      WriteOperation op;
-      TEST_ASSERT(cdc.Write({packet.data(), packet.size()}, op, in_isr) == ErrorCode::OK);
+      TEST_ASSERT(cdc.Write({packet.data(), packet.size()}, {}, in_isr) == ErrorCode::OK);
       expected.insert(expected.end(), packet.begin(), packet.end());
     }
-    TEST_ASSERT(cdc.write_port_->Size() == 99U && hw.ep1_in.starts.empty());
+    TEST_ASSERT(cdc.Write->Size() == 99U && hw.ep1_in.starts.empty());
     Enumerate(dev, hw);
     TEST_ASSERT(hw.ep1_in.Lengths() == std::vector<size_t>{99U});
     Drain(dev, hw.ep1_in);
-    TEST_ASSERT(hw.ep1_in.wire == expected && cdc.write_port_->Size() == 0U);
+    TEST_ASSERT(hw.ep1_in.wire == expected && cdc.Write->Size() == 0U);
   }
 
   // 写完成回调里再写；回调的 in_isr 是实际推进的上下文。
@@ -674,24 +662,22 @@ void TestTransmit()
           if (self->write_again)
           {
             self->write_again = false;
-            WriteOperation op;
-            TEST_ASSERT(self->cdc->Write({self->extra.data(), self->extra.size()}, op,
+            TEST_ASSERT(self->cdc->Write({self->extra.data(), self->extra.size()}, {},
                                          in_isr) == ErrorCode::OK);
           }
         },
         &ctx);
-    WriteOperation with_cb(cb);
     const Bytes a = Pattern(512, 10);
     const Bytes b = Pattern(512, 11);
     const Bytes c = Pattern(20, 12);
     // a 在线程里取走，它的回调写的 extra 进第二个槽；b、c 等槽，在中断里取走。
     // a is taken in the thread and the extra its callback writes fills the second
     // slot; b and c wait for a slot and are taken in the interrupt.
-    TEST_ASSERT(cdc.Write({a.data(), a.size()}, with_cb) == ErrorCode::OK);
-    TEST_ASSERT(cdc.Write({b.data(), b.size()}, with_cb) == ErrorCode::OK);
-    TEST_ASSERT(cdc.Write({c.data(), c.size()}, with_cb) == ErrorCode::OK);
+    TEST_ASSERT(cdc.Write({a.data(), a.size()}, cb) == ErrorCode::OK);
+    TEST_ASSERT(cdc.Write({b.data(), b.size()}, cb) == ErrorCode::OK);
+    TEST_ASSERT(cdc.Write({c.data(), c.size()}, cb) == ErrorCode::OK);
     TEST_ASSERT(ctx.seen_isr == std::vector<bool>{false});
-    TEST_ASSERT(hw.ep1_in.LastLength() == 512U && cdc.write_port_->Size() == 532U);
+    TEST_ASSERT(hw.ep1_in.LastLength() == 512U && cdc.Write->Size() == 532U);
     Drain(dev, hw.ep1_in);
     TEST_ASSERT(ctx.seen_isr == (std::vector<bool>{false, true, true}));
     Bytes expected = a;
@@ -737,7 +723,7 @@ void TestTransmit()
     TEST_ASSERT(hw.ep1_in.IsStalled() && !hw.ep1_in.inflight && hw.ep1_in.stalls == 1U);
     const Bytes later = Pattern(30, 2);
     Write(cdc, later);
-    TEST_ASSERT(hw.ep1_in.starts.size() == 1U && cdc.write_port_->Size() == 0U);
+    TEST_ASSERT(hw.ep1_in.starts.size() == 1U && cdc.Write->Size() == 0U);
     ControlNone(dev, hw, Make(0x02U, 1U, 0U, 0x81U, 0U));
     TEST_ASSERT(hw.ep1_in.inflight && hw.ep1_in.LastLength() == 30U);
     Drain(dev, hw.ep1_in);
@@ -773,17 +759,16 @@ void TestReceive()
   {
     send(Pattern(64, static_cast<uint8_t>(10U + i)));
   }
-  TEST_ASSERT(!hw.ep2_out.inflight && cdc.read_port_->Size() == 128U);
+  TEST_ASSERT(!hw.ep2_out.inflight && cdc.Read->Size() == 128U);
   const size_t starts = hw.ep2_out.starts.size();
 
   // 读走 64：一个槽搬进去、交回、重新挂上 / Read 64: one slot moves in, is handed back
   // and armed again
   Bytes got(64);
-  std::atomic<PollStatus> status{PollStatus::READY};
-  ReadOperation op(status);
-  TEST_ASSERT(cdc.Read({got.data(), got.size()}, op) == ErrorCode::OK);
+  TEST_ASSERT(MakeSync(cdc.Read, std::chrono::milliseconds(0))(
+                  {got.data(), got.size()}) == ErrorCode::OK);
   TEST_ASSERT(hw.ep2_out.inflight && hw.ep2_out.starts.size() == starts + 1U);
-  TEST_ASSERT(cdc.read_port_->Size() == 128U);
+  TEST_ASSERT(cdc.Read->Size() == 128U);
   Bytes all = got;
   const Bytes rest = ReadAll(cdc);
   all.insert(all.end(), rest.begin(), rest.end());
@@ -1082,12 +1067,12 @@ void TestUnbindInFlight()
     const Bytes data = Pattern(1500, 50);
     Write(cdc, data);
     TEST_ASSERT(hw.ep1_in.inflight && hw.ep1_in.LastLength() == 512U);
-    TEST_ASSERT(cdc.write_port_->Size() == 1500U - 1024U);
+    TEST_ASSERT(cdc.Write->Size() == 1500U - 1024U);
 
     const Bytes first = Pattern(64, 60);
     HostOut(dev, hw.ep2_out, first);
     HostOut(dev, hw.ep2_out, Pattern(64, 61));
-    TEST_ASSERT(cdc.read_port_->Size() == 64U && hw.ep2_out.inflight);
+    TEST_ASSERT(cdc.Read->Size() == 64U && hw.ep2_out.inflight);
     const size_t out_starts = hw.ep2_out.starts.size();
 
     switch (how)
@@ -1113,9 +1098,9 @@ void TestUnbindInFlight()
     TEST_ASSERT(hw.ep2_out.stops == 1U && hw.ep2_out.closes == 1U);
     TEST_ASSERT(hw.ep3_in.stops == 1U && hw.ep3_in.closes == 1U);
     TEST_ASSERT(hw.ep1_in.wire.empty());
-    TEST_ASSERT(how == 2 || cdc.write_port_->Size() == 1500U - 1024U);
+    TEST_ASSERT(how == 2 || cdc.Write->Size() == 1500U - 1024U);
     TEST_ASSERT(!cdc.IsDtrSet());
-    TEST_ASSERT(cdc.read_port_->Size() == 64U && ReadAll(cdc) == first);
+    TEST_ASSERT(cdc.Read->Size() == 64U && ReadAll(cdc) == first);
     if (how != 2)
     {
       TEST_ASSERT(hw.ep2_out.starts.size() == out_starts);
@@ -1143,13 +1128,13 @@ void TestUnbindInFlight()
     TEST_ASSERT(hw.ep1_in.wire == Bytes(data.begin() + 1024, data.end()));
     const Bytes again = Pattern(1024, 70);
     Write(cdc, again);
-    TEST_ASSERT(hw.ep1_in.LastLength() == 512U && cdc.write_port_->Size() == 0U);
+    TEST_ASSERT(hw.ep1_in.LastLength() == 512U && cdc.Write->Size() == 0U);
     Drain(dev, hw.ep1_in);
     TEST_ASSERT(Bytes(hw.ep1_in.wire.end() - 1024, hw.ep1_in.wire.end()) == again);
     HostOut(dev, hw.ep2_out, Pattern(64, 80));
     TEST_ASSERT(hw.ep2_out.inflight);
     HostOut(dev, hw.ep2_out, Pattern(64, 81));
-    TEST_ASSERT(hw.ep2_out.inflight && cdc.read_port_->Size() == 64U);
+    TEST_ASSERT(hw.ep2_out.inflight && cdc.Read->Size() == 64U);
     TEST_ASSERT(ReadAll(cdc) == Pattern(64, 80));
     TEST_ASSERT(ReadAll(cdc) == Pattern(64, 81) && hw.ep2_out.inflight);
   }
@@ -1215,8 +1200,7 @@ void TestThreads()
     {
       uint8_t record[RECORD] = {id, 0, 0, 0, 0, static_cast<uint8_t>(~id), 0x5AU, 0xA5U};
       std::memcpy(record + 1, &seq, sizeof(seq));
-      WriteOperation op;
-      while (cdc.Write({record, sizeof(record)}, op) != ErrorCode::OK)
+      while (cdc.Write({record, sizeof(record)}) != ErrorCode::OK)
       {
         std::this_thread::yield();
       }
@@ -1230,22 +1214,29 @@ void TestThreads()
       [&]
       {
         Bytes buffer(256);
+        std::atomic<int32_t> done_result{static_cast<int32_t>(ErrorCode::BUSY)};
+        auto done = Callback<ErrorCode>::Create(
+            [](bool, std::atomic<int32_t>* out, ErrorCode result)
+            { out->store(static_cast<int32_t>(result), std::memory_order_release); },
+            &done_result);
         while (received.size() < host_data.size())
         {
-          const size_t size = std::min<size_t>(cdc.read_port_->Size(), buffer.size());
+          const size_t size = std::min<size_t>(cdc.Read->Size(), buffer.size());
           if (size == 0U)
           {
             std::this_thread::yield();
             continue;
           }
-          std::atomic<PollStatus> status{PollStatus::READY};
-          ReadOperation op(status);
-          const ErrorCode result = cdc.Read({buffer.data(), size}, op);
-          if (result == ErrorCode::BUSY)
+          done_result.store(static_cast<int32_t>(ErrorCode::BUSY),
+                            std::memory_order_release);
+          const AsyncRequest req = cdc.Read({buffer.data(), size}, done);
+          if (req.SubmitResult() == ErrorCode::BUSY)
           {
             continue;
           }
-          TEST_ASSERT(result == ErrorCode::OK && status.load() == PollStatus::DONE);
+          TEST_ASSERT(req.SubmitResult() == ErrorCode::OK &&
+                      static_cast<ErrorCode>(
+                          done_result.load(std::memory_order_acquire)) == ErrorCode::OK);
           received.insert(received.end(), buffer.begin(),
                           buffer.begin() + static_cast<std::ptrdiff_t>(size));
         }
@@ -1351,26 +1342,32 @@ void TestReceiveRace()
 
   Bytes received;
   Bytes buffer(64);
+  std::atomic<int32_t> done_result{static_cast<int32_t>(ErrorCode::BUSY)};
+  auto done = Callback<ErrorCode>::Create(
+      [](bool, std::atomic<int32_t>* out, ErrorCode result)
+      { out->store(static_cast<int32_t>(result), std::memory_order_release); },
+      &done_result);
   for (size_t round = 0; received.size() < host_data.size(); ++round)
   {
     // 读得慢：读端口常满，两个槽都被留住。
     // Read slowly: the read port is often full and both slots are held.
     std::this_thread::yield();
     const size_t want = 1U + (round * 7U) % 16U;
-    const size_t size = std::min(cdc.read_port_->Size(), want);
+    const size_t size = std::min(cdc.Read->Size(), want);
     if (size == 0U)
     {
       std::this_thread::yield();
       continue;
     }
-    std::atomic<PollStatus> status{PollStatus::READY};
-    ReadOperation op(status);
-    const ErrorCode result = cdc.Read({buffer.data(), size}, op);
-    if (result == ErrorCode::BUSY)
+    done_result.store(static_cast<int32_t>(ErrorCode::BUSY), std::memory_order_release);
+    const AsyncRequest req = cdc.Read({buffer.data(), size}, done);
+    if (req.SubmitResult() == ErrorCode::BUSY)
     {
       continue;
     }
-    TEST_ASSERT(result == ErrorCode::OK && status.load() == PollStatus::DONE);
+    TEST_ASSERT(req.SubmitResult() == ErrorCode::OK &&
+                static_cast<ErrorCode>(done_result.load(std::memory_order_acquire)) ==
+                    ErrorCode::OK);
     received.insert(received.end(), buffer.begin(),
                     buffer.begin() + static_cast<std::ptrdiff_t>(size));
   }
@@ -1430,7 +1427,7 @@ void TestSlotCounts()
 
       Bytes sent = FillUntilNak(dev, hw, 1U);
       TEST_ASSERT(sent.size() == 64U * (2U + count));
-      TEST_ASSERT(cdc.read_port_->Size() == 128U);
+      TEST_ASSERT(cdc.Read->Size() == 128U);
       TEST_ASSERT(ReadBytes(cdc, sent.size()) == sent);
       TEST_ASSERT(AllReceiving(hw.ep2_out));
 

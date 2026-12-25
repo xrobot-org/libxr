@@ -119,8 +119,7 @@ int STDIO::WriteCompiledSession(LibXR::Mutex& write_mutex, void* context,
     return WriteCompiledToStream(*write_stream_, write_mutex, context, write_fun);
   }
 
-  WriteOperation op;
-  WritePort::Stream stream(write_, op);
+  WritePort::Stream stream(write_);
   return WriteCompiledToStream(stream, write_mutex, context, write_fun);
 }
 

@@ -45,9 +45,9 @@ struct TerminalDisplayFixture
     }
 
     std::string text(output_size, '\0');
-    LibXR::ReadOperation read_op;
-    TEST_ASSERT(output.GetReadPort()(LibXR::RawData{text.data(), output_size}, read_op) ==
-                LibXR::ErrorCode::OK);
+    const LibXR::AsyncRequest read_req =
+        output.GetReadPort()(LibXR::RawData{text.data(), output_size});
+    TEST_ASSERT(read_req.SubmitResult() == LibXR::ErrorCode::OK);
     return text;
   }
 };

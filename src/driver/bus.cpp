@@ -2,15 +2,80 @@
 
 namespace LibXR
 {
-Bus::Bus() : completion_(Callback<ErrorCode>::Create(BackendComplete, this)) {}
+BusLockGuard Detail::SyncLockCore::InvalidTimeoutResult() noexcept
+{
+  return BusLockGuard(nullptr, ErrorCode::ARG_ERR);
+}
+
+Detail::SyncLockCore::SyncLockCore()
+    : done_(Callback<ErrorCode, BusLock*>::Create(&CompleteThunk, this))
+{
+}
+
+uint32_t Detail::SyncLockCore::BeginSubmit(uint32_t timeout_ms) noexcept
+{
+  lock_ = nullptr;
+  return SyncCoreBase::BeginSubmit(timeout_ms);
+}
+
+Callback<ErrorCode, BusLock*>& Detail::SyncLockCore::Done() noexcept { return done_; }
+
+BusLockGuard Detail::SyncLockCore::FinishCustomSubmit(AsyncRequest req,
+                                                      uint32_t timeout_ms,
+                                                      uint32_t begin_ms) noexcept
+{
+  const ErrorCode ec = FinishSubmit(req, timeout_ms, begin_ms);
+  return BusLockGuard(ec == ErrorCode::OK ? lock_ : nullptr, ec);
+}
+
+void Detail::SyncLockCore::CompleteThunk(bool in_isr, SyncLockCore* self,
+                                         ErrorCode result, BusLock* lock) noexcept
+{
+  self->lock_ = lock;
+  self->NotifyComplete(in_isr, result);
+}
+
+AsyncRequest Detail::BusLockOp::operator()(Callback<ErrorCode, BusLock*> callback,
+                                           bool in_isr) const noexcept
+{
+  if (callback.Empty() || node_ == nullptr)
+  {
+    return AsyncRequest(ErrorCode::ARG_ERR);
+  }
+  return node_->bus_.Acquire(*node_, callback, in_isr);
+}
+
+Bus::Bus() : completion_(Callback<ErrorCode>::Create(BackendComplete, this))
+{
+  AsyncRequest::RegisterExternalCancel(&Bus::CancelNodeThunk);
+}
 
 void Bus::Register(Detail::BusNode& node) { nodes_.Add(node); }
 
-bool Bus::Claim(Detail::BusNode& node)
+void Bus::CancelNodeThunk(void* target, uint32_t gen, CancelReason reason,
+                          bool in_isr) noexcept
 {
-  uintptr_t expected = 0U;
-  return node.state_.compare_exchange_strong(
-      expected, PREPARING, std::memory_order_acquire, std::memory_order_relaxed);
+  CancelNodeByGen(*static_cast<Detail::BusNode*>(target), gen, reason, in_isr);
+}
+
+bool Bus::Claim(Detail::BusNode& node, uint32_t& out_gen)
+{
+  uint32_t observed = node.state_.load(std::memory_order_acquire);
+  for (;;)
+  {
+    if (GetPhase(observed) != NodePhase::IDLE)
+    {
+      return false;
+    }
+    const uint32_t next_gen = NextGen(GetGen(observed));
+    const uint32_t desired = MakeState(next_gen, NodePhase::PREPARING, false);
+    if (node.state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
+                                          std::memory_order_acquire))
+    {
+      out_gen = next_gen;
+      return true;
+    }
+  }
 }
 
 bool Bus::Owns(const Detail::BusNode& node, const BusLock* lock) const
@@ -26,69 +91,84 @@ ErrorCode Bus::CheckOwnedIdle(const Detail::BusNode& node, const BusLock* lock) 
   {
     return ErrorCode::ARG_ERR;
   }
-  const uintptr_t state = node.state_.load(std::memory_order_acquire);
-  if (active_.load(std::memory_order_acquire) != nullptr || state == PREPARING ||
-      state == ACTIVE || (state > ACTIVE && (state & PERMISSION) != 0U))
+  const uint32_t state = node.state_.load(std::memory_order_acquire);
+  const NodePhase phase = GetPhase(state);
+  if (active_.load(std::memory_order_acquire) != nullptr ||
+      phase == NodePhase::PREPARING || phase == NodePhase::ACTIVE ||
+      (phase == NodePhase::PENDING && HasPermission(state)))
   {
     return ErrorCode::BUSY;
   }
   return ErrorCode::OK;
 }
 
-ErrorCode Bus::Acquire(Detail::BusNode& node, Callback<BusLock&> callback,
-                       Detail::BusWait* waiter, bool in_isr)
+AsyncRequest Bus::Acquire(Detail::BusNode& node, Callback<ErrorCode, BusLock*> callback,
+                          bool in_isr)
 {
-  if (Owns(node, &lock_) || !Claim(node))
-  {
-    return ErrorCode::BUSY;
-  }
-  // A grant can release this slot between the first ownership check and Claim.
-  // Do not let a second waiter consume the first caller's permanent semaphore Post.
   if (Owns(node, &lock_))
   {
-    node.state_.store(0U, std::memory_order_release);
-    return ErrorCode::BUSY;
+    return AsyncRequest(ErrorCode::BUSY);
   }
-  node.request_ = Detail::BusRequest(callback, waiter);
-  node.state_.store(waiter != nullptr ? reinterpret_cast<uintptr_t>(waiter)
-                                      : reinterpret_cast<uintptr_t>(&node.request_),
-                    std::memory_order_release);
+  uint32_t gen = 0U;
+  if (!Claim(node, gen))
+  {
+    return AsyncRequest(ErrorCode::BUSY);
+  }
+  // A grant can release this slot between the first ownership check and Claim.
+  if (Owns(node, &lock_))
+  {
+    node.state_.store(MakeState(gen, NodePhase::IDLE, false), std::memory_order_release);
+    return AsyncRequest(ErrorCode::BUSY);
+  }
+  node.request_ = Detail::BusRequest(callback);
+  node.state_.store(MakeState(gen, NodePhase::PENDING, false), std::memory_order_release);
   Kick(in_isr);
-  return ErrorCode::OK;
+  return AsyncRequest(&node, AsyncRequest::Kind::EXTERNAL, gen);
 }
 
-ErrorCode Bus::Wait(Detail::BusNode& node, Detail::BusWait& waiter, uint32_t timeout,
-                    MillisecondTimestamp begin, bool permitted)
+void Bus::CancelNodeByGen(Detail::BusNode& node, uint32_t target_gen, CancelReason reason,
+                          bool in_isr) noexcept
 {
-  if (timeout != UINT32_MAX)
+  if (target_gen == 0U)
   {
-    const uint32_t elapsed = Timebase::GetMilliseconds() - begin;
-    timeout = elapsed < timeout ? timeout - elapsed : 0U;
+    return;
   }
-  auto result = waiter.sem_->Wait(timeout);
-  if (result == ErrorCode::OK)
-  {
-    return waiter.result_;
-  }
-  REQUIRE(result == ErrorCode::TIMEOUT);
 
-  // Compare the unique waiting-call identity, not merely PENDING. The node may have
-  // completed and been reused before this timed-out thread is scheduled again.
-  uintptr_t expected =
-      reinterpret_cast<uintptr_t>(&waiter) | (permitted ? PERMISSION : 0U);
-  if (node.state_.compare_exchange_strong(expected, 0U, std::memory_order_acq_rel,
+  const ErrorCode cancel_ec =
+      reason == CancelReason::TIMEOUT ? ErrorCode::TIMEOUT : ErrorCode::ABORTED;
+  uint32_t observed = node.state_.load(std::memory_order_acquire);
+  for (;;)
+  {
+    if (GetGen(observed) != target_gen || GetPhase(observed) != NodePhase::PENDING)
+    {
+      // Generation mismatch, or IDLE/PREPARING/ACTIVE: original path owns completion.
+      return;
+    }
+    const uint32_t preparing = MakeState(target_gen, NodePhase::PREPARING, false);
+    if (node.state_.compare_exchange_weak(observed, preparing, std::memory_order_acq_rel,
                                           std::memory_order_acquire))
-  {
-    Kick(false);
-    return ErrorCode::TIMEOUT;
+    {
+      const auto req = node.request_;
+      node.state_.store(MakeState(target_gen, NodePhase::IDLE, false),
+                        std::memory_order_release);
+      node.bus_.Kick(in_isr);
+      if (req.kind_ == Detail::BusRequest::Kind::LOCK)
+      {
+        if (!req.lock_cb_.Empty())
+        {
+          req.lock_cb_.Run(in_isr, cancel_ec, nullptr);
+        }
+      }
+      else
+      {
+        if (!req.transfer_cb_.Empty())
+        {
+          req.transfer_cb_.Run(in_isr, cancel_ec);
+        }
+      }
+      return;
+    }
   }
-  // Claim/completion won. The published request and this stack remain alive until Post.
-  do
-  {
-    result = waiter.sem_->Wait(UINT32_MAX);
-  } while (result == ErrorCode::TIMEOUT);
-  REQUIRE(result == ErrorCode::OK);
-  return waiter.result_;
 }
 
 void Bus::Kick(bool in_isr)
@@ -109,20 +189,13 @@ void Bus::Complete(Detail::BusNode& node, ErrorCode result, bool in_isr)
   {
     node.finish_(node);
   }
-  auto request = node.request_;
-  if (request.waiter_ != nullptr)
-  {
-    request.waiter_->result_ = result;
-  }
+  const auto req = node.request_;
+  const uint32_t gen = GetGen(node.state_.load(std::memory_order_acquire));
   active_.store(nullptr, std::memory_order_release);
-  node.state_.store(0U, std::memory_order_release);
-  if (request.waiter_ != nullptr)
+  node.state_.store(MakeState(gen, NodePhase::IDLE, false), std::memory_order_release);
+  if (!req.transfer_cb_.Empty())
   {
-    request.waiter_->sem_->PostFromCallback(in_isr);
-  }
-  else
-  {
-    request.op_.UpdateStatus(in_isr, result);
+    req.transfer_cb_.Run(in_isr, result);
   }
   // The callback may reuse the node, migrate or release ownership. No old metadata
   // or permission is accessed after notification.
@@ -142,6 +215,7 @@ void Bus::Service(bool in_isr)
       const auto result = completion_result_;
       Complete(*active, result, in_isr);
     }
+
     // Use one snapshot for release processing and the scheduling decision. Unlock
     // after this load is carried by Kick; it must not bypass the migrated cursor.
     auto lock_state = lock_state_.load(std::memory_order_acquire);
@@ -157,17 +231,22 @@ void Bus::Service(bool in_isr)
       lock_state_.store(LockState::FREE, std::memory_order_release);
       lock_state = LockState::FREE;
     }
+
     const bool locked = lock_state == LockState::HELD;
     Detail::BusNode* node = nullptr;
     auto try_claim = [&](Detail::BusNode& candidate, bool require_permission) -> bool
     {
-      uintptr_t ticket = candidate.state_.load(std::memory_order_acquire);
-      if (ticket > ACTIVE && (!require_permission || (ticket & PERMISSION) != 0U) &&
-          candidate.state_.compare_exchange_strong(
-              ticket, ACTIVE, std::memory_order_acq_rel, std::memory_order_acquire))
+      uint32_t ticket = candidate.state_.load(std::memory_order_acquire);
+      if (GetPhase(ticket) == NodePhase::PENDING &&
+          (!require_permission || HasPermission(ticket)))
       {
-        node = &candidate;
-        return true;
+        const uint32_t desired = MakeState(GetGen(ticket), NodePhase::ACTIVE, false);
+        if (candidate.state_.compare_exchange_strong(
+                ticket, desired, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+          node = &candidate;
+          return true;
+        }
       }
       return false;
     };
@@ -214,6 +293,7 @@ void Bus::Service(bool in_isr)
             });
       }
     }
+
     if (node == nullptr)
     {
       return;
@@ -222,24 +302,21 @@ void Bus::Service(bool in_isr)
 
     if (node->request_.kind_ == Detail::BusRequest::Kind::LOCK)
     {
-      const auto request = node->request_;
+      const auto req = node->request_;
+      const uint32_t gen = GetGen(node->state_.load(std::memory_order_acquire));
       anchor_.store(node, std::memory_order_relaxed);
       lock_state_.store(LockState::HELD, std::memory_order_release);
-      if (request.waiter_ != nullptr)
+      // Release the node back to IDLE before invoking the lock callback so it can
+      // immediately submit a permitted transfer or release ownership.
+      node->state_.store(MakeState(gen, NodePhase::IDLE, false),
+                         std::memory_order_release);
+      if (!req.lock_cb_.Empty())
       {
-        request.waiter_->result_ = ErrorCode::OK;
-      }
-      node->state_.store(0U, std::memory_order_release);
-      if (request.waiter_ != nullptr)
-      {
-        request.waiter_->sem_->PostFromCallback(in_isr);
-      }
-      else
-      {
-        request.lock_callback_.Run(in_isr, lock_);
+        req.lock_cb_.Run(in_isr, ErrorCode::OK, &lock_);
       }
       continue;
     }
+
     active_.store(node, std::memory_order_release);
     const auto result = node->start_(*node, completion_, in_isr);
     if (result != ErrorCode::OK)
@@ -264,44 +341,25 @@ void BusLock::Unlock(bool in_isr)
 
 ErrorCode BusLock::Migrate(const BusDevice& target)
 {
-  if (&target.node_->bus_ != &bus_ ||
+  if (&target.GetNode()->bus_ != &bus_ ||
       bus_.lock_state_.load(std::memory_order_acquire) != Bus::LockState::HELD)
   {
     return ErrorCode::ARG_ERR;
   }
   auto* source = bus_.anchor_.load(std::memory_order_acquire);
-  const uintptr_t source_state = source->state_.load(std::memory_order_acquire);
+  const uint32_t source_state = source->state_.load(std::memory_order_acquire);
+  const Bus::NodePhase source_phase = Bus::GetPhase(source_state);
+  const uint32_t target_state = target.GetNode()->state_.load(std::memory_order_acquire);
   if (bus_.active_.load(std::memory_order_acquire) != nullptr || source->manual_hold_ ||
-      source_state == Bus::ACTIVE ||
-      (source_state > Bus::ACTIVE && (source_state & Bus::PERMISSION) != 0U) ||
-      target.node_->state_.load(std::memory_order_acquire) != 0U)
+      source_phase == Bus::NodePhase::ACTIVE ||
+      (source_phase == Bus::NodePhase::PENDING && Bus::HasPermission(source_state)) ||
+      Bus::GetPhase(target_state) != Bus::NodePhase::IDLE)
   {
     return ErrorCode::BUSY;
   }
   // The permission holder serializes migration with its own submissions. A concurrent
   // ordinary submission after the idle observation remains ordinary pending work.
-  bus_.anchor_.store(target.node_, std::memory_order_release);
+  bus_.anchor_.store(target.GetNode(), std::memory_order_release);
   return ErrorCode::OK;
-}
-
-BusLockGuard BusDevice::Lock(uint32_t timeout)
-{
-  Detail::BusWait waiter{&node_->lock_wait_sem_};
-  const auto begin = Timebase::GetMilliseconds();
-  auto result = node_->bus_.Acquire(*node_, {}, &waiter, false);
-  if (result == ErrorCode::OK)
-  {
-    result = node_->bus_.Wait(*node_, waiter, timeout, begin);
-  }
-  return BusLockGuard(result == ErrorCode::OK ? &node_->bus_.lock_ : nullptr, result);
-}
-
-ErrorCode BusDevice::Lock(Callback<BusLock&> callback, bool in_isr)
-{
-  if (callback.Empty())
-  {
-    return ErrorCode::ARG_ERR;
-  }
-  return node_->bus_.Acquire(*node_, callback, nullptr, in_isr);
 }
 }  // namespace LibXR
