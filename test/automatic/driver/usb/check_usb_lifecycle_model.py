@@ -180,8 +180,9 @@ def check_device_core_model(
                 reached_init_before_start_expiry = True
 
             if state == FAULT and latch_fault:
-                next_sv = False if fault_serves_software else evt_service
-                bad = "FAULT swallowed software SERVICE_EVENT" if (evt_service and next_sv) else None
+                svc_delivered = evt_service and fault_serves_software
+                next_sv = False if svc_delivered else evt_service
+                bad = "FAULT swallowed software SERVICE_EVENT" if (evt_service and not svc_delivered) else None
                 push((FAULT, enable_req, running_req, False, False, False, False, False, False, next_sv, stop_unpub, stop_budget, timer_counting, timer_elapsed, defer_queued, False, fault_ever, bad))
                 continue
 
@@ -209,8 +210,9 @@ def check_device_core_model(
                     if not fail_halt_ok:
                         f2 = True
                         if latch_fault:
-                            next_sv = False if fault_serves_software else evt_service
-                            bad = "FAULT swallowed software SERVICE_EVENT" if (evt_service and next_sv) else None
+                            svc_delivered = evt_service and fault_serves_software
+                            next_sv = False if svc_delivered else evt_service
+                            bad = "FAULT swallowed software SERVICE_EVENT" if (evt_service and not svc_delivered) else None
                             push((FAULT, enable_req, r2, False, False, False, False, False, False, next_sv, stop_unpub, b2, tc2, te2, dq2, False, f2, bad))
                             continue
                     s2 = STOPPED
@@ -251,8 +253,9 @@ def check_device_core_model(
                             f3 = True
                             s3 = FAULT if latch_fault else STOPPED
                             if latch_fault:
-                                next_sv = False if fault_serves_software else evt_service
-                                bad = "FAULT swallowed software SERVICE_EVENT" if (evt_service and next_sv) else None
+                                svc_delivered = evt_service and fault_serves_software
+                                next_sv = False if svc_delivered else evt_service
+                                bad = "FAULT swallowed software SERVICE_EVENT" if (evt_service and not svc_delivered) else None
                                 push((FAULT, enable_req, r3, False, False, False, False, False, False, next_sv, stop_unpub, b3, tc3, te3, dq3, False, f3, bad))
                                 continue
 

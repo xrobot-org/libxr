@@ -1509,6 +1509,60 @@ void TestStartDuringStopDetach()
                 ErrorCode::STATE_ERR);
   }
 
+  // 1 槽直驱 DMA 端点（EP0 IN）走真实 PENDING -> TIMEOUT -> FAULT：
+  // 校验 CloseAllEndpoints 未停稳时维持 FAILED 且不释放槽（AcquireSlot/Configure
+  // 均返回 STATE_ERR、closes 不增），硬件停稳后 CloseAllEndpoints 才关闭并归还槽。
+  // 1-slot direct-DMA IN endpoint (EP0) via real PENDING -> TIMEOUT -> FAULT:
+  // CloseAllEndpoints keeps FAILED and pins the slot while hardware is stuck
+  // (AcquireSlot/Configure return STATE_ERR, closes unchanged); once hardware stops,
+  // CloseAllEndpoints closes it and returns the slot.
+  {
+    Hw hw;
+    TestClass cls;
+    StartStopUsb dev(hw, {{&cls}});
+    dev.Init(false);
+    dev.Start(false);
+    Enumerate(dev, hw);
+    cls.response.assign(150U, 1U);
+    dev.Setup(Make(0xA1U, REQ_IN, 0U, 0U, 200U));
+    TEST_ASSERT(hw.in0.inflight);
+    const size_t in0_closes = hw.in0.closes;
+    const size_t services_before = cls.services;
+    hw.in0.stuck = true;
+    dev.fail_on_halt = true;
+    dev.Setup(Make(0x80U, 8U, 0U, 0U, 1U));
+    TEST_ASSERT(dev.resets == 0U && Stalled(hw) && cls.aborts.size() == 1U);
+    dev.defer_service = true;
+    cls.RequestService(false);
+    dev.defer_service = false;
+    dev.Irq([&hw](bool isr) { hw.in0.TimedOut(isr); });
+    TEST_ASSERT(dev.halts.load() == 1U && !dev.Inited());
+    TEST_ASSERT(cls.aborts.size() == 1U && cls.services == services_before + 1U);
+    TEST_ASSERT(hw.in0.GetState() == Endpoint::State::DISABLED);
+    TEST_ASSERT(hw.in0.inflight && hw.in0.closes == in0_closes);
+    Endpoint::Slot slot;
+    TEST_ASSERT(hw.in0.AcquireSlot(slot) == ErrorCode::STATE_ERR);
+    TEST_ASSERT(hw.in0.Configure({Endpoint::Direction::IN, Endpoint::Type::CONTROL, 64U},
+                                 false) == ErrorCode::STATE_ERR);
+    dev.Start(false);
+    dev.Init(false);
+    dev.Reset();
+    dev.NotifyStopFailed();
+    cls.RequestService(false);
+    dev.Fire();
+    dev.Irq([&dev](bool isr) { dev.CloseAllEndpoints(isr); });
+    TEST_ASSERT(hw.in0.inflight && hw.in0.closes == in0_closes);
+    TEST_ASSERT(hw.in0.AcquireSlot(slot) == ErrorCode::STATE_ERR);
+    TEST_ASSERT(cls.services == services_before + 2U);
+    hw.in0.stuck = false;
+    dev.Irq([&dev](bool isr) { dev.CloseAllEndpoints(isr); });
+    TEST_ASSERT(!hw.in0.inflight && hw.in0.closes == in0_closes + 1U);
+    TEST_ASSERT(hw.in0.Configure({Endpoint::Direction::IN, Endpoint::Type::CONTROL, 64U},
+                                 false) == ErrorCode::OK);
+    TEST_ASSERT(hw.in0.AcquireSlot(slot) == ErrorCode::OK);
+    TEST_ASSERT(hw.in0.ReleaseSlot(slot) == ErrorCode::OK);
+  }
+
   // 延迟服务下同时投递 Stop（INTENT_STOP_PENDING）与 STOP_FAILED：消费停机意图后
   // 为 INTENT_STOPPED，不会误重连 /
   // Concurrent Stop + STOP_FAILED stays detached without re-attaching

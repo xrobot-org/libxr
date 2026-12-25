@@ -72,16 +72,18 @@ class DeviceService
    *       NotifyStopFailed()）：它在自己的上限内没有确认停稳。若无停止请求且控制器的
    *       HaltController() 成功，设备核心复位控制器（主机重新枚举）并调用
    *       CloseAllEndpoints() 释放槽；若控制器停机失败，则锁存
-   *       halt_failed_/controller_fault_ 并将未停稳的直驱 DMA 槽保留至硬件复位
-   *       （StopHardware() 返回 PENDING）；若 running_requested_ 为 0 则保持断开。
+   *       LifecycleState::FAULT 并将未停稳的直驱 DMA 槽保留至硬件复位
+   *       （StopHardware() 返回 PENDING）；若 running_requested_ != INTENT_RUNNING
+   *       则保持断开。
    *       停止的正常结束平时不通知设备核心，见 STOPS_ENDED_EVENT。
    *       The backend reported a pending stop as TIMEOUT (or called NotifyStopFailed()
    *       on a backend-issued stop failure): it could not confirm quiescence within its
    *       bound. When no stop is requested and HaltController() succeeds, the device core
    *       resets the controller (re-enumeration) and calls CloseAllEndpoints() to free
-   *       slots; if halting fails, halt_failed_/controller_fault_ is latched and
+   *       slots; if halting fails, LifecycleState::FAULT is latched and
    *       stalled direct-DMA slots remain pinned (StopHardware() returns PENDING) until
-   *       hardware reset; when running_requested_ is 0, the device stays detached.
+   *       hardware reset; when running_requested_ != INTENT_RUNNING, the device stays
+   *       detached.
    *       Normal stop completion is not signalled except through STOPS_ENDED_EVENT.
    */
   static constexpr uint32_t STOP_FAILED_EVENT = 1U << 28U;

@@ -254,9 +254,9 @@ class DelayedWriteUart : private DelayedWriteUartPorts, public UART
 
   static void OnWrite(LibXR::WritePort&, bool) {}
 
-  bool DrainOne(Bytes& out)
+  bool DrainOne(Bytes& out, bool in_isr = false)
   {
-    auto queue = tx.GetWriteQueue(false);
+    auto queue = tx.GetWriteQueue(in_isr);
     if (queue.Empty())
     {
       return false;
@@ -564,6 +564,117 @@ void TestCdcToUart()
     TEST_ASSERT(bp_uart.DrainOne(received));
     TEST_ASSERT(!bp_uart.DrainOne(received));
     TEST_ASSERT(received == sent);
+  }
+
+  // 跨上下文双向并发压力测试（>= 32 KiB）：USB 单 owner 线程与模拟 UART RX/TX
+  // ISR 线程并发推进 CDCToUart 四条 Guarded 回调链，验证不丢续提、无死锁、
+  // 数据保序且 TSan 干净。
+  // Cross-context bidirectional stress (>= 32 KiB): USB single-owner thread and
+  // simulated UART RX/TX ISR thread concurrently drive CDCToUart's 4 guarded chains,
+  // checking zero lost wakeup, no deadlock, exact byte order, and TSan cleanliness.
+  {
+    static constexpr size_t TOTAL = 40U * 1024U;
+    Hw cc_hw;
+    DelayedWriteUart cc_uart;
+    CDCToUart cc_cdc(EPNumber::EP1, EPNumber::EP2, EPNumber::EP3, cc_uart, 128U, 128U,
+                     8U);
+    FakeUsb cc_dev(cc_hw, {{&cc_cdc}});
+    Enumerate(cc_dev, cc_hw);
+
+    const Bytes host_to_uart = Pattern(TOTAL, 0x11U);
+    const Bytes uart_to_host = Pattern(TOTAL, 0x5DU);
+    std::atomic<size_t> host_sent{0U};
+    std::atomic<bool> uart_tx_done{false};
+    std::atomic<bool> stop_usb{false};
+    Bytes uart_received;
+    uart_received.reserve(TOTAL);
+
+    std::thread usb_thread(
+        [&]()
+        {
+          size_t step = 0U;
+          while (!stop_usb.load(std::memory_order_acquire) ||
+                 cc_hw.ep1_in.wire_bytes.load(std::memory_order_acquire) < TOTAL)
+          {
+            cc_dev.Irq(
+                [&](bool isr)
+                {
+                  ++step;
+                  if (cc_hw.ep2_out.inflight &&
+                      host_sent.load(std::memory_order_relaxed) < TOTAL)
+                  {
+                    const size_t sent = host_sent.load(std::memory_order_relaxed);
+                    const size_t chunk =
+                        std::min<size_t>({1U + (step * 17U) % 64U, TOTAL - sent});
+                    const auto begin =
+                        host_to_uart.begin() + static_cast<ptrdiff_t>(sent);
+                    cc_hw.ep2_out.HostSends(
+                        isr, Bytes(begin, begin + static_cast<ptrdiff_t>(chunk)));
+                    host_sent.store(sent + chunk, std::memory_order_release);
+                  }
+                  if (cc_hw.ep1_in.inflight)
+                  {
+                    cc_hw.ep1_in.Done(isr, cc_hw.ep1_in.LastLength());
+                  }
+                });
+            if (host_sent.load(std::memory_order_acquire) == TOTAL &&
+                cc_hw.ep1_in.wire_bytes.load(std::memory_order_acquire) == TOTAL &&
+                uart_tx_done.load(std::memory_order_acquire))
+            {
+              break;
+            }
+            std::this_thread::yield();
+          }
+        });
+
+    std::thread uart_thread(
+        [&]()
+        {
+          size_t rx_sent = 0U;
+          size_t step = 0U;
+          while (rx_sent < TOTAL || uart_received.size() < TOTAL)
+          {
+            ++step;
+            bool progressed = false;
+            if (rx_sent < TOTAL)
+            {
+              auto q = cc_uart.rx.GetReadQueue(true);
+              const size_t room = q.EmptySize();
+              const size_t chunk =
+                  std::min<size_t>({room, 1U + (step * 13U) % 31U, TOTAL - rx_sent});
+              if (chunk != 0U)
+              {
+                TEST_ASSERT(q.PushBatch(uart_to_host.data() + rx_sent, chunk) ==
+                            ErrorCode::OK);
+                rx_sent += chunk;
+                progressed = true;
+              }
+              q.Publish();
+            }
+            if (uart_received.size() < TOTAL)
+            {
+              while (cc_uart.DrainOne(uart_received, true))
+              {
+                progressed = true;
+              }
+            }
+            if (!progressed)
+            {
+              std::this_thread::yield();
+            }
+          }
+          uart_tx_done.store(true, std::memory_order_release);
+        });
+
+    uart_thread.join();
+    stop_usb.store(true, std::memory_order_release);
+    usb_thread.join();
+    Drain(cc_dev, cc_hw.ep1_in);
+
+    TEST_ASSERT(host_sent.load(std::memory_order_acquire) == TOTAL);
+    TEST_ASSERT(uart_received == host_to_uart);
+    TEST_ASSERT(cc_hw.ep1_in.wire == uart_to_host);
+    TEST_ASSERT(cc_hw.ep2_out.inflight && AllReceiving(cc_hw.ep2_out));
   }
 }
 

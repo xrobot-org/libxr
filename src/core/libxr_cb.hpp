@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <concepts>
+#include <cstdint>
 #include <cstring>
 #include <tuple>
 #include <type_traits>
@@ -102,8 +104,9 @@ class CallbackBlock : public CallbackBlockHeader<Args...>
 };
 
 /**
- * @brief 带重入保护的回调块，按最新挂起参数串行化自递归调用
- *        / Reentry-guarded callback block serializing self-recursive invocations
+ * @brief 带重入与单链跨上下文保护的回调块，压平自递归并无丢失完成退出交接
+ *        / Reentry- and single-chain cross-context-guarded callback block that flattens
+ *        self-recursion and guarantees loss-free exit handoff
  * @tparam ArgType 绑定的第一个参数类型 / Type of the first bound argument
  * @tparam Args 额外的参数类型列表 / Additional argument types
  */
@@ -112,12 +115,22 @@ class GuardedCallbackBlock : public CallbackBlock<ArgType, Args...>
 {
  public:
   /**
-   * @brief 带防重入保护的回调块 / Callback block with reentry guard
+   * @brief 单链防重入与跨上下文交接回调块
+   *        / Single-chain reentry- and cross-context-handoff callback block
    *
-   * @note 该保护层只负责压平同一回调的递归重入链路，
-   *       不承担通用的跨上下文同步语义。
-   *       This guard only flattens self-recursive callback chains and does not
-   *       provide general cross-context synchronization semantics.
+   * @note 面向严格单链场景：每次回调开始执行后至多发起一笔后继异步操作，且提交动作与该
+   *       后继的完成回调之间存在同步关系。支持压平同栈自递归，并保证跨线程/中断退出
+   *       交接不丢通知；同栈内连续多次同步重入时仅保留最新一组参数。重放回调在当前持有
+   *       执行权的上下文运行，`in_isr` 反映实际执行上下文。不适用于多个未协调生产者并发
+   *       独立投递的多生产者队列语义。
+   *       Designed for single-chain callbacks where at most one successor asynchronous
+   *       operation is armed per invocation after entry and submission synchronizes-with
+   *       completion. Flattens same-stack recursion and guarantees loss-free
+   *       cross-context (thread/ISR) exit handoff, while preserving latest-argument
+   *       coalescing for multiple synchronous reentries on the same stack. Replayed
+   *       invocations execute on the active owner context (`in_isr` reflects the actual
+   *       executing context). Not a multi-producer queue for uncoordinated concurrent
+   *       callers.
    */
   GuardedCallbackBlock(typename CallbackBlock<ArgType, Args...>::FunctionType fun,
                        ArgType&& arg)
@@ -127,9 +140,9 @@ class GuardedCallbackBlock : public CallbackBlock<ArgType, Args...>
   }
 
   /**
-   * @brief 带重入防护的跳板函数，若回调已在执行则记录最新参数并在本轮结束后重放
-   *        / Reentry-guarded invoke thunk that defers and replays the latest pending
-   *        arguments if the callback is already running
+   * @brief 三态原子交接跳板函数：空闲时直接循环执行，运行中挂起后继并由退出方继续重放
+   *        / 3-state atomic handoff thunk: executes in a loop when idle, or latches a
+   *        successor while running so the exiting context replays it
    * @param cb_block 回调块指针 / Pointer to guarded callback block
    * @param in_isr 当前是否在中断上下文 / Whether running in ISR context
    * @param args 回调参数 / Callback arguments
@@ -139,34 +152,42 @@ class GuardedCallbackBlock : public CallbackBlock<ArgType, Args...>
     auto* header = static_cast<CallbackBlockHeader<Args...>*>(cb_block);
     auto* cb = static_cast<GuardedCallbackBlock<ArgType, Args...>*>(header);
 
-    if (!cb->running_)
+    if constexpr (sizeof...(Args) > 0U)
     {
-      cb->running_ = true;
-      auto cur_args = std::tuple<std::decay_t<Args>...>{std::forward<Args>(args)...};
-      do
-      {
-        cb->pending_ = false;
-        std::apply([&](auto&... a) { cb->Invoke(in_isr, a...); }, cur_args);
-        if (cb->pending_)
-        {
-          cur_args = std::move(cb->pending_args_);
-        }
-      } while (cb->pending_);
-      cb->running_ = false;
+      cb->pending_args_ = std::tuple<std::decay_t<Args>...>{std::forward<Args>(args)...};
+    }
+    // 同栈连续二次同步重入观察到 STATE_PENDING 时仅保留最新参数，不把状态推过 2。
+    // On a second synchronous reentry on the same stack, keep the latest arguments
+    // without advancing state_ past STATE_PENDING.
+    if (cb->state_.load(std::memory_order_relaxed) == STATE_PENDING)
+    {
       return;
     }
-
-    // 重入时只保留最新一组参数，把递归调用压平成串行重放。
-    // On reentry, keep only the latest argument pack so recursive callback chains are
-    // flattened into serialized replay.
-    cb->pending_args_ = std::tuple<std::decay_t<Args>...>{std::forward<Args>(args)...};
-    cb->pending_ = true;
+    if (cb->state_.fetch_add(1U, std::memory_order_acq_rel) != STATE_IDLE)
+    {
+      return;
+    }
+    do
+    {
+      if constexpr (sizeof...(Args) > 0U)
+      {
+        auto cur_args = std::move(cb->pending_args_);
+        std::apply([&](auto&... a) { cb->Invoke(in_isr, a...); }, cur_args);
+      }
+      else
+      {
+        cb->Invoke(in_isr);
+      }
+    } while (cb->state_.fetch_sub(1U, std::memory_order_acq_rel) == STATE_PENDING);
   }
 
  private:
-  bool running_ = false;
-  bool pending_ = false;
-  std::tuple<std::decay_t<Args>...> pending_args_{};
+  static constexpr uint32_t STATE_IDLE = 0U;
+  static constexpr uint32_t STATE_RUNNING = 1U;
+  static constexpr uint32_t STATE_PENDING = 2U;
+
+  std::atomic<uint32_t> state_{STATE_IDLE};
+  [[no_unique_address]] std::tuple<std::decay_t<Args>...> pending_args_{};
 };
 
 /**
@@ -210,7 +231,8 @@ class Callback
   }
 
   /**
-   * @brief 创建带防重入保护的回调 / Create a guarded callback
+   * @brief 创建带单链防重入与跨上下文退出交接保护的回调
+   *        / Create a single-chain guarded callback with cross-context handoff
    *
    * @tparam BoundArgType 绑定参数类型 / Bound argument type
    * @tparam CallableType 回调可调用对象类型 / Callback callable type
@@ -218,10 +240,20 @@ class Callback
    * @param arg 绑定的参数值 / Bound argument value
    * @return Callback 实例 / Created Callback instance
    *
-   * @note 该 guarded callback 预期用于单条逻辑回调链上的递归压平，
-   *       不承担任意多上下文串行化。
-   *       Guarded callbacks are meant for self-recursive flattening on one
-   *       logical callback chain, not arbitrary multi-context serialization.
+   * @note 预期用于单条逻辑回调链（每次执行至多发起一笔后继，且提交与后继完成之间存在
+   *       同步关系），同时支持压平同栈自递归与跨线程/中断无丢失退出交接；重放运行在
+   *       当前执行上下文（`in_isr` 反映实际上下文）。不适用于多个未协调生产者并发投递。
+   *       参数按衰减后的值快照保存（`std::decay_t<Args>...`），要求可默认构造、移动赋值，
+   *       并支持按当前调用方式复制或移动；引用不保留原对象身份，指针不延长所指对象寿命。
+   *       Intended for a single logical callback chain (at most one successor armed per
+   *       execution, with submission synchronizing-with completion), supporting both
+   *       same-stack recursion flattening and loss-free cross-context exit handoff;
+   *       replays run on the active owner context (`in_isr` reflects actual context).
+   *       Not intended for uncoordinated multi-producer concurrent delivery. Arguments
+   *       are stored as decayed value snapshots (`std::decay_t<Args>...`) that must be
+   *       default-constructible, move-assignable, and copyable/movable as invoked;
+   *       references do not preserve identity and pointers do not extend pointee
+   *       lifetime.
    */
   template <typename BoundArgType, typename CallableType>
     requires CallbackFunctionCompatible<CallableType, BoundArgType, Args...>

@@ -19,9 +19,9 @@ CDCToUart::CDCToUart(Endpoint::EPNumber data_in_ep_num,
   // The UART write queue must hold at least one CDC read.
   ASSERT(uart_.Write->Capacity() >= rx_buffer_size);
 
-  // 1. CDC 读完成：把读到的写进 UART。回调都是 Guarded，把链压平。
-  // 1. CDC read done: write it to the UART. All callbacks are guarded to flatten the
-  //    chain.
+  // 1. CDC 读完成：把读到的写进 UART。回调都是 Guarded，压平递归并保证跨上下文交接。
+  // 1. CDC read done: write it to the UART. All callbacks are guarded to flatten
+  //    recursion and preserve cross-context exit handoff.
   cb_read_cdc_ = Callback<ErrorCode>::CreateGuarded(
       [](bool in_isr, CDCToUart* self, ErrorCode)
       {

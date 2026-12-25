@@ -33,8 +33,15 @@ class CDCToUart : public CDCUart
    * @param rx_buffer_size CDC 到 UART 的中转字节数 / CDC-to-UART staging bytes
    * @param tx_buffer_size UART 到 CDC 的中转字节数 / UART-to-CDC staging bytes
    * @param tx_queue_size CDC 发送请求个数 / CDC transmit request count
-   * @note 分配两块中转缓冲和四个回调，只在构造时分配。
-   *       Allocates two staging buffers and four callbacks, at construction only.
+   * @note 分配两块中转缓冲和四个回调，只在构造时分配。调用方必须保证被桥接 `uart`
+   *       及本类两端的读写端口在运行期间由本桥接器独占（外部并发读/写可能返回
+   *       `BUSY`/`FULL` 并中断续挂），`uart.Write->Capacity() >= rx_buffer_size`，且
+   *       `uart` 寿命长于本对象及 USB 会话。
+   *       Allocates two staging buffers and four callbacks, at construction only. The
+   *       caller must ensure exclusive ownership of both bridged read/write port pairs
+   *       while active (external concurrent read/write may return `BUSY`/`FULL` and break
+   *       re-arming), `uart.Write->Capacity() >= rx_buffer_size`, and that `uart`
+   *       outlives this bridge and its USB session.
    */
   CDCToUart(Endpoint::EPNumber data_in_ep_num, Endpoint::EPNumber data_out_ep_num,
             Endpoint::EPNumber comm_ep_num, LibXR::UART& uart,
