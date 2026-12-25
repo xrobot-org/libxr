@@ -3,12 +3,6 @@
   "entries": [
     {
       "rule": "no-narrow-atomic",
-      "path": "driver/esp/esp_uart.hpp",
-      "target": "std::atomic<uint8_t>",
-      "count": 1
-    },
-    {
-      "rule": "no-narrow-atomic",
       "path": "driver/hpm/hpm_gpio.cpp",
       "target": "std::atomic_flag",
       "count": 1
