@@ -52,13 +52,15 @@ struct Fixed : Op
  *
  * `target_ == nullptr` 表示惰性回执（提交被拒或已内联完成），`word_` 低 8 位携带
  * `ErrorCode`（默认 `ErrorCode::EMPTY`），`Cancel()` 为空操作。
- * `target_ != nullptr` 表示已受理的在飞请求，`SubmitResult()` 恒为 `ErrorCode::OK`，
+ * `target_ != nullptr` 表示提交已受理并携带取消票据，请求可能已经完成；
+ * `SubmitResult()` 恒为 `ErrorCode::OK`，不表示当前仍在飞，
  * `word_` 高 4 位为取消域 `Kind`，低 28 位为非零代次号（`1..0x0FFFFFFF`）。
  * When `target_ == nullptr`, the receipt is inert (rejected or completed inline), the
  * low byte of `word_` holds `ErrorCode` (default `ErrorCode::EMPTY`), and `Cancel()`
- * is a no-op. When `target_ != nullptr`, the handle refers to a live pending request
- * whose `SubmitResult()` is always `ErrorCode::OK`; the top 4 bits of `word_` encode
- * `Kind` and the low 28 bits encode a nonzero generation ticket (`1..0x0FFFFFFF`).
+ * is a no-op. A non-null target denotes an accepted submission with a cancellation
+ * ticket; the request may already have completed, and `SubmitResult()` is always
+ * `ErrorCode::OK` for such a receipt. The top 4 bits of `word_` encode `Kind` and the
+ * low 28 bits encode a nonzero generation ticket (`1..0x0FFFFFFF`).
  */
 class AsyncRequest
 {

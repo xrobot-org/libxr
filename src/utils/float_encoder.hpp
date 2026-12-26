@@ -52,7 +52,8 @@ class FloatEncoder
     Scalar clamped = std::fmin(std::fmax(value, min_), max_);
     Scalar norm = (clamped - min_) / range_;
 
-    const uint32_t encoded = static_cast<uint32_t>(std::round(norm * MaxInt()));
+    const uint32_t encoded =
+        static_cast<uint32_t>(std::round(norm * static_cast<Scalar>(MaxInt())));
     return (encoded > MaxInt()) ? MaxInt() : encoded;
   }
 
@@ -75,7 +76,7 @@ class FloatEncoder
       return max_;
     }
 
-    Scalar norm = static_cast<Scalar>(encoded) / MaxInt();
+    Scalar norm = static_cast<Scalar>(encoded) / static_cast<Scalar>(MaxInt());
     return std::fmin(std::fmax(min_ + norm * range_, min_), max_);
   }
 
