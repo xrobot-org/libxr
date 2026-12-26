@@ -834,7 +834,8 @@ class DapLinkV2Class : public DeviceClass
       TopUpReceives(in_isr);
       return;
     }
-    const uint16_t size = static_cast<uint16_t>(completion.actual);
+    DEV_ASSERT_FROM_CALLBACK(completion.slot.data.size_ == completion.actual, in_isr);
+    const uint16_t size = static_cast<uint16_t>(completion.slot.data.size_);
     const uint8_t* pkt = static_cast<const uint8_t*>(completion.slot.data.addr_);
     const uint32_t arrival_exec = exec_state_.load(std::memory_order_acquire);
     if (held_n_ == 0u && rx_off_ == 0u && pad_skip_ == 0u && size >= 1u &&
@@ -851,7 +852,7 @@ class DapLinkV2Class : public DeviceClass
     if (held_n_ > 0u || !ConsumePacket(completion.slot, size, in_isr, arrival_exec))
     {
       ASSERT_FROM_CALLBACK(held_n_ < HELD_RING_SIZE, in_isr);
-      held_[RingAt(held_head_, held_n_, HELD_RING_SIZE)] = {completion.slot, size,
+      held_[RingAt(held_head_, held_n_, HELD_RING_SIZE)] = {completion.slot,
                                                             arrival_exec};
       ++held_n_;
     }
@@ -1090,7 +1091,8 @@ class DapLinkV2Class : public DeviceClass
     while (held_n_ > 0u)
     {
       const HeldPacket& held = held_[held_head_];
-      if (!ConsumePacket(held.slot, held.size, in_isr, held.arrival_exec))
+      if (!ConsumePacket(held.slot, static_cast<uint16_t>(held.slot.data.size_), in_isr,
+                         held.arrival_exec))
       {
         return;
       }
@@ -1109,7 +1111,9 @@ class DapLinkV2Class : public DeviceClass
         break;
       }
       ASSERT_FROM_CALLBACK(armed_n_ < ARMED_RING_SIZE, in_isr);
-      armed_sz_[RingAt(armed_head_, armed_n_, ARMED_RING_SIZE)] = size;
+      DEV_ASSERT_FROM_CALLBACK(size <= UINT16_MAX, in_isr);
+      armed_sz_[RingAt(armed_head_, armed_n_, ARMED_RING_SIZE)] =
+          static_cast<uint16_t>(size);
       ++armed_n_;
     }
   }
@@ -1802,7 +1806,6 @@ class DapLinkV2Class : public DeviceClass
   struct HeldPacket
   {
     Endpoint::Slot slot;
-    uint16_t size = 0u;
     uint32_t arrival_exec = 0u;
   };
 
@@ -1860,7 +1863,7 @@ class DapLinkV2Class : public DeviceClass
   HeldPacket held_[HELD_RING_SIZE] = {};
   uint8_t held_head_ = 0u;
   uint8_t held_n_ = 0u;
-  size_t armed_sz_[ARMED_RING_SIZE] = {};
+  uint16_t armed_sz_[ARMED_RING_SIZE] = {};
   uint8_t armed_head_ = 0u;
   uint8_t armed_n_ = 0u;
   uint16_t rx_off_ = 0u;

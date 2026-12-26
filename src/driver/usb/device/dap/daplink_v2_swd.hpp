@@ -779,63 +779,36 @@ class DapLinkV2Swd
       return ErrorCode::OK;
     }
 
-    if (ap)
+    auto swd_req =
+        ap ? LibXR::Debug::SwdProtocol::MakeApWriteRequest(addr2b, 0u)
+           : LibXR::Debug::SwdProtocol::MakeDpWriteRequest(
+                 static_cast<LibXR::Debug::SwdProtocol::DpWriteReg>(addr2b), 0u);
+    LibXR::Debug::SwdProtocol::Response swd_resp = {};
+    bool aborted = false;
+    for (uint32_t i = 0; i < count; ++i)
     {
-      auto swd_req = LibXR::Debug::SwdProtocol::MakeApWriteRequest(addr2b, 0u);
-      LibXR::Debug::SwdProtocol::Response swd_resp = {};
-      bool aborted = false;
-      for (uint32_t i = 0; i < count; ++i)
+      if (IsAbortRequested(abort_state))
       {
-        if (IsAbortRequested(abort_state))
-        {
-          xresp = DapLinkV2Def::DAP_TRANSFER_OK;
-          aborted = true;
-          break;
-        }
-        swd_req.wdata = LoadU32Le(&req[req_off]);
-        req_off = static_cast<uint16_t>(req_off + 4u);
-        const ErrorCode ec = TransferTxnFast(abort_state, swd_req, swd_resp);
-        if (!EvalSwdOutcome(abort_state, swd_resp.ack, ec, true, xresp, aborted))
-        {
-          break;
-        }
-        done = static_cast<uint16_t>(i + 1u);
-      }
-      if (!aborted && IsAbortRequested(abort_state))
-      {
+        xresp = DapLinkV2Def::DAP_TRANSFER_OK;
         aborted = true;
+        break;
       }
-      if (!aborted && xresp == DapLinkV2Def::DAP_TRANSFER_OK && done != 0u)
+      swd_req.wdata = LoadU32Le(&req[req_off]);
+      req_off = static_cast<uint16_t>(req_off + 4u);
+      const ErrorCode ec = TransferTxnFast(abort_state, swd_req, swd_resp);
+      if (!EvalSwdOutcome(abort_state, swd_resp.ack, ec, true, xresp, aborted))
       {
-        LibXR::Debug::SwdProtocol::Ack check_ack =
-            LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
-        const ErrorCode check_ec = CheckPostedApWriteFast(abort_state, check_ack);
-        bool tail_aborted = false;
-        (void)EvalSwdOutcome(abort_state, check_ack, check_ec, true, xresp, tail_aborted);
+        break;
       }
+      done = static_cast<uint16_t>(i + 1u);
     }
-    else
+    if (ap && !aborted && xresp == DapLinkV2Def::DAP_TRANSFER_OK && done != 0u &&
+        !IsAbortRequested(abort_state))
     {
-      auto swd_req = LibXR::Debug::SwdProtocol::MakeDpWriteRequest(
-          static_cast<LibXR::Debug::SwdProtocol::DpWriteReg>(addr2b), 0u);
-      LibXR::Debug::SwdProtocol::Response swd_resp = {};
-      bool dp_aborted = false;
-      for (uint32_t i = 0; i < count; ++i)
-      {
-        if (IsAbortRequested(abort_state))
-        {
-          xresp = DapLinkV2Def::DAP_TRANSFER_OK;
-          break;
-        }
-        swd_req.wdata = LoadU32Le(&req[req_off]);
-        req_off = static_cast<uint16_t>(req_off + 4u);
-        const ErrorCode ec = TransferTxnFast(abort_state, swd_req, swd_resp);
-        if (!EvalSwdOutcome(abort_state, swd_resp.ack, ec, true, xresp, dp_aborted))
-        {
-          break;
-        }
-        done = static_cast<uint16_t>(i + 1u);
-      }
+      LibXR::Debug::SwdProtocol::Ack check_ack = LibXR::Debug::SwdProtocol::Ack::PROTOCOL;
+      const ErrorCode check_ec = CheckPostedApWriteFast(abort_state, check_ack);
+      bool tail_aborted = false;
+      (void)EvalSwdOutcome(abort_state, check_ack, check_ec, true, xresp, tail_aborted);
     }
 
     StoreU16Le(&resp[1], done);
