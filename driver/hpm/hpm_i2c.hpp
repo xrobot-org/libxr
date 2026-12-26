@@ -518,11 +518,11 @@ class HPMI2C final : public I2C
     bool use_dma = false;
     std::atomic<hpm_stat_t> final_status{
         status_success};  ///< DMA/IRQ 共享最终状态 / Final status shared by DMA/IRQ.
-    std::atomic<bool> should_recover{
-        false};  ///< DMA/IRQ 共享恢复标志 / Recovery flag shared by DMA/IRQ.
-    std::atomic<bool> dma_done{
-        false};  ///< DMA 回调完成标志 / DMA callback completion flag.
-    std::atomic<bool> cmpl_done{false};  ///< I2C IRQ 完成标志 / I2C IRQ completion flag.
+    std::atomic<uint32_t> should_recover{
+        0U};  ///< DMA/IRQ 共享恢复标志 / Recovery flag shared by DMA/IRQ.
+    std::atomic<uint32_t> dma_done{
+        0U};  ///< DMA 回调完成标志 / DMA callback completion flag.
+    std::atomic<uint32_t> cmpl_done{0U};  ///< I2C IRQ 完成标志 / I2C IRQ completion flag.
   };
 
   /**
