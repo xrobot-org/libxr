@@ -1389,6 +1389,253 @@ void TestSpiCalcPrescalerMinBound()
   TEST_ASSERT(div2_bus.CalcPrescaler(100000U, 0U, true) == SPI::Prescaler::DIV_256);
 }
 
+void TestLockedPendingSubmitImmediateUnlock()
+{
+  // Note: LockFreeList uses head-insertion, so registering (b, a, blocker) puts the
+  // scan order after blocker as a -> b.
+
+  // 1. Async Lock callback: Select + Write + immediate Unlock while peer b is queued.
+  {
+    FakeSPI bus;
+    FakeGPIO cs_a, cs_b;
+    auto b = bus.RegisterDevice(&cs_b);
+    auto a = bus.RegisterDevice(&cs_a);
+    auto blocker = bus.RegisterDevice();
+    cs_a.edges.clear();
+    cs_b.edges.clear();
+
+    uint8_t blk_tx = 0xFF, tx_a = 0x1A, tx_b = 0x2B;
+    AsyncStatus st_a, st_b;
+    st_a.MarkRunning();
+    st_b.MarkRunning();
+
+    struct Ctx
+    {
+      SPIDevice* a = nullptr;
+      uint8_t* tx_a = nullptr;
+      AsyncStatus* st_a = nullptr;
+      bool granted = false;
+    } ctx{&a, &tx_a, &st_a, false};
+
+    TEST_ASSERT(blocker.Write(blk_tx).Ok());
+    TEST_ASSERT(
+        a
+            .Lock(Callback<ErrorCode, BusLock*>::Create(
+                [](bool in_isr, Ctx* c, ErrorCode ec, BusLock* lock)
+                {
+                  TEST_ASSERT(ec == ErrorCode::OK && lock != nullptr);
+                  c->granted = true;
+                  TEST_ASSERT(c->a->Select(lock) == ErrorCode::OK);
+                  TEST_ASSERT(
+                      c->a->Write(*c->tx_a, c->st_a->MakeCallback(), lock, in_isr).Ok());
+                  lock->Unlock(in_isr);
+                  TEST_ASSERT(c->a->Write(*c->tx_a, {}, lock, in_isr).SubmitResult() ==
+                              ErrorCode::ARG_ERR);
+                },
+                &ctx))
+            .Ok());
+    TEST_ASSERT(b.Write(tx_b, st_b.MakeCallback()).Ok());
+
+    bus.Finish();  // blocker finishes -> a lock callback runs -> a must drain before b.
+    TEST_ASSERT(ctx.granted);
+    TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == 2U);
+    TEST_ASSERT(bus.order.back() == tx_a);
+    TEST_ASSERT(!cs_a.value && (cs_a.edges == std::vector<bool>{false}));
+    TEST_ASSERT(cs_b.value && st_a.State() == DoneState::RUNNING &&
+                st_b.State() == DoneState::RUNNING);
+
+    bus.Finish();  // a finishes -> CS releases -> queued b immediately starts.
+    TEST_ASSERT(st_a.State() == DoneState::DONE && st_a.ec == ErrorCode::OK);
+    TEST_ASSERT(cs_a.value && (cs_a.edges == std::vector<bool>{false, true}));
+    TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == 3U);
+    TEST_ASSERT(bus.order.back() == tx_b && !cs_b.value);
+
+    bus.Finish();
+    TEST_ASSERT(st_b.State() == DoneState::DONE && st_b.ec == ErrorCode::OK &&
+                cs_b.value);
+  }
+
+  // 2. Shared-slot Transfer() under lock + immediate Unlock while peer b is queued.
+  {
+    FakeSPI bus;
+    FakeGPIO cs_a, cs_b;
+    auto b = bus.RegisterDevice(&cs_b);
+    auto a = bus.RegisterDevice(&cs_a);
+    auto blocker = bus.RegisterDevice();
+    cs_a.edges.clear();
+    cs_b.edges.clear();
+
+    uint8_t blk_tx = 0xFE, tx_b = 0x5B;
+    AsyncStatus st_a, st_b;
+    st_a.MarkRunning();
+    st_b.MarkRunning();
+
+    struct Ctx
+    {
+      FakeSPI* bus = nullptr;
+      SPIDevice* a = nullptr;
+      AsyncStatus* st_a = nullptr;
+      bool granted = false;
+    } ctx{&bus, &a, &st_a, false};
+
+    TEST_ASSERT(blocker.Write(blk_tx).Ok());
+    TEST_ASSERT(a.Lock(Callback<ErrorCode, BusLock*>::Create(
+                           [](bool in_isr, Ctx* c, ErrorCode ec, BusLock* lock)
+                           {
+                             TEST_ASSERT(ec == ErrorCode::OK && lock != nullptr);
+                             c->granted = true;
+                             auto tx0 = c->bus->GetTxBuffer(false);
+                             *static_cast<uint8_t*>(tx0.addr_) = 0xA5;
+                             TEST_ASSERT(c->a->Transfer(false, 1, c->st_a->MakeCallback(),
+                                                        lock, in_isr)
+                                             .Ok());
+                             lock->Unlock(in_isr);
+                           },
+                           &ctx))
+                    .Ok());
+    TEST_ASSERT(b.Write(tx_b, st_b.MakeCallback()).Ok());
+
+    bus.Finish();  // blocker finishes -> a shared-slot Transfer(0xA5) must run first.
+    TEST_ASSERT(ctx.granted && bus.starts.load(std::memory_order_acquire) == 2U);
+    TEST_ASSERT(bus.order.back() == 0xA5 && !cs_a.value && cs_b.value);
+
+    bus.Finish();  // a finishes -> rx slot holds 0xA5, then b runs.
+    TEST_ASSERT(st_a.State() == DoneState::DONE && cs_a.value);
+    TEST_ASSERT(*static_cast<uint8_t*>(bus.GetRxBuffer(false).addr_) == 0xA5);
+    TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == 3U);
+    TEST_ASSERT(bus.order.back() == tx_b && !cs_b.value);
+
+    bus.Finish();
+    TEST_ASSERT(st_b.State() == DoneState::DONE && cs_b.value);
+  }
+
+  // 3. Migrate(a -> c) + c.Select + c.Write + Unlock while ordinary a and b are queued.
+  {
+    FakeSPI bus;
+    FakeGPIO cs_a, cs_b, cs_c;
+    // Head-insertion order: blocker -> a -> b -> c -> (wrap) blocker.
+    auto c = bus.RegisterDevice(&cs_c);
+    auto b = bus.RegisterDevice(&cs_b);
+    auto a = bus.RegisterDevice(&cs_a);
+    auto blocker = bus.RegisterDevice();
+    cs_a.edges.clear();
+    cs_b.edges.clear();
+    cs_c.edges.clear();
+
+    uint8_t blk_tx = 0xFD, tx_a = 0x31, tx_b = 0x32, tx_c = 0x33;
+    AsyncStatus st_a, st_b, st_c;
+    st_a.MarkRunning();
+    st_b.MarkRunning();
+    st_c.MarkRunning();
+
+    struct Ctx
+    {
+      SPIDevice* a = nullptr;
+      SPIDevice* c = nullptr;
+      uint8_t* tx_a = nullptr;
+      uint8_t* tx_c = nullptr;
+      AsyncStatus* st_a = nullptr;
+      AsyncStatus* st_c = nullptr;
+      bool granted = false;
+    } ctx{&a, &c, &tx_a, &tx_c, &st_a, &st_c, false};
+
+    TEST_ASSERT(blocker.Write(blk_tx).Ok());
+    TEST_ASSERT(
+        a
+            .Lock(Callback<ErrorCode, BusLock*>::Create(
+                [](bool in_isr, Ctx* c, ErrorCode ec, BusLock* lock)
+                {
+                  TEST_ASSERT(ec == ErrorCode::OK && lock != nullptr);
+                  c->granted = true;
+                  // Ordinary unowned request on source a does not block Migrate.
+                  TEST_ASSERT(
+                      c->a->Write(*c->tx_a, c->st_a->MakeCallback(), nullptr, in_isr)
+                          .Ok());
+                  TEST_ASSERT(lock->Migrate(*c->c) == ErrorCode::OK);
+                  TEST_ASSERT(c->c->Select(lock) == ErrorCode::OK);
+                  TEST_ASSERT(
+                      c->c->Write(*c->tx_c, c->st_c->MakeCallback(), lock, in_isr).Ok());
+                  lock->Unlock(in_isr);
+                },
+                &ctx))
+            .Ok());
+    TEST_ASSERT(b.Write(tx_b, st_b.MakeCallback()).Ok());
+
+    bus.Finish();  // blocker finishes -> c drains first with CS held low.
+    TEST_ASSERT(ctx.granted && bus.starts.load(std::memory_order_acquire) == 2U);
+    TEST_ASSERT(bus.order.back() == tx_c && !cs_c.value);
+    TEST_ASSERT(cs_a.value && cs_b.value);
+
+    bus.Finish();  // c finishes -> CS releases -> cursor_ = c -> RR runs a then b.
+    TEST_ASSERT(st_c.State() == DoneState::DONE && cs_c.value);
+    TEST_ASSERT((cs_c.edges == std::vector<bool>{false, true}));
+    TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == 3U);
+    TEST_ASSERT(bus.order.back() == tx_a && !cs_a.value);
+
+    bus.Finish();  // a finishes -> b runs.
+    TEST_ASSERT(st_a.State() == DoneState::DONE && cs_a.value);
+    TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == 4U);
+    TEST_ASSERT(bus.order.back() == tx_b && !cs_b.value);
+
+    bus.Finish();
+    TEST_ASSERT(st_b.State() == DoneState::DONE && cs_b.value);
+    TEST_ASSERT((bus.order == std::vector<uint8_t>{blk_tx, tx_c, tx_a, tx_b}));
+  }
+
+  // 4. Cancel() immediately after Select + permitted Write + Unlock inside Lock callback.
+  {
+    FakeSPI bus;
+    FakeGPIO cs_a, cs_b;
+    auto b = bus.RegisterDevice(&cs_b);
+    auto a = bus.RegisterDevice(&cs_a);
+    auto blocker = bus.RegisterDevice();
+    cs_a.edges.clear();
+    cs_b.edges.clear();
+
+    uint8_t blk_tx = 0xFC, tx_a = 0x4A, tx_b = 0x4B;
+    AsyncStatus st_a, st_b;
+    st_a.MarkRunning();
+    st_b.MarkRunning();
+
+    struct Ctx
+    {
+      SPIDevice* a = nullptr;
+      uint8_t* tx_a = nullptr;
+      AsyncStatus* st_a = nullptr;
+      bool granted = false;
+    } ctx{&a, &tx_a, &st_a, false};
+
+    TEST_ASSERT(blocker.Write(blk_tx).Ok());
+    TEST_ASSERT(a.Lock(Callback<ErrorCode, BusLock*>::Create(
+                           [](bool in_isr, Ctx* c, ErrorCode ec, BusLock* lock)
+                           {
+                             TEST_ASSERT(ec == ErrorCode::OK && lock != nullptr);
+                             c->granted = true;
+                             TEST_ASSERT(c->a->Select(lock) == ErrorCode::OK);
+                             auto req = c->a->Write(*c->tx_a, c->st_a->MakeCallback(),
+                                                    lock, in_isr);
+                             TEST_ASSERT(req.Ok());
+                             lock->Unlock(in_isr);
+                             req.Cancel(CancelReason::ABORTED, in_isr);
+                           },
+                           &ctx))
+                    .Ok());
+    TEST_ASSERT(b.Write(tx_b, st_b.MakeCallback()).Ok());
+
+    bus.Finish();  // blocker finishes -> a cancels -> CS released -> b starts directly.
+    TEST_ASSERT(ctx.granted);
+    TEST_ASSERT(st_a.calls.load(std::memory_order_acquire) == 1U &&
+                st_a.ec == ErrorCode::ABORTED);
+    TEST_ASSERT(cs_a.value && (cs_a.edges == std::vector<bool>{false, true}));
+    TEST_ASSERT(bus.starts.load(std::memory_order_acquire) == 2U);
+    TEST_ASSERT(bus.order.back() == tx_b && !cs_b.value);
+
+    bus.Finish();
+    TEST_ASSERT(st_b.State() == DoneState::DONE && cs_b.value);
+    TEST_ASSERT((bus.order == std::vector<uint8_t>{blk_tx, tx_b}));
+  }
+}
+
 }  // namespace
 
 void test_bus()
@@ -1414,4 +1661,5 @@ void test_bus()
   TestDoubleBufferConfigValidation();
   TestSameNodePendingAndConcurrentRegister();
   TestSpiCalcPrescalerMinBound();
+  TestLockedPendingSubmitImmediateUnlock();
 }

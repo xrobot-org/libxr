@@ -512,27 +512,56 @@ def explore_3device_lock_migrate_unlock(
     bad_callback_before_slot_free: bool = False,
     bad_migrate_ignores_busy_target: bool = False,
     bad_skip_cursor_on_unlock: bool = False,
+    bad_release_skips_pending_perm: bool = False,
+    bad_drop_cs_before_drain: bool = False,
+    bad_free_on_drain_claim: bool = False,
+    bad_omit_releasing_drain: bool = False,
+    bad_omit_releasing_cancel: bool = False,
 ) -> int:
-    """验证 3 设备环形链表上的 BusLock 持锁隔离、Migrate 校验、RELEASING 与 cursor_ 轮询。
-    Verify 3-device BusLock mutual exclusion, Migrate target checks, RELEASING deferral, and cursor_ handoff."""
+    """验证 3 设备环形链表上的 BusLock 持锁隔离、Migrate 校验、RELEASING 排空与 cursor_ 轮询。
+    Verify 3-device BusLock mutual exclusion, Migrate target checks, RELEASING drain of
+    admitted PENDING_PERM transfers (plus manual CS persistence/release), and cursor_ handoff."""
+    # (s0, s1, s2, lock_state, anchor, cursor, active, hw_ready, cb_phase, migrated_d2,
+    #  manual_cs, active_is_perm, drain_needs_cs)
     seeds = [
-        ("ACTIVE", "PENDING_UNOWNED", "PENDING_UNOWNED", "HELD", "D0", "D0", "D0", False, "NONE", False),
-        ("PENDING_PERM", "PENDING_UNOWNED", "PENDING_UNOWNED", "HELD", "D0", "D0", "NONE", False, "NONE", False),
-        ("FREE", "PENDING_UNOWNED", "FREE", "HELD", "D0", "D0", "NONE", False, "NONE", False),
-        ("FREE", "PENDING_UNOWNED", "PENDING_UNOWNED", "HELD", "D0", "D0", "NONE", False, "NONE", False),
+        ("ACTIVE", "PENDING_UNOWNED", "PENDING_UNOWNED", "HELD", "D0", "D0", "D0", False, "NONE", False, False, True, False),
+        ("ACTIVE", "PENDING_UNOWNED", "PENDING_UNOWNED", "HELD", "D0", "D0", "D0", False, "NONE", False, True, True, True),
+        ("PENDING_PERM", "PENDING_UNOWNED", "PENDING_UNOWNED", "HELD", "D0", "D0", "NONE", False, "NONE", False, False, False, False),
+        ("PENDING_PERM", "PENDING_UNOWNED", "PENDING_UNOWNED", "HELD", "D0", "D0", "NONE", False, "NONE", False, True, False, False),
+        ("FREE", "PENDING_UNOWNED", "FREE", "HELD", "D0", "D0", "NONE", False, "NONE", False, False, False, False),
+        ("FREE", "PENDING_UNOWNED", "PENDING_UNOWNED", "HELD", "D0", "D0", "NONE", False, "NONE", False, False, False, False),
     ]
     visited: Set[Tuple] = set(seeds)
     q = deque(seeds)
 
     while q:
         st = q.popleft()
-        s0, s1, s2, lock_state, anchor, cursor, active, hw_ready, cb_phase, migrated_d2 = st
+        (s0, s1, s2, lock_state, anchor, cursor, active, hw_ready, cb_phase,
+         migrated_d2, manual_cs, active_is_perm, drain_needs_cs) = st
         slots = {"D0": s0, "D1": s1, "D2": s2}
 
         if sum(1 for v in slots.values() if v == "ACTIVE") > 1:
             raise InvariantViolation(f"Mutual exclusion violated: simultaneous ACTIVE transfers {slots}")
-        if lock_state == "HELD" and active in ("D1", "D2") and anchor == "D0":
-            raise InvariantViolation(f"Lock isolation violated: unowned {active} ran while lock HELD on {anchor}")
+        if lock_state in ("HELD", "RELEASING") and active != "NONE" and active != anchor:
+            raise InvariantViolation(
+                f"Lock isolation violated: unowned {active} ran while lock {lock_state} on {anchor}"
+            )
+        if lock_state == "FREE" and "PENDING_PERM" in slots.values():
+            raise InvariantViolation(
+                f"RELEASING->FREE bypassed an admitted PENDING_PERM transfer: {st}"
+            )
+        if active_is_perm and lock_state == "FREE":
+            raise InvariantViolation(
+                f"Draining permitted transfer prematurely transitioned to FREE: {st}"
+            )
+        if active_is_perm and drain_needs_cs and not manual_cs:
+            raise InvariantViolation(
+                f"Manual CS deasserted before permitted transfer finished: {st}"
+            )
+        if manual_cs and lock_state == "FREE":
+            raise InvariantViolation(
+                f"Manual CS remained asserted after Bus became FREE: {st}"
+            )
         if cb_phase == "RESUBMIT_GOT_BUSY":
             raise InvariantViolation("Callback immediate resubmit failed with BUSY (slot not cleared before callback)")
         if migrated_d2 and s2 == "PENDING_UNOWNED":
@@ -541,15 +570,30 @@ def explore_3device_lock_migrate_unlock(
         nexts = []
 
         def mk(ns0=s0, ns1=s1, ns2=s2, ls=lock_state, anc=anchor, cur=cursor,
-               act=active, hr=hw_ready, cbp=cb_phase, mig=migrated_d2):
-            return (ns0, ns1, ns2, ls, anc, cur, act, hr, cbp, mig)
+               act=active, hr=hw_ready, cbp=cb_phase, mig=migrated_d2, mcs=manual_cs,
+               aip=active_is_perm, dnc=drain_needs_cs):
+            return (ns0, ns1, ns2, ls, anc, cur, act, hr, cbp, mig, mcs, aip, dnc)
 
         if lock_state == "HELD" and cb_phase == "NONE":
             nexts.append(mk(ls="RELEASING"))
+            anc_slot = slots[anchor]
+            if active == "NONE" and anc_slot not in ("PENDING_PERM", "ACTIVE"):
+                nexts.append(mk(mcs=not manual_cs))
+            if anchor == "D2" and migrated_d2 and s2 == "FREE":
+                nexts.append(mk(ns2="PENDING_PERM"))
+
+        allow_cancel = (lock_state == "HELD") or (
+            lock_state == "RELEASING" and not bad_omit_releasing_cancel
+        )
+        if allow_cancel and anchor in slots and slots[anchor] == "PENDING_PERM":
+            if anchor == "D0":
+                nexts.append(mk(ns0="FREE"))
+            elif anchor == "D2":
+                nexts.append(mk(ns2="FREE"))
 
         if lock_state == "HELD" and anchor == "D0" and not migrated_d2 and cb_phase == "NONE":
             source_busy = (s0 == "PENDING_PERM" or s0 == "ACTIVE")
-            if active == "NONE" and not source_busy:
+            if active == "NONE" and not source_busy and not manual_cs:
                 if bad_migrate_ignores_busy_target or s2 == "FREE":
                     nexts.append(mk(anc="D2", mig=True))
 
@@ -566,29 +610,53 @@ def explore_3device_lock_migrate_unlock(
         if active != "NONE" and hw_ready:
             if active == "D0":
                 if bad_callback_before_slot_free:
-                    nexts.append(mk(act="NONE", hr=False, cbp="RESUBMIT_CHECK"))
+                    nexts.append(mk(act="NONE", hr=False, cbp="RESUBMIT_CHECK", aip=False, dnc=False))
                 else:
-                    nexts.append(mk(ns0="FREE", act="NONE", hr=False,
+                    nexts.append(mk(ns0="FREE", act="NONE", hr=False, aip=False, dnc=False,
                                     cbp="RESUBMIT_CHECK" if lock_state == "HELD" else "NONE"))
             elif active == "D1":
-                nexts.append(mk(ns1="FREE", act="NONE", hr=False))
+                nexts.append(mk(ns1="FREE", act="NONE", hr=False, aip=False, dnc=False))
             else:
-                nexts.append(mk(ns2="FREE", act="NONE", hr=False))
+                nexts.append(mk(ns2="FREE", act="NONE", hr=False, aip=False, dnc=False))
         elif active == "NONE":
             eff_ls = lock_state
             eff_anc = anchor
             eff_cur = cursor
+            eff_mcs = manual_cs
+            drained_perm = False
             if lock_state == "RELEASING":
-                eff_ls = "FREE"
-                eff_anc = "NONE"
-                if not bad_skip_cursor_on_unlock:
-                    eff_cur = anchor
+                if (not bad_release_skips_pending_perm) and anchor in slots and slots[anchor] == "PENDING_PERM":
+                    drained_perm = True
+                    if not bad_omit_releasing_drain:
+                        next_mcs = False if bad_drop_cs_before_drain else manual_cs
+                        next_ls = "FREE" if bad_free_on_drain_claim else "RELEASING"
+                        if anchor == "D0":
+                            nexts.append(mk(ns0="ACTIVE", ls=next_ls, cur="D0", act="D0", hr=False,
+                                            mcs=next_mcs, aip=True, dnc=manual_cs))
+                        elif anchor == "D1":
+                            nexts.append(mk(ns1="ACTIVE", ls=next_ls, cur="D1", act="D1", hr=False,
+                                            mcs=next_mcs, aip=True, dnc=manual_cs))
+                        else:
+                            nexts.append(mk(ns2="ACTIVE", ls=next_ls, cur="D2", act="D2", hr=False,
+                                            mcs=next_mcs, aip=True, dnc=manual_cs))
+                else:
+                    eff_ls = "FREE"
+                    eff_anc = "NONE"
+                    eff_mcs = False
+                    if not bad_skip_cursor_on_unlock:
+                        eff_cur = anchor
 
-            if eff_ls == "HELD":
+            if drained_perm:
+                pass
+            elif eff_ls == "HELD":
                 if eff_anc == "D0" and s0 == "PENDING_PERM":
-                    nexts.append(mk(ns0="ACTIVE", ls=eff_ls, anc=eff_anc, cur="D0", act="D0", hr=False))
-                elif (eff_ls, eff_anc, eff_cur) != (lock_state, anchor, cursor):
-                    nexts.append(mk(ls=eff_ls, anc=eff_anc, cur=eff_cur))
+                    nexts.append(mk(ns0="ACTIVE", ls=eff_ls, anc=eff_anc, cur="D0", act="D0",
+                                    hr=False, aip=True, dnc=manual_cs))
+                elif eff_anc == "D2" and s2 == "PENDING_PERM":
+                    nexts.append(mk(ns2="ACTIVE", ls=eff_ls, anc=eff_anc, cur="D2", act="D2",
+                                    hr=False, aip=True, dnc=manual_cs))
+                elif (eff_ls, eff_anc, eff_cur, eff_mcs) != (lock_state, anchor, cursor, manual_cs):
+                    nexts.append(mk(ls=eff_ls, anc=eff_anc, cur=eff_cur, mcs=eff_mcs))
             else:
                 ring = ["D0", "D1", "D2"]
                 idx = ring.index(eff_cur)
@@ -611,21 +679,74 @@ def explore_3device_lock_migrate_unlock(
                             f"Unlock after Migrate(D0->D2) picked {picked} instead of D0 (cursor={eff_cur})!"
                         )
                     if picked == "D0":
-                        nexts.append(mk(ns0="ACTIVE", ls="FREE", anc="NONE", cur="D0", act="D0", hr=False, mig=False))
+                        nexts.append(mk(ns0="ACTIVE", ls="FREE", anc="NONE", cur="D0", act="D0",
+                                        hr=False, mig=False, mcs=False, aip=False, dnc=False))
                     elif picked == "D1":
-                        nexts.append(mk(ns1="ACTIVE", ls="FREE", anc="NONE", cur="D1", act="D1", hr=False, mig=False))
+                        nexts.append(mk(ns1="ACTIVE", ls="FREE", anc="NONE", cur="D1", act="D1",
+                                        hr=False, mig=False, mcs=False, aip=False, dnc=False))
                     else:
-                        nexts.append(mk(ns2="ACTIVE", ls="FREE", anc="NONE", cur="D2", act="D2", hr=False, mig=False))
-                elif (eff_ls, eff_anc, eff_cur) != (lock_state, anchor, cursor):
-                    nexts.append(mk(ls=eff_ls, anc=eff_anc, cur=eff_cur, mig=False))
+                        nexts.append(mk(ns2="ACTIVE", ls="FREE", anc="NONE", cur="D2", act="D2",
+                                        hr=False, mig=False, mcs=False, aip=False, dnc=False))
+                elif (eff_ls, eff_anc, eff_cur, eff_mcs) != (lock_state, anchor, cursor, manual_cs):
+                    nexts.append(mk(ls=eff_ls, anc=eff_anc, cur=eff_cur, mig=False, mcs=eff_mcs))
 
         if migrated_d2 and lock_state == "HELD" and s0 == "FREE" and s1 == "PENDING_UNOWNED":
             nexts.append(mk(ns0="PENDING_UNOWNED"))
 
-        for ns in nexts:
-            if ns not in visited:
-                visited.add(ns)
-                q.append(ns)
+        # Transition-level verification for RELEASING states via exact full-tuple
+        # successor sets (catches any field corruption, extra illegal transition,
+        # lost transition, or multi-state cycle in the RELEASING path):
+        def with_slot(dev: str, val: str, **kw) -> Tuple:
+            slot_kw = {"D0": "ns0", "D1": "ns1", "D2": "ns2"}[dev]
+            kw[slot_kw] = val
+            return mk(**kw)
+
+        # 1) When Unlock fires (HELD -> RELEASING), every field except lock_state must
+        #    remain unchanged.
+        if lock_state == "HELD" and cb_phase == "NONE":
+            rel_succs = [ns for ns in nexts if ns[3] == "RELEASING"]
+            if rel_succs != [mk(ls="RELEASING")]:
+                raise InvariantViolation(
+                    f"Unlock transition altered slots/anchor/CS/active state: {st} -> {rel_succs}"
+                )
+        # 2) Every reachable RELEASING + PENDING_PERM + idle state must emit EXACTLY
+        #    {cancel_succ, drain_succ} with all non-target slots and fields preserved.
+        if lock_state == "RELEASING" and active == "NONE" and anchor in slots and slots[anchor] == "PENDING_PERM":
+            expected_pair = {
+                with_slot(anchor, "FREE"),
+                with_slot(anchor, "ACTIVE", cur=anchor, act=anchor, hr=False, aip=True, dnc=manual_cs),
+            }
+            if len(nexts) != 2 or set(nexts) != expected_pair:
+                raise InvariantViolation(
+                    f"Missing or illegal RELEASING PENDING_PERM transitions: {st} -> {nexts}"
+                )
+        # 3) Every reachable RELEASING + active state must emit EXACTLY the single
+        #    strict forward-progress successor (hw_ready: False->True, or completion
+        #    clearing active slot & active_is_perm while preserving RELEASING/anchor/CS).
+        if lock_state == "RELEASING" and active != "NONE":
+            expected_active = (
+                [mk(hr=True)]
+                if not hw_ready
+                else [with_slot(active, "FREE", act="NONE", hr=False, aip=False, dnc=False)]
+            )
+            if nexts != expected_active:
+                raise InvariantViolation(
+                    f"Illegal or stalled RELEASING active transition: {st} -> {nexts}"
+                )
+
+        if not nexts:
+            if (
+                lock_state != "FREE"
+                or active != "NONE"
+                or manual_cs
+                or any(v != "FREE" for v in slots.values())
+            ):
+                raise InvariantViolation(f"Unclean/stalled terminal state: {st}")
+        else:
+            for ns in nexts:
+                if ns not in visited:
+                    visited.add(ns)
+                    q.append(ns)
 
     return len(visited)
 
@@ -1042,6 +1163,16 @@ def main() -> None:
          lambda: explore_3device_lock_migrate_unlock(bad_skip_cursor_on_unlock=True)),
         ("NEG-15 Non-atomic direct_unlock_clears_anchor_race",
          lambda: explore_service_unlock_anchor_race(bad_direct_clear_in_unlock=True)),
+        ("NEG-22 3-device unlock_preempts_pending_permitted_transfer",
+         lambda: explore_3device_lock_migrate_unlock(bad_release_skips_pending_perm=True)),
+        ("NEG-23 3-device drop_cs_before_releasing_drain",
+         lambda: explore_3device_lock_migrate_unlock(bad_drop_cs_before_drain=True)),
+        ("NEG-24 3-device free_lock_on_releasing_drain_claim",
+         lambda: explore_3device_lock_migrate_unlock(bad_free_on_drain_claim=True)),
+        ("NEG-25 3-device omit_releasing_drain_progress",
+         lambda: explore_3device_lock_migrate_unlock(bad_omit_releasing_drain=True)),
+        ("NEG-26 3-device omit_releasing_cancel_coverage",
+         lambda: explore_3device_lock_migrate_unlock(bad_omit_releasing_cancel=True)),
     ]
     for name, fn in raise_checks:
         ok_all = expect_raises(name, fn) and ok_all

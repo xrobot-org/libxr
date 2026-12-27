@@ -497,11 +497,12 @@ class SPIDevice : public BusDevice
   /**
    * @brief 持锁撤销手动片选 / Deassert manual CS and restore automatic CS under lock.
    * @note 无 GPIO 返回 NOT_SUPPORT。若未调用 `Deselect(lock)` 直接 `lock->Unlock()`，
-   *       解锁流程会在所有 Bus 管理的在途传输结束后、总线置为 `FREE` 并调度下一设备前
-   *       自动撤销片选。
+   *       解锁流程会保持片选有效直至所有 Bus 管理的已接纳持锁事务及在途传输结束，
+   *       并在总线置为 `FREE` 和调度下一设备前自动撤销片选。
    *       Returns NOT_SUPPORT without GPIO. If `lock->Unlock()` is called while
-   *       asserted, CS is automatically deasserted after any managed in-flight transfer
-   *       completes and before the bus becomes `FREE` or schedules other devices.
+   *       asserted, CS stays asserted until any Bus-managed admitted locked or
+   *       in-flight transfer completes, and is automatically deasserted before the bus
+   *       becomes `FREE` or schedules other devices.
    */
   ErrorCode Deselect(BusLock* lock);
   /** @brief 获取底层 SPI 总线引用 / Get the underlying SPI bus reference. */

@@ -37,7 +37,8 @@ class BusLock
  public:
   BusLock(const BusLock&) = delete;
   BusLock& operator=(const BusLock&) = delete;
-  /** @brief 释放权限，活动事务完成后交接 / Release after any managed active transfer. */
+  /** @brief 释放权限，已接纳的持锁事务完成后交接 / Release after any admitted locked
+   * transfer. */
   void Unlock(bool in_isr = false);
   /**
    * @brief 显式迁移到同总线空闲设备 / Explicitly migrate to an idle device on this bus.

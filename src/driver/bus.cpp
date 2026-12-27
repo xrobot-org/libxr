@@ -216,23 +216,6 @@ void Bus::Service(bool in_isr)
       Complete(*active, result, in_isr);
     }
 
-    // Use one snapshot for release processing and the scheduling decision. Unlock
-    // after this load is carried by Kick; it must not bypass the migrated cursor.
-    auto lock_state = lock_state_.load(std::memory_order_acquire);
-    if (lock_state == LockState::RELEASING)
-    {
-      auto* held = anchor_.load(std::memory_order_acquire);
-      if (held != nullptr && held->manual_hold_ && held->release_lock_ != nullptr)
-      {
-        held->release_lock_(*held);
-      }
-      cursor_ = held;
-      anchor_.store(nullptr, std::memory_order_relaxed);
-      lock_state_.store(LockState::FREE, std::memory_order_release);
-      lock_state = LockState::FREE;
-    }
-
-    const bool locked = lock_state == LockState::HELD;
     Detail::BusNode* node = nullptr;
     auto try_claim = [&](Detail::BusNode& candidate, bool require_permission) -> bool
     {
@@ -251,14 +234,33 @@ void Bus::Service(bool in_isr)
       return false;
     };
 
-    if (locked)
+    // Use one snapshot for release processing and the scheduling decision. Unlock
+    // after this load is carried by Kick; it must not bypass the migrated cursor.
+    auto lock_state = lock_state_.load(std::memory_order_acquire);
+    if (lock_state == LockState::RELEASING)
+    {
+      auto* held = anchor_.load(std::memory_order_acquire);
+      if (held == nullptr || !try_claim(*held, true))
+      {
+        if (held != nullptr && held->manual_hold_ && held->release_lock_ != nullptr)
+        {
+          held->release_lock_(*held);
+        }
+        cursor_ = held;
+        anchor_.store(nullptr, std::memory_order_relaxed);
+        lock_state_.store(LockState::FREE, std::memory_order_release);
+        lock_state = LockState::FREE;
+      }
+    }
+
+    if (lock_state == LockState::HELD)
     {
       if (auto* anchor = anchor_.load(std::memory_order_acquire))
       {
         try_claim(*anchor, true);
       }
     }
-    else
+    else if (lock_state == LockState::FREE)
     {
       auto* cursor = cursor_;
       if (cursor != nullptr)
