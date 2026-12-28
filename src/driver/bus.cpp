@@ -7,8 +7,8 @@ BusLockGuard Detail::SyncLockCore::InvalidTimeoutResult() noexcept
   return BusLockGuard(nullptr, ErrorCode::ARG_ERR);
 }
 
-Detail::SyncLockCore::SyncLockCore()
-    : done_(Callback<ErrorCode, BusLock*>::Create(&CompleteThunk, this))
+Detail::SyncLockCore::SyncLockCore() noexcept
+    : CallbackBlockHeader<ErrorCode, BusLock*>{&CompleteThunk}
 {
 }
 
@@ -18,8 +18,6 @@ uint32_t Detail::SyncLockCore::BeginSubmit(uint32_t timeout_ms) noexcept
   return SyncCoreBase::BeginSubmit(timeout_ms);
 }
 
-Callback<ErrorCode, BusLock*>& Detail::SyncLockCore::Done() noexcept { return done_; }
-
 BusLockGuard Detail::SyncLockCore::FinishCustomSubmit(AsyncRequest req,
                                                       uint32_t timeout_ms,
                                                       uint32_t begin_ms) noexcept
@@ -28,9 +26,11 @@ BusLockGuard Detail::SyncLockCore::FinishCustomSubmit(AsyncRequest req,
   return BusLockGuard(ec == ErrorCode::OK ? lock_ : nullptr, ec);
 }
 
-void Detail::SyncLockCore::CompleteThunk(bool in_isr, SyncLockCore* self,
-                                         ErrorCode result, BusLock* lock) noexcept
+void Detail::SyncLockCore::CompleteThunk(void* raw_block, bool in_isr, ErrorCode result,
+                                         BusLock* lock) noexcept
 {
+  auto* self = static_cast<SyncLockCore*>(
+      static_cast<CallbackBlockHeader<ErrorCode, BusLock*>*>(raw_block));
   self->lock_ = lock;
   self->NotifyComplete(in_isr, result);
 }

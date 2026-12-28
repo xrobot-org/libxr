@@ -190,6 +190,11 @@ class GuardedCallbackBlock : public CallbackBlock<ArgType, Args...>
   [[no_unique_address]] std::tuple<std::decay_t<Args>...> pending_args_{};
 };
 
+namespace Detail
+{
+struct CallbackAccess;
+}  // namespace Detail
+
 /**
  * @brief 通用回调包装，支持动态参数传递 / Generic callback wrapper supporting dynamic
  * argument passing
@@ -329,6 +334,18 @@ class Callback
   bool Empty() const { return cb_block_ == &empty_cb_block_; }
 
  private:
+  friend struct Detail::CallbackAccess;
+
+  /**
+   * @brief 由内联回调头构造回调实例 / Construct a callback bound to an inline header.
+   *
+   * @param cb_block 内联回调头引用 / Reference to inline callback block header.
+   */
+  explicit constexpr Callback(CallbackBlockHeader<Args...>& cb_block) noexcept
+      : cb_block_(&cb_block)
+  {
+  }
+
   /**
    * @brief 私有构造函数，仅用于内部创建回调实例 / Private constructor used internally to
    * create callback instances
@@ -343,5 +360,31 @@ class Callback
   CallbackBlockHeader<Args...>* cb_block_ =
       &empty_cb_block_;  ///< 回调块指针 / Pointer to the callback block
 };
+
+namespace Detail
+{
+/**
+ * @brief 内部无堆内联回调头绑定入口 / Internal zero-heap inline callback header binder.
+ */
+struct CallbackAccess
+{
+  /**
+   * @brief 由非移动对象的内联回调头构造回调包装 / Bind a `Callback` to an inline
+   *        header owned by a non-movable object.
+   * @tparam Args 回调参数类型列表 / Callback argument types.
+   * @param header 生命周期受控的内联回调头 / Inline callback block header.
+   * @pre `header.run_fun_ != nullptr`，且 `header` 的生命周期须覆盖返回的 `Callback`、
+   *      其全部拷贝以及所有在飞调用 / `header.run_fun_ != nullptr`, and `header` must
+   *      outlive the returned `Callback`, all its copies, and all in-flight invocations.
+   * @return 绑定到该头的 `Callback` 值包装 / `Callback` wrapper bound to `header`.
+   */
+  template <typename... Args>
+  [[nodiscard]] static constexpr Callback<Args...> FromHeader(
+      CallbackBlockHeader<Args...>& header) noexcept
+  {
+    return Callback<Args...>(header);
+  }
+};
+}  // namespace Detail
 
 }  // namespace LibXR

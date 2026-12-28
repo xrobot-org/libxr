@@ -82,15 +82,16 @@ void SyncCoreBase::NotifyComplete(bool in_isr, ErrorCode result) noexcept
   }
 }
 
-SyncCore::SyncCore() : done_(Callback<ErrorCode>::Create(&CompleteThunk, this)) {}
+SyncCore::SyncCore() noexcept : CallbackBlockHeader<ErrorCode>{&CompleteThunk} {}
 
-void SyncCore::CompleteThunk(bool in_isr, SyncCore* self, ErrorCode result) noexcept
+void SyncCore::CompleteThunk(void* raw_block, bool in_isr, ErrorCode result) noexcept
 {
-  self->NotifyComplete(in_isr, result);
+  auto* header = static_cast<CallbackBlockHeader<ErrorCode>*>(raw_block);
+  static_cast<SyncCore*>(header)->NotifyComplete(in_isr, result);
 }
 
-SyncOrderedCore::SyncOrderedCore()
-    : done_(Callback<ErrorCode>::Create(&CompleteThunk, this))
+SyncOrderedCore::SyncOrderedCore() noexcept
+    : CallbackBlockHeader<ErrorCode>{&CompleteThunk}
 {
 }
 
@@ -164,9 +165,11 @@ ErrorCode SyncOrderedCore::FinishSubmit(ErrorCode admission, uint32_t timeout_ms
   }
 }
 
-void SyncOrderedCore::CompleteThunk(bool in_isr, SyncOrderedCore* self,
+void SyncOrderedCore::CompleteThunk(void* raw_block, bool in_isr,
                                     ErrorCode result) noexcept
 {
+  auto* self = static_cast<SyncOrderedCore*>(
+      static_cast<CallbackBlockHeader<ErrorCode>*>(raw_block));
   uint32_t observed = self->state_.load(std::memory_order_acquire);
   for (;;)
   {

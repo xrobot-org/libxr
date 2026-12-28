@@ -336,6 +336,45 @@ void TestGuardedCrossContextSingleChain()
   }
 }
 
+void TestInlineCallbackHeaderAccess()
+{
+  struct InlineHeaderProbe : private LibXR::CallbackBlockHeader<int>
+  {
+    int seen_value = 0;
+    bool seen_in_isr = false;
+    int calls = 0;
+
+    InlineHeaderProbe() noexcept : LibXR::CallbackBlockHeader<int>{&Thunk} {}
+
+    LibXR::Callback<int> AsCallback() noexcept
+    {
+      return LibXR::Detail::CallbackAccess::FromHeader(
+          static_cast<LibXR::CallbackBlockHeader<int>&>(*this));
+    }
+
+    static void Thunk(void* raw_block, bool in_isr, int value) noexcept
+    {
+      auto* self = static_cast<InlineHeaderProbe*>(
+          static_cast<LibXR::CallbackBlockHeader<int>*>(raw_block));
+      self->seen_in_isr = in_isr;
+      self->seen_value = value;
+      ++self->calls;
+    }
+  };
+
+  InlineHeaderProbe probe;
+  LibXR::Callback<int> cb = probe.AsCallback();
+  TEST_ASSERT(!cb.Empty());
+  cb.Run(true, 42);
+  TEST_ASSERT(probe.calls == 1);
+  TEST_ASSERT(probe.seen_in_isr == true);
+  TEST_ASSERT(probe.seen_value == 42);
+  cb.Run(false, -7);
+  TEST_ASSERT(probe.calls == 2);
+  TEST_ASSERT(probe.seen_in_isr == false);
+  TEST_ASSERT(probe.seen_value == -7);
+}
+
 }  // namespace
 
 void test_cb()
@@ -347,4 +386,5 @@ void test_cb()
   TestGuardedAndLambdaCallbacks();
   TestGuardedMultiReentryAndZeroArg();
   TestGuardedCrossContextSingleChain();
+  TestInlineCallbackHeaderAccess();
 }

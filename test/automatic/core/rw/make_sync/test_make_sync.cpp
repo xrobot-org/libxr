@@ -86,6 +86,16 @@ static_assert(std::is_trivially_copyable_v<AsyncRequest>);
 static_assert(std::is_trivially_destructible_v<AsyncRequest>);
 static_assert(sizeof(AsyncRequest) == 2U * sizeof(void*));
 static_assert(sizeof(UART) == 3U * sizeof(void*));
+static_assert(sizeof(Detail::SyncCore) == sizeof(Detail::SyncCoreBase) + sizeof(void*) ||
+              alignof(Semaphore) < alignof(void*));
+static_assert(sizeof(Detail::SyncLockCore) ==
+                  sizeof(Detail::SyncCoreBase) + 2U * sizeof(void*) ||
+              alignof(Semaphore) < alignof(void*));
+#if UINTPTR_MAX == UINT32_MAX
+static_assert(sizeof(Detail::SyncCore) == 16U || sizeof(Semaphore) != 4U);
+static_assert(sizeof(Detail::SyncOrderedCore) == 16U || sizeof(Semaphore) != 4U);
+static_assert(sizeof(Detail::SyncLockCore) == 20U || sizeof(Semaphore) != 4U);
+#endif
 
 template <class Wrapper, class... Args>
 concept CanCallSync = requires(Wrapper& w, Args... args) { w(args...); };
@@ -1819,6 +1829,55 @@ void TestAsyncRequestValueSemanticsAndStress()
     TEST_ASSERT(CurrentHeapBytes() == heap_before);
   }
 }
+
+void TestTransientLocalMakeSyncZeroHeap()
+{
+  static uint8_t rx_buf[16];
+  static uint8_t tx_buf[16];
+  static MockSPI spi(RawData{rx_buf, sizeof(rx_buf)}, RawData{tx_buf, sizeof(tx_buf)});
+  static MockGPIO cs;
+  static SPIDevice dev = spi.RegisterDevice(&cs, false);
+  spi.inline_mode.store(1U, std::memory_order_release);
+
+  static Pipe pipe(64);
+  ReadPort& rp = pipe.GetReadPort();
+  WritePort& wp = pipe.GetWritePort();
+
+  auto run_one = [&](uint8_t byte)
+  {
+    {
+      auto ws = MakeSync(wp, 50ms);
+      TEST_ASSERT(ws(ConstRawData{&byte, 1U}) == ErrorCode::OK);
+    }
+    {
+      uint8_t got = 0U;
+      auto rs = MakeSync(rp, 50ms);
+      TEST_ASSERT(rs(RawData{&got, 1U}) == ErrorCode::OK);
+      TEST_ASSERT(got == byte);
+    }
+    {
+      auto ls = MakeSync(dev.Lock, 50ms);
+      auto guard = ls();
+      TEST_ASSERT(guard.Error() == ErrorCode::OK);
+      TEST_ASSERT(guard.GetLock() != nullptr);
+    }
+    {
+      uint8_t rx = 0U;
+      auto rws = MakeSync(dev.ReadAndWrite, 50ms);
+      TEST_ASSERT(rws(RawData{&rx, 1U}, ConstRawData{&byte, 1U}) == ErrorCode::OK);
+      TEST_ASSERT(rx == static_cast<uint8_t>(byte ^ spi.xor_key));
+    }
+  };
+
+  // Warm up lazy internal paths before snapshotting net heap usage.
+  run_one(0x5AU);
+  const size_t heap_before = CurrentHeapBytes();
+  for (uint32_t i = 0U; i < 2048U; ++i)
+  {
+    run_one(static_cast<uint8_t>(i & 0xFFU));
+  }
+  TEST_ASSERT(CurrentHeapBytes() == heap_before);
+}
 }  // namespace
 
 void test_make_sync()
@@ -1829,4 +1888,5 @@ void test_make_sync()
   TestSharedBusAndLockGuard();
   TestMakeSyncWriteStreamAndPipe();
   TestAsyncRequestValueSemanticsAndStress();
+  TestTransientLocalMakeSyncZeroHeap();
 }

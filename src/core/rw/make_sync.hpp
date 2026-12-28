@@ -192,17 +192,20 @@ class SyncCoreBase
 };
 
 /// 通用无附加返回值同步核心（ARM32 16 字节）/ Generic sync core (16 B on ARM32).
-class SyncCore final : public SyncCoreBase
+class SyncCore final : public SyncCoreBase, private CallbackBlockHeader<ErrorCode>
 {
  public:
-  SyncCore();
+  SyncCore() noexcept;
 
   /// 获取完成回调 / Return the bound completion callback.
-  [[nodiscard]] Callback<ErrorCode>& Done() noexcept { return done_; }
+  [[nodiscard]] Callback<ErrorCode> Done() noexcept
+  {
+    return CallbackAccess::FromHeader(
+        static_cast<CallbackBlockHeader<ErrorCode>&>(*this));
+  }
 
  private:
-  static void CompleteThunk(bool in_isr, SyncCore* self, ErrorCode result) noexcept;
-  Callback<ErrorCode> done_;  ///< 绑定到当前核心的回调 / Callback bound to this core.
+  static void CompleteThunk(void* raw_block, bool in_isr, ErrorCode result) noexcept;
 };
 
 /**
@@ -219,17 +222,21 @@ class SyncCore final : public SyncCoreBase
  * @pre 完成回调须由单完成消费者（如 FIFO WritePort）串行触发，且调用方串行提交。
  *      Requires serialized single-consumer completions and serial caller submits.
  */
-class SyncOrderedCore final
+class SyncOrderedCore final : private CallbackBlockHeader<ErrorCode>
 {
  public:
-  SyncOrderedCore();
+  SyncOrderedCore() noexcept;
   SyncOrderedCore(const SyncOrderedCore&) = delete;
   SyncOrderedCore& operator=(const SyncOrderedCore&) = delete;
   SyncOrderedCore(SyncOrderedCore&&) = delete;
   SyncOrderedCore& operator=(SyncOrderedCore&&) = delete;
 
   /// 获取完成回调 / Return the bound completion callback.
-  [[nodiscard]] Callback<ErrorCode>& Done() noexcept { return done_; }
+  [[nodiscard]] Callback<ErrorCode> Done() noexcept
+  {
+    return CallbackAccess::FromHeader(
+        static_cast<CallbackBlockHeader<ErrorCode>&>(*this));
+  }
   /// 提交前递增在飞计数并记录有限超时起点 / Bump pending count and capture timeout
   /// origin.
   [[nodiscard]] uint32_t PrepareSubmit(uint32_t timeout_ms) noexcept;
@@ -250,13 +257,11 @@ class SyncOrderedCore final
                                        uint32_t begin_ms) noexcept;
 
  private:
-  static void CompleteThunk(bool in_isr, SyncOrderedCore* self,
-                            ErrorCode result) noexcept;
+  static void CompleteThunk(void* raw_block, bool in_isr, ErrorCode result) noexcept;
 
-  std::atomic<uint32_t> state_{0U};   ///< 在飞计数与等待位 / Pending count + waiting bit.
   Semaphore sem_{0};                  ///< 等待信号量 / Wait semaphore.
+  std::atomic<uint32_t> state_{0U};   ///< 在飞计数与等待位 / Pending count + waiting bit.
   ErrorCode result_ = ErrorCode::OK;  ///< 末次完成结果 / Latest completion result.
-  Callback<ErrorCode> done_;          ///< 绑定到当前核心的回调 / Bound callback.
 };
 
 /// 提取操作对象声明的同步可选参数白名单，默认空 / Extract optional sync arg allowlist.

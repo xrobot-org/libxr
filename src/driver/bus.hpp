@@ -167,7 +167,8 @@ struct BusNode : public LockFreeList::BaseNode
 };
 
 /** @brief BusLock 专用同步核心 / Dedicated synchronous handshake core for BusLock. */
-class SyncLockCore final : public SyncCoreBase
+class SyncLockCore final : public SyncCoreBase,
+                           private CallbackBlockHeader<ErrorCode, BusLock*>
 {
  public:
   /** @brief 同步调用返回值类型 / Return type of synchronous lock calls. */
@@ -176,20 +177,23 @@ class SyncLockCore final : public SyncCoreBase
   [[nodiscard]] static BusLockGuard InvalidTimeoutResult() noexcept;
 
   /** @brief 构造 BusLock 同步核心 / Construct a BusLock sync core. */
-  SyncLockCore();
+  SyncLockCore() noexcept;
   /** @brief 重置状态并记录提交起始时间 / Reset state and record submit start time. */
   [[nodiscard]] uint32_t BeginSubmit(uint32_t timeout_ms) noexcept;
-  /** @brief 获取授锁完成回调引用 / Get reference to the lock completion callback. */
-  [[nodiscard]] Callback<ErrorCode, BusLock*>& Done() noexcept;
+  /** @brief 获取授锁完成回调 / Return the bound lock completion callback. */
+  [[nodiscard]] Callback<ErrorCode, BusLock*> Done() noexcept
+  {
+    return CallbackAccess::FromHeader(
+        static_cast<CallbackBlockHeader<ErrorCode, BusLock*>&>(*this));
+  }
   /** @brief 等待并封装加锁结果守卫 / Wait and wrap the acquisition result in a guard. */
   [[nodiscard]] BusLockGuard FinishCustomSubmit(AsyncRequest req, uint32_t timeout_ms,
                                                 uint32_t begin_ms) noexcept;
 
  private:
-  static void CompleteThunk(bool in_isr, SyncLockCore* self, ErrorCode result,
+  static void CompleteThunk(void* raw_block, bool in_isr, ErrorCode result,
                             BusLock* lock) noexcept;
   BusLock* lock_ = nullptr;
-  Callback<ErrorCode, BusLock*> done_;
 };
 
 /** @brief 设备锁异步操作句柄 / Async exclusive-lock operation handle. */
