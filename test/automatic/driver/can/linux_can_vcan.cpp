@@ -41,6 +41,17 @@ constexpr uint32_t WAIT_TIMEOUT_MS = 500;
 /// 无法创建 vcan 时的退出码 / Exit code used when vcan is unavailable.
 constexpr int SKIP_EXIT_CODE = 77;
 
+#ifdef CANXL_MTU
+constexpr int LINK_CANXL_MTU = static_cast<int>(CANXL_MTU);
+#else
+constexpr int LINK_CANXL_MTU = 2060;
+#endif
+
+constexpr bool LinkMtuSupportsFd(int mtu) noexcept
+{
+  return mtu == CANFD_MTU || mtu == LINK_CANXL_MTU;
+}
+
 /// 执行 shell 命令并返回退出码 / Run a shell command and return its exit status.
 int RunShell(const std::string& command)
 {
@@ -275,7 +286,8 @@ uint8_t WireLength(uint8_t len)
   return 64;
 }
 
-/// 读取接口 MTU：CANFD_MTU 表示 FD 模式 / Link MTU tells whether FD is enabled.
+/// 读取接口 MTU：CANFD_MTU 或 CANXL_MTU 表示支持 FD 模式 / Link MTU tells whether FD
+/// is supported.
 int InterfaceMtu(const std::string& name)
 {
   const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -567,6 +579,87 @@ void TestErrorState(const TestConfig& config)
   TEST_ASSERT(state.tx_error_counter <= 255);
 }
 
+void TestMtuModes(const TestConfig& config)
+{
+  const int orig_mtu = InterfaceMtu(config.a);
+  TEST_ASSERT(orig_mtu > 0);
+
+  auto set_mtu = [&](int mtu)
+  {
+    if (!SetLink(config.a, false))
+    {
+      return false;
+    }
+    const bool ok = RunShell("ip link set " + config.a + " mtu " + std::to_string(mtu) +
+                             " >/dev/null 2>&1") == 0;
+    const bool up_ok = SetLink(config.a, true);
+    return ok && up_ok;
+  };
+
+  // Classic MTU (16): enable_fd=true still falls back to classic-only.
+  TEST_ASSERT(set_mtu(CAN_MTU));
+  {
+    Endpoint a(config.a, true, true);
+    Endpoint b(config.b, true, true);
+    OpenPair(a, b);
+    TEST_ASSERT(!a.Can().SupportsFD());
+    TEST_ASSERT(!b.Can().SupportsFD());
+    CheckClassicFrame(a, b, 0x111, CAN::Type::STANDARD, 8);
+    FDCAN::FDPack fd{};
+    fd.id = 0x1A1;
+    fd.type = CAN::Type::STANDARD;
+    fd.len = 8;
+    TEST_ASSERT(a.Can().AddMessage(fd) == ErrorCode::NOT_SUPPORT);
+    ClosePair(a, b);
+  }
+
+  // FD MTU (72): FD enabled and 64-byte frame round-trips.
+  TEST_ASSERT(set_mtu(CANFD_MTU));
+  {
+    Endpoint a(config.a, true, true);
+    Endpoint b(config.b, true, true);
+    OpenPair(a, b);
+    TEST_ASSERT(a.Can().SupportsFD());
+    TEST_ASSERT(b.Can().SupportsFD());
+    CheckFdFrame(a, b, 0x1A2, CAN::Type::STANDARD, 64);
+    ClosePair(a, b);
+  }
+
+  // XL MTU (2060, default on Linux 6.2+ vcan): Classic + FD work; enable_fd=false
+  // rejects FD frames.
+  if (set_mtu(LINK_CANXL_MTU))
+  {
+    {
+      Endpoint a(config.a, true, true);
+      Endpoint b(config.b, true, true);
+      OpenPair(a, b);
+      TEST_ASSERT(a.Can().SupportsFD());
+      TEST_ASSERT(b.Can().SupportsFD());
+      CheckClassicFrame(a, b, 0x113, CAN::Type::STANDARD, 8);
+      CheckFdFrame(a, b, 0x1A3, CAN::Type::STANDARD, 64);
+      ClosePair(a, b);
+    }
+    {
+      Endpoint a(config.a, false, false);
+      a.Register();
+      TEST_ASSERT(!a.Can().SupportsFD());
+      FDCAN::FDPack fd{};
+      fd.id = 0x1A4;
+      fd.type = CAN::Type::STANDARD;
+      fd.len = 8;
+      TEST_ASSERT(a.Can().AddMessage(fd) == ErrorCode::NOT_SUPPORT);
+      (void)a.Can().Close();
+    }
+  }
+  else
+  {
+    std::printf("skip: kernel rejected mtu %d\n", LINK_CANXL_MTU);
+  }
+
+  TEST_ASSERT(set_mtu(orig_mtu));
+  TEST_ASSERT(InterfaceMtu(config.a) == orig_mtu);
+}
+
 void TestConcurrentSenders(const TestConfig& config)
 {
   Endpoint a(config.a, true, false);
@@ -667,7 +760,12 @@ int main(int argc, char** argv)
   TestLifecycle(config);
   std::printf("case: config_validation\n");
   TestConfigValidation(config);
-  const bool fd_link = InterfaceMtu(config.a) == CANFD_MTU;
+  if (config.owns_interface)
+  {
+    std::printf("case: mtu_modes\n");
+    TestMtuModes(config);
+  }
+  const bool fd_link = LinkMtuSupportsFd(InterfaceMtu(config.a));
   const bool with_remote = remote_opt_in && !fd_link;
   std::printf("case: classic (remote=%s)\n", with_remote ? "on" : "skipped");
   TestClassicTraffic(config, with_remote);

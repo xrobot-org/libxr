@@ -48,6 +48,27 @@ constexpr long NETLINK_TIMEOUT_US = 200000;
 // 等待接口 up 或重连的间隔 / Interval between interface-ready or reconnect attempts.
 constexpr uint32_t INTERFACE_RETRY_MS = 100;
 
+// Linux 6.2+ vcan 默认 MTU 为 CANXL_MTU (2060)，兼容经典 CAN 与 CAN FD 帧。
+// Linux 6.2+ defaults vcan MTU to CANXL_MTU (2060), carrying classic CAN and CAN FD.
+#ifdef CANXL_MTU
+constexpr int LINK_CANXL_MTU = static_cast<int>(CANXL_MTU);
+#else
+constexpr int LINK_CANXL_MTU = 2060;
+#endif
+
+// 驱动支持的链路 MTU（经典 CAN / CAN FD / CAN XL 默认链路）
+// Link MTUs accepted by this driver (classic CAN / CAN FD / default CAN XL link).
+constexpr bool LinkMtuSupported(int mtu) noexcept
+{
+  return mtu == CAN_MTU || mtu == CANFD_MTU || mtu == LINK_CANXL_MTU;
+}
+
+// 链路 MTU 是否具备承载 CAN FD 帧的能力 / Whether the link MTU can carry CAN FD frames.
+constexpr bool LinkMtuSupportsFd(int mtu) noexcept
+{
+  return mtu == CANFD_MTU || mtu == LINK_CANXL_MTU;
+}
+
 // 即使接收线程先于 pthread_create 返回执行，也能识别回调中的 Close 调用。
 // Identify callbacks even if the worker runs before pthread_create returns to Open.
 thread_local const LinuxCANFD* active_receiver = nullptr;
@@ -948,13 +969,13 @@ ErrorCode LinuxCANFD::OpenSocket()
   {
     return fail(SocketError(errno));
   }
-  if (mtu.ifr_mtu != CAN_MTU && mtu.ifr_mtu != CANFD_MTU)
+  if (!LinkMtuSupported(mtu.ifr_mtu))
   {
     return fail(ErrorCode::NOT_SUPPORT);
   }
 
   const bool allow_fd =
-      enable_fd_.load(std::memory_order_acquire) && mtu.ifr_mtu == CANFD_MTU;
+      enable_fd_.load(std::memory_order_acquire) && LinkMtuSupportsFd(mtu.ifr_mtu);
   if (allow_fd)
   {
     const int enable = 1;
@@ -1175,7 +1196,13 @@ ErrorCode LinuxCANFD::RefreshSocketCapabilities()
     return result;
   }
 
-  const bool use_fd = enable_fd_.load(std::memory_order_acquire) && mtu == CANFD_MTU;
+  if (!LinkMtuSupported(mtu))
+  {
+    return ErrorCode::NOT_SUPPORT;
+  }
+
+  const bool use_fd =
+      enable_fd_.load(std::memory_order_acquire) && LinkMtuSupportsFd(mtu);
 
   std::lock_guard<std::mutex> lock(io_mutex_);
   if (socket_fd_ >= 0 && open_.load(std::memory_order_acquire))
