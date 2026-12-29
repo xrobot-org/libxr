@@ -236,21 +236,31 @@ struct Fixture
 
 void test_linux_uart_rx_backpressure()
 {
-  auto* fixture = new Fixture;
+  struct BackpressureContext
+  {
+    Fixture fixture;
+    decltype(MakeSync(std::declval<UART&>().Read,
+                      std::chrono::milliseconds(1000))) read_sync;
+
+    BackpressureContext()
+        : read_sync(MakeSync(fixture.uart->Read, std::chrono::milliseconds(1000)))
+    {
+    }
+  };
+  auto* ctx = new BackpressureContext;
   const auto expected = Pattern(192);
-  fixture->pty.Send(expected);
-  WaitUntil([&] { return fixture->uart->Read->Size() == 64; });
+  ctx->fixture.pty.Send(expected);
+  WaitUntil([&] { return ctx->fixture.uart->Read->Size() == 64; });
 
   std::vector<uint8_t> received;
-  auto read_sync = MakeSync(fixture->uart->Read, std::chrono::milliseconds(1000));
   for (size_t i = 0; i < 3; ++i)
   {
     std::array<uint8_t, 64> chunk{};
-    TEST_ASSERT(read_sync(RawData{chunk.data(), chunk.size()}) == ErrorCode::OK);
+    TEST_ASSERT(ctx->read_sync(RawData{chunk.data(), chunk.size()}) == ErrorCode::OK);
     received.insert(received.end(), chunk.begin(), chunk.end());
   }
   TEST_ASSERT(received == expected);
-  TEST_ASSERT(fixture->uart->Read->Size() == 0);
+  TEST_ASSERT(ctx->fixture.uart->Read->Size() == 0);
 }
 
 void test_linux_uart_tx_backpressure()

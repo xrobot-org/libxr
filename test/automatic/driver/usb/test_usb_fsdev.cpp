@@ -631,8 +631,10 @@ class TestDevice final : public FSDevDevice
     {
       EnableRxCountLatch();
     }
+    // 仅调用经典入口 InitController()，验证其独立完成 Dispatch 实例发布。
+    // Call only the classic InitController() entry to verify it publishes self_ on its
+    // own.
     InitController();
-    PublishInstance();
   }
 
  public:
@@ -2250,6 +2252,80 @@ void TestSharedIrqDetachHeld()
     const unsigned accesses_before = Ctl::held_accesses;
     Irq();
     TEST_ASSERT(Ctl::held && !Ctl::pull_up && Ctl::held_accesses == accesses_before);
+  }
+
+  // 7. 无 PendInterrupt 任务就地 owner + 共享中断 + EnableRxCountSweep()：运行期
+  //    HoldDetached() 刚关钟尚未返回时进入 Dispatch()，不得读取已关钟的 EPnR。
+  //    Task-in-place owner + shared IRQ + EnableRxCountSweep(): Dispatch() firing inside
+  //    HoldDetached() right after clock-off must perform 0 unclocked register reads.
+  {
+    Ctl::rx_latch = true;
+    Fixture f(false, false, true);
+    Ctl::rx_latch = false;
+    f.device.EnableRxCountSweep();
+    f.device.SetSharedIrq(true);
+    bool dispatched_in_hold = false;
+    f.device.on_hold_detached = [&]
+    {
+      if (!dispatched_in_hold)
+      {
+        dispatched_in_hold = true;
+        ++Ctl::irq_depth;
+        FSDevDevice::Dispatch();
+        --Ctl::irq_depth;
+      }
+    };
+    const unsigned accesses_before = Ctl::held_accesses;
+    f.device.Stop(false);
+    f.device.on_hold_detached = nullptr;
+    TEST_ASSERT(dispatched_in_hold && Ctl::held && Ctl::held_accesses == accesses_before);
+  }
+
+  // 8. 独立中断线 + 进入 HoldDetached()（覆盖无 Pend 任务态与有 Pend 两种后端）：进入
+  //    回调时中断线必须已预先屏蔽（防止关钟后 GPIO 收尾期间产生电平中断风暴），即使在途
+  //    独立线进入一次 Dispatch() 也保持屏蔽且 0 MMIO；HOLD_ENTERING 窗口内到达的软件事件
+  //    不丢唤醒，且退出后独立线仍处于屏蔽保持态。
+  //    Dedicated IRQ + HoldDetached() (both task-owner without Pend and Pend-backed):
+  //    line is pre-masked before HoldDetached() gates clock, in-flight Dispatch() masks
+  //    with 0 MMIO, software work arriving during HOLD_ENTERING wakes cleanly, and the
+  //    dedicated line ends masked in HOLD_ACTIVE.
+  for (const bool with_pend : {false, true})
+  {
+    Fixture f(false, with_pend, true);
+    bool checked_in_hold = false;
+    bool masked_on_enter_hold = false;
+    f.device.on_hold_detached = [&]
+    {
+      if (!checked_in_hold)
+      {
+        checked_in_hold = true;
+        masked_on_enter_hold = f.device.masked;
+        f.device.masked = false;
+        ++Ctl::irq_depth;
+        FSDevDevice::Dispatch();
+        --Ctl::irq_depth;
+        TEST_ASSERT(f.device.masked);
+        f.device.Init(true);
+      }
+    };
+    const unsigned accesses_before = Ctl::held_accesses;
+    f.device.Stop(false);
+    f.device.on_hold_detached = nullptr;
+    TEST_ASSERT(checked_in_hold && masked_on_enter_hold && Ctl::held && f.device.masked &&
+                Ctl::held_accesses == accesses_before && f.device.IsInited());
+  }
+
+  // 9. 独立中断线且 HoldDetached() 返回 false（不关钟保持）：HaltAndHold() 退出时必须将
+  //    hw_held_ 恢复为 0 并重新打开独立中断线。
+  //    Dedicated IRQ when HoldDetached() returns false: HaltAndHold() reverts hw_held_ to
+  //    0 and restores UnmaskInterrupt().
+  {
+    Fixture f(false, true, false);
+    bool masked_during_hold_probe = false;
+    f.device.on_hold_detached = [&] { masked_during_hold_probe = f.device.masked; };
+    f.device.Stop(false);
+    f.device.on_hold_detached = nullptr;
+    TEST_ASSERT(masked_during_hold_probe && !Ctl::held && !f.device.masked);
   }
 }
 

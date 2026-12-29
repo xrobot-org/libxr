@@ -74,6 +74,15 @@ void InitUsartConfig(USART_TypeDef* instance, uint16_t uart_mode,
   USART_Init(instance, &usart_cfg);
 }
 
+constexpr size_t ResolveRxQueueSize(size_t dma_rx_size, size_t rx_queue_size) noexcept
+{
+  if (dma_rx_size == 0U)
+  {
+    return 0U;
+  }
+  return rx_queue_size != 0U ? rx_queue_size : dma_rx_size;
+}
+
 }  // namespace
 
 CH32UART* CH32UART::map_[ch32_uart_id_t::CH32_UART_NUMBER] = {nullptr};
@@ -82,10 +91,10 @@ CH32UART::CH32UART(ch32_uart_id_t id, RawData dma_rx, RawData dma_tx,
                    GPIO_TypeDef* tx_gpio_port, uint16_t tx_gpio_pin,
                    GPIO_TypeDef* rx_gpio_port, uint16_t rx_gpio_pin, uint32_t pin_remap,
                    uint32_t tx_queue_size, UART::Configuration config,
-                   std::optional<uint8_t> irq_priority)
+                   std::optional<uint8_t> irq_priority, size_t rx_queue_size)
     : UART(&_read_port, &_write_port),
       id_(id),
-      _read_port(dma_rx.size_),
+      _read_port(ResolveRxQueueSize(dma_rx.size_, rx_queue_size)),
       _write_port(tx_queue_size, dma_tx.size_ / 2),
       dma_buff_rx_(dma_rx),
       dma_buff_tx_(dma_tx),

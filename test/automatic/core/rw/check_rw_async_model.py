@@ -738,6 +738,301 @@ def check_sync_ordered_core(bug: str = None) -> Tuple[bool, str]:
     return True, f"PASS ({len(visited)} states, {terminals} terminals)"
 
 
+def check_guarded_callback_model(bug: str | None = None) -> tuple[bool, str]:
+    """Bounded exhaustive BFS for GuardedCallbackBlock::InvokeThunk 3-state handoff.
+
+    Covers both same-stack double synchronous reentry (1 -> sync 2 -> sync 3, coalescing
+    to latest arg 3 without advancing state_ past STATE_PENDING=2) and cross-context
+    handoff (context A invoking 1 while context B delivers 2 at every interleaving point).
+    """
+    init_cross = (0, 0, 0, 0, 0, 0, 0, 0, 0)
+    visited = {("cross", init_cross)}
+    q = deque([("cross", init_cross)])
+    terminals = 0
+
+    init_reentry = (0, 0, 0, ())
+    visited.add(("reentry", init_reentry))
+    q.append(("reentry", init_reentry))
+
+    while q:
+        tag, st = q.popleft()
+        if tag == "cross":
+            sw, parg, apc, acur, bpc, bcur, act, s1, s2 = st
+            if act > 1:
+                return False, f"Concurrent Invoke() bodies in GuardedCallbackBlock! {st}"
+            if sw > 2:
+                return False, f"state_ exceeded STATE_PENDING=2! {st}"
+
+            nexts = []
+            if apc == 0:
+                nexts.append(("cross", (sw, 1, 1, acur, bpc, bcur, act, s1, s2)))
+            elif apc == 1:
+                if bug != "unbounded_reentry_add" and sw == 2:
+                    nexts.append(("cross", (sw, parg, 6, 0, bpc, bcur, act, s1, s2)))
+                else:
+                    nexts.append(("cross", (sw, parg, 2, 0, bpc, bcur, act, s1, s2)))
+            elif apc == 2:
+                prev = sw
+                nsw = sw + 1
+                if prev != 0:
+                    nexts.append(("cross", (nsw, parg, 6, 0, bpc, bcur, act, s1, s2)))
+                else:
+                    nexts.append(("cross", (nsw, parg, 3, 0, bpc, bcur, act, s1, s2)))
+            elif apc == 3:
+                nexts.append(("cross", (sw, parg, 4, parg, bpc, bcur, act + 1, s1, s2)))
+            elif apc == 4:
+                ns1 = s1 + (1 if acur == 1 else 0)
+                ns2 = s2 + (1 if acur == 2 else 0)
+                nexts.append(("cross", (sw, parg, 5, 0, bpc, bcur, act - 1, ns1, ns2)))
+            elif apc == 5:
+                prev = sw
+                nsw = sw - 1
+                if bug == "drop_exit_handoff":
+                    nexts.append(("cross", (0, parg, 6, 0, bpc, bcur, act, s1, s2)))
+                elif prev == 2:
+                    nexts.append(("cross", (nsw, parg, 3, 0, bpc, bcur, act, s1, s2)))
+                else:
+                    nexts.append(("cross", (nsw, parg, 6, 0, bpc, bcur, act, s1, s2)))
+
+            if bpc == 0 and (apc >= 4 or s1 >= 1):
+                nexts.append(("cross", (sw, 2, apc, acur, 1, bcur, act, s1, s2)))
+            elif bpc == 1:
+                if bug != "unbounded_reentry_add" and sw == 2:
+                    nexts.append(("cross", (sw, parg, apc, acur, 6, 0, act, s1, s2)))
+                else:
+                    nexts.append(("cross", (sw, parg, apc, acur, 2, 0, act, s1, s2)))
+            elif bpc == 2:
+                prev = sw
+                nsw = sw + 1
+                if prev != 0:
+                    nexts.append(("cross", (nsw, parg, apc, acur, 6, 0, act, s1, s2)))
+                else:
+                    nexts.append(("cross", (nsw, parg, apc, acur, 3, 0, act, s1, s2)))
+            elif bpc == 3:
+                nexts.append(("cross", (sw, parg, apc, acur, 4, parg, act + 1, s1, s2)))
+            elif bpc == 4:
+                ns1 = s1 + (1 if bcur == 1 else 0)
+                ns2 = s2 + (1 if bcur == 2 else 0)
+                nexts.append(("cross", (sw, parg, apc, acur, 5, 0, act - 1, ns1, ns2)))
+            elif bpc == 5:
+                prev = sw
+                nsw = sw - 1
+                if bug == "drop_exit_handoff":
+                    nexts.append(("cross", (0, parg, apc, acur, 6, 0, act, s1, s2)))
+                elif prev == 2:
+                    nexts.append(("cross", (nsw, parg, apc, acur, 3, 0, act, s1, s2)))
+                else:
+                    nexts.append(("cross", (nsw, parg, apc, acur, 6, 0, act, s1, s2)))
+
+            if not nexts:
+                terminals += 1
+                if sw != 0 or apc != 6 or bpc != 6 or s1 != 1 or s2 != 1:
+                    return False, f"Cross-context handoff lost or unbalanced! {st}"
+            else:
+                for nst in nexts:
+                    if nst not in visited:
+                        visited.add(nst)
+                        q.append(nst)
+        else:
+            sw, parg, step, seen_vals = st
+            if sw > 2:
+                return False, f"Same-stack double reentry pushed state_={sw} > 2! {st}"
+            nxt = None
+            if step == 0:
+                nxt = (1, 1, 1, seen_vals + (1,))
+            elif step == 1:
+                nxt = (2, 2, 2, seen_vals)
+            elif step == 2:
+                if bug != "unbounded_reentry_add" and sw == 2:
+                    nxt = (2, 3, 3, seen_vals)
+                else:
+                    nxt = (sw + 1, 3, 3, seen_vals)
+            elif step == 3:
+                prev = sw
+                nsw = sw - 1
+                if bug != "drop_exit_handoff" and prev == 2:
+                    nxt = (nsw, parg, 4, seen_vals + (parg,))
+                else:
+                    nxt = (0 if bug == "drop_exit_handoff" else nsw, parg, 5, seen_vals)
+            elif step == 4:
+                prev = sw
+                nsw = sw - 1
+                if prev == 2:
+                    nxt = (nsw, parg, 4, seen_vals + (parg,))
+                else:
+                    nxt = (nsw, parg, 5, seen_vals)
+
+            if nxt is None:
+                terminals += 1
+                if sw != 0 or seen_vals != (1, 3):
+                    return False, f"Same-stack reentry terminal mismatch: sw={sw}, seen={seen_vals}"
+            else:
+                item = ("reentry", nxt)
+                if item not in visited:
+                    visited.add(item)
+                    q.append(item)
+
+    return True, f"PASS ({len(visited)} states, {terminals} terminals)"
+
+
+def check_serialized_service_model(bug: str | None = None) -> tuple[bool, str]:
+    """Bounded exhaustive BFS for SerializedService Invoke + Publish + Claim + Drain."""
+    OWNER = 4
+    MASK = 3
+    # (word, apc, aobs_or_snap, a_pub, b_done, cpc, cobs_or_snap, act, h_after_a, h_after_b)
+    init = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    visited = {init}
+    rev_edges: dict[tuple[int, ...], list[tuple[int, ...]]] = {init: []}
+    terminal_states: set[tuple[int, ...]] = set()
+    q = deque([init])
+    terminals = 0
+    saw_b_published = False
+    saw_claim_only_e2 = False
+    saw_drain_loop = False
+
+    def step_actor(
+        word: int,
+        pc: int,
+        obs_or_snap: int,
+        act: int,
+        a_pub: int,
+        b_done: int,
+        h_after_a: int,
+        h_after_b: int,
+        is_invoke: bool,
+    ):
+        out = []
+        if pc == 0:
+            if is_invoke:
+                nw = word | 1
+                out.append((nw, 1, nw, act, 1, h_after_a, h_after_b, False, False))
+            else:
+                cw = (word | 2) if bug == "claim_forges_e2" else word
+                out.append((cw, 1, cw, act, a_pub, h_after_a, h_after_b, False, False))
+        elif pc == 1:
+            can_try = (
+                ((obs_or_snap & MASK) != 0)
+                if bug == "claim_ignores_owner_bit"
+                else ((obs_or_snap & OWNER) == 0 and (obs_or_snap & MASK) != 0)
+            )
+            if not is_invoke and bug == "claim_skips_only_e2" and (obs_or_snap & MASK) == 2:
+                can_try = False
+            if not can_try:
+                out.append((word, 5, 0, act, a_pub, h_after_a, h_after_b, False, False))
+            elif word != obs_or_snap:
+                # compare_exchange_weak failure reloads observed := state_ and loops
+                out.append((word, 1, word, act, a_pub, h_after_a, h_after_b, False, False))
+            else:
+                claimed_events = (
+                    ((obs_or_snap & MASK) & ~1)
+                    if bug == "claim_drops_e1"
+                    else (obs_or_snap & MASK)
+                )
+                claim_e2_only = (not is_invoke) and (claimed_events == 2)
+                out.append(
+                    (OWNER, 2, claimed_events, act + 1, a_pub, h_after_a, h_after_b, claim_e2_only, False)
+                )
+        elif pc == 2:
+            nh_a = h_after_a | (obs_or_snap if a_pub else 0)
+            nh_b = h_after_b | (obs_or_snap if b_done else 0)
+            out.append((word, 3, 0, act - 1, a_pub, nh_a, nh_b, False, False))
+        elif pc == 3:
+            if bug == "release_drops_concurrent_publish" or word == OWNER:
+                out.append((0, 5, 0, act, a_pub, h_after_a, h_after_b, False, False))
+            else:
+                next_events = (
+                    ((word & MASK) & ~1)
+                    if bug == "drain_drops_e1"
+                    else (word & MASK)
+                )
+                next_word = word if bug == "drain_keeps_events_livelock" else OWNER
+                out.append(
+                    (next_word, 2, next_events, act + 1, a_pub, h_after_a, h_after_b, False, True)
+                )
+        return out
+
+    while q:
+        st = q.popleft()
+        word, apc, asnap, a_pub, b_done, cpc, csnap, act, h_after_a, h_after_b = st
+        if act > 1:
+            return False, f"Mutual exclusion violated in SerializedService (act={act})! {st}"
+        if act == 1 and (word & OWNER) == 0:
+            return False, f"Active handler running without OWNER_BIT set! {st}"
+        if (apc == 2 and (((asnap & 1) != 0 and not a_pub) or ((asnap & 2) != 0 and not b_done))) or (
+            cpc == 2 and (((csnap & 1) != 0 and not a_pub) or ((csnap & 2) != 0 and not b_done))
+        ):
+            return False, f"Handler observed unpublished/forged event bit! {st}"
+        if b_done:
+            saw_b_published = True
+
+        nexts = []
+        if apc < 5:
+            for nw, napc, nasnap, nact, napub, nha, nhb, _, dloop in step_actor(
+                word, apc, asnap, act, a_pub, b_done, h_after_a, h_after_b, True
+            ):
+                if dloop:
+                    saw_drain_loop = True
+                nexts.append((nw, napc, nasnap, napub, b_done, cpc, csnap, nact, nha, nhb))
+
+        # Publish(E2) obeys @pre: an executor is currently active, or a subsequent
+        # Invoke(E1) / Claim() is still pending to observe and drain state_.
+        a_will_claim = apc == 0 or (apc == 1 and (asnap & OWNER) == 0 and (asnap & MASK) != 0)
+        if b_done == 0 and ((word & OWNER) != 0 or a_will_claim or cpc == 0):
+            nexts.append((word | 2, apc, asnap, a_pub, 1, cpc, csnap, act, h_after_a, h_after_b))
+
+        if cpc < 5:
+            for nw, ncpc, ncsnap, nact, napub, nha, nhb, ce2, dloop in step_actor(
+                word, cpc, csnap, act, a_pub, b_done, h_after_a, h_after_b, False
+            ):
+                if ce2 and apc == 5:
+                    saw_claim_only_e2 = True
+                if dloop:
+                    saw_drain_loop = True
+                nexts.append((nw, apc, asnap, napub, b_done, ncpc, ncsnap, nact, nha, nhb))
+
+        if not nexts:
+            terminals += 1
+            terminal_states.add(st)
+            if apc != 5 or cpc != 5:
+                return False, f"Actors did not terminate cleanly! {st}"
+            if (word & OWNER) != 0:
+                return False, f"Owner bit leaked at terminal! {st}"
+            if (word & MASK) != 0:
+                return False, f"Unserviced pending event bits stranded at terminal! {st}"
+            if (h_after_a & 1) == 0:
+                return False, f"Invoke(E1) completed without E1 ever being handled! {st}"
+            if b_done and (h_after_b & 2) == 0:
+                return False, f"Publish(E2) completed without E2 ever being handled! {st}"
+        else:
+            for nst in nexts:
+                if nst not in visited:
+                    visited.add(nst)
+                    rev_edges[nst] = []
+                    q.append(nst)
+                rev_edges[nst].append(st)
+
+    # Universal termination (no livelock cycles such as Drain failing to clear events):
+    can_terminate = set(terminal_states)
+    rq = deque(can_terminate)
+    while rq:
+        cur = rq.popleft()
+        for prev in rev_edges.get(cur, ()):
+            if prev not in can_terminate:
+                can_terminate.add(prev)
+                rq.append(prev)
+    if len(can_terminate) != len(visited):
+        stranded = next(s for s in visited if s not in can_terminate)
+        return False, f"SerializedService livelock / non-terminating cycle from {stranded}"
+
+    if bug is None and not (saw_b_published and saw_claim_only_e2 and saw_drain_loop):
+        return False, (
+            f"SerializedService model missed coverage: b_pub={saw_b_published}, "
+            f"claim_e2_only={saw_claim_only_e2}, drain_loop={saw_drain_loop}"
+        )
+
+    return True, f"PASS ({len(visited)} states, {terminals} terminals)"
+
+
 def main() -> None:
     ok_all = True
     checks = [
@@ -757,6 +1052,10 @@ def main() -> None:
          lambda: check_sync_core_base("slow")),
         ("SyncOrderedCore [2-detached A->B->C + FULL + 0-byte bypass]",
          lambda: check_sync_ordered_core()),
+        ("GuardedCallbackBlock [3-state cross-context handoff + 2x same-stack reentry]",
+         lambda: check_guarded_callback_model()),
+        ("SerializedService [Invoke + Publish + Claim + Drain handoff]",
+         lambda: check_serialized_service_model()),
     ]
     print("=== Positive Models (LibXR Stage 5 RW Async/Sync) ===")
     for name, fn in checks:
@@ -797,6 +1096,24 @@ def main() -> None:
          lambda: check_sync_ordered_core(bug="zero_byte_through_core")),
         ("NEG-16 SyncOrderedCore timeout_skip_drain_on_lost_cas",
          lambda: check_sync_ordered_core(bug="timeout_skip_drain_on_lost_cas")),
+        ("NEG-17 GuardedCallback drop_exit_handoff",
+         lambda: check_guarded_callback_model(bug="drop_exit_handoff")),
+        ("NEG-18 GuardedCallback unbounded_reentry_add",
+         lambda: check_guarded_callback_model(bug="unbounded_reentry_add")),
+        ("NEG-19 SerializedService release_drops_concurrent_publish",
+         lambda: check_serialized_service_model(bug="release_drops_concurrent_publish")),
+        ("NEG-20 SerializedService claim_ignores_owner_bit",
+         lambda: check_serialized_service_model(bug="claim_ignores_owner_bit")),
+        ("NEG-21 SerializedService claim_drops_e1",
+         lambda: check_serialized_service_model(bug="claim_drops_e1")),
+        ("NEG-22 SerializedService drain_drops_e1",
+         lambda: check_serialized_service_model(bug="drain_drops_e1")),
+        ("NEG-23 SerializedService claim_skips_only_e2",
+         lambda: check_serialized_service_model(bug="claim_skips_only_e2")),
+        ("NEG-24 SerializedService claim_forges_e2",
+         lambda: check_serialized_service_model(bug="claim_forges_e2")),
+        ("NEG-25 SerializedService drain_keeps_events_livelock",
+         lambda: check_serialized_service_model(bug="drain_keeps_events_livelock")),
     ]
     print("\n=== Negative Controls (MUST FAIL) ===")
     for name, fn in negatives:

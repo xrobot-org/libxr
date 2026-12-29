@@ -45,12 +45,13 @@
 #endif
 #endif
 
-#if defined(__GLIBC__) && defined(__GLIBC_PREREQ) && __GLIBC_PREREQ(2, 33) && \
-    !LIBXR_TEST_ASAN && !LIBXR_TEST_TSAN
-#include <malloc.h>
-#define LIBXR_TEST_HAS_MALLINFO2 1
-#else
 #define LIBXR_TEST_HAS_MALLINFO2 0
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ) && !LIBXR_TEST_ASAN && !LIBXR_TEST_TSAN
+#if __GLIBC_PREREQ(2, 33)
+#include <malloc.h>
+#undef LIBXR_TEST_HAS_MALLINFO2
+#define LIBXR_TEST_HAS_MALLINFO2 1
+#endif
 #endif
 
 namespace

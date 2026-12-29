@@ -53,6 +53,15 @@ void VerifySamePreemptionPriority(IRQn_Type uart_irqn, bool in_isr)
   REQUIRE_FROM_CALLBACK(active_preempt == uart_preempt, in_isr);
 }
 
+constexpr size_t ResolveRxQueueSize(size_t dma_rx_size, size_t rx_queue_size) noexcept
+{
+  if (dma_rx_size == 0U)
+  {
+    return 0U;
+  }
+  return rx_queue_size != 0U ? rx_queue_size : dma_rx_size;
+}
+
 }  // namespace
 
 STM32UART* STM32UART::map[STM32_UART_NUMBER] = {nullptr};
@@ -358,9 +367,9 @@ void STM32UART::HandleTxDone(bool in_isr)
 }
 
 STM32UART::STM32UART(UART_HandleTypeDef* uart_handle, RawData dma_buff_rx,
-                     RawData dma_buff_tx, uint32_t tx_queue_size)
+                     RawData dma_buff_tx, uint32_t tx_queue_size, size_t rx_queue_size)
     : UART(&_read_port, &_write_port),
-      _read_port(dma_buff_rx.size_),
+      _read_port(ResolveRxQueueSize(dma_buff_rx.size_, rx_queue_size)),
       _write_port(tx_queue_size, dma_buff_tx.size_ / 2),
       dma_buff_rx_(dma_buff_rx),
       dma_buff_tx_(dma_buff_tx),

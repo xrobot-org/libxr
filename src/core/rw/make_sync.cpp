@@ -95,11 +95,18 @@ SyncOrderedCore::SyncOrderedCore() noexcept
 {
 }
 
-uint32_t SyncOrderedCore::PrepareSubmit(uint32_t timeout_ms) noexcept
+bool SyncOrderedCore::TryPrepareSubmit(uint32_t timeout_ms,
+                                       uint32_t& out_begin_ms) noexcept
 {
+  if ((state_.load(std::memory_order_acquire) >> 1U) >= (UINT32_MAX >> 1U))
+  {
+    out_begin_ms = 0U;
+    return false;
+  }
   [[maybe_unused]] const uint32_t prev = state_.fetch_add(2U, std::memory_order_acq_rel);
   REQUIRE((prev >> 1U) < (UINT32_MAX >> 1U));
-  return CaptureSubmitMs(timeout_ms);
+  out_begin_ms = CaptureSubmitMs(timeout_ms);
+  return true;
 }
 
 void SyncOrderedCore::RollbackSubmit() noexcept

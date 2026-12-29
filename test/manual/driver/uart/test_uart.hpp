@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <initializer_list>
+#include <utility>
 
 #include "make_sync.hpp"
 #include "test_assert.hpp"
@@ -22,6 +23,27 @@
 namespace LibXR::Test
 {
 /**
+ * @brief 调用方常驻持有的 UART 同步测试上下文（避免栈上析构信号量与回调头悬垂）
+ *        Caller-retained UART sync test state (prevents stack Semaphore destruction and
+ *        dangling callback headers).
+ */
+struct UARTTestSync
+{
+  UART* owner = nullptr;
+  decltype(MakeSync(std::declval<UART&>().Read)) read;
+  decltype(MakeSync(std::declval<UART&>().Write)) write;
+
+  explicit UARTTestSync(UART& uart)
+      : owner(&uart), read(MakeSync(uart.Read)), write(MakeSync(uart.Write))
+  {
+  }
+
+  UARTTestSync(const UARTTestSync&) = delete;
+  UARTTestSync& operator=(const UARTTestSync&) = delete;
+  UARTTestSync(UARTTestSync&&) = delete;
+  UARTTestSync& operator=(UARTTestSync&&) = delete;
+};
+/**
  * @brief 检查不同长度下的串口收发回环 / Check UART loopback at selected lengths.
  * @pre 配置为 8 位数据，TX 接 RX，RX 不接其他输出；独占串口且初始接收队列为空。
  *      Configure 8-bit data, connect TX to RX without other outputs, reserve the UART,
@@ -30,21 +52,24 @@ namespace LibXR::Test
  *      tx/rx must be separate work RAM, disjoint from each other and active backend
  * buffers.
  * @param uart 已初始化且可读写的串口 / Initialized UART with both directions enabled.
+ * @param sync 调用方常驻保留的 UART 同步测试上下文（绑定该 uart 实例） / Caller-retained
+ *        UART sync test state bound to `uart`.
  * @param tx 发送工作缓冲区，内容会被覆盖 / Transmit work buffer; contents are
  * overwritten.
  * @param rx 接收工作缓冲区，内容会被覆盖 / Receive work buffer; contents are overwritten.
  * @param lengths 每轮的正字节数列表，须同时适合工作缓冲区及收发端口容量 /
  *        Positive byte lengths per round, within both work buffers and port capacities.
- * @param timeout_ms 每次 MakeSync 阻塞调用及回调返回后的完成等待上限 /
- *        Timeout for each MakeSync call and callback wait measured from submission
- * return.
+ * @param timeout_ms MakeSync 阻塞总超时（含提交阶段）及回调返回后的完成等待上限 /
+ *        MakeSync blocking timeout (including submission) and post-return callback wait
+ *        limit.
  * @param iterations 重复轮数，每个长度测试 BLOCK 与 CALLBACK 两种完成方式 /
  *        Rounds; each length tests both BLOCK (MakeSync) and CALLBACK completion modes.
  */
-inline void TestUARTLoopback(UART& uart, RawData tx, RawData rx,
+inline void TestUARTLoopback(UART& uart, UARTTestSync& sync, RawData tx, RawData rx,
                              std::initializer_list<size_t> lengths,
                              uint32_t timeout_ms = 1000, uint32_t iterations = 100)
 {
+  TEST_ASSERT(sync.owner == &uart);
   TEST_ASSERT(uart.Read.Port() != nullptr && uart.Write.Port() != nullptr);
   TEST_ASSERT(uart.Read->Readable() && uart.Write->Writable());
   TEST_ASSERT(tx.addr_ != nullptr && rx.addr_ != nullptr);
@@ -66,8 +91,7 @@ inline void TestUARTLoopback(UART& uart, RawData tx, RawData rx,
   // 收发各自持有独立的 MakeSync 与完成计数，避免同一线程混用状态。
   // TX and RX use separate MakeSync adapters and completion state.
   Detail::TransferTestCompletion tx_completion(timeout_ms), rx_completion(timeout_ms);
-  auto read_sync = MakeSync(uart.Read, std::chrono::milliseconds(timeout_ms));
-  auto write_sync = MakeSync(uart.Write, std::chrono::milliseconds(timeout_ms));
+  const auto timeout = std::chrono::milliseconds(timeout_ms);
   for (uint32_t round = 0; round < iterations; ++round)
   {
     for (size_t length : lengths)
@@ -84,10 +108,12 @@ inline void TestUARTLoopback(UART& uart, RawData tx, RawData rx,
           sent[i] = expected(i);
           received[i] = static_cast<uint8_t>(~expected(i));
         }
-        auto read_block = [&]() { return read_sync({received, length}); };
+        auto read_block = [&]()
+        { return sync.read.WithTimeout(timeout, {received, length}); };
         auto read_cb = [&](Callback<ErrorCode> cb)
         { return uart.Read({received, length}, cb); };
-        auto write_block = [&]() { return write_sync({sent, length}); };
+        auto write_block = [&]()
+        { return sync.write.WithTimeout(timeout, {sent, length}); };
         auto write_cb = [&](Callback<ErrorCode> cb)
         { return uart.Write({sent, length}, cb); };
         // 回调方式先挂读取；BLOCK 先发再读，避免同一线程等待尚未发出的数据。
@@ -130,6 +156,8 @@ inline void TestUARTLoopback(UART& uart, RawData tx, RawData rx,
  * @pre 后端须在空闲配置请求之后，按新配置执行后续收发。
  *      The backend must use the accepted idle configuration for subsequent transfers.
  * @param uart 已初始化的串口 / Initialized UART.
+ * @param sync 调用方常驻保留的 UART 同步测试上下文（绑定该 uart 实例） / Caller-retained
+ *        UART sync test state bound to `uart`.
  * @param config 后端支持的配置，数据位数不超过 8 / Supported configuration with at most 8
  * data bits.
  * @param tx 发送工作区，其大小为每包长度 / Transmit work buffer; its size is the packet
@@ -149,11 +177,12 @@ inline void TestUARTLoopback(UART& uart, RawData tx, RawData rx,
  * @note 接收数据只比较配置指定的有效低位，缓冲区中的原始高位保持不变。
  *       Compare only the configured low data bits; retain the raw upper bits in RX.
  */
-inline uint64_t TestUARTConfig(UART& uart, UART::Configuration config, RawData tx,
-                               RawData rx, uint64_t min_elapsed_us,
+inline uint64_t TestUARTConfig(UART& uart, UARTTestSync& sync, UART::Configuration config,
+                               RawData tx, RawData rx, uint64_t min_elapsed_us,
                                uint64_t max_elapsed_us, uint32_t iterations = 100,
                                uint32_t timeout_ms = 1000)
 {
+  TEST_ASSERT(sync.owner == &uart);
   TEST_ASSERT(Timebase::IsReady() && iterations > 0U);
   TEST_ASSERT(min_elapsed_us > 0U && max_elapsed_us >= min_elapsed_us);
   TEST_ASSERT(timeout_ms > 0U && timeout_ms < UINT32_MAX / 2U);
@@ -168,8 +197,7 @@ inline uint64_t TestUARTConfig(UART& uart, UART::Configuration config, RawData t
   TEST_ASSERT(tx_begin >= rx_begin ? tx_begin - rx_begin >= rx.size_
                                    : rx_begin - tx_begin >= tx.size_);
   TEST_ASSERT(uart.Read->Size() == 0U);
-  auto write_sync = MakeSync(uart.Write, std::chrono::milliseconds(timeout_ms));
-  auto read_sync = MakeSync(uart.Read, std::chrono::milliseconds(timeout_ms));
+  const auto timeout = std::chrono::milliseconds(timeout_ms);
   TEST_ASSERT(uart.SetConfig(config) == ErrorCode::OK);
   auto* sent = static_cast<uint8_t*>(tx.addr_);
   auto* received = static_cast<uint8_t*>(rx.addr_);
@@ -188,8 +216,8 @@ inline uint64_t TestUARTConfig(UART& uart, UART::Configuration config, RawData t
     // Time through full readback, not TX admission; prepare and check outside the
     // interval.
     const auto start = Timebase::GetMicroseconds();
-    TEST_ASSERT(write_sync({sent, tx.size_}) == ErrorCode::OK);
-    TEST_ASSERT(read_sync(rx) == ErrorCode::OK);
+    TEST_ASSERT(sync.write.WithTimeout(timeout, {sent, tx.size_}) == ErrorCode::OK);
+    TEST_ASSERT(sync.read.WithTimeout(timeout, rx) == ErrorCode::OK);
     elapsed_us += (Timebase::GetMicroseconds() - start).ToMicrosecond();
     TEST_ASSERT(elapsed_us <= max_elapsed_us);
     // 高位不属于有效数据，调用方按配置屏蔽；8 位模式仍比较全部位。

@@ -470,7 +470,13 @@ class FakeUsb : public DeviceService, public DeviceCore
   std::function<void(const char*)> on_log;
 
  protected:
-  void StartController(bool) override {}
+  void StartController(bool) override
+  {
+    for (FakeEp* ep : eps_)
+    {
+      ep->reset = false;
+    }
+  }
   LibXR::USB::HaltResult HaltController(bool) override
   {
     ScopedNoAllocCount quiet;

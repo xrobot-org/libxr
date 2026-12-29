@@ -191,7 +191,9 @@ class SyncCoreBase
   ErrorCode result_ = ErrorCode::OK;  ///< 完成结果 / Recorded completion result.
 };
 
-/// 通用无附加返回值同步核心（ARM32 16 字节）/ Generic sync core (16 B on ARM32).
+/// 通用无附加返回值同步核心（指针句柄信号量平台 ARM32 16 字节；ThreadX 等内嵌控制块平台随
+/// Semaphore 增大）/ Generic sync core (16 B on ARM32 with pointer-sized Semaphore;
+/// larger when Semaphore embeds an RTOS control block such as ThreadX).
 class SyncCore final : public SyncCoreBase, private CallbackBlockHeader<ErrorCode>
 {
  public:
@@ -211,8 +213,10 @@ class SyncCore final : public SyncCoreBase, private CallbackBlockHeader<ErrorCod
 /**
  * @brief FIFO 有序写超时脱离核心 / FIFO ordered detach-on-timeout core.
  *
- * ARM32 占 16 字节，全库只编译一份。
- * 16 bytes on ARM32, compiled once globally.
+ * 指针句柄信号量平台 ARM32 占 16 字节（ThreadX 等内嵌控制块平台随 Semaphore 增大），全库
+ * 只编译一份。
+ * 16 bytes on ARM32 with pointer-sized Semaphore (larger when Semaphore embeds an RTOS
+ * control block such as ThreadX), compiled once globally.
  *
  * `state_` 高 31 位（bits 1..31）为 `pending_count`，表示已提交尚未完成的在飞写数量；
  * bit 0 为 `waiting_bit`，表示调用方正在等待最后一次提交的完成结果。
@@ -237,9 +241,10 @@ class SyncOrderedCore final : private CallbackBlockHeader<ErrorCode>
     return CallbackAccess::FromHeader(
         static_cast<CallbackBlockHeader<ErrorCode>&>(*this));
   }
-  /// 提交前递增在飞计数并记录有限超时起点 / Bump pending count and capture timeout
-  /// origin.
-  [[nodiscard]] uint32_t PrepareSubmit(uint32_t timeout_ms) noexcept;
+  /// 提交前检查在飞上限、递增计数并记录有限超时起点；达上限时返回 false
+  /// Check pending limit, bump count, and capture timeout origin; false when saturated.
+  [[nodiscard]] bool TryPrepareSubmit(uint32_t timeout_ms,
+                                      uint32_t& out_begin_ms) noexcept;
   /// 提交被拒时回滚在飞计数 / Roll back pending count when submission is rejected.
   void RollbackSubmit() noexcept;
 
@@ -439,7 +444,11 @@ class SyncWrapper<Op, Policy, OpInputs<A...>> final
           return fast_ec;
         }
       }
-      const uint32_t begin_ms = core_.PrepareSubmit(timeout_ms);
+      uint32_t begin_ms = 0U;
+      if (!core_.TryPrepareSubmit(timeout_ms, begin_ms))
+      {
+        return ErrorCode::FULL;
+      }
       const ErrorCode admission = op_(a..., core_.Done(), opt...);
       return core_.FinishSubmit(admission, timeout_ms, begin_ms);
     }

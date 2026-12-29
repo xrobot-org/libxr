@@ -172,8 +172,8 @@ namespace LibXR
  *       构造、Stop、ResetController 的每次断开都：Connect(false) → CNTR = FRES|PDWN → 关
  *       USBD 的接口时钟 → 保存 PA12 的 CFGHR[19:16] 和 OUTDR12 → OUTDR12 = 0、推挽输出
  *       2 MHz → 返回，DETACH_MS 按节拍计时、不等待 → 恢复 PA12 → 开 USBD 时钟 →
- *       InitController → 接上拉（到点后 owner 的 Dispatch，或 Start 就地）。D-（PA11）
- *       不动。
+ *       ResetControllerBaseline → 接上拉（到点后 owner 的 Dispatch，或 Start 就地）。
+ *       D-（PA11）不动。
  *       - 实测（CH32V203C8 仿板，Linux 主机根口）：拉住期间 PA12 的 INDR 两次采样（拉低
  *         之后、放开之前）11/11 次都是 0，即 USBD 时钟关着时 GPIO 的推挽输出压过了收发器
  *         （手册 10-8 只说模块使能后引脚自动接到收发器，没说关时钟之后）；强制
@@ -188,8 +188,8 @@ namespace LibXR
  *       Connect(false) -> CNTR = FRES|PDWN -> interface clock of USBD off -> save PA12's
  *       CFGHR[19:16] and OUTDR12 -> OUTDR12 = 0 and push-pull output 2 MHz -> return,
  *       DETACH_MS counted on the tick without waiting -> restore PA12 -> USBD clock on ->
- *       InitController -> connect the pull-up (Dispatch in the owner once the time has
- *       passed, or Start in place). D- (PA11) is left alone.
+ *       ResetControllerBaseline -> connect the pull-up (Dispatch in the owner once the
+ *       time has passed, or Start in place). D- (PA11) is left alone.
  *       - Measured (CH32V203C8 clone board, Linux host root port): during the hold both
  *         samples of PA12's INDR (after the drive, before the release) were 0 in 11/11
  *         holds, so with the USBD clock off the GPIO push-pull output overrides the

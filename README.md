@@ -166,13 +166,13 @@ The peripherals supported on each platform are listed in the
 ## 🔗 USB 设备协议栈 / USB Device Stack
 
 XRUSB 是 LibXR 的 USB 设备协议栈，位于 `src/driver/usb`。设备类有 CDC-ACM（作为 `LibXR::UART` 使用）、
-HID 键盘、鼠标与手柄、UAC1 麦克风、GS USB（Linux SocketCAN 使用的 CAN/CAN FD 适配器）、DAPLink V1 与 V2
-（CMSIS-DAP 调试器）以及 DFU 运行时与 bootloader，并支持 WebUSB 和 WinUSB MS OS 2.0 描述符。设备控制器
+HID 键盘、鼠标与手柄、UAC1 麦克风、GS USB（Linux SocketCAN 使用的 CAN/CAN FD 适配器）、DAPLink V2
+（CMSIS-DAP v2 调试器）以及 DFU 运行时与 bootloader，并支持 WebUSB 和 WinUSB MS OS 2.0 描述符。设备控制器
 驱动覆盖 STM32 的 FSDEV、OTG FS 与 OTG HS，ESP32-S3 的 OTG FS，以及 CH32 的 FSDEV、USBFS 与 USBHS。
 
 XRUSB is the USB device stack of LibXR, in `src/driver/usb`. The device classes are CDC-ACM
 (used as a `LibXR::UART`), HID keyboard, mouse and gamepad, a UAC1 microphone, GS USB (a CAN/CAN FD
-adapter for Linux SocketCAN), DAPLink V1 and V2 (CMSIS-DAP debug probes) and DFU runtime and
+adapter for Linux SocketCAN), DAPLink V2 (CMSIS-DAP v2 debug probe) and DFU runtime and
 bootloader, with WebUSB and WinUSB MS OS 2.0 descriptors. The device controller drivers cover
 FSDEV, OTG FS and OTG HS on STM32, OTG FS on ESP32-S3, and FSDEV, USBFS and USBHS on CH32.
 

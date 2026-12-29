@@ -352,7 +352,7 @@ class Callback
    *
    * @param cb_block 回调块对象指针 / Pointer to the callback block
    */
-  explicit Callback(CallbackBlockHeader<Args...>* cb_block)
+  explicit constexpr Callback(CallbackBlockHeader<Args...>* cb_block) noexcept
       : cb_block_((cb_block != nullptr) ? cb_block : &empty_cb_block_)
   {
   }
@@ -373,14 +373,37 @@ struct CallbackAccess
    *        header owned by a non-movable object.
    * @tparam Args 回调参数类型列表 / Callback argument types.
    * @param header 生命周期受控的内联回调头 / Inline callback block header.
-   * @pre `header.run_fun_ != nullptr`，且 `header` 的生命周期须覆盖返回的 `Callback`、
-   *      其全部拷贝以及所有在飞调用 / `header.run_fun_ != nullptr`, and `header` must
-   *      outlive the returned `Callback`, all its copies, and all in-flight invocations.
+   * @pre `header.run_fun_ != nullptr`，且 `header` 的生命周期须覆盖全部仍可能被调用的
+   *      `Callback` 副本以及所有在飞调用 / `header.run_fun_ != nullptr`, and `header`
+   *      must outlive every `Callback` copy that may still be invoked and all in-flight
+   *      invocations.
    * @return 绑定到该头的 `Callback` 值包装 / `Callback` wrapper bound to `header`.
    */
   template <typename... Args>
   [[nodiscard]] static constexpr Callback<Args...> FromHeader(
       CallbackBlockHeader<Args...>& header) noexcept
+  {
+    return Callback<Args...>(header);
+  }
+
+  /**
+   * @brief 提取回调内部块头原始指针（供内部平凡复制队列存储）
+   *        Extract raw callback block header pointer for trivially copyable queues.
+   */
+  template <typename... Args>
+  [[nodiscard]] static constexpr CallbackBlockHeader<Args...>* ToRawHeader(
+      const Callback<Args...>& cb) noexcept
+  {
+    return cb.cb_block_;
+  }
+
+  /**
+   * @brief 由内部块头原始指针还原回调值包装 / Reconstruct a `Callback` wrapper from a raw
+   *        callback block header pointer.
+   */
+  template <typename... Args>
+  [[nodiscard]] static constexpr Callback<Args...> FromRawHeader(
+      CallbackBlockHeader<Args...>* header) noexcept
   {
     return Callback<Args...>(header);
   }

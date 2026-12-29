@@ -31,17 +31,17 @@ Add `test/` and `test/manual/driver/` to the application's include paths and cal
 ```cpp
 #include "i2c/test_i2c.hpp"
 
-void CheckRegisters(LibXR::I2CDevice& device, uint16_t reg,
-                    LibXR::I2C::MemAddrLength address_length,
+void CheckRegisters(LibXR::I2CDevice& device, LibXR::Test::I2CTestSync& sync,
+                    uint16_t reg, LibXR::I2C::MemAddrLength address_length,
                     LibXR::ConstRawData expected, LibXR::RawData buffer)
 {
-  LibXR::Test::TestI2CMemRead(device, reg, address_length, expected, buffer);
+  LibXR::Test::TestI2CMemRead(device, sync, reg, address_length, expected, buffer);
 }
 ```
 
-阻塞方式和总线加锁在测试内部通过 `MakeSync(device.Lock, ...)`、`MakeSync(device.MemRead, ...)` 和 `MakeSync(device.MemWrite, ...)` 完成，调用方无需另传信号量。
+阻塞方式和总线加锁使用调用方常驻持有的 `I2CTestSync`（封装 `MakeSync(device.Lock)`、`MakeSync(device.MemRead)` 和 `MakeSync(device.MemWrite)`），避免在栈上销毁信号量与内联回调头（兼容 FreeRTOS `heap_1`）。
 
-Blocking transfers and bus locking use `MakeSync(device.Lock, ...)`, `MakeSync(device.MemRead, ...)` and `MakeSync(device.MemWrite, ...)` internally; callers do not supply a separate semaphore.
+Blocking transfers and bus locking use a caller-retained `I2CTestSync` (wrapping `MakeSync(device.Lock)`, `MakeSync(device.MemRead)` and `MakeSync(device.MemWrite)`), avoiding stack destruction of semaphores and inline callback headers (FreeRTOS `heap_1`-compatible).
 
 `expected` 的长度决定每次读取多少字节，`buffer` 至少需要同样大小。预期数据必须保持不变，且不能与实际接收区重叠。调用期间保留总线对象及两个缓冲区；后端完成操作后不得继续访问本次缓冲区或通知对象。
 
@@ -58,7 +58,7 @@ The final arguments are `timeout_ms` and `iterations`, defaulting to 1000 ms and
 `TestI2CMemWriteRead` alternates two caller-provided patterns. After each write completes, wait the specified interval, read back and compare every byte. Patterns must be distinct, equal-sized and legal for the selected region; the test does not invent inverted values for unknown control bits.
 
 ```cpp
-LibXR::Test::TestI2CMemWriteRead(device, reg, address_length,
+LibXR::Test::TestI2CMemWriteRead(device, sync, reg, address_length,
                                  first_pattern, second_pattern, buffer);
 ```
 
@@ -76,17 +76,18 @@ Success leaves the second pattern in place. If old values must be preserved, the
 
 ## 配置和耗时 / Configuration and timing
 
-`TestI2CConfig()` 应用调用方指定的时钟配置，使用 `MakeSync(device.MemRead, ...)` 反复读取固定寄存器，检查数据和总耗时。寄存器、预期值及缓冲区沿用固定读取测试的要求。它不写寄存器数据，已有的写入回读测试仍单独调用。
+`TestI2CConfig()` 应用调用方指定的时钟配置，使用 `sync.mem_read.WithTimeout(...)` 反复读取固定寄存器，检查数据和总耗时。寄存器、预期值及缓冲区沿用固定读取测试的要求。它不写寄存器数据，已有的写入回读测试仍单独调用。
 
-`TestI2CConfig()` applies a caller-supplied clock configuration, repeatedly reads a fixed register with `MakeSync(device.MemRead, ...)`, and checks data and total duration. Use the same register, expected-byte and buffer requirements as the fixed-read test. It does not write register data; call the existing write/readback test separately.
+`TestI2CConfig()` applies a caller-supplied clock configuration, repeatedly reads a fixed register with `sync.mem_read.WithTimeout(...)`, and checks data and total duration. Use the same register, expected-byte and buffer requirements as the fixed-read test. It does not write register data; call the existing write/readback test separately.
 
 ```cpp
-uint64_t CheckI2CConfig(LibXR::I2CDevice& device, LibXR::I2C::Configuration config,
-                        uint16_t reg, LibXR::I2C::MemAddrLength address_length,
+uint64_t CheckI2CConfig(LibXR::I2CDevice& device, LibXR::Test::I2CTestSync& sync,
+                        LibXR::I2C::Configuration config, uint16_t reg,
+                        LibXR::I2C::MemAddrLength address_length,
                         LibXR::ConstRawData expected, LibXR::RawData buffer,
                         uint64_t min_us, uint64_t max_us)
 {
-  return LibXR::Test::TestI2CConfig(device, config, reg, address_length, expected,
+  return LibXR::Test::TestI2CConfig(device, sync, config, reg, address_length, expected,
                                     buffer, min_us, max_us);
 }
 ```
@@ -95,9 +96,9 @@ uint64_t CheckI2CConfig(LibXR::I2CDevice& device, LibXR::I2C::Configuration conf
 
 Start with an idle bus and a ready microsecond timebase of sufficient resolution. Both backend and slave must support the selected clock. An unsupported configuration fails the test rather than being skipped as a success.
 
-每次从 `mem_read_sync()` 前计时到完整读取返回，最后累加这些区间。接收区预填和数据核对都在计时外，不添加逐次休眠。最后两个可选参数是 `iterations`（默认 100 次读取）和 `timeout_ms`（传给每次 `MakeSync` 调用，默认 1000 ms）。后端内部同步调用的超时行为以其实现为准。函数返回实测总微秒数，并保留新配置。
+每次从 `sync.mem_read` 调用前计时到完整读取返回，最后累加这些区间。接收区预填和数据核对都在计时外，不添加逐次休眠。最后两个可选参数是 `iterations`（默认 100 次读取）和 `timeout_ms`（传给每次 `MakeSync` 调用，默认 1000 ms）。后端内部同步调用的超时行为以其实现为准。函数返回实测总微秒数，并保留新配置。
 
-Measure each interval from before `mem_read_sync()` through its completed return, then sum the intervals. Receive-buffer preparation and data checks stay outside; no per-read sleep is added. The final optional arguments are `iterations` (100 reads by default) and `timeout_ms` (passed to each `MakeSync` call, default 1000 ms). Timeout handling inside synchronous backend calls depends on their implementation. The function returns measured total microseconds and retains the new configuration.
+Measure each interval from before `sync.mem_read` through its completed return, then sum the intervals. Receive-buffer preparation and data checks stay outside; no per-read sleep is added. The final optional arguments are `iterations` (100 reads by default) and `timeout_ms` (passed to each `MakeSync` call, default 1000 ms). Timeout handling inside synchronous backend calls depends on their implementation. The function returns measured total microseconds and retains the new configuration.
 
 上下限由调用方在运行前给出，计算时包含从机和寄存器寻址、ACK/NACK、起停条件，以及器件时钟拉伸和软件开销。不能只用有效数据长度除以时钟频率，也不能从实测结果反推范围。选择能区分快慢设置的范围，按 A、A、B、A 调用即可检查重复设置、切换和恢复。
 
@@ -123,4 +124,4 @@ CI does not run these device tests automatically. `TestI2CMemRead()` and `TestI2
 
 ## Shared-bus API migration
 
-Pass a Device handle registered once during initialization, not the raw Bus. The helper acquires a scoped lock via `MakeSync(device.Lock, ...)`; configuration and all physical operations run under that ownership. I2C addresses are supplied to `RegisterDevice(address)` rather than repeated at every helper call. `MakeSync` timeout covers pending acquisition only; an active transfer is awaited through physical completion.
+Pass a Device handle registered once during initialization, not the raw Bus. The helper acquires a scoped lock via `sync.lock.WithTimeout(...)` (`MakeSync(device.Lock)`); configuration and all physical operations run under that ownership. I2C addresses are supplied to `RegisterDevice(address)` rather than repeated at every helper call. `MakeSync` timeout covers pending acquisition only; an active transfer is awaited through physical completion.

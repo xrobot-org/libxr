@@ -26,26 +26,32 @@ namespace LibXR::USB
  * the event alone never attaches unconditionally.
  *
  * @note 对没有 PendInterrupt 的后端（如 ESP32），可传入 defer：到期时在节拍上下文调用
- *       defer，返回 false 则 1 ms 后重试且保持 Elapsed() == false；定时器任务接管后调用
- *       CompleteDeferred() 置 Elapsed() == true 并请求 LIFECYCLE_EVENT，消除队满重试与
- *       后续 Arm() 的 ABA 重叠。
+ *       defer，返回 false 则重启 `min_ms = max_ms = 1` 的等待以重试（按
+ *       `DriverAsyncCondition` 规则需经过两个 1 ms 节拍），期间保持 Elapsed() == false；
+ *       定时器任务接管并实际调度执行后调用 CompleteDeferred() 置 Elapsed() == true 并请求
+ *       LIFECYCLE_EVENT，消除队满重试与后续 Arm() 的 ABA 重叠。
  *       Backends without PendInterrupt (e.g. ESP32) pass defer: Done invokes it in tick
- *       context, retries in 1 ms on false while keeping Elapsed() == false, and the
- *       deferred task calls CompleteDeferred() to mark elapsed and request
+ *       context, restarts a `min_ms = max_ms = 1` wait on false (taking two 1 ms ticks
+ *       under `DriverAsyncCondition`) while keeping Elapsed() == false, and once
+ *       scheduled the deferred task calls CompleteDeferred() to mark elapsed and request
  *       LIFECYCLE_EVENT, preventing retry/re-arm ABA overlap.
  */
 class DetachTimer
 {
  public:
-  /// 到期时的延迟投递函数（节拍上下文）；返回 false 表示需 1 ms 后重试 /
-  /// Deferred expiry notifier (tick context); false retries in 1 ms
+  /// 到期时的延迟投递函数（节拍上下文）；返回 false 表示需重启等待重试 /
+  /// Deferred expiry notifier (tick context); false restarts a retry wait
   using DeferFun = bool (*)(void* arg);
 
   /**
    * @brief 构造最短断开计时器 / Construct a minimum-detach timer
    * @param service 本控制器的设备服务 / This controller's device service
-   * @param detach_ms 最短断开时间（毫秒）；实际不短于它，最多多一个节拍 / Minimum
-   *        detach duration in ms; never shorter, at most one tick longer
+   * @param detach_ms 最短断开时间（毫秒）；实际不短于它。无 defer 时按
+   *        `DriverAsyncCondition` 规则最多晚到 `ceil(detach_ms / T) * T + T`（1 kHz 节拍
+   *        下多一个节拍）；带 defer 时还包含可能的重试节拍与延迟任务调度延迟 / Minimum
+   *        detach duration in ms; never shorter. Without defer, completes by at most
+   *        `ceil(detach_ms / T) * T + T` (one extra tick at 1 kHz); with defer, any
+   *        retry ticks and deferred-task scheduling latency add on top.
    */
   DetachTimer(DeviceService& service, uint32_t detach_ms);
 

@@ -23,16 +23,16 @@ Add `test/` and `test/manual/driver/` to the application's include paths and cal
 ```cpp
 #include "spi/test_spi.hpp"
 
-void CheckSPI(LibXR::SPIDevice& spi, LibXR::RawData tx, LibXR::RawData rx,
-              std::initializer_list<size_t> lengths)
+void CheckSPI(LibXR::SPIDevice& spi, LibXR::Test::SPITestSync& sync, LibXR::RawData tx,
+              LibXR::RawData rx, std::initializer_list<size_t> lengths)
 {
-  LibXR::Test::TestSPILoopback(spi, tx, rx, lengths);
+  LibXR::Test::TestSPILoopback(spi, sync, tx, rx, lengths);
 }
 ```
 
-阻塞方式和总线加锁在测试内部通过 `MakeSync(spi.Lock, ...)` 和 `MakeSync(spi.ReadAndWrite, ...)` 完成，调用方无需另传信号量。
+阻塞方式和总线加锁使用调用方常驻持有的 `SPITestSync`（封装 `MakeSync(spi.Lock)` 和 `MakeSync(spi.ReadAndWrite)`），避免在栈上销毁信号量与内联回调头（兼容 FreeRTOS `heap_1`）。
 
-Blocking transfers and bus locking use `MakeSync(spi.Lock, ...)` and `MakeSync(spi.ReadAndWrite, ...)` internally; callers do not supply a separate semaphore.
+Blocking transfers and bus locking use a caller-retained `SPITestSync` (wrapping `MakeSync(spi.Lock)` and `MakeSync(spi.ReadAndWrite)`), avoiding stack destruction of semaphores and inline callback headers (FreeRTOS `heap_1`-compatible).
 
 选择短包、较长包以及合法的边界长度。如果后端按长度选择不同传输方式，应由调用工程选择能触及这些分支的长度；通用测试不内置 DMA 阈值。
 
@@ -58,22 +58,22 @@ Both work buffers are overwritten and retain the final frame on success. No help
 
 ## 配置和耗时 / Configuration and timing
 
-`TestSPIConfig()` 设置一组配置，然后用 `MakeSync` 阻塞方式连续全双工收发，检查接收内容和发送区保持不变，并返回每次传输耗时之和。计时只包住 `rw_sync()` 调用，包含等待实际完成的时间，不包含数据准备和核对，也不添加逐次休眠。
+`TestSPIConfig()` 设置一组配置，然后用 `MakeSync` 阻塞方式连续全双工收发，检查接收内容和发送区保持不变，并返回每次传输耗时之和。计时只包住 `sync.rw` 调用，包含等待实际完成的时间，不包含数据准备和核对，也不添加逐次休眠。
 
-`TestSPIConfig()` applies one configuration, repeats blocking full-duplex transfers via `MakeSync`, checks RX and unchanged TX contents, and returns the sum of transfer times. Each interval covers `rw_sync()` through completion. Data preparation and checking are outside the interval; no per-transfer sleep is added.
+`TestSPIConfig()` applies one configuration, repeats blocking full-duplex transfers via `MakeSync`, checks RX and unchanged TX contents, and returns the sum of transfer times. Each interval covers `sync.rw` through completion. Data preparation and checking are outside the interval; no per-transfer sleep is added.
 
 仍使用 8 位全双工主机和 MOSI→MISO 接线，关闭双缓冲。传入等长、独立的工作缓冲区，其大小就是单次传输长度，须满足后端容量、对齐和内存访问要求。调用前总线须空闲，微秒时间基已初始化且分辨率足够。
 
 Use an 8-bit full-duplex master with MOSI wired to MISO and double buffering disabled. Supply equal-size, separate work buffers; their size is the transfer length and must meet backend capacity, alignment and memory-access requirements. Start with an idle bus and an initialized microsecond timebase of sufficient resolution.
 
 ```cpp
-uint64_t CheckSPIConfig(LibXR::SPIDevice& spi, LibXR::SPI::Configuration config,
-                        LibXR::RawData tx, LibXR::RawData rx, uint64_t min_us,
-                        uint64_t max_us)
+uint64_t CheckSPIConfig(LibXR::SPIDevice& spi, LibXR::Test::SPITestSync& sync,
+                        LibXR::SPI::Configuration config, LibXR::RawData tx,
+                        LibXR::RawData rx, uint64_t min_us, uint64_t max_us)
 {
   // 100 次传输的耗时范围，由调用工程预先确定。
   // The calling project determines the time bounds for 100 transfers in advance.
-  return LibXR::Test::TestSPIConfig(spi, config, tx, rx, min_us, max_us);
+  return LibXR::Test::TestSPIConfig(spi, sync, config, tx, rx, min_us, max_us);
 }
 ```
 
@@ -97,4 +97,4 @@ This loopback checks equal-length full-duplex data transfers. It does not valida
 
 ## Shared-bus API migration
 
-Pass a Device handle registered once during initialization, not the raw Bus. The helper acquires a scoped lock via `MakeSync(spi.Lock, ...)`; configuration and all physical operations run under that ownership. `MakeSync` timeout covers pending acquisition only; an active transfer is awaited through physical completion.
+Pass a Device handle registered once during initialization, not the raw Bus. The helper acquires a scoped lock via `sync.lock.WithTimeout(...)` (`MakeSync(spi.Lock)`); configuration and all physical operations run under that ownership. `MakeSync` timeout covers pending acquisition only; an active transfer is awaited through physical completion.

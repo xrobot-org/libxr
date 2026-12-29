@@ -302,9 +302,9 @@ bool STM32USBDeviceDevFs::HoldDetached()
 void STM32USBDeviceDevFs::ReleaseDetached()
 {
 #if LIBXR_STM32_FSDEV_DP_DETACH
-  // 引脚先回到 USB 用的配置，再开时钟；InitController 随后清 PDWN。 / The pin returns to
-  // its USB configuration first, then the clock comes on; InitController clears PDWN
-  // afterwards.
+  // 引脚先回到 USB 用的配置，再开时钟；ResetControllerBaseline 随后清 PDWN。 / The pin
+  // returns to its USB configuration first, then the clock comes on;
+  // ResetControllerBaseline clears PDWN afterwards.
 #if defined(GPIO_CRH_MODE12)
   GPIOA->CRH = (GPIOA->CRH & ~(0xFUL << 16U)) | dp_saved_[0];
   GPIOA->BSRR = dp_saved_[1] != 0U ? (1UL << 12U) : (1UL << (12U + 16U));

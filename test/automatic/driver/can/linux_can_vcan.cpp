@@ -13,6 +13,10 @@
  */
 
 #include <linux/can.h>
+#include <linux/can/netlink.h>
+#include <linux/if_link.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -26,8 +30,10 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "linux_can.hpp"
+#include "linux_can_netlink.hpp"
 #include "test_assert.hpp"
 
 namespace
@@ -437,6 +443,104 @@ void TestLifecycle(const TestConfig& config)
   TEST_ASSERT(endpoint.Can().Close() == ErrorCode::OK);
 }
 
+/// 无硬件合成报文回归：校验真实物理 CAN XL 拒绝、vcan/vxcan 放行与 TEC=256 裁剪。
+/// Synthetic netlink regressions: physical CAN XL rejection, virtual CAN acceptance,
+/// and bus-off TEC=256 clamping.
+void TestNetlinkSnapshotAndXlRejections()
+{
+  auto append_attr =
+      [](std::vector<uint8_t>& buf, uint16_t type, const void* payload, size_t len)
+  {
+    const size_t start = buf.size();
+    const size_t attr_len = RTA_LENGTH(len);
+    const size_t total = RTA_ALIGN(attr_len);
+    buf.resize(start + total, 0U);
+    auto* attr = reinterpret_cast<rtattr*>(buf.data() + start);
+    attr->rta_type = type;
+    attr->rta_len = static_cast<uint16_t>(attr_len);
+    if (payload != nullptr && len > 0U)
+    {
+      std::memcpy(RTA_DATA(attr), payload, len);
+    }
+  };
+
+  auto build_reply = [&](const char* kind, bool with_can_data, uint32_t ctrl_flags,
+                         uint16_t txerr, uint32_t can_state)
+  {
+    std::vector<uint8_t> info_data;
+    if (with_can_data)
+    {
+      can_ctrlmode cm{ctrl_flags, ctrl_flags};
+      can_berr_counter bc{txerr, 14U};
+      append_attr(info_data, IFLA_CAN_CTRLMODE, &cm, sizeof(cm));
+      append_attr(info_data, IFLA_CAN_BERR_COUNTER, &bc, sizeof(bc));
+      append_attr(info_data, IFLA_CAN_STATE, &can_state, sizeof(can_state));
+    }
+
+    std::vector<uint8_t> link_info;
+    append_attr(link_info, IFLA_INFO_KIND, kind, std::strlen(kind) + 1U);
+    if (with_can_data)
+    {
+      append_attr(link_info, static_cast<uint16_t>(IFLA_INFO_DATA | NLA_F_NESTED),
+                  info_data.data(), info_data.size());
+    }
+
+    std::vector<uint8_t> msg(NLMSG_LENGTH(sizeof(ifinfomsg)), 0U);
+    append_attr(msg, static_cast<uint16_t>(IFLA_LINKINFO | NLA_F_NESTED),
+                link_info.data(), link_info.size());
+    auto* hdr = reinterpret_cast<nlmsghdr*>(msg.data());
+    hdr->nlmsg_len = static_cast<uint32_t>(msg.size());
+    hdr->nlmsg_type = RTM_NEWLINK;
+    return msg;
+  };
+
+  // 1. Physical "can" XL-only (MTU 2060) & CC/FD/XL mixed (MTU 2060 / 72) -> NOT_SUPPORT.
+  for (uint32_t flags :
+       {LinuxCANDetail::LINK_CAN_CTRLMODE_XL,
+        static_cast<uint32_t>(CAN_CTRLMODE_FD) | LinuxCANDetail::LINK_CAN_CTRLMODE_XL})
+  {
+    const auto raw = build_reply("can", true, flags, 0U, CAN_STATE_ERROR_ACTIVE);
+    LinuxCANDetail::LinkSnapshot snap{};
+    TEST_ASSERT(LinuxCANDetail::ParseLinkSnapshot(raw.data(), raw.size(), snap) ==
+                ErrorCode::OK);
+    bool fd = true;
+    TEST_ASSERT(LinuxCANDetail::EvaluateLinkFdSupport(
+                    snap, LinuxCANDetail::LINK_CANXL_MTU, fd) == ErrorCode::NOT_SUPPORT);
+    TEST_ASSERT(LinuxCANDetail::EvaluateLinkFdSupport(snap, CANFD_MTU, fd) ==
+                ErrorCode::NOT_SUPPORT);
+  }
+
+  // 2. Physical "can" FD (MTU 72, no XL) -> OK + FD; TEC=256 clamps to 255.
+  {
+    const auto raw = build_reply("can", true, CAN_CTRLMODE_FD, 256U, CAN_STATE_BUS_OFF);
+    LinuxCANDetail::LinkSnapshot snap{};
+    TEST_ASSERT(LinuxCANDetail::ParseLinkSnapshot(raw.data(), raw.size(), snap) ==
+                ErrorCode::OK);
+    TEST_ASSERT(snap.error_state.tx_error_counter == 255U);
+    TEST_ASSERT(snap.error_state.rx_error_counter == 14U);
+    TEST_ASSERT(snap.error_state.bus_off);
+    bool fd = false;
+    TEST_ASSERT(LinuxCANDetail::EvaluateLinkFdSupport(snap, CANFD_MTU, fd) ==
+                ErrorCode::OK);
+    TEST_ASSERT(fd);
+    TEST_ASSERT(LinuxCANDetail::EvaluateLinkFdSupport(
+                    snap, LinuxCANDetail::LINK_CANXL_MTU, fd) == ErrorCode::NOT_SUPPORT);
+  }
+
+  // 3. Virtual "vcan" / "vxcan" (MTU 2060) -> OK + FD.
+  for (const char* kind : {"vcan", "vxcan"})
+  {
+    const auto raw = build_reply(kind, false, 0U, 0U, 0U);
+    LinuxCANDetail::LinkSnapshot snap{};
+    TEST_ASSERT(LinuxCANDetail::ParseLinkSnapshot(raw.data(), raw.size(), snap) ==
+                ErrorCode::OK);
+    bool fd = false;
+    TEST_ASSERT(LinuxCANDetail::EvaluateLinkFdSupport(
+                    snap, LinuxCANDetail::LINK_CANXL_MTU, fd) == ErrorCode::OK);
+    TEST_ASSERT(fd);
+  }
+}
+
 /// 非法配置在触碰链路前就会被拒绝，不需要 CAP_NET_ADMIN。
 /// Invalid configurations are rejected before touching the link, without privileges.
 void TestConfigValidation(const TestConfig& config)
@@ -613,7 +717,8 @@ void TestMtuModes(const TestConfig& config)
     ClosePair(a, b);
   }
 
-  // FD MTU (72): FD enabled and 64-byte frame round-trips.
+  // FD MTU (72): FD enabled and 64-byte frame round-trips; virtual link still rejects
+  // SetConfig without cycling down/up.
   TEST_ASSERT(set_mtu(CANFD_MTU));
   {
     Endpoint a(config.a, true, true);
@@ -622,11 +727,14 @@ void TestMtuModes(const TestConfig& config)
     TEST_ASSERT(a.Can().SupportsFD());
     TEST_ASSERT(b.Can().SupportsFD());
     CheckFdFrame(a, b, 0x1A2, CAN::Type::STANDARD, 64);
+    CAN::Configuration valid_cfg{};
+    valid_cfg.bitrate = 500000;
+    TEST_ASSERT(a.Can().SetConfig(valid_cfg) == ErrorCode::NOT_SUPPORT);
     ClosePair(a, b);
   }
 
-  // XL MTU (2060, default on Linux 6.2+ vcan): Classic + FD work; enable_fd=false
-  // rejects FD frames.
+  // XL MTU (2060, default on Linux 6.18+ vcan): Classic + FD work on virtual links;
+  // enable_fd=false rejects FD frames.
   if (set_mtu(LINK_CANXL_MTU))
   {
     {
@@ -648,7 +756,36 @@ void TestMtuModes(const TestConfig& config)
       fd.type = CAN::Type::STANDARD;
       fd.len = 8;
       TEST_ASSERT(a.Can().AddMessage(fd) == ErrorCode::NOT_SUPPORT);
+      CAN::Configuration valid_cfg{};
+      valid_cfg.bitrate = 500000;
+      TEST_ASSERT(a.Can().SetConfig(valid_cfg) == ErrorCode::NOT_SUPPORT);
       (void)a.Can().Close();
+    }
+    // Large RTM_GETLINK reply (> 4096 B via altname properties) still opens and works.
+    bool added_altnames = true;
+    for (int idx = 0; idx < 48; ++idx)
+    {
+      char alt[128]{};
+      std::snprintf(alt, sizeof(alt),
+                    "xralt_%s_%02d_0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdef",
+                    config.a.c_str(), idx);
+      if (RunShell("ip link property add dev " + config.a + " altname " + alt +
+                   " >/dev/null 2>&1") != 0)
+      {
+        added_altnames = false;
+        break;
+      }
+    }
+    if (added_altnames)
+    {
+      Endpoint a(config.a, true, true);
+      Endpoint b(config.b, true, true);
+      OpenPair(a, b);
+      TEST_ASSERT(a.Can().SupportsFD());
+      CheckFdFrame(a, b, 0x1A5, CAN::Type::STANDARD, 64);
+      CAN::ErrorState err{};
+      TEST_ASSERT(a.Can().GetErrorState(err) == ErrorCode::OK);
+      ClosePair(a, b);
     }
   }
   else
@@ -723,6 +860,11 @@ int main(int argc, char** argv)
     }
   }
 
+  // 无缓冲输出，abort 时也能看到进度 / Unbuffered so progress survives an abort.
+  (void)std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::printf("case: netlink_snapshot_and_xl\n");
+  TestNetlinkSnapshotAndXlRejections();
+
   if (config.a.empty())
   {
     if (!CreateVcan(config))
@@ -747,8 +889,6 @@ int main(int argc, char** argv)
     return SKIP_EXIT_CODE;
   }
 
-  // 无缓冲输出，abort 时也能看到进度 / Unbuffered so progress survives an abort.
-  (void)std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("interfaces: %s / %s\n", config.a.c_str(), config.b.c_str());
 
   if (config.owns_interface)

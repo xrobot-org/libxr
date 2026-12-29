@@ -174,6 +174,7 @@ void test_rw_zero_read_notifies_without_dequeue()
 
     uint8_t dummy = 0xA0;
     ReadHarness read(mode);
+    auto sync_read = MakeSync(r, std::chrono::milliseconds(ASYNC_TIMEOUT_MS));
     Semaphore done;
     Thread finisher;
 
@@ -182,7 +183,6 @@ void test_rw_zero_read_notifies_without_dequeue()
 
     if (mode == TestMode::BLOCK)
     {
-      auto sync_read = MakeSync(r, std::chrono::milliseconds(ASYNC_TIMEOUT_MS));
       TEST_ASSERT(sync_read(RawData{&dummy, 0}) == ErrorCode::OK);
     }
     else

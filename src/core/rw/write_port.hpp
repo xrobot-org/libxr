@@ -54,16 +54,15 @@ class WritePort
   /// 状态字可表示的最大已发布请求数 / Maximum encodable released-request count.
   static constexpr uint32_t MAX_RELEASED_REQUESTS = UINT32_MAX >> PHASE_BITS;
 
-  /// 写请求的长度与完成回调 / Write request length and completion callback.
+  /// 写请求的长度与完成回调头指针 / Write request length and completion callback header.
   struct Request
   {
-    size_t size = 0U;          ///< 整个请求的字节数 / Original request size in bytes.
-    Callback<ErrorCode> done;  ///< 完成回调 / Completion callback.
+    size_t size = 0U;  ///< 整个请求的字节数 / Original request size in bytes.
+    CallbackBlockHeader<ErrorCode>* done_block =
+        nullptr;  ///< 完成回调块头指针 / Completion callback block header pointer.
   };
 
-  static_assert(std::is_trivially_copy_constructible_v<Request> &&
-                std::is_trivially_copy_assignable_v<Request> &&
-                std::is_trivially_destructible_v<Request>);
+  static_assert(std::is_trivially_copyable_v<Request>);
 
   /// 合并阶段与已发布请求数 / Encode the phase and released-request count.
   static constexpr uint32_t MakeState(Phase phase, uint32_t released) noexcept
@@ -246,14 +245,15 @@ class WritePort
    *
    * @pre 仅在线程中使用。同一 Stream 的成员调用及析构不得并发或重入。
    *      Task-only. Calls and destruction on one Stream must not overlap or reenter.
-   * @note 提交后可再次 Acquire 或 Write 开始新批次；各批次沿用构造时的完成回调。空批次
-   *       内联 `Commit()`（或析构）使用 `in_isr = false`；已入队批次的完成回调沿用消费
-   *       方 `GetWriteQueue(in_isr)` 的上下文。`Commit()`
-   * 仅返回准入结果，不阻塞等待完成。 After submission, Acquire or Write starts a new
-   * batch reusing the callback. Empty-batch inline `Commit()` (or destruction) uses
-   * `in_isr = false`; queued batches run their callback in the consumer's
-   * `GetWriteQueue(in_isr)` context. `Commit()` returns admission status only and does
-   * not block for completion.
+   * @note 提交后可再次 Acquire 或 Write 开始新批次；各批次沿用构造时的完成回调。持权空
+   *       批次内联 `Commit()`（或析构）使用 `in_isr = false`；未持权时 `Commit()` 为空
+   *       操作且不触发回调；已入队批次的完成回调沿用消费方 `GetWriteQueue(in_isr)` 的上
+   *       下文。`Commit()` 仅返回准入结果，不阻塞等待完成。
+   *       After submission, Acquire or Write starts a new batch reusing the callback.
+   *       Owned empty-batch inline `Commit()` (or destruction) uses `in_isr = false`;
+   *       unowned `Commit()` is a no-op without callback; queued batches run their
+   *       callback in the consumer's `GetWriteQueue(in_isr)` context. `Commit()` returns
+   *       admission status only and does not block for completion.
    */
   class Stream
   {
@@ -313,10 +313,11 @@ class WritePort
 
     /**
      * @brief 提交批次并释放写入权 / Submit the batch and release producer access.
-     * @return 非空批次仅返回准入结果（不阻塞等待完成）；空批次释放后同步触发
-     *         `done(OK)` 并返回 OK。
-     *         Admission status only for nonempty batches (non-blocking); empty batches
-     *         release and run `done(OK)` inline before returning OK.
+     * @return 未持有写入权时为空操作，直接返回 OK 且不触发回调；持权非空批次仅返回准入
+     *         结果（不阻塞等待完成）；持权空批次释放后同步触发 `done(OK)` 并返回 OK。
+     *         No-op returning OK without invoking `done` when producer access is not
+     *         owned; admission status only for owned nonempty batches (non-blocking);
+     *         owned empty batches release and run `done(OK)` inline before returning OK.
      */
     [[nodiscard]] ErrorCode Commit();
 
@@ -339,12 +340,15 @@ class WritePort
 
   /**
    * @brief 构造写端口并分配队列 / Construct a write port and allocate its queues.
-   * @param queue_size 请求队列容量；正数采用后端逐请求完成模式，零采用 Pipe 使用的
-   *        入队即完成模式，不分配请求队列。最大值为 2^31 - 1。
-   *        Request capacity; positive selects queued completion, zero selects the
-   *        admission completion used by Pipe, with no metadata. Maximum: 2^31 - 1.
-   * @param buffer_size 字节队列容量；零表示不分配字节存储。
-   *        Byte queue capacity; zero allocates no payload storage.
+   * @param queue_size 请求队列容量；`buffer_size > 0`
+   * 时正数采用后端逐请求完成模式，零采用 Pipe
+   * 使用的入队即完成模式（不分配请求队列）。无论 `buffer_size` 是否为零，均须 不超过 2^31
+   * - 1。 Request capacity; when `buffer_size > 0`, positive selects queued completion
+   *        and zero selects Pipe admission completion (no metadata queue). Validated
+   *        against the 2^31 - 1 maximum regardless of `buffer_size`.
+   * @param buffer_size 字节队列容量；零表示禁用写端口，字节队列与请求队列均不分配。
+   *        Byte queue capacity; zero disables the write port and allocates neither
+   *        payload nor request storage.
    */
   WritePort(size_t queue_size = 3U, size_t buffer_size = 128U);
   ~WritePort() = default;
@@ -376,7 +380,8 @@ class WritePort
                        bool in_isr = false);
 
  private:
-  /// 普通后端的请求队列；Pipe 入队即完成时为空 / Metadata queue; null for Pipe admission.
+  /// 普通后端的请求队列；Pipe 入队即完成或零容量禁用时为空 / Metadata queue; null for
+  /// Pipe admission or zero-capacity disabled ports.
   SPSCQueue<Request>* queue_requests_ = nullptr;
   /// 写端口分配、Pipe 读端借用的字节队列 / Allocated queue, borrowed by a Pipe reader.
   SPSCQueue<uint8_t>* queue_data_ = nullptr;

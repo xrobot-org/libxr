@@ -3,8 +3,8 @@
 using namespace LibXR;
 
 WritePort::WritePort(size_t queue_size, size_t buffer_size)
-    : queue_requests_(queue_size != 0U
-                          ? new SPSCQueue<Request>(ValidateQueueSize(queue_size))
+    : queue_requests_((ValidateQueueSize(queue_size) != 0U && buffer_size != 0U)
+                          ? new SPSCQueue<Request>(queue_size)
                           : nullptr),
       queue_data_(buffer_size != 0U ? new SPSCQueue<uint8_t>(buffer_size) : nullptr)
 {
@@ -112,7 +112,7 @@ void WritePort::NotifyBackend(bool in_isr)
 
 WritePort::WriteQueue WritePort::GetWriteQueue(bool in_isr)
 {
-  ASSERT_FROM_CALLBACK(queue_requests_ != nullptr, in_isr);
+  ASSERT_FROM_CALLBACK(queue_requests_ != nullptr || queue_data_ == nullptr, in_isr);
 
   if (GetReleasedCount(state_.load(std::memory_order_acquire)) == 0U)
   {
@@ -195,9 +195,10 @@ void WritePort::SettleWriteQueue(size_t accepted, ErrorCode result, bool in_isr)
   [[maybe_unused]] const auto pop_result = queue_requests_->Pop(completed);
   DEV_ASSERT_FROM_CALLBACK(pop_result == ErrorCode::OK, in_isr);
   DecrementReleasedRequest(in_isr);
-  if (!completed.done.Empty())
+  const auto completed_done = Detail::CallbackAccess::FromRawHeader(completed.done_block);
+  if (!completed_done.Empty())
   {
-    completed.done.Run(in_isr, result);
+    completed_done.Run(in_isr, result);
   }
 }
 
@@ -207,7 +208,7 @@ ErrorCode WritePort::CommitQueued(size_t size, Callback<ErrorCode> done, bool in
   DEV_ASSERT_FROM_CALLBACK(queue_data_ != nullptr, in_isr);
   DEV_ASSERT_FROM_CALLBACK(size != 0U, in_isr);
 
-  Request request{size, done};
+  Request request{size, Detail::CallbackAccess::ToRawHeader(done)};
   [[maybe_unused]] const auto push_result = queue_requests_->Push(request);
   DEV_ASSERT_FROM_CALLBACK(push_result == ErrorCode::OK, in_isr);
 

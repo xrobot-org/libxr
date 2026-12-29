@@ -902,17 +902,27 @@ def check_bus_cancel_cb_service_race(
                     a2_state, res_a, res_b, res_a2,
                 ))
         elif can_a_pc == 1:
-            if bug == "cb_before_slot_release":
-                return False, (
-                    f"Cancel callback invoked before slot release (phase={phase})! {st}"
+            if bug in ("cb_before_slot_release", "cb_before_slot_release_nondet"):
+                # Faulty order: invoke cancel callback + follow-up A2 while slot is STILL
+                # BN_CLAIMED, and only release the slot afterwards.
+                nra, nrb, nra2 = bump_res(
+                    res_a, res_b, res_a2, node_req_rid, 2, 0, node_req_kind
                 )
-            # Snapshot req and release slot (node.state_ = IDLE); callback runs in can_a_pc == 2
-            nexts.append((
-                gen, BN_IDLE, 0, node_req_rid, node_req_kind,
-                2, node_req_rid, node_req_kind,
-                stale_can_pc, b_pc, svc_pc, svc_snap_rid, svc_snap_kind,
-                a2_state, res_a, res_b, res_a2,
-            ))
+                a2_res = 1 if phase == BN_IDLE else (2 if b_pc == 1 else 3)
+                nexts.append((
+                    gen, BN_IDLE, 0, node_req_rid, node_req_kind,
+                    3, 0, 0,
+                    stale_can_pc, b_pc, svc_pc, svc_snap_rid, svc_snap_kind,
+                    a2_res, nra, nrb, nra2,
+                ))
+            if bug != "cb_before_slot_release":
+                # Snapshot req and release slot (node.state_ = IDLE); callback runs in can_a_pc == 2
+                nexts.append((
+                    gen, BN_IDLE, 0, node_req_rid, node_req_kind,
+                    2, node_req_rid, node_req_kind,
+                    stale_can_pc, b_pc, svc_pc, svc_snap_rid, svc_snap_kind,
+                    a2_state, res_a, res_b, res_a2,
+                ))
         elif can_a_pc == 2:
             if b_pc == 1 and active_rid == 2 and phase == BN_PENDING:
                 saw_a_cb_while_b_pending = True
@@ -939,16 +949,21 @@ def check_bus_cancel_cb_service_race(
                 ))
             else:
                 if bug == "cb_overwrites_busy_slot":
-                    return False, (
-                        f"Callback follow-up overwrote live slot of rid={active_rid} "
-                        f"in phase={phase}! {st}"
-                    )
-                nexts.append((
-                    gen, phase, active_rid, node_req_rid, node_req_kind,
-                    3, 0, 0,
-                    stale_can_pc, b_pc, svc_pc, svc_snap_rid, svc_snap_kind,
-                    2, nra, nrb, nra2,
-                ))
+                    ngen = next_gen(gen)
+                    nexts.append((
+                        ngen, BN_PENDING, 3, 3, kind_a,
+                        3, 0, 0,
+                        stale_can_pc, b_pc, svc_pc, svc_snap_rid, svc_snap_kind,
+                        1, nra, nrb, nra2,
+                    ))
+                else:
+                    a2_res = 2 if b_pc == 1 else 3
+                    nexts.append((
+                        gen, phase, active_rid, node_req_rid, node_req_kind,
+                        3, 0, 0,
+                        stale_can_pc, b_pc, svc_pc, svc_snap_rid, svc_snap_kind,
+                        a2_res, nra, nrb, nra2,
+                    ))
 
         # 2. External caller B submits onto the SAME node after A released slot
         if b_pc == 0 and can_a_pc >= 2 and phase == BN_IDLE:
@@ -1032,6 +1047,11 @@ def check_bus_cancel_cb_service_race(
                 return False, f"Unclean terminal state! {st}"
             if res_a[1] != 1:
                 return False, f"Req A never completed at terminal! {st}"
+            if a2_state == 3 or (b_pc == 0 and a2_state != 1):
+                return False, (
+                    f"ASYNC-42 violated: callback follow-up A2 saw non-IDLE slot without "
+                    f"external contention! {st}"
+                )
             if b_pc == 1 and res_b[1] != 1:
                 return False, f"Req B never completed at terminal! {st}"
             if a2_state == 1 and res_a2[1] != 1:
@@ -1041,6 +1061,12 @@ def check_bus_cancel_cb_service_race(
                 if nst not in visited:
                     visited.add(nst)
                     q.append(nst)
+
+    if not saw_a2_ok:
+        return False, (
+            "ASYNC-42 violated: cancel-callback follow-up submit A2 never succeeded on "
+            "any interleaving!"
+        )
 
     if bug is None:
         cov = {
@@ -1148,6 +1174,10 @@ def main() -> None:
          lambda: check_bus_cancel_cb_service_race("TRANSFER", bug="cb_overwrites_busy_slot")),
         ("NEG-21 BusCancelCbRace svc_cb_rereads_node_request",
          lambda: check_bus_cancel_cb_service_race("TRANSFER", bug="svc_cb_rereads_node_request")),
+        ("NEG-27 BusCancelCbRace cb_before_slot_release_nondet [TRANSFER]",
+         lambda: check_bus_cancel_cb_service_race("TRANSFER", bug="cb_before_slot_release_nondet")),
+        ("NEG-28 BusCancelCbRace cb_before_slot_release_nondet [LOCK]",
+         lambda: check_bus_cancel_cb_service_race("LOCK", bug="cb_before_slot_release_nondet")),
     ]
     for name, fn in neg_checks:
         ok_all = expect_fails(name, fn) and ok_all

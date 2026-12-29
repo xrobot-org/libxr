@@ -37,13 +37,16 @@
  * endpoint uses the PMA of both directions of its number as a double buffer, see the
  * class notes of FSDevEndpointCore and FSDevIsoEndpoint.
  *
- * 平台的设备类派生 FSDevDevice：构造时给出寄存器块和 PMA 的地址，打开时钟后调用
- * InitController；实现 Connect、MaskInterrupt、UnmaskInterrupt，可选
- * PendInterrupt；在控制器中断里调用 Dispatch。寄存器布局不同的变体（32 位寄存器的
+ * 平台的设备类派生 FSDevDevice：构造时给出寄存器块和 PMA 的地址，打开时钟后在构造末尾调用
+ * DetachAtConstruction（带拔出保持与最短断开计时）或 InitController（直接时钟常开基线初始
+ * 化；两者均会发布本实例以接入 Dispatch）；实现 Connect、MaskInterrupt、UnmaskInterrupt，
+ * 可选 PendInterrupt；在控制器中断里调用 Dispatch。寄存器布局不同的变体（32 位寄存器的
  * DRD）覆盖对应的虚函数。
  * The platform's device class derives from FSDevDevice: it gives the addresses of the
- * register block and the PMA at construction and calls InitController after enabling
- * the clocks; it implements Connect, MaskInterrupt, UnmaskInterrupt and optionally
+ * register block and the PMA at construction and finishes construction after enabling the
+ * clocks by calling DetachAtConstruction (detached hold with minimum detach timer) or
+ * InitController (clock-on baseline initialization; both publish the active instance for
+ * Dispatch); it implements Connect, MaskInterrupt, UnmaskInterrupt and optionally
  * PendInterrupt, and calls Dispatch from the controller interrupt. A variant with another
  * register layout (DRD with 32-bit registers) overrides the corresponding virtuals.
  */
@@ -598,11 +601,14 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
       ConstRawData uid = {nullptr, 0}, size_t pma_limit = 0, uint8_t slot_count = 0);
 
   /**
-   * @brief 把控制器置为“已复位、中断源关、未接上拉” / Bring the controller to "reset,
-   *        interrupt sources off, pull-up off"
-   * @note 调用者：HaltAndHold（构造与 HaltController）、StartController（从保持态恢复）。
-   *       Callers: HaltAndHold (construction and HaltController), StartController (resume
-   *       from held).
+   * @brief 把控制器置为“已复位、中断源关、未接上拉”，并在尚未发布实例时发布 Dispatch 入口
+   *        Bring the controller to "reset, interrupt sources off, pull-up off" and
+   *        publish the Dispatch entry if not yet published
+   * @note 供不走 DetachAtConstruction 的派生类在开钟后完成构造收尾。内部保持态切换由
+   *       ResetControllerBaseline 处理，避免在 HoldDetached 关钟前提前暴露实例。
+   *       Used by derived constructors that finish clock-on initialization without
+   *       DetachAtConstruction. Internal hold transitions call ResetControllerBaseline
+   *       so the instance is never exposed before HoldDetached gates the clock.
    */
   void InitController();
 
@@ -779,12 +785,14 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
    * @brief 另在中断入口（EP0 的入口处理之后）和 CTR 循环每一轮扫一遍全部非等时 OUT 端点
    *        的计数 / Also sweep the counts of all non-isochronous OUT endpoints at the
    *        interrupt entry (after the EP0 entry steps) and in every pass of the CTR loop
-   * @note 要求 EnableRxCountLatch。缩小 COUNT_RX 被盖的窗口，但拉长中断；CH32V203 在
-   *       HSI 48 MHz 下 EP0 控制写的失败随之上升（CH32USBDeviceFS 类说明）。默认不开，
-   *       由应用按主频选择。
-   *       Requires EnableRxCountLatch. Narrows the window in which COUNT_RX is
-   *       overwritten but lengthens the interrupt; on a CH32V203 at HSI 48 MHz failed
-   *       control writes on EP0 go up with it (CH32USBDeviceFS class notes). Off by
+   * @note 要求 EnableRxCountLatch，且平台条件与 EnableEp0FastAck 相同（owner 总在控制器
+   *       中断里运行，否则与 owner 清 CTR_RX 并发）。缩小 COUNT_RX
+   * 被盖的窗口，但拉长中断； CH32V203 在 HSI 48 MHz 下 EP0
+   * 控制写的失败随之上升（CH32USBDeviceFS 类说明）。 默认不开，由应用按主频选择。
+   *       Requires EnableRxCountLatch and the same platform condition as EnableEp0FastAck
+   *       (the owner always runs in the controller interrupt). Narrows the window in
+   * which COUNT_RX is overwritten but lengthens the interrupt; on a CH32V203 at HSI 48
+   * MHz failed control writes on EP0 go up with it (CH32USBDeviceFS class notes). Off by
    *       default; the application chooses by its clock.
    */
   void EnableRxCountSweep() { rx_count_sweep_ = rx_count_latch_; }
@@ -858,14 +866,18 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
   virtual void ResumeRegs();
   /**
    * @brief 断开期间平台把 D+ 拉低 / The platform holds D+ low while detached
-   * @note 调用者：HaltController，在 Connect(false) 和 InitController 之后，控制器中断源
-   *       已关。返回 true 表示平台动了控制器（例如关了它的时钟），ReleaseDetached 之后
-   *       要重新 InitController，其间控制器的寄存器不可访问。默认什么也不做。
-   *       Caller: HaltController, after Connect(false) and InitController, with the
-   *       controller's interrupt sources off. Returns true when the platform touched the
-   *       controller (for example switched its clock off): InitController runs again
-   *       after ReleaseDetached, and the controller's registers are not to be accessed in
-   *       between. Does nothing by default.
+   * @note 调用者：HaltController（经 HaltAndHold），在 Connect(false) 和
+   *       ResetControllerBaseline()
+   * 之后，控制器中断源已关（独立中断线亦已预先屏蔽）。返回 true
+   * 表示平台动了控制器（例如关了它的时钟），StartController 在 ReleaseDetached
+   *       之后会重新运行
+   * ResetControllerBaseline()，其间控制器的寄存器不可访问。默认什么也 不做。 Caller:
+   * HaltController (via HaltAndHold), after Connect(false) and ResetControllerBaseline(),
+   * with the controller's interrupt sources off (and a dedicated IRQ line already
+   * masked). Returns true when the platform touched the controller (for example switched
+   * its clock off): StartController runs ResetControllerBaseline() again after
+   * ReleaseDetached, and the controller's registers are not to be accessed in between.
+   * Does nothing by default.
    */
   virtual bool HoldDetached() { return false; }
   /**
@@ -966,13 +978,20 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
   void CompleteEndpoint(FSDevEndpointCore& core, bool in_isr, size_t actual,
                         ErrorCode result);
 
-  /// 硬件是否处于 HoldDetached 关钟保持 / Whether HoldDetached() clock-off hold is active
+  static constexpr uint32_t HOLD_ACTIVE = 1U;
+  static constexpr uint32_t HOLD_ENTERING = 2U;
+  static constexpr uint32_t HOLD_WAKE_PENDED = 4U;
+  /// 硬件是否处于（或正在进入）HoldDetached 关钟保持 / Whether HoldDetached() clock-off
+  /// hold is active or being entered
   bool IsHardwareHeld() const { return hw_held_.load(std::memory_order_acquire) != 0U; }
   /// 断开至少保持这么久主机才看得见（毫秒，节拍计数）/ Time a detach must last for the
   /// host to see it (ms, counted in ticks)
   static constexpr uint32_t DETACH_MS = 5U;
   /// 最短断开计时器（纯时间门控，到期发布 LIFECYCLE_EVENT）/ Pure minimum-detach timer
   DetachTimer detach_{*this, DETACH_MS};
+  /// 复位寄存器与 BTABLE 基线，不发布实例 / Reset register and BTABLE baseline without
+  /// publishing self_
+  void ResetControllerBaseline();
   /// 断开并停稳控制器，若需要则进入 hw_held_（不启动计时器）/ Halt and optionally hold
   /// detached without arming detach_
   void HaltAndHold();

@@ -826,7 +826,21 @@ void FSDevDevice::PublishInstance()
 void FSDevDevice::WakeHeldOnPend()
 {
   std::atomic_thread_fence(std::memory_order_seq_cst);
-  if (!shared_irq_ && hw_held_.load(std::memory_order_seq_cst) != 0U)
+  if (shared_irq_)
+  {
+    return;
+  }
+  uint32_t held = hw_held_.load(std::memory_order_seq_cst);
+  while (held == HOLD_ENTERING)
+  {
+    if (hw_held_.compare_exchange_weak(held, HOLD_ENTERING | HOLD_WAKE_PENDED,
+                                       std::memory_order_seq_cst,
+                                       std::memory_order_seq_cst))
+    {
+      return;
+    }
+  }
+  if (held == HOLD_ACTIVE)
   {
     UnmaskInterrupt();
   }
@@ -864,7 +878,7 @@ FSDevDevice::~FSDevDevice()
                                       std::memory_order_relaxed);
 }
 
-void FSDevDevice::InitController()
+void FSDevDevice::ResetControllerBaseline()
 {
   // 早到的包没有请求来取时靠快速确认清掉。 / An early packet that no request takes is
   // cleared by the fast acknowledgement.
@@ -887,14 +901,23 @@ void FSDevDevice::InitController()
   WriteCntr(static_cast<uint16_t>(ReadCntr() & ~(FSDEV_CNTR_RUN_MASK | FSDEV_CNTR_SOFM)));
 }
 
+void FSDevDevice::InitController()
+{
+  ResetControllerBaseline();
+  if (self_.load(std::memory_order_relaxed) == nullptr)
+  {
+    PublishInstance();
+  }
+}
+
 void FSDevDevice::StartController(bool in_isr)
 {
   UNUSED(in_isr);
-  const bool was_held = hw_held_.load(std::memory_order_relaxed) != 0U;
+  const bool was_held = hw_held_.load(std::memory_order_relaxed) == HOLD_ACTIVE;
   if (was_held)
   {
     ReleaseDetached();
-    InitController();
+    ResetControllerBaseline();
     hw_held_.store(0U, std::memory_order_release);
   }
   WriteCntr(static_cast<uint16_t>(ReadCntr() | FSDEV_CNTR_RUN_MASK | FSDEV_CNTR_SOFM));
@@ -936,18 +959,35 @@ void FSDevDevice::HaltAndHold()
   rx_counts_valid_ = 0U;
   if (hw_held_.load(std::memory_order_relaxed) == 0U)
   {
+    const bool published = (self_.load(std::memory_order_acquire) == this);
     Connect(false);
-    InitController();
+    ResetControllerBaseline();
+    // 在 HoldDetached() 关钟前以 seq_cst 先置 HOLD_ENTERING，且独立线立即预先屏蔽：
+    // 既阻断共享中断经 Dispatch() 读已关钟寄存器，也防止任务态 owner 在关钟至
+    // HoldDetached() 返回窗口内遭遇 F103 类关钟电平中断风暴。若平台不保持则恢复为 0
+    // 并重开已发布独立线。 Store HOLD_ENTERING (seq_cst) and pre-mask a dedicated IRQ
+    // line before HoldDetached() gates the clock, preventing both unclocked MMIO on
+    // shared IRQs and level-high clock-off IRQ storms during HoldDetached() on task-owner
+    // dedicated lines. Revert to 0 and unmask if HoldDetached() returns false.
+    hw_held_.store(HOLD_ENTERING, std::memory_order_seq_cst);
+    if (!shared_irq_)
+    {
+      MaskInterrupt();
+    }
     if (HoldDetached())
     {
-      hw_held_.store(1U, std::memory_order_release);
-      if (!shared_irq_)
+      const uint32_t prev = hw_held_.exchange(HOLD_ACTIVE, std::memory_order_seq_cst);
+      if (!shared_irq_ && published && (prev & HOLD_WAKE_PENDED) != 0U)
       {
-        // 先屏蔽再 seq_cst fence：防止 F103 关钟中断风暴并保证与 WakeHeldOnPend() 对齐。
-        // Mask and fence after hw_held_ so F103 clock-off IRQ cannot storm and
-        // WakeHeldOnPend() observes a total order.
-        MaskInterrupt();
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        UnmaskInterrupt();
+      }
+    }
+    else
+    {
+      hw_held_.store(0U, std::memory_order_seq_cst);
+      if (!shared_irq_ && published)
+      {
+        UnmaskInterrupt();
       }
     }
   }
@@ -978,7 +1018,8 @@ void FSDevDevice::Dispatch()
   {
     return;
   }
-  if (device->hw_held_.load(std::memory_order_acquire) != 0U)
+  const uint32_t held = device->hw_held_.load(std::memory_order_acquire);
+  if (held != 0U)
   {
     if (!device->shared_irq_)
     {

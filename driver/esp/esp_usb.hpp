@@ -32,11 +32,13 @@ class ESP32USBEndpoint;
  *
  * 设备核心在构造时就要用到 EP0，所以端点必须在它之前建好；本类作为设备的第一个基类，
  * 负责建端点、打开内部 PHY、清理 ROM 的 USB 栈、复位 core 和划分 FIFO。构造后总线保持
- * 断开，中断线保持关闭，直到 Start。
+ * 软断开且控制器全局中断屏蔽（GLBLINTRMSK = 0），直到 Start；ESP32USBDevice 构造末尾即
+ * 开启 CPU 中断线以建立完整唤醒路径。
  * The device core needs EP0 at construction, so the endpoints are built before it; this
  * class, the device's first base, builds the endpoints, opens the internal PHY, tears
  * down the ROM USB stack, resets the core and lays out the FIFOs. After construction
- * the bus stays detached and the interrupt line off until Start.
+ * the bus stays soft-detached with controller global interrupts masked (GLBLINTRMSK = 0)
+ * until Start; ESP32USBDevice enables the CPU interrupt line at the end of construction.
  *
  * @note FIFO 划分在构造时固定：EP0 的 TX FIFO 16 字，每个 IN 端点按 EPConfig 的
  *       in_fifo_bytes，GHWCFG3.DFIFODEPTH 里其余的全部给共享的 RX FIFO。之后不再改。
@@ -255,8 +257,11 @@ class ESP32USBDevice : public ESP32USBController,
    * @param configs 每个配置的类列表 / Class list of each configuration
    * @param uid 序列号字符串后缀，可为空（构造期间拷贝，无需调用方保活） / Serial-number
    *            suffix, may be empty (copied during construction)
-   * @note 登记全部端点，分配中断（保持关闭）。
-   *       Registers every endpoint and allocates the interrupt (left off).
+   * @note 登记全部端点，分配并在构造末尾开启 CPU 中断线（此时 GINTMSK/GLBLINTRMSK 为 0 且
+   *       软断开生效）。
+   *       Registers every endpoint, allocates the CPU interrupt line, and enables it at
+   *       the end of construction (while GINTMSK/GLBLINTRMSK are 0 and soft-disconnect is
+   *       active).
    */
   ESP32USBDevice(
       const std::initializer_list<EPConfig> ep_cfgs,
@@ -300,12 +305,14 @@ class ESP32USBDevice : public ESP32USBController,
    * @brief 最短断开时间 / Minimum detach time
    * @note HaltController 之后调用 detach_.Arm()。本后端没有 PendInterrupt，到期时
    *       DetachTimer 调用 DeferAttach（xTimerPendFunctionCallFromISR）把 AttachInTask
-   *       交给 FreeRTOS 定时器服务任务；队列满时返回 false，1 ms 后重试且保持
+   *       交给 FreeRTOS 定时器服务任务；队列满时返回 false，重启 `min_ms = max_ms = 1`
+   *       的等待重试（按 `DriverAsyncCondition` 规则需经过两个 1 ms 节拍）且保持
    *       Elapsed() == false；任务运行后调用 CompleteDeferred() 置 Elapsed() 并请求
    *       LIFECYCLE_EVENT（消除重试 ABA）。
    *       Called via detach_.Arm() after HaltController. Without PendInterrupt, expiry
    *       hands AttachInTask to FreeRTOS's timer task via xTimerPendFunctionCallFromISR;
-   *       queue-full retries every 1 ms with Elapsed() staying false until
+   *       queue-full restarts a `min_ms = max_ms = 1` retry wait (every two 1 ms ticks
+   *       under `DriverAsyncCondition`) with Elapsed() staying false until
    *       CompleteDeferred() runs in task context.
    */
   USB::DetachTimer detach_{*this, RESET_DETACH_MS, DeferAttach, this};

@@ -197,9 +197,10 @@ bool CH32USBDeviceFS::HoldDetached()
 void CH32USBDeviceFS::ReleaseDetached()
 {
 #if LIBXR_CH32_USBD_DP_DETACH
-  // 引脚先回到原来的配置（构造时是浮空输入），再开时钟；InitController 随后清 PDWN。
-  // The pin returns to its previous configuration first (floating input since the
-  // construction), then the clock comes on; InitController clears PDWN afterwards.
+  // 引脚先回到原来的配置（构造时是浮空输入），再开时钟；ResetControllerBaseline 随后清
+  // PDWN。 The pin returns to its previous configuration first (floating input since the
+  // construction), then the clock comes on; ResetControllerBaseline clears PDWN
+  // afterwards.
   GPIOA->CFGHR = (GPIOA->CFGHR & ~(0xFUL << 16U)) | dp_saved_[0];
   if (dp_saved_[1] != 0U)
   {

@@ -432,6 +432,30 @@ void test_write_port()
   uint8_t byte = 0;
   WritePort unconfigured(2, 1);
   TEST_ASSERT(unconfigured(ConstRawData{&byte, 1}) == ErrorCode::NOT_SUPPORT);
+  WritePort disabled_queued(5, 0);
+  WritePort disabled_zero(0, 0);
+  for (WritePort* disabled : {&disabled_queued, &disabled_zero})
+  {
+    TEST_ASSERT(!disabled->Writable());
+    TEST_ASSERT(disabled->Capacity() == 0U);
+    TEST_ASSERT(disabled->EmptySize() == 0U);
+    TEST_ASSERT(disabled->Size() == 0U);
+    *disabled = PendingWriteFun;
+    TEST_ASSERT(!disabled->Writable());
+    TEST_ASSERT((*disabled)(ConstRawData{&byte, 1}) == ErrorCode::NOT_SUPPORT);
+    uint32_t zero_cb_calls = 0U;
+    auto zero_cb = Callback<ErrorCode>::Create(
+        [](bool, uint32_t* count, ErrorCode) { ++(*count); }, &zero_cb_calls);
+    TEST_ASSERT((*disabled)(ConstRawData{nullptr, 0}, zero_cb) == ErrorCode::NOT_SUPPORT);
+    TEST_ASSERT(zero_cb_calls == 0U);
+    {
+      auto queue = disabled->GetWriteQueue(false);
+      TEST_ASSERT(queue.Empty());
+      TEST_ASSERT(queue.AvailableSize() == 0U);
+    }
+    WritePort::Stream disabled_stream(*disabled);
+    TEST_ASSERT(disabled_stream.Acquire() == ErrorCode::NOT_SUPPORT);
+  }
   WritePort full(2, 1);
   full = PendingWriteFun;
   const uint8_t pair[2] = {0x55, 0x66};

@@ -148,8 +148,8 @@ namespace LibXR
  *       Connect(false) → CNTR = FRES|PDWN → 关 USB 外设时钟（HAL 的 RCC 宏；寄存器和 PMA
  *       保留，不复位 RCC）→ 保存 PA12 的 GPIO 配置 → ODR12 = 0（BSRR 的复位半边）、推挽
  *       输出 → 返回，DetachTimer 按节拍计 DETACH_MS（5 ms），不等待 →（到点后 owner
- *       恢复 PA12 的配置 → 开 USB 时钟 → CNTR = FRES 再 0（InitController）→ 打开中断源 →
- *       Connect(true)）。
+ *       恢复 PA12 的配置 → 开 USB 时钟 → CNTR = FRES 再 0（ResetControllerBaseline）→
+ *       打开中断源 → Connect(true)）。
  *       - 引脚：所有支持的系列、所有带这个 USB 的封装，D+ 都是 GPIOA 的第 12 位（ST 的
  *         STM32_open_pin_data，887 个型号）。F04x/F070x6 小封装（PA11_PA12_RMP）和
  *         G0B/C071/U073 的共用焊盘（PA12_RMP）把 PA12 换到别的焊盘时，GPIOA 第 12 位跟着
@@ -180,7 +180,7 @@ namespace LibXR
  *       configuration -> ODR12 = 0 (reset half of BSRR) and push-pull output ->
  *       return; DetachTimer counts DETACH_MS (5 ms) on the tick, no wait -> (once it has
  *       passed, owner restores PA12's configuration -> USB clock on -> CNTR = FRES then 0
- *       (InitController) -> enable the interrupt sources -> Connect(true)).
+ *       (ResetControllerBaseline) -> enable the interrupt sources -> Connect(true)).
  *       - Pin: on every supported family and every package with this USB, D+ is bit 12
  *         of GPIOA (ST's STM32_open_pin_data, 887 parts). Where the small F04x/F070x6
  *         packages (PA11_PA12_RMP) or the shared pads of G0B/C071/U073 (PA12_RMP) move
@@ -210,15 +210,28 @@ namespace LibXR
  *       - Where no HAL macro for the family's USB clock is found, the clock stays on and
  *         only PDWN is set.
  *
- * @note 线的选择：F1 为 LP/HP（与 CAN 共用 20/19）；F3 按 SYSCFG_CFGR1.USB_IT_RMP 选
- *       74/75 或 19/20（构造时读，在 HAL_PCD_MspInit 之后）；其他系列取设备头的线名，
- *       未逐个核对；可用 LIBXR_STM32_FSDEV_IRQS 覆盖。唤醒线不在内（是否进 Dispatch
- *       未核对）。
- *       Line choice: LP/HP on F1 (shared with CAN as 20/19); on F3 by
- *       SYSCFG_CFGR1.USB_IT_RMP, 74/75 or 19/20 (read at construction, after
- *       HAL_PCD_MspInit); other families use the device header's line names, not
- *       checked one by one; LIBXR_STM32_FSDEV_IRQS overrides. The wake-up line is not
- *       included (whether it enters Dispatch is unchecked).
+ * @note 线的选择与优先级前提：F1 为 LP/HP（20/19，默认按非共享线管理；若与 CAN 共用须定义
+ *       `LIBXR_STM32_FSDEV_SHARED_IRQ=1`）；F3 按 SYSCFG_CFGR1.USB_IT_RMP 选 74/75 或
+ *       19/20（构造时读，在 HAL_PCD_MspInit 之后，未重映射 19/20 自动标记共享）；带 UCPD1
+ *       的 G0 自动标记共享；其他系列取设备头的线名，未逐个核对；可用
+ * LIBXR_STM32_FSDEV_IRQS 覆盖。唤醒线不在内（是否进 Dispatch 未核对）。Cortex-M3
+ * 及以上双中断线平台要求 LP 与 HP 不可相互抢占：当 `IsSharedIrq()` 为真时（如未重映射的
+ * F3 或显式定义 `LIBXR_STM32_FSDEV_SHARED_IRQ=1`），BSP 必须将两条线配置为相同的 NVIC
+ * 抢占优先级， 否则构造时直接触发 `REQUIRE`；当 `IsSharedIrq()` 为假时（含默认 F1
+ * 与重映射 F3）， 若两者不同，构造时会按 LP 的抢占优先级对齐 HP（不提高 LP，以免越过
+ * FreeRTOS `configMAX_SYSCALL_INTERRUPT_PRIORITY`）。 Line choice and priority
+ * precondition: LP/HP on F1 (20/19, managed as non-shared by default unless
+ * `LIBXR_STM32_FSDEV_SHARED_IRQ=1` is defined for CAN sharing); on F3 by
+ * SYSCFG_CFGR1.USB_IT_RMP, 74/75 or 19/20 (read at construction after HAL_PCD_MspInit;
+ * unremapped 19/20 marks shared); G0 with UCPD1 marks shared; other families use the
+ * device header's line names, not checked one by one; LIBXR_STM32_FSDEV_IRQS overrides.
+ * The wake-up line is not included (whether it enters Dispatch is unchecked). On
+ * Cortex-M3+ dual-line controllers LP and HP must not preempt each other: when
+ * `IsSharedIrq()` is true (e.g. unremapped F3 or `LIBXR_STM32_FSDEV_SHARED_IRQ=1`), the
+ * BSP must configure equal NVIC preemption priority on both lines (`REQUIRE` at
+ * construction); when `IsSharedIrq()` is false (including default F1 and remapped F3),
+ * construction aligns HP's preemption priority to LP's without raising LP above FreeRTOS
+ *       `configMAX_SYSCALL_INTERRUPT_PRIORITY`.
  * @note 上拉（F1/F3，没有内部上拉）：Connect 调用用户的 HAL_PCDEx_SetConnectionState，
  *       传的是 HAL_PCD_DevConnect / DevDisconnect 也会传的那个句柄，即 CubeMX 交给
  *       HAL_PCD_Init 的句柄（STM32USBInitHandle）：Instance 和 Init 有效；HAL 自己的

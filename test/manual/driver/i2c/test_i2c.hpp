@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <utility>
 
 #include "i2c.hpp"
 #include "make_sync.hpp"
@@ -65,12 +66,40 @@ inline void CheckI2CData(ConstRawData expected, RawData buffer)
 }  // namespace Detail
 
 /**
+ * @brief 调用方常驻持有的 I2C 同步测试上下文（避免栈上析构信号量与回调头悬垂）
+ *        Caller-retained I2C sync test state (prevents stack Semaphore destruction and
+ *        dangling callback headers).
+ */
+struct I2CTestSync
+{
+  I2CDevice* owner = nullptr;
+  decltype(MakeSync(std::declval<I2CDevice&>().Lock)) lock;
+  decltype(MakeSync(std::declval<I2CDevice&>().MemRead)) mem_read;
+  decltype(MakeSync(std::declval<I2CDevice&>().MemWrite)) mem_write;
+
+  explicit I2CTestSync(I2CDevice& i2c)
+      : owner(&i2c),
+        lock(MakeSync(i2c.Lock)),
+        mem_read(MakeSync(i2c.MemRead)),
+        mem_write(MakeSync(i2c.MemWrite))
+  {
+  }
+
+  I2CTestSync(const I2CTestSync&) = delete;
+  I2CTestSync& operator=(const I2CTestSync&) = delete;
+  I2CTestSync(I2CTestSync&&) = delete;
+  I2CTestSync& operator=(I2CTestSync&&) = delete;
+};
+
+/**
  * @brief 检查两种完成方式下的固定寄存器读数 / Check fixed reads in BLOCK and CALLBACK
  * modes.
  * @pre 总线和设备已初始化并由测试独占，寄存器允许重复读取且内容固定。
  *      Initialize and reserve the bus/device; registers must support stable repeated
  * reads.
  * @param i2c 已注册的 I2C 设备 / Registered I2C device.
+ * @param sync 调用方常驻保留的 I2C 同步测试上下文（绑定该 i2c 实例） / Caller-retained
+ *        I2C sync test state bound to `i2c`.
  * @param mem_addr 起始寄存器地址 / Starting register address.
  * @param addr_length 寄存器地址长度 / Register address width.
  * @param expected 预期字节，决定读取长度，不能与接收区重叠 / Expected bytes defining the
@@ -81,18 +110,18 @@ inline void CheckI2CData(ConstRawData expected, RawData buffer)
  *        post-return callback wait limit.
  * @param iterations 轮数，每轮两次读取 / Rounds, with two reads per round.
  */
-inline void TestI2CMemRead(I2CDevice& i2c, uint16_t mem_addr,
+inline void TestI2CMemRead(I2CDevice& i2c, I2CTestSync& sync, uint16_t mem_addr,
                            I2C::MemAddrLength addr_length, ConstRawData expected,
                            RawData buffer, uint32_t timeout_ms = 1000,
                            uint32_t iterations = 1000)
 {
+  TEST_ASSERT(sync.owner == &i2c);
   Detail::CheckI2CRegister(mem_addr, addr_length);
   Detail::CheckI2CBuffers(expected, buffer);
   TEST_ASSERT(iterations > 0U);
-  auto lock_sync = MakeSync(i2c.Lock, std::chrono::milliseconds(timeout_ms));
-  auto guard = lock_sync();
+  const auto timeout = std::chrono::milliseconds(timeout_ms);
+  auto guard = sync.lock.WithTimeout(timeout);
   TEST_ASSERT(guard.Error() == ErrorCode::OK);
-  auto mem_read_sync = MakeSync(i2c.MemRead, std::chrono::milliseconds(timeout_ms));
   constexpr Detail::TransferMode MODES[] = {Detail::TransferMode::BLOCK,
                                             Detail::TransferMode::CALLBACK};
   Detail::TransferTestCompletion completion(timeout_ms);
@@ -106,8 +135,8 @@ inline void TestI2CMemRead(I2CDevice& i2c, uint16_t mem_addr,
           mode,
           [&]()
           {
-            return mem_read_sync(mem_addr, read_buffer, addr_length, guard.GetLock(),
-                                 false);
+            return sync.mem_read.WithTimeout(timeout, mem_addr, read_buffer, addr_length,
+                                             guard.GetLock());
           },
           [&](Callback<ErrorCode> cb)
           {
@@ -129,6 +158,8 @@ inline void TestI2CMemRead(I2CDevice& i2c, uint16_t mem_addr,
  *      The caller handles paging, endurance and saving/restoring old values. Leaves the
  * second pattern.
  * @param i2c 已注册的 I2C 设备 / Registered I2C device.
+ * @param sync 调用方常驻保留的 I2C 同步测试上下文（绑定该 i2c 实例） / Caller-retained
+ *        I2C sync test state bound to `i2c`.
  * @param mem_addr 可读写区域起始地址 / Start of the read/write region.
  * @param addr_length 寄存器地址长度 / Register address width.
  * @param first 第一组合法写入数据 / First legal write pattern.
@@ -142,12 +173,13 @@ inline void TestI2CMemRead(I2CDevice& i2c, uint16_t mem_addr,
  * @param iterations 轮数，每轮各四次写入和读取 / Rounds, each with four writes and four
  * reads.
  */
-inline void TestI2CMemWriteRead(I2CDevice& i2c, uint16_t mem_addr,
+inline void TestI2CMemWriteRead(I2CDevice& i2c, I2CTestSync& sync, uint16_t mem_addr,
                                 I2C::MemAddrLength addr_length, ConstRawData first,
                                 ConstRawData second, RawData buffer,
                                 uint32_t settle_ms = 0, uint32_t timeout_ms = 1000,
                                 uint32_t iterations = 100)
 {
+  TEST_ASSERT(sync.owner == &i2c);
   Detail::CheckI2CRegister(mem_addr, addr_length);
   Detail::CheckI2CBuffers(first, buffer);
   Detail::CheckI2CBuffers(second, buffer);
@@ -155,11 +187,9 @@ inline void TestI2CMemWriteRead(I2CDevice& i2c, uint16_t mem_addr,
   TEST_ASSERT(std::memcmp(first.addr_, second.addr_, first.size_) != 0);
   TEST_ASSERT(settle_ms < UINT32_MAX / 2U && iterations > 0U &&
               iterations <= UINT32_MAX / 4U);
-  auto lock_sync = MakeSync(i2c.Lock, std::chrono::milliseconds(timeout_ms));
-  auto guard = lock_sync();
+  const auto timeout = std::chrono::milliseconds(timeout_ms);
+  auto guard = sync.lock.WithTimeout(timeout);
   TEST_ASSERT(guard.Error() == ErrorCode::OK);
-  auto mem_write_sync = MakeSync(i2c.MemWrite, std::chrono::milliseconds(timeout_ms));
-  auto mem_read_sync = MakeSync(i2c.MemRead, std::chrono::milliseconds(timeout_ms));
   constexpr Detail::TransferMode MODES[] = {Detail::TransferMode::BLOCK,
                                             Detail::TransferMode::CALLBACK};
   Detail::TransferTestCompletion completion(timeout_ms);
@@ -175,8 +205,8 @@ inline void TestI2CMemWriteRead(I2CDevice& i2c, uint16_t mem_addr,
             mode,
             [&]()
             {
-              return mem_write_sync(mem_addr, pattern, addr_length, guard.GetLock(),
-                                    false);
+              return sync.mem_write.WithTimeout(timeout, mem_addr, pattern, addr_length,
+                                                guard.GetLock());
             },
             [&](Callback<ErrorCode> cb)
             {
@@ -189,8 +219,8 @@ inline void TestI2CMemWriteRead(I2CDevice& i2c, uint16_t mem_addr,
             mode,
             [&]()
             {
-              return mem_read_sync(mem_addr, read_buffer, addr_length, guard.GetLock(),
-                                   false);
+              return sync.mem_read.WithTimeout(timeout, mem_addr, read_buffer,
+                                               addr_length, guard.GetLock());
             },
             [&](Callback<ErrorCode> cb)
             {
@@ -213,6 +243,8 @@ inline void TestI2CMemWriteRead(I2CDevice& i2c, uint16_t mem_addr,
  *      Call from a normal task with an idle bus, a ready microsecond timebase and a
  *      configuration supported by the backend.
  * @param i2c 已注册的 I2C 设备 / Registered I2C device.
+ * @param sync 调用方常驻保留的 I2C 同步测试上下文（绑定该 i2c 实例） / Caller-retained
+ *        I2C sync test state bound to `i2c`.
  * @param config 后端和从机均支持的时钟配置 / Clock configuration supported by backend and
  * slave.
  * @param mem_addr 起始寄存器地址 / Starting register address.
@@ -233,23 +265,24 @@ inline void TestI2CMemWriteRead(I2CDevice& i2c, uint16_t mem_addr,
  *       Retains the new configuration. Repeat calls for same-config setup and A-B-A
  *       switching. Clock stretching and software gaps are part of the measured time.
  */
-inline uint64_t TestI2CConfig(I2CDevice& i2c, I2C::Configuration config,
-                              uint16_t mem_addr, I2C::MemAddrLength addr_length,
-                              ConstRawData expected, RawData buffer,
-                              uint64_t min_elapsed_us, uint64_t max_elapsed_us,
-                              uint32_t iterations = 100, uint32_t timeout_ms = 1000)
+inline uint64_t TestI2CConfig(I2CDevice& i2c, I2CTestSync& sync,
+                              I2C::Configuration config, uint16_t mem_addr,
+                              I2C::MemAddrLength addr_length, ConstRawData expected,
+                              RawData buffer, uint64_t min_elapsed_us,
+                              uint64_t max_elapsed_us, uint32_t iterations = 100,
+                              uint32_t timeout_ms = 1000)
 {
+  TEST_ASSERT(sync.owner == &i2c);
   Detail::CheckI2CRegister(mem_addr, addr_length);
   Detail::CheckI2CBuffers(expected, buffer);
   TEST_ASSERT(Timebase::IsReady() && iterations > 0U);
   TEST_ASSERT(min_elapsed_us > 0U && max_elapsed_us >= min_elapsed_us);
   TEST_ASSERT(timeout_ms > 0U && timeout_ms < UINT32_MAX / 2U);
   const RawData read_buffer{buffer.addr_, expected.size_};
-  auto lock_sync = MakeSync(i2c.Lock, std::chrono::milliseconds(timeout_ms));
-  auto guard = lock_sync();
+  const auto timeout = std::chrono::milliseconds(timeout_ms);
+  auto guard = sync.lock.WithTimeout(timeout);
   TEST_ASSERT(guard.Error() == ErrorCode::OK);
   TEST_ASSERT(i2c.GetBus().SetConfig(config) == ErrorCode::OK);
-  auto mem_read_sync = MakeSync(i2c.MemRead, std::chrono::milliseconds(timeout_ms));
   uint64_t elapsed_us = 0;
   for (uint32_t round = 0; round < iterations; ++round)
   {
@@ -257,8 +290,8 @@ inline uint64_t TestI2CConfig(I2CDevice& i2c, I2C::Configuration config,
     // 地址阶段、数据传输和完成等待都计时；预填和核对放在区间外。
     // Include addressing, data transfer and completion wait; prepare and check outside.
     const auto start = Timebase::GetMicroseconds();
-    TEST_ASSERT(mem_read_sync(mem_addr, read_buffer, addr_length, guard.GetLock(),
-                              false) == ErrorCode::OK);
+    TEST_ASSERT(sync.mem_read.WithTimeout(timeout, mem_addr, read_buffer, addr_length,
+                                          guard.GetLock()) == ErrorCode::OK);
     elapsed_us += (Timebase::GetMicroseconds() - start).ToMicrosecond();
     TEST_ASSERT(elapsed_us <= max_elapsed_us);
     Detail::CheckI2CData(expected, read_buffer);

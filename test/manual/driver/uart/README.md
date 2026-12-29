@@ -23,16 +23,16 @@ Add `test/` and `test/manual/driver/` to the include paths and call from a norma
 ```cpp
 #include "uart/test_uart.hpp"
 
-void CheckUART(LibXR::UART& uart, LibXR::RawData tx, LibXR::RawData rx,
-               std::initializer_list<size_t> lengths)
+void CheckUART(LibXR::UART& uart, LibXR::Test::UARTTestSync& sync, LibXR::RawData tx,
+               LibXR::RawData rx, std::initializer_list<size_t> lengths)
 {
-  LibXR::Test::TestUARTLoopback(uart, tx, rx, lengths);
+  LibXR::Test::TestUARTLoopback(uart, sync, tx, rx, lengths);
 }
 ```
 
-阻塞方式在测试内部通过 `MakeSync(uart.Read, ...)` 和 `MakeSync(uart.Write, ...)` 绑定超时并等待完成，调用方无需另传信号量。
+阻塞方式使用调用方常驻持有的 `UARTTestSync`（内部封装 `MakeSync(uart.Read)` 与 `MakeSync(uart.Write)`），避免在栈帧退出时销毁信号量与内联回调块头（兼容 FreeRTOS `heap_1`，且多任务分别测试不同串口时各自持有独立 `sync` 实例）。
 
-Blocking mode binds timeouts and waits internally through `MakeSync(uart.Read, ...)` and `MakeSync(uart.Write, ...)`; callers do not supply a separate semaphore.
+Blocking mode uses a caller-retained `UARTTestSync` (wrapping `MakeSync(uart.Read)` and `MakeSync(uart.Write)`), avoiding stack destruction of semaphores and inline callback headers (compatible with FreeRTOS `heap_1` and isolated across tasks testing distinct UARTs).
 
 长度列表由应用选择，可包含短包、较长包和容量边界。最后两个参数是 `timeout_ms` 和 `iterations`，默认 1000 ms 和 100 轮。总包数为“长度数量 × 2 × 轮数”。重复传输能让队列读写位置回绕；具体 DMA 边界由板级工程选择长度和轮数来触及。
 
@@ -48,9 +48,9 @@ Blocking mode writes before reading. Callback mode submits the read before writi
 
 Overwrite the transmit source immediately after each `Write()` returns. Received bytes must still match the original generated pattern. Prefill RX with incorrect bytes to catch missing writes. Check `uart.Read->Size() == 0` before and after each packet; never clear it to hide residual data.
 
-发送完成表示后端已接纳数据，不代表数据已全部发上线路，所以测试还必须等接收完成并核对内容。回调只更新原子状态，错误由调用线程通过 `TEST_ASSERT` 报告并停止。超时从各次提交返回后计算，不能强行中断后端调用内部的同步执行。
+发送完成表示后端已接纳数据，不代表数据已全部发上线路，所以测试还必须等接收完成并核对内容。回调只更新原子状态，错误由调用线程通过 `TEST_ASSERT` 报告并停止。`MakeSync` 阻塞路径从提交前开始计时（阻塞等待前扣减提交耗时），回调路径的完成等待从提交返回后开始计时；二者均不能强行中断后端调用内部的同步执行。
 
-TX completion means backend acceptance, not necessarily that all bytes have left the wire. The test also waits for RX and checks its contents. Callbacks update only atomic state; the calling thread reports failures through `TEST_ASSERT` and stops. Completion timeouts start when each submission returns and cannot preempt synchronous work inside a backend call.
+TX completion means backend acceptance, not necessarily that all bytes have left the wire. The test also waits for RX and checks its contents. Callbacks update only atomic state; the calling thread reports failures through `TEST_ASSERT` and stops. `MakeSync` blocking timeouts start before submission (deducting submit-to-park elapsed time), whereas callback completion waits start when submission returns; neither can preempt synchronous work inside a backend call.
 
 测试不创建辅助线程，不修改串口配置。正常返回时收发均已完成，工作缓冲区保留最后一包的测试内容。CI 不自动执行接线测试。
 
@@ -62,9 +62,9 @@ The loopback test handles one packet within capacity at a time. It does not veri
 
 ## 配置和耗时 / Configuration and timing
 
-`TestUARTConfig()` 设置一组配置，使用 `MakeSync` 阻塞方式连续收发，逐包检查数据，并返回各包传输耗时之和。计时从 `write_sync()` 前开始，到完整 `read_sync()` 返回后结束，包含后端及调度开销，不包含数据准备和核对。没有额外的逐包休眠。
+`TestUARTConfig()` 设置一组配置，使用 `MakeSync` 阻塞方式连续收发，逐包检查数据，并返回各包传输耗时之和。计时从 `sync.write` 调用前开始，到完整 `sync.read` 返回后结束，包含后端及调度开销，不包含数据准备和核对。没有额外的逐包休眠。
 
-`TestUARTConfig()` applies one configuration, transfers packets with `MakeSync` blocking calls, checks every packet and returns the sum of transfer times. Each interval starts before `write_sync()` and ends after the complete `read_sync()` returns. It includes backend and scheduling overhead, excludes data preparation and checking, and adds no per-packet sleep.
+`TestUARTConfig()` applies one configuration, transfers packets with `MakeSync` blocking calls, checks every packet and returns the sum of transfer times. Each interval starts before `sync.write` and ends after the complete `sync.read` returns. It includes backend and scheduling overhead, excludes data preparation and checking, and adds no per-packet sleep.
 
 传入等长的独立收发缓冲区，每个缓冲区大小就是单包字节数，仍须不超过两个端口容量。支持按配置生成最多 8 位的数据；例如 7 位数据不会发送超出 0～127 的数值。微秒时间基须已初始化且分辨率足够。
 
@@ -75,13 +75,13 @@ Supply separate, equal-size buffers; each buffer's size is the packet length and
 Only the configured low bits of a received byte are valid data. Upper bits are unspecified and callers mask them when needed. The test therefore compares `received & 0x7F` in 7-bit mode and the whole byte in 8-bit mode, leaving the raw received bytes unchanged.
 
 ```cpp
-uint64_t CheckUARTConfig(LibXR::UART& uart, LibXR::UART::Configuration config,
-                         LibXR::RawData tx, LibXR::RawData rx, uint64_t min_us,
-                         uint64_t max_us)
+uint64_t CheckUARTConfig(LibXR::UART& uart, LibXR::Test::UARTTestSync& sync,
+                         LibXR::UART::Configuration config, LibXR::RawData tx,
+                         LibXR::RawData rx, uint64_t min_us, uint64_t max_us)
 {
   // 100 包传输时间的允许范围，由调用工程预先确定。
   // The calling project determines the allowed time for 100 packets in advance.
-  return LibXR::Test::TestUARTConfig(uart, config, tx, rx, min_us, max_us);
+  return LibXR::Test::TestUARTConfig(uart, sync, config, tx, rx, min_us, max_us);
 }
 ```
 
@@ -115,21 +115,21 @@ Use only a backend that explicitly supports configuration overlapping I/O. Reser
 #include "uart/test_uart_config_stress.hpp"
 
 LibXR::Test::UARTConfigStressResult CheckUARTStress(
-    LibXR::UART& uart, LibXR::RawData tx, LibXR::RawData rx,
-    std::initializer_list<LibXR::UART::Configuration> configs,
+    LibXR::UART& uart, LibXR::Test::UARTConfigStressSync& sync, LibXR::RawData tx,
+    LibXR::RawData rx, std::initializer_list<LibXR::UART::Configuration> configs,
     LibXR::UART::Configuration stable_config, uint32_t quiet_ms)
 {
   // 栈深度单位为字节；ESP32/Linux 等平台按需设为 4096 或更高。
   // Stack depth is in bytes; use 4096 or more on platforms such as ESP32 or Linux.
   constexpr size_t stack_depth = 2048;
-  return LibXR::Test::TestUARTConfigStress(uart, tx, rx, configs, stable_config,
+  return LibXR::Test::TestUARTConfigStress(uart, sync, tx, rx, configs, stable_config,
                                            quiet_ms, stack_depth);
 }
 ```
 
-每轮先提交一次回调方式的发送，再由辅助线程（多线程）或 1 ms `Timer`（裸机）按列表尝试配置，同时通过 `MakeSync(uart.Read, ...)` 执行一次阻塞读取。每轮从列表的下一项开始，避免总由同一配置占住待处理槽。配置尝试相隔 1 ms；任务次数有限，不等待调用线程发出停止信号。最后三个可选参数为 `priority`（默认 `MEDIUM`）、`timeout_ms`（默认 1000 ms）和 `iterations`（默认 100 轮）。每个读取和收敛等待分别使用这个超时，不是整个测试的总时限。
+每轮先提交一次回调方式的发送，再由辅助线程（多线程）或 1 ms `Timer`（裸机）按列表尝试配置，同时通过 `sync.io.read.WithTimeout(...)` 执行一次阻塞读取。每轮从列表的下一项开始，避免总由同一配置占住待处理槽。配置尝试相隔 1 ms；任务次数有限，不等待调用线程发出停止信号。最后三个可选参数为 `priority`（默认 `MEDIUM`）、`timeout_ms`（默认 1000 ms）和 `iterations`（默认 100 轮）。每个读取和收敛等待分别使用这个超时，不是整个测试的总时限。
 
-Each round submits a callback write, wakes the helper thread (threaded systems) or 1 ms `Timer` (bare metal) to try the configuration list, and performs one blocking read via `MakeSync(uart.Read, ...)`. Rotate the starting entry so the same configuration does not always claim the pending slot. Attempts are 1 ms apart. The finite job does not wait for a stop signal from its caller. The final optional arguments are `priority` (default `MEDIUM`), `timeout_ms` (default 1000 ms) and `iterations` (default 100 rounds). Each read and convergence wait has its own timeout; this is not a whole-test deadline.
+Each round submits a callback write, wakes the helper thread (threaded systems) or 1 ms `Timer` (bare metal) to try the configuration list, and performs one blocking read via `sync.io.read.WithTimeout(...)`. Rotate the starting entry so the same configuration does not always claim the pending slot. Attempts are 1 ms apart. The finite job does not wait for a stop signal from its caller. The final optional arguments are `priority` (default `MEDIUM`), `timeout_ms` (default 1000 ms) and `iterations` (default 100 rounds). Each read and convergence wait has its own timeout; this is not a whole-test deadline.
 
 配置只允许返回 `OK` 或 `BUSY`，发送提交允许 `OK`、`BUSY` 或 `FULL`。已接纳发送必须完成，回调结果允许 `OK` 或 `FAILED`，但不能重复通知；读取允许 `OK` 或 `TIMEOUT`，压力阶段不比较接收内容。返回统计包含这些结果，并要求至少接纳一次发送、一次配置，且观测到配置尝试发生在读取调用期间。
 
