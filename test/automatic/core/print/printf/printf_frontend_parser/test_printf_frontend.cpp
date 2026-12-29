@@ -252,6 +252,20 @@ void TestPrintfFrontendFloatSemantics()
     Fail("float general rounded exponent mismatch");
   }
 
+  // %g/%G must only trim trailing fractional zeros, never integer zeros when no
+  // decimal point is emitted (e.g. fractional precision == 0).
+  if (!SameAsSnprintf<"%g|%g|%g|%G|%Lg">(100000.0, 120000.0, 99999.99, 100000.0,
+                                         100000.0L))
+  {
+    Fail("float general integer trailing zeros mismatch");
+  }
+
+  if (!SameAsSnprintf<"%.2g|%.3g|%.2g|%.1g|%.0g|%.1g|%g">(20.0, 500.0, 9.99, 0.0, 0.0,
+                                                          -0.0, 120.0))
+  {
+    Fail("float general zero-precision integer zeros mismatch");
+  }
+
   // Rounding at the largest finite double must not overflow the internal helper.
   if (!SameAsSnprintf<"%.2e|%.2g">(std::numeric_limits<double>::max(),
                                    std::numeric_limits<double>::max()))
