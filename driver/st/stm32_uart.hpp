@@ -209,11 +209,8 @@ class STM32UART : public UART
    * half.
    * @param tx_queue_size 写请求队列容量，启用发送时须大于零 / Positive TX request
    * capacity.
-   * @param rx_queue_size 接收软件队列字节容量；默认 0 取 `dma_buff_rx.size_`，启用接收且
-   *                      无流控连续高速输入时建议大于 `dma_buff_rx.size_` / RX software
-   *                      queue byte capacity; 0 defaults to `dma_buff_rx.size_`, and a
-   *                      value larger than `dma_buff_rx.size_` is recommended for
-   *                      sustained high-rate RX without flow control.
+   * @param rx_queue_size 接收软件队列字节容量（0 默认取 `dma_buff_rx.size_`） / RX
+   * software queue byte capacity (0 defaults to `dma_buff_rx.size_`).
    */
   STM32UART(UART_HandleTypeDef* uart_handle, RawData dma_buff_rx, RawData dma_buff_tx,
             uint32_t tx_queue_size = 5, size_t rx_queue_size = 0);

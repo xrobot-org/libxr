@@ -170,7 +170,7 @@ STM32OtgController::STM32OtgController(
     const std::initializer_list<EPInConfig>& tx_ep_cfgs)
     : core_(core), irqn_(irqn), endpoint_count_(endpoint_count), hw_(hw)
 {
-  REQUIRE(endpoint_count <= 16U && rx_ep_cfgs.size() > 0 &&
+  REQUIRE(core != nullptr && endpoint_count <= 16U && rx_ep_cfgs.size() > 0 &&
           rx_ep_cfgs.size() <= endpoint_count && tx_ep_cfgs.size() > 0 &&
           tx_ep_cfgs.size() <= endpoint_count);
   REQUIRE(rx_fifo_size % 4U == 0U && 64U * rx_ep_cfgs.size() <= rx_fifo_size);
@@ -188,13 +188,9 @@ STM32OtgController::STM32OtgController(
                       hw.ep0_dma_buffer.size_ >= EP0_DMA_SIZE &&
                       Address(hw.ep0_dma_buffer.addr_) % 32U == 0U));
 
-  // 时钟、引脚和 NVIC 由 CubeMX 配置；HAL_PCD_MspInit() 只读取 Instance。
-  // Clocks, pins and NVIC come from CubeMX; HAL_PCD_MspInit() only reads Instance.
-  {
-    PCD_HandleTypeDef msp = {};
-    msp.Instance = core_;
-    HAL_PCD_MspInit(&msp);
-  }
+  // 时钟、引脚和 NVIC 由 CubeMX 的 HAL_PCD_MspInit 配置。
+  // Clocks, pins and NVIC come from CubeMX's HAL_PCD_MspInit.
+  (void)Detail::STM32USBMspInit(*core_);
   STM32USBRequireWrap();
 
   // 与 HAL_PCD_Init() 相同的 core 初始化，但不使用句柄。
@@ -485,26 +481,21 @@ STM32USBOtgDevice::STM32USBOtgDevice(
 void STM32USBOtgDevice::StartController(bool in_isr)
 {
   UNUSED(in_isr);
-  const bool connected = (core_->GAHBCFG & USB_OTG_GAHBCFG_GINT) != 0U &&
-                         (Device()->DCTL & USB_OTG_DCTL_SDIS) == 0U;
-  if (!connected)
-  {
-    last_sof_position_ = NO_SOF_POSITION;
-    Connect();
-  }
+  last_sof_position_ = NO_SOF_POSITION;
+  Connect();
 }
 
 USB::HaltResult STM32USBOtgDevice::HaltController(bool in_isr)
 {
   UNUSED(in_isr);
-  const bool ok = HaltHardware();
+  if (!HaltHardware())
+  {
+    return USB::HaltResult::FAULT;
+  }
   core_->GAHBCFG &= ~USB_OTG_GAHBCFG_GINT;
   core_->GINTMSK &= ~USB_OTG_GINTMSK_SOFM;
-  if (ok)
-  {
-    detach_.Arm();
-  }
-  return ok ? USB::HaltResult::QUIESCENT : USB::HaltResult::FAULT;
+  detach_.Arm();
+  return USB::HaltResult::QUIESCENT;
 }
 
 void STM32USBOtgDevice::MaskInterrupt() { NVIC_DisableIRQ(irqn_); }

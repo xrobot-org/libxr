@@ -55,11 +55,7 @@ void VerifySamePreemptionPriority(IRQn_Type uart_irqn, bool in_isr)
 
 constexpr size_t ResolveRxQueueSize(size_t dma_rx_size, size_t rx_queue_size) noexcept
 {
-  if (dma_rx_size == 0U)
-  {
-    return 0U;
-  }
-  return rx_queue_size != 0U ? rx_queue_size : dma_rx_size;
+  return (dma_rx_size != 0U && rx_queue_size != 0U) ? rx_queue_size : dma_rx_size;
 }
 
 }  // namespace
