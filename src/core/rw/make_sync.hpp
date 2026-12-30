@@ -465,6 +465,17 @@ class SyncWrapper<Op, Policy, OpInputs<A...>> final
   CoreType core_{};                      ///< 同步交接核心 / Sync handshake core.
 };
 
+/// 提取类成员对象指针指向的成员类型 / Extract member object type from member pointer.
+template <class M>
+struct MemberValueType;
+
+/// 类成员对象指针特化 / Specialization for pointer-to-data-member.
+template <class C, class T>
+struct MemberValueType<T C::*>
+{
+  using Type = T;  ///< 成员对象值类型 / Data member value type.
+};
+
 }  // namespace Detail
 
 /**
@@ -536,5 +547,39 @@ template <class Op>
   return Detail::SyncWrapper<Detail::UARTWriteOp, Detail::FiniteWait>(
       Detail::UARTWriteOp{&port}, Detail::FiniteWait{default_timeout});
 }
+
+/**
+ * @brief 按异步操作或端口类型推导无限等待的常驻同步包装类型
+ *        / Deduce infinite-wait persistent sync wrapper type from op or port type.
+ */
+template <class OpOrPort>
+using SyncOf = decltype(MakeSync(std::declval<std::remove_cvref_t<OpOrPort>&>()));
+
+/**
+ * @brief 按异步操作或端口类型推导带默认超时的常驻同步包装类型
+ *        / Deduce default-timeout persistent sync wrapper type from op or port type.
+ */
+template <class OpOrPort>
+using SyncTimedOf = decltype(MakeSync(std::declval<std::remove_cvref_t<OpOrPort>&>(),
+                                      std::chrono::milliseconds{0}));
+
+/**
+ * @brief 按类成员指针（如 `&SPIDevice::ReadAndWrite`）推导无限等待同步包装类型
+ *        / Deduce infinite-wait sync wrapper type from member pointer (e.g.
+ *        `&SPIDevice::ReadAndWrite`).
+ */
+template <auto MemberPtr>
+  requires(std::is_member_object_pointer_v<decltype(MemberPtr)>)
+using Sync = SyncOf<typename Detail::MemberValueType<decltype(MemberPtr)>::Type>;
+
+/**
+ * @brief 按类成员指针（如 `&I2CDevice::MemRead`）推导带默认超时的同步包装类型
+ *        / Deduce default-timeout sync wrapper type from member pointer (e.g.
+ *        `&I2CDevice::MemRead`).
+ */
+template <auto MemberPtr>
+  requires(std::is_member_object_pointer_v<decltype(MemberPtr)>)
+using SyncTimed =
+    SyncTimedOf<typename Detail::MemberValueType<decltype(MemberPtr)>::Type>;
 
 }  // namespace LibXR

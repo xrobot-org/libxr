@@ -1879,6 +1879,88 @@ void TestTransientLocalMakeSyncZeroHeap()
   }
   TEST_ASSERT(CurrentHeapBytes() == heap_before);
 }
+
+void TestSyncTypeAliases()
+{
+  struct SensorMemberHolder
+  {
+    explicit SensorMemberHolder(SPI& spi, GPIO& cs, I2C& i2c, UART& uart, Pipe& pipe)
+        : spi_dev(spi.RegisterDevice(&cs, false)),
+          i2c_dev(i2c.RegisterDevice(0x0EU)),
+          spi_rw(MakeSync(spi_dev.ReadAndWrite)),
+          spi_rw_timed(MakeSync(spi_dev.ReadAndWrite, 50ms)),
+          spi_lock(MakeSync(spi_dev.Lock, 50ms)),
+          i2c_mem_write(MakeSync(i2c_dev.MemWrite, 50ms)),
+          i2c_mem_read(MakeSync(i2c_dev.MemRead, 50ms)),
+          uart_read(MakeSync(uart.Read)),
+          uart_write(MakeSync(uart.Write, 50ms)),
+          pipe_read(MakeSync(pipe.GetReadPort())),
+          pipe_write(MakeSync(pipe.GetWritePort(), 50ms))
+    {
+    }
+
+    SPIDevice spi_dev;
+    I2CDevice i2c_dev;
+    Sync<&SPIDevice::ReadAndWrite> spi_rw;
+    SyncTimed<&SPIDevice::ReadAndWrite> spi_rw_timed;
+    SyncTimed<&SPIDevice::Lock> spi_lock;
+    SyncTimed<&I2CDevice::MemWrite> i2c_mem_write;
+    SyncTimed<&I2CDevice::MemRead> i2c_mem_read;
+    Sync<&UART::Read> uart_read;
+    SyncTimed<&UART::Write> uart_write;
+    SyncOf<ReadPort> pipe_read;
+    SyncTimedOf<WritePort> pipe_write;
+  };
+
+  static uint8_t spi_rx[16]{};
+  static uint8_t spi_tx[16]{};
+  static MockSPI spi({spi_rx, sizeof(spi_rx)}, {spi_tx, sizeof(spi_tx)});
+  static MockGPIO cs;
+  static MockI2C i2c;
+  spi.inline_mode.store(1U, std::memory_order_release);
+
+  static MockUART uart(32, 4, 32);
+  uart.tx = [](WritePort&, bool in_isr)
+  {
+    while (uart.DrainTxOnce(32U, in_isr) != 0U)
+    {
+    }
+  };
+  static Pipe pipe(32);
+
+  static SensorMemberHolder holder(spi, cs, i2c, uart, pipe);
+
+  const uint8_t tx = 0x3CU;
+  uint8_t rx = 0U;
+  TEST_ASSERT(holder.spi_rw(RawData{&rx, 1U}, ConstRawData{&tx, 1U}) == ErrorCode::OK);
+  TEST_ASSERT(rx == static_cast<uint8_t>(tx ^ spi.xor_key));
+
+  rx = 0U;
+  TEST_ASSERT(holder.spi_rw_timed(RawData{&rx, 1U}, ConstRawData{&tx, 1U}) ==
+              ErrorCode::OK);
+  TEST_ASSERT(rx == static_cast<uint8_t>(tx ^ spi.xor_key));
+
+  {
+    auto guard = holder.spi_lock();
+    TEST_ASSERT(guard.Error() == ErrorCode::OK);
+  }
+
+  TEST_ASSERT(holder.i2c_mem_write(0x41U, ConstRawData{&tx, 1U}) == ErrorCode::OK);
+  uint8_t reg_val = 0U;
+  TEST_ASSERT(holder.i2c_mem_read(0x41U, RawData{&reg_val, 1U}) == ErrorCode::OK);
+  TEST_ASSERT(reg_val == tx);
+
+  TEST_ASSERT(holder.uart_write(ConstRawData{&tx, 1U}) == ErrorCode::OK);
+  uart.PushRx(&tx, 1U);
+  uint8_t uart_rx = 0U;
+  TEST_ASSERT(holder.uart_read(RawData{&uart_rx, 1U}) == ErrorCode::OK);
+  TEST_ASSERT(uart_rx == tx);
+
+  TEST_ASSERT(holder.pipe_write(ConstRawData{&tx, 1U}) == ErrorCode::OK);
+  uint8_t pipe_rx = 0U;
+  TEST_ASSERT(holder.pipe_read(RawData{&pipe_rx, 1U}) == ErrorCode::OK);
+  TEST_ASSERT(pipe_rx == tx);
+}
 }  // namespace
 
 void test_make_sync()
@@ -1890,4 +1972,5 @@ void test_make_sync()
   TestMakeSyncWriteStreamAndPipe();
   TestAsyncRequestValueSemanticsAndStress();
   TestTransientLocalMakeSyncZeroHeap();
+  TestSyncTypeAliases();
 }
