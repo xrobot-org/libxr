@@ -102,6 +102,22 @@ void TestFormatFrontendSemantics()
     Fail("format frontend rounded exponent mismatch");
   }
 
+  // General formatting ({}, {:g}, {:G}) must not strip integer trailing zeros when no
+  // decimal point is present.
+  if (!SameFormatAsExpected<"{}|{:g}|{:g}|{:G}|{:g}">(
+          "100000|100000|120000|100000|100000", 100000.0, 100000.0f, 120000.0, 100000.0,
+          100000.0L))
+  {
+    Fail("format frontend general integer trailing zeros mismatch");
+  }
+
+  if (!SameFormatAsExpected<"{:.2g}|{:.3g}|{:.2g}|{:.1g}|{:.0g}|{:.1g}|{:g}|{:g}">(
+          "20|500|10|0|0|-0|100000|120", 20.0, 500.0, 9.99, 0.0, 0.0, -0.0, 99999.99,
+          120.0))
+  {
+    Fail("format frontend general zero-precision integer zeros mismatch");
+  }
+
   if (!SameFormatAsExpected<"{:+d}|{: d}|{:08d}|{:#x}">("+7| 7|00000007|0x2a", 7, 7, 7,
                                                         42U))
   {

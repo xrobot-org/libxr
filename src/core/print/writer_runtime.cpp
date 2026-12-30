@@ -82,26 +82,40 @@ bool Writer::AppendBufferU32ZeroPad(char* buffer, size_t capacity, size_t& size,
 
 size_t Writer::TrimGeneralText(char* text, size_t size)
 {
+  size_t decimal_pos = size;
   size_t exponent_pos = size;
   for (size_t i = 0; i < size; ++i)
   {
-    if (text[i] == 'e' || text[i] == 'E')
+    if (text[i] == '.' && decimal_pos == size)
+    {
+      decimal_pos = i;
+    }
+    else if (text[i] == 'e' || text[i] == 'E')
     {
       exponent_pos = i;
       break;
     }
   }
 
-  size_t mantissa_end = exponent_pos;
-  while (mantissa_end > 0 && text[mantissa_end - 1] == '0')
+  if (decimal_pos >= exponent_pos)
   {
-    --mantissa_end;
-  }
-  if (mantissa_end > 0 && text[mantissa_end - 1] == '.')
-  {
-    --mantissa_end;
+    return size;
   }
 
+  size_t mantissa_end = exponent_pos;
+  while (mantissa_end > decimal_pos + 1U && text[mantissa_end - 1] == '0')
+  {
+    --mantissa_end;
+  }
+  if (mantissa_end == decimal_pos + 1U)
+  {
+    mantissa_end = decimal_pos;
+  }
+
+  if (mantissa_end == exponent_pos)
+  {
+    return size;
+  }
   if (exponent_pos == size)
   {
     return mantissa_end;
