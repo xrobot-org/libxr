@@ -13,12 +13,15 @@
  * @brief  解析输入行，将其拆分为参数数组
  *         Parses the input line and splits it into argument array
  *
- * @note 该过程会原地把空格改成 `\0`，并把每个参数起始位置填进 `arg_tab_`。
- *       This process overwrites spaces in-place with `\0` and stores each
- *       argument start pointer into `arg_tab_`.
+ * @note 该过程先清零 `arg_number_`，原地把空格改成 `\0`，并把各参数起始位置填进
+ *       `arg_tab_`；参数超过 `MAX_ARG_NUMBER`（含命令名）时清空计数并拒绝整条命令。
+ *       Resets `arg_number_`, overwrites spaces in-place with `\0`, and stores each
+ *       argument start pointer into `arg_tab_`; clears the count and rejects the
+ *       entire command when arguments exceed `MAX_ARG_NUMBER` (including command name).
  */
 void GetArgs()
 {
+  arg_number_ = 0;
   for (int i = 0; input_line_[i] != '\0'; i++)
   {
     if (input_line_[i] == ' ')
@@ -29,6 +32,9 @@ void GetArgs()
     {
       if (arg_number_ >= MAX_ARG_NUMBER)
       {
+        arg_number_ = 0;
+        WriteOutput("Too many arguments.");
+        LineFeed();
         return;
       }
       arg_tab_[arg_number_++] = &input_line_[i];
@@ -141,6 +147,7 @@ RamFS::File* Path2File(char* path)
 /**
  * @brief  解析并执行输入的命令
  *         Parses and executes the entered command
+ * @pre    调用方须持有 `write_mutex_` / Caller must hold `write_mutex_`.
  *
  * @note 当前实现只内建了 `cd` 和 `ls`；其它命令都按“把第一个参数当 RamFS 可执行文件
  *       路径”来处理。
@@ -154,7 +161,7 @@ void ExecuteCommand()
 
   GetArgs();
 
-  if (arg_number_ < 1 || arg_number_ > MAX_ARG_NUMBER)
+  if (arg_number_ == 0)
   {
     return;
   }
@@ -177,26 +184,26 @@ void ExecuteCommand()
       switch (item.GetNodeType())
       {
         case RamFS::FsNodeType::DIR:
-          write_stream_ << ConstRawData("d ");
+          WriteOutput("d ");
           break;
         case RamFS::FsNodeType::FILE:
           if (static_cast<RamFS::File&>(item).IsExecutable())
           {
-            write_stream_ << ConstRawData("x ");
+            WriteOutput("x ");
           }
           else
           {
-            write_stream_ << ConstRawData("f ");
+            WriteOutput("f ");
           }
           break;
         case RamFS::FsNodeType::CUSTOM:
-          write_stream_ << ConstRawData("? ");
+          WriteOutput("? ");
           break;
         default:
-          write_stream_ << ConstRawData("? ");
+          WriteOutput("? ");
           break;
       }
-      write_stream_ << ConstRawData(item.GetName());
+      WriteOutput(item.GetName());
       this->LineFeed();
       return ErrorCode::OK;
     };
@@ -209,14 +216,14 @@ void ExecuteCommand()
 
   if (ans == nullptr)
   {
-    write_stream_ << ConstRawData("Command not found.");
+    WriteOutput("Command not found.");
     LineFeed();
     return;
   }
 
   if (!ans->IsExecutable())
   {
-    write_stream_ << ConstRawData("Not an executable file.");
+    WriteOutput("Not an executable file.");
     LineFeed();
     return;
   }
@@ -322,11 +329,11 @@ void AutoComplete()
         {
           this->LineFeed();
           const char* const first_name = first_match->GetName();
-          write_stream_ << ConstRawData(first_name, shared_prefix_len);
+          WriteOutput(ConstRawData(first_name, shared_prefix_len));
           this->LineFeed();
         }
 
-        write_stream_ << ConstRawData(name, name_len);
+        WriteOutput(ConstRawData(name, name_len));
         this->LineFeed();
 
         const char* const ref_name = first_match->GetName();
@@ -357,7 +364,7 @@ void AutoComplete()
   }
 
   ShowHeader();
-  write_stream_ << ConstRawData(input_line_.data(), input_len_);
+  WriteOutput(ConstRawData(input_line_.data(), input_len_));
 
   const char* const ref_name = first_match->GetName();
   for (size_t i = prefix_len; i < shared_prefix_len; ++i)

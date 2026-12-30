@@ -270,16 +270,22 @@ ErrorCode WritePort::operator()(ConstRawData data, Callback<ErrorCode> done, boo
                            : CommitQueued(data.size_, done, in_isr);
 }
 
-WritePort::Stream::Stream(WritePort* port, Callback<ErrorCode> done)
+WritePort::Stream::Stream(WritePort* port, Callback<ErrorCode> done, bool auto_acquire)
     : port_(port), done_(done)
 {
-  UNUSED(Acquire());
+  if (auto_acquire)
+  {
+    UNUSED(Acquire());
+  }
 }
 
-WritePort::Stream::Stream(WritePort& port, Callback<ErrorCode> done)
+WritePort::Stream::Stream(WritePort& port, Callback<ErrorCode> done, bool auto_acquire)
     : port_(&port), done_(done)
 {
-  UNUSED(Acquire());
+  if (auto_acquire)
+  {
+    UNUSED(Acquire());
+  }
 }
 
 WritePort::Stream::~Stream()

@@ -318,7 +318,7 @@ constexpr GroupedTestCase MAIN_TEST_CASES[] = {
     {"system_tests", {"message_packet", &RunVoidEntry<test_message_packet>, false}},
     {"system_tests", {"database", &RunVoidEntry<test_database>, false}},
     {"linux_host_tests",
-     {"linux_stdio_print", &RunVoidEntry<test_linux_stdio_print>, false}},
+     {"linux_stdio_print", &RunVoidEntry<test_linux_stdio_print>, true, false}},
     {"linux_host_tests",
      {"linux_database_sequential", &RunVoidEntry<test_linux_database_sequential>, true,
       false}},

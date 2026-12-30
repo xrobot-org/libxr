@@ -22,6 +22,63 @@ enum class StreamSubmitMode : uint8_t
   DESTRUCT
 };
 
+void VerifyStreamDeferredAcquire(bool use_ref_ctor)
+{
+  // auto_acquire=false 时构造与未持权 Commit
+  // 不占用写端口、不触发回调；首次非空写入才取锁。 With auto_acquire=false, init and
+  // unowned Commit leave the port idle; first Write acquires.
+  using namespace LibXR;
+
+  WritePort w(2, 16);
+  w = PendingWriteFun;
+  static const uint8_t DIRECT_TX[] = {0x31, 0x32};
+  static const uint8_t STREAM_TX[] = {0x41, 0x42, 0x43};
+  uint8_t sink[16] = {};
+
+  WriteHarness harness(TestMode::CALLBACK);
+  WritePort::Stream ptr_ws(&w, harness.callback, false);
+  WritePort::Stream ref_ws(w, harness.callback, false);
+  WritePort::Stream& ws = use_ref_ctor ? ref_ws : ptr_ws;
+
+  TEST_ASSERT(ws.EmptySize() == 0U);
+  TEST_ASSERT(w.Size() == 0U);
+  TEST_ASSERT(w(ConstRawData{DIRECT_TX, sizeof(DIRECT_TX)}) == ErrorCode::OK);
+  {
+    auto queue = w.GetWriteQueue(false);
+    TEST_ASSERT(queue.AvailableSize() == sizeof(DIRECT_TX));
+    queue.PopAll(sink);
+    TEST_ASSERT(std::memcmp(sink, DIRECT_TX, sizeof(DIRECT_TX)) == 0);
+  }
+  TEST_ASSERT(w.Size() == 0U);
+  TEST_ASSERT(ws.Commit() == ErrorCode::OK);
+  TEST_ASSERT(ws.EmptySize() == 0U);
+  TEST_ASSERT(harness.probe.count.load(std::memory_order_acquire) == 0U);
+
+  TEST_ASSERT(ws.Write(ConstRawData{STREAM_TX, sizeof(STREAM_TX)}) == ErrorCode::OK);
+  TEST_ASSERT(w.Size() == sizeof(STREAM_TX));
+  TEST_ASSERT(ws.EmptySize() == w.Capacity() - sizeof(STREAM_TX));
+  TEST_ASSERT(w(ConstRawData{DIRECT_TX, sizeof(DIRECT_TX)}) == ErrorCode::BUSY);
+  TEST_ASSERT(ws.Commit() == ErrorCode::OK);
+  TEST_ASSERT(ws.EmptySize() == 0U);
+  TEST_ASSERT(harness.probe.count.load(std::memory_order_acquire) == 0U);
+  {
+    auto queue = w.GetWriteQueue(false);
+    TEST_ASSERT(queue.AvailableSize() == sizeof(STREAM_TX));
+    queue.PopAll(sink);
+    TEST_ASSERT(std::memcmp(sink, STREAM_TX, sizeof(STREAM_TX)) == 0);
+  }
+  harness.ExpectFinal(ErrorCode::OK);
+
+  TEST_ASSERT(w(ConstRawData{DIRECT_TX, sizeof(DIRECT_TX)}) == ErrorCode::OK);
+  {
+    auto queue = w.GetWriteQueue(false);
+    TEST_ASSERT(queue.AvailableSize() == sizeof(DIRECT_TX));
+    queue.PopAll(sink);
+    TEST_ASSERT(std::memcmp(sink, DIRECT_TX, sizeof(DIRECT_TX)) == 0);
+  }
+  TEST_ASSERT(w.Size() == 0U);
+}
+
 void VerifyStreamAsyncPendingCompletion(LibXR::ErrorCode finish_result,
                                         LibXR::ErrorCode expected_result,
                                         StreamSubmitMode submit_mode, bool use_ref_ctor)
@@ -262,6 +319,8 @@ void VerifyStreamRequestQueueFullNoOrphans()
 
 void test_write_stream()
 {
+  VerifyStreamDeferredAcquire(false);
+  VerifyStreamDeferredAcquire(true);
   VerifyStreamAsyncPendingCompletion(LibXR::ErrorCode::FAILED, LibXR::ErrorCode::FAILED,
                                      StreamSubmitMode::COMMIT, false);
   VerifyStreamAsyncPendingCompletion(LibXR::ErrorCode::OK, LibXR::ErrorCode::OK,

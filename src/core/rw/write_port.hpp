@@ -259,19 +259,22 @@ class WritePort
   {
    public:
     /**
-     * @brief 由端口指针构造流并尝试取得写入权 / Construct from port pointer and try
-     * acquire.
+     * @brief 由端口指针构造流 / Construct a stream from a port pointer.
      * @param port 目标写端口 / Target write port.
      * @param done 每个批次使用的完成回调 / Completion callback reused for each batch.
+     * @param auto_acquire 是否在构造时尝试取得写入权 / Whether to try acquiring on init.
      */
-    explicit Stream(WritePort* port, Callback<ErrorCode> done = {});
+    explicit Stream(WritePort* port, Callback<ErrorCode> done = {},
+                    bool auto_acquire = true);
 
     /**
-     * @brief 由端口引用构造流并尝试取得写入权 / Construct from port ref and try acquire.
+     * @brief 由端口引用构造流 / Construct a stream from a port reference.
      * @param port 目标写端口 / Target write port.
      * @param done 每个批次使用的完成回调 / Completion callback reused for each batch.
+     * @param auto_acquire 是否在构造时尝试取得写入权 / Whether to try acquiring on init.
      */
-    explicit Stream(WritePort& port, Callback<ErrorCode> done = {});
+    explicit Stream(WritePort& port, Callback<ErrorCode> done = {},
+                    bool auto_acquire = true);
 
     Stream(const Stream&) = delete;
     Stream& operator=(const Stream&) = delete;

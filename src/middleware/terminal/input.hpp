@@ -14,6 +14,7 @@
  *         Parses the input data stream, converting it into characters and processing
  * them
  * @param  raw_data 输入的原始数据 / Input raw data
+ * @pre    调用方须持有 `write_mutex_` / Caller must hold `write_mutex_`.
  */
 void Parse(RawData& raw_data)
 {
@@ -73,7 +74,7 @@ void HandleAnsiCharacter(char data)
         if (offset_ < 0)
         {
           offset_++;
-          write_stream_ << ConstRawData(KEY_RIGHT, sizeof(KEY_RIGHT) - 1);
+          WriteOutput(ConstRawData(KEY_RIGHT, sizeof(KEY_RIGHT) - 1));
         }
 
         break;
@@ -86,7 +87,7 @@ void HandleAnsiCharacter(char data)
         if (offset_ + static_cast<int>(input_len_) > 0)
         {
           offset_--;
-          write_stream_ << ConstRawData(KEY_LEFT, sizeof(KEY_LEFT) - 1);
+          WriteOutput(ConstRawData(KEY_LEFT, sizeof(KEY_LEFT) - 1));
         }
         break;
       default:
@@ -101,6 +102,7 @@ void HandleAnsiCharacter(char data)
  * @brief  处理控制字符，包括换行、删除、制表符等
  *         Handles control characters such as newline, delete, and tab
  * @param  data 输入的控制字符 / The input control character
+ * @pre    调用方须持有 `write_mutex_` / Caller must hold `write_mutex_`.
  *
  * @note 这里还负责去掉一对 `\r\n` / `\n\r` 双换行中的重复第二字节，避免一次回车被
  *       当成两次命令提交。
@@ -166,9 +168,16 @@ void HandleControlCharacter(char data)
  * @brief  处理输入字符，根据类型调用相应的处理函数
  *         Handles input characters, dispatching them to the appropriate handler
  * @param  data 输入的字符 / The input character
+ * @pre    调用方须持有 `write_mutex_` / Caller must hold `write_mutex_`.
  */
 void HandleCharacter(char data)
 {
+  if (data != '\r' && data != '\n')
+  {
+    linefeed_flag_ = false;
+    linefeed_char_ = '\0';
+  }
+
   if (flag_ansi_)
   {
     HandleAnsiCharacter(data);

@@ -13,7 +13,7 @@ STDIO::CompiledSink::CompiledSink(WritePort::Stream& stream) : stream_(stream) {
 
 ErrorCode STDIO::CompiledSink::Write(std::string_view chunk)
 {
-  if (saturated_)
+  if (saturated_ || chunk.empty())
   {
     return ErrorCode::OK;
   }
