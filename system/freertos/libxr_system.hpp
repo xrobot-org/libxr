@@ -46,7 +46,10 @@ void PlatformInit(uint32_t timer_pri = 2,
  * 非 ESP：本目录的 tick.cpp 定义
  * BaseType_t __wrap_xTaskIncrementTick(void)，先 r = __real_xTaskIncrementTick()，再
  * DriverAsyncCondition::OnTick(portTICK_PERIOD_MS)，返回 r（它请求上下文切换，必须原样
- * 传出）；静态构造调用 RegisterTickSource。CMakeLists.txt 加
+ * 传出），并定义 `libxr_wrapped_tick_source_present` 供 `HasTickSource()`
+ * 弱符号探测并核验
+ * `--wrap=xTaskIncrementTick` 在链接中生效（不依赖 `.init_array`，兼容 `-nostartfiles`
+ * 工程）。CMakeLists.txt 加
  * -Wl,--wrap=xTaskIncrementTick，并让 tasks.c 不参与 LTO（与 hal_pcd.c 相同的做法）。
  * 两者都只在本目录，裸机工程看不到（否则 __real_xTaskIncrementTick 是未定义引用）。
  * --wrap 只替换未定义的引用：各移植的节拍中断与 tasks.c 是不同的编译单元（源码）：
@@ -69,8 +72,11 @@ void PlatformInit(uint32_t timer_pri = 2,
  * 100 Hz）。
  * Not ESP: tick.cpp in this directory defines BaseType_t __wrap_xTaskIncrementTick(void):
  * r = __real_xTaskIncrementTick(), then DriverAsyncCondition::OnTick(portTICK_PERIOD_MS),
- * return r (it requests the context switch and must be passed on unchanged); its static
- * construction calls RegisterTickSource. CMakeLists.txt adds
+ * return r (it requests the context switch and must be passed on unchanged), and defines
+ * `libxr_wrapped_tick_source_present` so `HasTickSource()` weak-probes and verifies that
+ * `--wrap=xTaskIncrementTick` is active in the link (no `.init_array` dependency;
+ * compatible with `-nostartfiles` targets). CMakeLists.txt
+ * adds
  * -Wl,--wrap=xTaskIncrementTick and keeps tasks.c out of LTO (as for hal_pcd.c). Both
  * live only in this directory, so bare-metal projects never see them (otherwise
  * __real_xTaskIncrementTick would be an undefined reference). --wrap replaces undefined

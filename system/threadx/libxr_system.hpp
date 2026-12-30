@@ -51,7 +51,9 @@ void PlatformInit(uint32_t timer_pri = 2,
  *
  * 本目录的 tick.cpp 定义 void __wrap__tx_timer_interrupt(void)：
  * __real__tx_timer_interrupt() 后 OnTick(1000 / TX_TIMER_TICKS_PER_SECOND)（静态断言
- * 整除且不大于 1000）；静态构造调用 RegisterTickSource。CMakeLists.txt 加
+ * 整除且不大于 1000），并定义 `libxr_wrapped_tick_source_present` 供 `HasTickSource()`
+ * 弱符号探测并核验 `--wrap=_tx_timer_interrupt` 在链接中生效（不依赖 `.init_array`）。
+ * CMakeLists.txt 加
  * -Wl,--wrap=_tx_timer_interrupt。不同编译单元（源码）：ST 的 Cortex-M4 移植由
  * tx_initialize_low_level.s 的 SysTick_Handler 调用（BL，第 230 行），定义在
  * ports/cortex_m4/gnu/src/tx_timer_interrupt.S；HPM 由 ports/common/tx_cpu_ts_setup.c
@@ -60,8 +62,11 @@ void PlatformInit(uint32_t timer_pri = 2,
  * SysTick 为 0x40（第 171 行），ThreadX 没有系统调用上限；RequestPoll 合法。
  * tick.cpp in this directory defines void __wrap__tx_timer_interrupt(void):
  * __real__tx_timer_interrupt(), then OnTick(1000 / TX_TIMER_TICKS_PER_SECOND) (statically
- * asserted to divide and to be at most 1000); its static construction calls
- * RegisterTickSource. CMakeLists.txt adds -Wl,--wrap=_tx_timer_interrupt. Separate units
+ * asserted to divide and to be at most 1000), and defines
+ * `libxr_wrapped_tick_source_present` so `HasTickSource()` weak-probes and verifies that
+ * `--wrap=_tx_timer_interrupt` is active in the link (no `.init_array` dependency).
+ * CMakeLists.txt adds -Wl,--wrap=_tx_timer_interrupt.
+ * Separate units
  * (source): ST's Cortex-M4 port calls it from SysTick_Handler in
  * tx_initialize_low_level.s (BL, line 230), defined in
  * ports/cortex_m4/gnu/src/tx_timer_interrupt.S; HPM calls it from system_tick_isr in
