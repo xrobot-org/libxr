@@ -23,7 +23,9 @@ namespace LibXR
  *         Maximum input line length in characters. Further characters are neither
  *         echoed nor stored; on Enter a truncation notice is printed and the kept part
  *         is executed as usual.
- * @tparam MAX_ARG_NUMBER 最大参数数量 / Maximum argument count.
+ * @tparam MAX_ARG_NUMBER 保留输入行允许的最大参数数量（含命令名）；超限拒绝执行。
+ *         Maximum argument count for the kept line (including the command name);
+ *         excess arguments reject the command.
  * @tparam MAX_HISTORY_NUMBER 最大历史记录数量 / Maximum history entry count.
  */
 template <size_t READ_BUFF_SIZE = 32, size_t MAX_LINE_SIZE = READ_BUFF_SIZE,
@@ -31,6 +33,7 @@ template <size_t READ_BUFF_SIZE = 32, size_t MAX_LINE_SIZE = READ_BUFF_SIZE,
 class Terminal
 {
  private:
+  static_assert(MAX_ARG_NUMBER > 0, "Terminal requires MAX_ARG_NUMBER > 0");
   static_assert(MAX_HISTORY_NUMBER > 0, "Terminal requires MAX_HISTORY_NUMBER > 0");
 
   /**
@@ -76,6 +79,39 @@ class Terminal
       }
     }
     return nullptr;
+  }
+
+  /**
+   * @brief 按当前可用空间分块写入终端输出 / Write terminal output in available chunks.
+   * @param data 待写出的字节视图 / Byte view to emit.
+   * @note 填满空闲空间时立即提交批次；若空间为零则释放空批次写入权后退出，不自旋等待。
+   *       Submits immediately whenever a batch fills available space; releases empty
+   *       producer ownership and exits without spinning when space is zero.
+   */
+  void WriteOutput(ConstRawData data)
+  {
+    const auto* next = static_cast<const uint8_t*>(data.addr_);
+    size_t remaining = data.size_;
+    while (remaining != 0U && write_stream_.Acquire() == ErrorCode::OK)
+    {
+      const size_t space = write_stream_.EmptySize();
+      const size_t count = remaining < space ? remaining : space;
+      if (count == 0U)
+      {
+        (void)write_stream_.Commit();
+        break;
+      }
+      if (write_stream_.Write(ConstRawData(next, count)) != ErrorCode::OK)
+      {
+        break;
+      }
+      next += count;
+      remaining -= count;
+      if (count == space && write_stream_.Commit() != ErrorCode::OK)
+      {
+        break;
+      }
+    }
   }
 
  public:
@@ -142,7 +178,7 @@ class Terminal
         mode_(mode),
         read_port_(read_port),
         write_port_(write_port),
-        write_stream_(write_port_),
+        write_stream_(write_port_, {}, false),
         ramfs_(ramfs),
         current_dir_(current_dir ? current_dir : &ramfs_.root_)
   {

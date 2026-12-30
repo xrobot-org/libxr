@@ -82,6 +82,43 @@ void TestInputCrLfAndHistory()
   TEST_ASSERT(two_count == 3);
 }
 
+void TestMixedLineEndings()
+{
+  // 仅相邻的异种换行字节合并为一次回车；夹有可打印字符或直接控制字符时不得误吞后续换行。
+  // Only adjacent CR/LF pairs coalesce; intervening printable or direct control chars
+  // reset it.
+  TerminalFixture fixture;
+  int calls = 0;
+  CommandState state{"run", &calls};
+  auto command = LibXR::RamFS::CreateCommand<CommandState*>("run", CountCommand, &state);
+  fixture.ramfs.Add(command);
+
+  fixture.SendText("run\r");
+  fixture.SendText("run\n");
+  TEST_ASSERT(calls == 2);
+  TEST_ASSERT(fixture.SendText("\r").empty());
+  fixture.SendText("run\nrun\r");
+  TEST_ASSERT(calls == 4);
+  TEST_ASSERT(fixture.SendText("\n").empty());
+
+  // 直接调用公开的 HandleControlCharacter（持
+  // write_mutex_）遇到非换行控制字符也须重置配对标志。 Direct HandleControlCharacter
+  // calls under write_mutex_ reset pairing on control bytes.
+  {
+    LibXR::Mutex::LockGuard lock(*fixture.terminal.write_mutex_);
+    fixture.terminal.HandleControlCharacter('\r');
+    fixture.terminal.HandleControlCharacter('\b');
+    std::memcpy(fixture.terminal.input_line_.data(), "run", 4U);
+    fixture.terminal.input_len_ = 3U;
+    fixture.terminal.HandleControlCharacter('\n');
+    TEST_ASSERT(fixture.terminal.write_stream_.Commit() == LibXR::ErrorCode::OK);
+  }
+  TEST_ASSERT(fixture.terminal.write_mutex_->TryLock() == LibXR::ErrorCode::OK);
+  fixture.terminal.write_mutex_->Unlock();
+  (void)fixture.DrainOutput();
+  TEST_ASSERT(calls == 5);
+}
+
 void TestOverlongLineNotice()
 {
   // 超过 MAX_LINE_SIZE（默认 32）的字符不回显；回车时先输出截断提示，再执行保留的部分。
@@ -114,6 +151,7 @@ void TestOverlongLineNotice()
 void test_terminal_input()
 {
   TestInputCrLfAndHistory();
+  TestMixedLineEndings();
   TestMidLineInputEditing();
   TestOverlongLineNotice();
 }

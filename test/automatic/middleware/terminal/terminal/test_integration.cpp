@@ -81,6 +81,21 @@ void test_terminal()
   LibXR::Terminal<> terminal(ramfs, nullptr, &input.GetReadPort(),
                              &output.GetWritePort());
 
+  // 构造终端不应提前抢占输出端口；直接写入探测字节须成功并排空。
+  // Constructing Terminal must not lock the output port before any terminal write.
+  {
+    static const uint8_t DIRECT_TX[] = {0x31, 0x32, 0x33};
+    uint8_t received[sizeof(DIRECT_TX)] = {};
+    TEST_ASSERT(output.GetWritePort()(LibXR::ConstRawData{
+                    DIRECT_TX, sizeof(DIRECT_TX)}) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(output.GetReadPort().Size() == sizeof(DIRECT_TX));
+    TEST_ASSERT(
+        output.GetReadPort()(LibXR::RawData{received, sizeof(received)}).SubmitResult() ==
+        LibXR::ErrorCode::OK);
+    TEST_ASSERT(std::memcmp(received, DIRECT_TX, sizeof(DIRECT_TX)) == 0);
+    TEST_ASSERT(output.GetReadPort().Size() == 0U);
+  }
+
   auto dir_1 = LibXR::RamFS::CreateDir("dir1");
   auto dir_2 = LibXR::RamFS::CreateDir("dir2");
   auto dir_3 = LibXR::RamFS::CreateDir("dir3");

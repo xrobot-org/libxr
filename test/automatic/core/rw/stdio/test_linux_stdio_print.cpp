@@ -26,8 +26,12 @@ namespace LibXRLinuxStdioPrintTest
 
 struct StdioWriteScope
 {
-  // 构造时替换 STDIO 全局写端，析构时恢复为空，避免影响后续测试。
-  // Replace the STDIO global writer during this scope and clear it on destruction.
+  // 构造时替换 STDIO 全局写端，析构时恢复原绑定，避免影响同进程后续测试。
+  // Replace the STDIO global writer during this scope and restore prior bindings.
+  LibXR::WritePort* old_write = LibXR::STDIO::write_;
+  LibXR::Mutex* old_mutex = LibXR::STDIO::write_mutex_;
+  LibXR::WritePort::Stream* old_stream = LibXR::STDIO::write_stream_;
+
   explicit StdioWriteScope(LibXR::WritePort& write, LibXR::Mutex& mutex,
                            LibXR::WritePort::Stream* stream = nullptr)
   {
@@ -41,9 +45,9 @@ struct StdioWriteScope
 
   ~StdioWriteScope()
   {
-    LibXR::STDIO::write_ = nullptr;
-    LibXR::STDIO::write_mutex_ = nullptr;
-    LibXR::STDIO::write_stream_ = nullptr;
+    LibXR::STDIO::write_ = old_write;
+    LibXR::STDIO::write_mutex_ = old_mutex;
+    LibXR::STDIO::write_stream_ = old_stream;
   }
 };
 
@@ -56,6 +60,59 @@ inline int Fail(const char* message)
 
 void TestStdioPrintWrappers()
 {
+  // 空字段与全空格式化不得提前置满会话，也不得遗留写端口占用。
+  // Empty fields and all-empty formats must neither discard later text nor hold the port.
+  {
+    LibXR::Pipe pipe(16);
+    LibXR::ReadPort& read = pipe.GetReadPort();
+    LibXR::WritePort& write = pipe.GetWritePort();
+    LibXR::Mutex mutex;
+    const char* blank = "";
+
+    {
+      StdioWriteScope scope(write, mutex);
+      if (LibXR::STDIO::Print<"">() != 0 || LibXR::STDIO::Print<"{}">(blank) != 0 ||
+          write.Size() != 0U)
+      {
+        Fail("empty direct stdio print unexpected output");
+      }
+
+      int written = LibXR::STDIO::Print<"{}a{}b">(blank, blank);
+      char rx[2] = {};
+      if (written != 2 || !read(LibXR::RawData{rx, sizeof(rx)}).Ok() ||
+          std::memcmp(rx, "ab", sizeof(rx)) != 0)
+      {
+        Fail("empty field in direct Print discarded following text");
+      }
+    }
+
+    {
+      LibXR::WritePort::Stream deferred_stream(&write, {}, false);
+      StdioWriteScope scope(write, mutex, &deferred_stream);
+      if (LibXR::STDIO::Printf<"">() != 0 || LibXR::STDIO::Printf<"%s">(blank) != 0 ||
+          write.Size() != 0U)
+      {
+        Fail("empty deferred-stream stdio printf unexpected output");
+      }
+
+      static constexpr char PROBE[] = "!";
+      char probe_rx = '\0';
+      if (write(LibXR::ConstRawData{PROBE, 1U}) != LibXR::ErrorCode::OK ||
+          !read(LibXR::RawData{&probe_rx, 1U}).Ok() || probe_rx != '!')
+      {
+        Fail("empty deferred-stream stdio printf held producer lock");
+      }
+
+      int written = LibXR::STDIO::Printf<"%sa%sb">(blank, blank);
+      char rx[2] = {};
+      if (written != 2 || !read(LibXR::RawData{rx, sizeof(rx)}).Ok() ||
+          std::memcmp(rx, "ab", sizeof(rx)) != 0)
+      {
+        Fail("empty field in stream Printf discarded following text");
+      }
+    }
+  }
+
   // STDIO::Print 直接使用全局写端口。
   // Format direct: `STDIO::Print` writes directly to global `write_`.
   {
