@@ -1,8 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <type_traits>
-#include <utility>
 
 #include "libxr_def.hpp"
 #include "libxr_rw.hpp"
@@ -58,20 +56,20 @@ class UART
     uint8_t stop_bits;  ///< 停止位长度 / Number of stop bits
   };
 
-  ReadPort* read_port_;    ///< 读取端口 / Read port
-  WritePort* write_port_;  ///< 写入端口 / Write port
+  Fixed<Detail::UARTReadOp> Read;    ///< 异步读取操作句柄 / Async read operation handle.
+  Fixed<Detail::UARTWriteOp> Write;  ///< 异步写入操作句柄 / Async write operation handle.
 
   /**
    * @brief UART 构造函数 / UART constructor
    * @param read_port 接收端口 / Read port
    * @param write_port 发送端口 / Write port
    *
-   * 该构造函数初始化 UART 的读取和写入端口。
-   * This constructor initializes the read and write ports of the UART.
+   * 该构造函数初始化 UART 的读取和写入操作句柄。
+   * This constructor initializes the read and write operation handles of the UART.
    */
   template <typename ReadPortType = ReadPort, typename WritePortType = WritePort>
   UART(ReadPortType* read_port, WritePortType* write_port)
-      : read_port_(read_port), write_port_(write_port)
+      : Read(Detail::UARTReadOp{read_port}), Write(Detail::UARTWriteOp{write_port})
   {
   }
 
@@ -89,38 +87,6 @@ class UART
    * configuration logic.
    */
   virtual ErrorCode SetConfig(Configuration config, bool in_isr = false) = 0;
-
-  /**
-   * @brief 向 UART 写入数据 / Write data to the UART interface.
-   * @tparam OperationType 写操作类型，需继承自 `WriteOperation` / Write operation type
-   *         derived from `WriteOperation`.
-   * @param data 待发送的只读数据缓冲区 / Read-only buffer containing data to write.
-   * @param op 异步或同步完成通知操作对象 / Completion operation descriptor.
-   * @param in_isr 是否在中断上下文中调用 / Whether invoked from an ISR.
-   * @return 操作结果错误码 / Error code indicating status.
-   */
-  template <typename OperationType, typename = std::enable_if_t<std::is_base_of_v<
-                                        WriteOperation, std::decay_t<OperationType>>>>
-  ErrorCode Write(ConstRawData data, OperationType&& op, bool in_isr = false)
-  {
-    return (*write_port_)(data, std::forward<OperationType>(op), in_isr);
-  }
-
-  /**
-   * @brief 从 UART 读取数据 / Read data from the UART interface.
-   * @tparam OperationType 读操作类型，需继承自 `ReadOperation` / Read operation type
-   *         derived from `ReadOperation`.
-   * @param data 用于接收数据的缓冲区 / Destination buffer for received data.
-   * @param op 异步或同步完成通知操作对象 / Completion operation descriptor.
-   * @param in_isr 是否在中断上下文中调用 / Whether invoked from an ISR.
-   * @return 操作结果错误码 / Error code indicating status.
-   */
-  template <typename OperationType, typename = std::enable_if_t<std::is_base_of_v<
-                                        ReadOperation, std::decay_t<OperationType>>>>
-  ErrorCode Read(RawData data, OperationType&& op, bool in_isr = false)
-  {
-    return (*read_port_)(data, std::forward<OperationType>(op), in_isr);
-  }
 };
 
 }  // namespace LibXR

@@ -5,10 +5,12 @@
 #include <type_traits>
 #include <utility>
 
+#include "async_request.hpp"
+#include "libxr_cb.hpp"
+#include "libxr_def.hpp"
 #include "lockfree_list.hpp"
-#include "operation.hpp"
+#include "make_sync.hpp"
 #include "serialized_service.hpp"
-#include "timebase.hpp"
 
 namespace LibXR
 {
@@ -18,7 +20,8 @@ class BusLockGuard;
 namespace Detail
 {
 struct BusNode;
-}
+class SyncLockCore;
+}  // namespace Detail
 
 /**
  * @brief 总线独占权限，可跨回调传递 / Bus ownership permission, transferable between
@@ -34,7 +37,8 @@ class BusLock
  public:
   BusLock(const BusLock&) = delete;
   BusLock& operator=(const BusLock&) = delete;
-  /** @brief 释放权限，活动事务完成后交接 / Release after any managed active transfer. */
+  /** @brief 释放权限，已接纳的持锁事务完成后交接 / Release after any admitted locked
+   * transfer. */
   void Unlock(bool in_isr = false);
   /**
    * @brief 显式迁移到同总线空闲设备 / Explicitly migrate to an idle device on this bus.
@@ -80,24 +84,15 @@ class BusLockGuard
   }
 
  private:
-  friend class BusDevice;
+  friend class Detail::SyncLockCore;
   BusLockGuard(BusLock* lock, ErrorCode error) : lock_(lock), error_(error) {}
-  BusLock* lock_;
-  ErrorCode error_;
+  BusLock* lock_ = nullptr;
+  ErrorCode error_ = ErrorCode::OK;
 };
 
 namespace Detail
 {
-// BLOCK result belongs to the waiting call, not the reusable node. The address also
-// identifies that exact pending request: cancellation cannot cancel a newer request.
-/** @brief 阻塞等待节点 / Blocking wait state bound to one caller call. */
-struct BusWait
-{
-  Semaphore* sem_;                    ///< 完成通知信号量 / Completion semaphore.
-  ErrorCode result_ = ErrorCode::OK;  ///< 事务结果 / Transfer result.
-};
-
-/** @brief 挂在设备节点上的单槽请求 / Single-slot request queued on a bus node. */
+/** @brief 挂在设备节点上的纯异步单槽请求 / Async-only single-slot request on a node. */
 struct BusRequest
 {
   /** @brief 请求种类 / Request kind. */
@@ -106,41 +101,45 @@ struct BusRequest
     TRANSFER,  ///< 物理传输请求 / Physical transfer request.
     LOCK       ///< 异步锁获取请求 / Async lock acquisition request.
   };
+
   /** @brief 构造默认请求载荷 / Construct a default request payload. */
-  BusRequest() : op_() {}
+  BusRequest() : transfer_cb_() {}
   /** @brief 构造传输请求载荷 / Construct a transfer request payload. */
-  explicit BusRequest(const Operation<ErrorCode>& op, BusWait* waiter = nullptr)
-      : kind_(Kind::TRANSFER), op_(op), waiter_(waiter)
-  {
-  }
+  explicit BusRequest(Callback<ErrorCode> cb) : kind_(Kind::TRANSFER), transfer_cb_(cb) {}
   /** @brief 构造加锁请求载荷 / Construct a lock request payload. */
-  explicit BusRequest(const Callback<BusLock&>& lock_callback, BusWait* waiter = nullptr)
-      : kind_(Kind::LOCK), lock_callback_(lock_callback), waiter_(waiter)
+  explicit BusRequest(Callback<ErrorCode, BusLock*> cb) : kind_(Kind::LOCK), lock_cb_(cb)
   {
   }
   /** @brief 复制请求载荷 / Copy a request payload. */
   BusRequest(const BusRequest&) = default;
   /** @brief 赋值请求载荷 / Assign a request payload. */
   BusRequest& operator=(const BusRequest&) = default;
+
   Kind kind_ = Kind::TRANSFER;  ///< 请求类型 / Request kind.
   union
   {
-    Operation<ErrorCode> op_;           ///< 外部完成操作 / Caller completion operation.
-    Callback<BusLock&> lock_callback_;  ///< 异步授锁回调 / Async lock-grant callback.
+    Callback<ErrorCode> transfer_cb_;        ///< 传输完成回调 / Transfer callback.
+    Callback<ErrorCode, BusLock*> lock_cb_;  ///< 授锁完成回调 / Lock-grant callback.
   };
-  BusWait* waiter_ = nullptr;  ///< 阻塞等待状态指针 / Blocking wait pointer.
 };
 
-static_assert(alignof(BusWait) >= 4 && alignof(BusRequest) >= 4);
-static_assert(std::is_trivially_copy_constructible_v<Operation<ErrorCode>> &&
-              std::is_trivially_copy_assignable_v<Operation<ErrorCode>> &&
-              std::is_trivially_destructible_v<Operation<ErrorCode>> &&
-              std::is_trivially_copy_constructible_v<Callback<BusLock&>> &&
-              std::is_trivially_copy_assignable_v<Callback<BusLock&>> &&
-              std::is_trivially_destructible_v<Callback<BusLock&>>);
+static_assert(std::is_trivially_copy_constructible_v<Callback<ErrorCode>> &&
+              std::is_trivially_copy_assignable_v<Callback<ErrorCode>> &&
+              std::is_trivially_destructible_v<Callback<ErrorCode>> &&
+              std::is_trivially_copy_constructible_v<Callback<ErrorCode, BusLock*>> &&
+              std::is_trivially_copy_assignable_v<Callback<ErrorCode, BusLock*>> &&
+              std::is_trivially_destructible_v<Callback<ErrorCode, BusLock*>>);
 
-// Permanent registration and one request slot; protocol nodes append their metadata.
-/** @brief 总线调度中的永久设备节点 / Permanent device node in bus scheduling. */
+/**
+ * @brief 总线调度中的永久设备节点 / Permanent device node in bus scheduling.
+ *
+ * `state_` 位布局（32 位原子）：bit 31 为 `PERMISSION` 正交权限位，bits 3..30 为
+ * 28 位代次号（1..0x0FFFFFFF，回绕跳过 0），bits 0..2 为 `NodePhase`（IDLE/PREPARING/
+ * PENDING/ACTIVE）。
+ * `state_` bit layout (32-bit atomic): bit 31 is the orthogonal `PERMISSION` flag,
+ * bits 3..30 hold the 28-bit generation counter (1..0x0FFFFFFF, wrapping past 0), and
+ * bits 0..2 hold `NodePhase` (IDLE/PREPARING/PENDING/ACTIVE).
+ */
 struct BusNode : public LockFreeList::BaseNode
 {
   /** @brief 启动物理事务回调类型 / Callback type to start a physical transfer. */
@@ -149,23 +148,70 @@ struct BusNode : public LockFreeList::BaseNode
   using FinishFun = void (*)(BusNode&);
   /** @brief 释放独占锁收尾回调类型 / Callback type to release held state on unlock. */
   using ReleaseLockFun = void (*)(BusNode&);
+
   /** @brief 构造永久总线节点 / Construct a permanent bus node. */
   BusNode(Bus& bus, StartFun start, FinishFun finish = nullptr,
           ReleaseLockFun release_lock = nullptr)
       : bus_(bus), start_(start), finish_(finish), release_lock_(release_lock)
   {
   }
-  Bus& bus_;                          ///< 所属物理总线 / Owning physical bus.
-  std::atomic<uintptr_t> state_{0U};  ///< 节点调度状态 / Node scheduling state.
-  BusRequest request_;                ///< 单槽请求载荷 / Single-slot request payload.
-  // Synchronous Lock reuses one permanent waiter per registered node. Some embedded
-  // FreeRTOS deployments use heap_1, where deleting a dynamically-created semaphore is
-  // invalid; registration-time construction also keeps runtime admission allocation-free.
-  Semaphore lock_wait_sem_{0U};  ///< 同步加锁等待信号量 / Sync-lock wait semaphore.
-  StartFun start_;               ///< 协议启动函数指针 / Protocol start function.
-  FinishFun finish_;             ///< 协议收尾函数指针 / Protocol finish function.
-  ReleaseLockFun release_lock_;  ///< 解锁收尾函数指针 / Unlock release function.
-  bool manual_hold_ = false;     ///< 手动片选保持标志 / Manual hold active flag.
+
+  Bus& bus_;                         ///< 所属物理总线 / Owning physical bus.
+  std::atomic<uint32_t> state_{0U};  ///< 节点调度状态 / Node scheduling state.
+  BusRequest request_;               ///< 单槽请求载荷 / Single-slot request payload.
+  StartFun start_ = nullptr;         ///< 协议启动函数指针 / Protocol start function.
+  FinishFun finish_ = nullptr;       ///< 协议收尾函数指针 / Protocol finish function.
+  ReleaseLockFun release_lock_ =
+      nullptr;                ///< 解锁收尾函数指针 / Unlock release function.
+  bool manual_hold_ = false;  ///< 手动片选保持标志 / Manual hold active flag.
+};
+
+/** @brief BusLock 专用同步核心 / Dedicated synchronous handshake core for BusLock. */
+class SyncLockCore final : public SyncCoreBase,
+                           private CallbackBlockHeader<ErrorCode, BusLock*>
+{
+ public:
+  /** @brief 同步调用返回值类型 / Return type of synchronous lock calls. */
+  using ReturnType = BusLockGuard;
+  /** @brief 返回无效超时预算对应的失败守卫 / Return guard for invalid timeout budget. */
+  [[nodiscard]] static BusLockGuard InvalidTimeoutResult() noexcept;
+
+  /** @brief 构造 BusLock 同步核心 / Construct a BusLock sync core. */
+  SyncLockCore() noexcept;
+  /** @brief 重置状态并记录提交起始时间 / Reset state and record submit start time. */
+  [[nodiscard]] uint32_t BeginSubmit(uint32_t timeout_ms) noexcept;
+  /** @brief 获取授锁完成回调 / Return the bound lock completion callback. */
+  [[nodiscard]] Callback<ErrorCode, BusLock*> Done() noexcept
+  {
+    return CallbackAccess::FromHeader(
+        static_cast<CallbackBlockHeader<ErrorCode, BusLock*>&>(*this));
+  }
+  /** @brief 等待并封装加锁结果守卫 / Wait and wrap the acquisition result in a guard. */
+  [[nodiscard]] BusLockGuard FinishCustomSubmit(AsyncRequest req, uint32_t timeout_ms,
+                                                uint32_t begin_ms) noexcept;
+
+ private:
+  static void CompleteThunk(void* raw_block, bool in_isr, ErrorCode result,
+                            BusLock* lock) noexcept;
+  BusLock* lock_ = nullptr;
+};
+
+/** @brief 设备锁异步操作句柄 / Async exclusive-lock operation handle. */
+struct BusLockOp
+{
+  using CustomSyncCore = Detail::SyncLockCore;  ///< 自定义同步锁核心 / Custom sync core.
+  using SyncArgs = OpInputs<>;  ///< 同步调用必选参数列表 / Required sync arg list.
+
+  /** @brief 绑定节点构造锁操作句柄 / Construct lock handle bound to a bus node. */
+  explicit constexpr BusLockOp(BusNode* node = nullptr) noexcept : node_(node) {}
+
+  /** @brief 异步申请独占锁 / Request exclusive lock asynchronously. */
+  AsyncRequest operator()(Callback<ErrorCode, BusLock*> callback,
+                          bool in_isr = false) const noexcept;
+
+ private:
+  friend class LibXR::BusDevice;
+  Detail::BusNode* node_ = nullptr;  ///< 关联总线节点 / Bound bus node.
 };
 }  // namespace Detail
 
@@ -173,18 +219,25 @@ struct BusNode : public LockFreeList::BaseNode
  * @brief 永久设备链表的串行事务调度 / Serial transaction scheduling over permanent
  * devices.
  * @note 初始化注册，运行期不分配请求、不注销。每设备一槽，不同设备可并发提交。
+ *       提交接口在写入 `PENDING` 状态后才返回 `AsyncRequest`，消除准备期取消竞态。
  *       Register at initialization; no request allocations or unregister. Each device
- *       has one slot. Distinct devices may submit concurrently. Keep the bus and its
- *       backends alive until all calls and callbacks have ended.
- * @note 异步授锁回调（`BusDevice::Lock(cb, ...)`）和事务完成回调都在 `Bus::Service()`
- *       的串行执行上下文中运行；回调内可提交非 `BLOCK` 操作，但绝不可对同一 `Bus` 发起
- *       `BLOCK` 事务或 `BusDevice::Lock(timeout)`（同一上下文无法推进自身 `Service()`，
- *       将触发自死锁或一直等到 `TIMEOUT`）。
- *       Async lock callbacks (`BusDevice::Lock(cb, ...)`) and transfer completion
- *       callbacks execute inside `Bus::Service()`'s serialized owner context; callbacks
- *       may submit non-`BLOCK` operations, but must NOT issue `BLOCK` transfers or
- *       `BusDevice::Lock(timeout)` on the same `Bus` (the active owner cannot advance
- *       `Service()`, causing self-deadlock or waiting until `TIMEOUT`).
+ *       has one slot. Distinct devices may submit concurrently. Submissions publish
+ *       `PENDING` before returning `AsyncRequest`, eliminating preparing-window cancel
+ *       races. Keep the bus and its backends alive until all calls and callbacks end.
+ * @note 正常事务完成回调与异步授锁回调（`BusDevice::Lock(cb, ...)`）都在
+ *       `Bus::Service()` 的串行执行上下文中运行；回调内可提交非阻塞操作，但绝不可对同一
+ *       `Bus` 发起同步等待（`MakeSync` 包装调用等），否则同一上下文无法推进自身
+ *       `Service()`，将触发自死锁或一直等到 `TIMEOUT`。`AsyncRequest::Cancel()` /
+ *       `CancelNodeByGen()` 成功撤回 `PENDING` 请求时，会直接在取消方上下文调用被取消
+ *       请求的回调（带 `ABORTED` 或 `TIMEOUT`），可能与 `Bus::Service()` 并发执行。
+ *       Normal transfer completions and lock-grant callbacks (`BusDevice::Lock(cb, ...)`)
+ *       execute inside `Bus::Service()`'s serialized owner context; callbacks may submit
+ *       non-blocking operations, but must NOT perform synchronous waits (e.g. via
+ *       `MakeSync`) on the same `Bus` (the active owner cannot advance `Service()`,
+ *       causing self-deadlock or waiting until `TIMEOUT`). When `AsyncRequest::Cancel()`
+ *       / `CancelNodeByGen()` withdraws a `PENDING` request, it invokes the cancelled
+ *       request's callback directly in the canceller's context (with `ABORTED` or
+ *       `TIMEOUT`), which may run concurrently with `Bus::Service()`.
  */
 class Bus
 {
@@ -194,18 +247,66 @@ class Bus
   Bus& operator=(const Bus&) = delete;
   virtual ~Bus() = default;
 
+  /**
+   * @brief 按 28 位代次号撤回仍处于 PENDING 的请求 / Withdraw a request matching
+   *        target_gen while still PENDING.
+   * @note 若代次不匹配或节点已处于 IDLE/PREPARING/ACTIVE，则为空操作。
+   *       成功撤回时直接在取消方上下文调用被取消请求的回调，可能与 `Bus::Service()`
+   *       并发。No-op when the generation mismatches or the node is
+   *       IDLE/PREPARING/ACTIVE. On withdrawal, invokes the cancelled request's callback
+   *       directly in the canceller's context, which may run concurrently with
+   *       `Bus::Service()`.
+   */
+  static void CancelNodeByGen(Detail::BusNode& node, uint32_t target_gen,
+                              CancelReason reason, bool in_isr) noexcept;
+
  protected:
   /** @brief 初始化期追加永久节点 / Append a permanent node during initialization. */
   void Register(Detail::BusNode& node);
 
  private:
+  friend class AsyncRequest;
   friend class BusDevice;
   friend class BusLock;
-  // Pending tickets are aligned request addresses, with permission in bit zero.
-  // Eligibility and request identity must be claimed by the same atomic operation.
-  static constexpr uintptr_t PREPARING = 2U;
-  static constexpr uintptr_t ACTIVE = 3U;
-  static constexpr uintptr_t PERMISSION = 1U;
+  friend struct Detail::BusLockOp;
+
+  enum class NodePhase : uint32_t
+  {
+    IDLE = 0U,
+    PREPARING = 1U,
+    PENDING = 2U,
+    ACTIVE = 3U,
+  };
+
+  static constexpr uint32_t PERMISSION_BIT = 1U << 31U;
+  static constexpr uint32_t GEN_SHIFT = 3U;
+  static constexpr uint32_t GEN_MASK = 0x0FFFFFFFU;
+  static constexpr uint32_t PHASE_MASK = 0x7U;
+
+  static constexpr NodePhase GetPhase(uint32_t state) noexcept
+  {
+    return static_cast<NodePhase>(state & PHASE_MASK);
+  }
+  static constexpr uint32_t GetGen(uint32_t state) noexcept
+  {
+    return (state >> GEN_SHIFT) & GEN_MASK;
+  }
+  static constexpr bool HasPermission(uint32_t state) noexcept
+  {
+    return (state & PERMISSION_BIT) != 0U;
+  }
+  static constexpr uint32_t MakeState(uint32_t gen, NodePhase phase,
+                                      bool permission) noexcept
+  {
+    return (permission ? PERMISSION_BIT : 0U) | ((gen & GEN_MASK) << GEN_SHIFT) |
+           static_cast<uint32_t>(phase);
+  }
+  static constexpr uint32_t NextGen(uint32_t gen) noexcept
+  {
+    const uint32_t next = (gen + 1U) & GEN_MASK;
+    return next == 0U ? 1U : next;
+  }
+
   enum class LockState : uint32_t
   {
     FREE,
@@ -214,67 +315,33 @@ class Bus
   };
 
   template <typename Prepare>
-  ErrorCode Submit(Detail::BusNode& node, Operation<ErrorCode>& op, BusLock* permission,
-                   bool in_isr, Prepare&& prepare)
+  AsyncRequest Submit(Detail::BusNode& node, Callback<ErrorCode> callback,
+                      BusLock* permission, bool in_isr, Prepare&& prepare)
   {
-    using OpType = Operation<ErrorCode>::OperationType;
-    bool block = false;
-    switch (op.type)
-    {
-      case OpType::BLOCK:
-        if (in_isr || op.data.sem_info.sem == nullptr)
-        {
-          return ErrorCode::ARG_ERR;
-        }
-        block = true;
-        break;
-      case OpType::CALLBACK:
-        if (op.data.callback == nullptr)
-        {
-          return ErrorCode::ARG_ERR;
-        }
-        break;
-      case OpType::POLLING:
-        if (op.data.status == nullptr)
-        {
-          return ErrorCode::ARG_ERR;
-        }
-        break;
-      case OpType::NONE:
-        break;
-      default:
-        return ErrorCode::ARG_ERR;
-    }
     if (permission != nullptr && !Owns(node, permission))
     {
-      return ErrorCode::ARG_ERR;
+      return AsyncRequest(ErrorCode::ARG_ERR);
     }
-    const auto begin = block ? Timebase::GetMilliseconds() : MillisecondTimestamp{};
-    if (!Claim(node))
+    uint32_t gen = 0U;
+    if (!Claim(node, gen))
     {
-      return ErrorCode::BUSY;
+      return AsyncRequest(ErrorCode::BUSY);
     }
-    Detail::BusWait waiter{block ? op.data.sem_info.sem : nullptr};
-    node.request_ = Detail::BusRequest(op, block ? &waiter : nullptr);
+    node.request_ = Detail::BusRequest(callback);
     prepare();
-    op.MarkAsRunning();
-    const uintptr_t ticket = (block ? reinterpret_cast<uintptr_t>(&waiter)
-                                    : reinterpret_cast<uintptr_t>(&node.request_)) |
-                             (permission ? PERMISSION : 0U);
+    const uint32_t ticket = MakeState(gen, NodePhase::PENDING, permission != nullptr);
     node.state_.store(ticket, std::memory_order_release);
     Kick(in_isr);
-    return block ? Wait(node, waiter, op.data.sem_info.timeout, begin,
-                        permission != nullptr)
-                 : ErrorCode::OK;
+    return AsyncRequest(&node, AsyncRequest::Kind::EXTERNAL, gen);
   }
 
-  bool Claim(Detail::BusNode& node);
+  static void CancelNodeThunk(void* target, uint32_t gen, CancelReason reason,
+                              bool in_isr) noexcept;
+  bool Claim(Detail::BusNode& node, uint32_t& out_gen);
   bool Owns(const Detail::BusNode& node, const BusLock* lock) const;
   ErrorCode CheckOwnedIdle(const Detail::BusNode& node, const BusLock* lock) const;
-  ErrorCode Acquire(Detail::BusNode& node, Callback<BusLock&> callback,
-                    Detail::BusWait* waiter, bool in_isr);
-  ErrorCode Wait(Detail::BusNode& node, Detail::BusWait& waiter, uint32_t timeout,
-                 MillisecondTimestamp begin, bool permitted = false);
+  AsyncRequest Acquire(Detail::BusNode& node, Callback<ErrorCode, BusLock*> callback,
+                       bool in_isr);
   void Kick(bool in_isr);
   void Service(bool in_isr);
   void Complete(Detail::BusNode& node, ErrorCode result, bool in_isr);
@@ -295,47 +362,56 @@ class Bus
 /**
  * @brief 注册节点的轻量句柄 / Lightweight handle to a registered node.
  * @note 复制句柄仍共享同一个请求槽。无注销；句柄不拥有 Bus 生命周期。
+ *       `Lock` 正常授锁回调在 `Bus::Service()` 串行上下文运行，不可在回调内对同一
+ *       `Bus` 发起同步等待；经 `AsyncRequest::Cancel()` / `CancelNodeByGen()` 撤回时，
+ *       取消回调直接在取消方上下文运行，可能与 `Bus::Service()` 并发。
  *       Copies share one request slot. No unregister; handles do not own the bus.
+ *       Normal `Lock` grant callbacks run in `Bus::Service()`'s serialized context and
+ *       must NOT perform synchronous waits on the same `Bus`; when withdrawn via
+ *       `AsyncRequest::Cancel()` / `CancelNodeByGen()`, the cancel callback runs
+ *       directly in the canceller's context and may run concurrently with
+ *       `Bus::Service()`.
  */
 class BusDevice
 {
  public:
-  /**
-   * @brief 等待进入独占范围 / Wait to enter an exclusive scope.
-   * @param timeout 仅等待授锁的毫秒上限 / Millisecond budget for acquisition only.
-   * @note 仅任务上下文；同节点已占用立即 BUSY，不递归加锁。
-   *       Task-only; an occupied node returns BUSY immediately. No nested locking.
-   */
-  BusLockGuard Lock(uint32_t timeout = UINT32_MAX);
-  /**
-   * @brief 通过回调进入独占范围 / Enter an exclusive scope via a callback.
-   * @note 可在 ISR 提交，回调可能先于本函数返回。接纳后无超时；回调返回不解锁。
-   *       `callback` 在 `Bus::Service()` 拥有者上下文中执行，因此回调内不可对同一 `Bus`
-   *       发起 `BLOCK` 事务或 `Lock(timeout)`（否则自死锁或等到 `TIMEOUT`）。
-   *       ISR submission and inline invocation are allowed. No timeout after admission;
-   *       callback return does not unlock. Keep bound context alive until invocation.
-   *       `callback` runs inside `Bus::Service()`'s owner context and must NOT issue
-   *       `BLOCK` operations or `Lock(timeout)` on the same `Bus` (would self-deadlock
-   *       or wait until `TIMEOUT`).
-   */
-  ErrorCode Lock(Callback<BusLock&> callback, bool in_isr = false);
+  /** @brief 异步申请独占锁成员 / Async exclusive lock member. */
+  Fixed<Detail::BusLockOp> Lock;
+
+  /** @brief 通过注册节点构造设备句柄 / Construct a device handle from its node. */
+  explicit BusDevice(Detail::BusNode& node) : Lock(Detail::BusLockOp{&node}) {}
+  /** @brief 复制设备句柄 / Copy device handle. */
+  BusDevice(const BusDevice&) = default;
+  BusDevice& operator=(const BusDevice&) = delete;
 
  protected:
   friend class BusLock;
-  /** @brief 通过注册节点构造设备句柄 / Construct a device handle from its node. */
-  explicit BusDevice(Detail::BusNode& node) : node_(&node) {}
+
+  /** @brief 获取底层节点指针 / Access underlying bus node pointer. */
+  Detail::BusNode* GetNode() const noexcept { return Lock.node_; }
+
   /** @brief 向共享总线提交事务请求 / Submit a transaction request to the shared bus. */
   template <typename Prepare>
-  ErrorCode Submit(Operation<ErrorCode>& op, BusLock* lock, bool in_isr,
-                   Prepare&& prepare)
+  AsyncRequest Submit(Callback<ErrorCode> callback, BusLock* lock, bool in_isr,
+                      Prepare&& prepare) const
   {
-    return node_->bus_.Submit(*node_, op, lock, in_isr, std::forward<Prepare>(prepare));
+    return Lock.node_->bus_.Submit(*Lock.node_, callback, lock, in_isr,
+                                   std::forward<Prepare>(prepare));
   }
+
+  /** @brief 通过指定节点向所属总线提交事务 / Submit a transaction for a given node. */
+  template <typename Prepare>
+  static AsyncRequest SubmitNode(Detail::BusNode& node, Callback<ErrorCode> callback,
+                                 BusLock* lock, bool in_isr, Prepare&& prepare)
+  {
+    return node.bus_.Submit(node, callback, lock, in_isr, std::forward<Prepare>(prepare));
+  }
+
   /** @brief 校验调用者持锁且当前节点/总线空闲 / Verify lock ownership and idle state. */
   ErrorCode CheckOwnedIdle(const BusLock* lock) const
   {
-    return node_->bus_.CheckOwnedIdle(*node_, lock);
+    return Lock.node_->bus_.CheckOwnedIdle(*Lock.node_, lock);
   }
-  Detail::BusNode* node_;  ///< 关联总线节点 / Bound bus node.
 };
+
 }  // namespace LibXR

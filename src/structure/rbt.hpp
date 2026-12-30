@@ -3,18 +3,22 @@
 #include <cstring>
 
 #include "libxr_assert.hpp"
-#include "mutex.hpp"
 
 namespace LibXR
 {
 /**
- * @brief 红黑树实现，支持泛型键和值，并提供线程安全操作
- *        Red-Black Tree implementation supporting generic keys and values with
- * thread-safe operations.
+ * @brief 侵入式红黑树实现，支持泛型键和值（零堆分配，不自带内部锁）
+ *        Intrusive Red-Black Tree supporting generic keys and values (zero heap
+ *        allocation, without internal locking).
  *
  * 该类实现了自平衡二叉查找树（红黑树），以提供高效的插入、删除和查找操作。
+ * 节点存储由调用方持有；若跨线程或任务/中断共享同一树实例，调用方须在外层
+ * 自行串行化（如互斥量、单执行者或关中断保护）。
  * This class implements a self-balancing binary search tree (Red-Black Tree)
- * to provide efficient insert, delete, and search operations.
+ * to provide efficient insert, delete, and search operations. Node storage is
+ * caller-owned; when sharing one tree across threads or task/ISR contexts,
+ * callers must synchronize access externally (e.g., outer mutex, single-owner
+ * context, or IRQ guard).
  *
  * @tparam Key 用作节点键的类型 / Type used as node key.
  */
@@ -159,7 +163,6 @@ class RBTree
   template <typename Data, SizeLimitMode LimitMode = SizeLimitMode::MORE>
   Node<Data>* Search(const Key& key)
   {
-    mutex_.Lock();
     Node<Data>* result = nullptr;
     if (root_)
     {
@@ -168,7 +171,6 @@ class RBTree
         result = ToDerivedType<Data, LimitMode>(found);
       }
     }
-    mutex_.Unlock();
     return result;
   }
 
@@ -178,8 +180,6 @@ class RBTree
    */
   void Delete(BaseNode& node)
   {
-    mutex_.Lock();
-
     BaseNode *child = nullptr, *parent = nullptr;
     RbtColor color = RbtColor::BLACK;
 
@@ -236,7 +236,6 @@ class RBTree
       {
         RbtreeDeleteFixup(child, parent);
       }
-      mutex_.Unlock();
       return;
     }
 
@@ -262,7 +261,6 @@ class RBTree
     {
       RbtreeDeleteFixup(child, parent);
     }
-    mutex_.Unlock();
   }
 
   /**
@@ -274,14 +272,12 @@ class RBTree
   template <typename KeyType>
   void Insert(BaseNode& node, KeyType&& key)
   {
-    mutex_.Lock();
     node.left = nullptr;
     node.right = nullptr;
     node.parent = nullptr;
     node.color = RbtColor::RED;
     node.key = std::forward<KeyType>(key);
     RbtreeInsert(node);
-    mutex_.Unlock();
   }
 
   /**
@@ -290,10 +286,8 @@ class RBTree
    */
   uint32_t GetNum()
   {
-    mutex_.Lock();
     uint32_t count = 0;
     RbtreeGetNum(root_, &count);
-    mutex_.Unlock();
     return count;
   }
 
@@ -309,10 +303,7 @@ class RBTree
   template <typename Data, typename Func>
   ErrorCode Foreach(Func func)
   {
-    mutex_.Lock();
-    ErrorCode result = RbtreeForeach<Data>(root_, func);
-    mutex_.Unlock();
-    return result;
+    return RbtreeForeach<Data>(root_, func);
   }
 
   /**
@@ -325,7 +316,6 @@ class RBTree
   template <typename Data>
   Node<Data>* ForeachDisc(Node<Data>* node)
   {
-    mutex_.Lock();
     Node<Data>* result = nullptr;
     if (!node)
     {
@@ -358,13 +348,11 @@ class RBTree
         result = static_cast<Node<Data>*>(node->parent);
       }
     }
-    mutex_.Unlock();
     return result;
   }
 
  private:
   BaseNode* root_ = nullptr;  ///< 红黑树的根节点 / Root node of the Red-Black Tree.
-  LibXR::Mutex mutex_;        ///< 互斥锁，确保线程安全 / Mutex for thread-safety.
   int (*compare_fun_)(const Key&,
                       const Key&);  ///< 键值比较函数 / Function for key comparison.
 

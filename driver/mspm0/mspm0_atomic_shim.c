@@ -87,6 +87,48 @@ __attribute__((weak, used)) unsigned int __atomic_fetch_or_4(volatile void* ptr,
 }
 
 /**
+ * @brief 原子清位并返回原值 / Atomically mask bits and return the previous value.
+ * @param ptr 目标字地址 / Target word address.
+ * @param val 按位与掩码 / Bitwise AND mask.
+ * @param memorder 内存顺序，本实现统一使用屏障 / Memory order; barriers are always used.
+ * @return 更新前的值 / Value before the update.
+ */
+__attribute__((weak, used)) unsigned int __atomic_fetch_and_4(volatile void* ptr,
+                                                              unsigned int val,
+                                                              int memorder)
+{
+  (void)memorder;
+
+  volatile unsigned int* addr = (volatile unsigned int*)ptr;
+  const uint32_t primask = AtomicEnter();
+  const unsigned int previous = *addr;
+  *addr = previous & val;
+  AtomicExit(primask);
+  return previous;
+}
+
+/**
+ * @brief 原子异或并返回原值 / Atomically toggle bits and return the previous value.
+ * @param ptr 目标字地址 / Target word address.
+ * @param val 按位异或掩码 / Bitwise XOR mask.
+ * @param memorder 内存顺序，本实现统一使用屏障 / Memory order; barriers are always used.
+ * @return 更新前的值 / Value before the update.
+ */
+__attribute__((weak, used)) unsigned int __atomic_fetch_xor_4(volatile void* ptr,
+                                                              unsigned int val,
+                                                              int memorder)
+{
+  (void)memorder;
+
+  volatile unsigned int* addr = (volatile unsigned int*)ptr;
+  const uint32_t primask = AtomicEnter();
+  const unsigned int previous = *addr;
+  *addr = previous ^ val;
+  AtomicExit(primask);
+  return previous;
+}
+
+/**
  * @brief  模拟实现 __atomic_store_4 函数 / Simulate the __atomic_store_4 function
  * @param  ptr 指向原子变量的指针 / Pointer to the atomic variable
  * @param  val 需要存储的新值 / The new value to be stored

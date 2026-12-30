@@ -146,14 +146,16 @@ class DriverAsyncCondition
 
   /**
    * @brief 节拍源登记自己 / The tick source registers itself
-   * @note 每个工程一次，启动时（系统层的包装所在的目标文件的静态构造，或 PlatformInit；
-   *       裸机 CH32、HPM 由板级工程调用）。第二次登记是致命错误（REQUIRE），防止两个
-   *       节拍源同时计数，例如 HAL_IncTick 和 xTaskIncrementTick 都被接上。
-   *       Once per project, at start (static construction of the object file holding the
-   *       system layer's wrapper, or PlatformInit; on bare-metal CH32 and HPM the board
-   *       project calls it). A second registration is a fatal error (REQUIRE), so that
-   *       two sources never count at once, for instance HAL_IncTick and
-   *       xTaskIncrementTick both hooked.
+   * @note 每个工程一次（链接包装型节拍源由 `libxr_wrapped_tick_source_present` 弱符号直接
+   *       探测并核验 `--wrap` 在链接中生效，不依赖 `.init_array`；ESP-IDF 在
+   * `PlatformInit` 登记；裸机 CH32、HPM
+   * 由板级工程调用）。已有任一节拍源时再次登记是致命错误
+   *       （REQUIRE），防止两个节拍源同时计数，例如 HAL_IncTick 和 xTaskIncrementTick
+   * 都被 接上。 Once per project (link-wrapped tick sources are weak-probed via
+   *       `libxr_wrapped_tick_source_present`, which verifies `--wrap` is active in the
+   *       link without `.init_array`; ESP-IDF registers in `PlatformInit`; bare-metal
+   *       CH32 and HPM board projects call this). Registering when a tick source is
+   *       already present is a fatal error (REQUIRE) so two sources never count at once.
    */
   static void RegisterTickSource();
   /**

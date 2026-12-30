@@ -334,7 +334,7 @@ class ESP32UART : public UART
   static constexpr uint32_t EVENT_TX_ERROR = 1U << 5U;
   static constexpr uint32_t EVENT_RX_ERROR = 1U << 6U;
 
-  enum class ConfigState : uint8_t
+  enum class ConfigState : uint32_t
   {
     EMPTY,
     RESERVED,
@@ -377,7 +377,7 @@ class ESP32UART : public UART
   /// 待应用配置 / Pending configuration.
   UART::Configuration requested_config_{};
   /// 配置槽发布状态 / Configuration slot publication state.
-  std::atomic<uint8_t> config_state_{static_cast<uint8_t>(ConfigState::EMPTY)};
+  std::atomic<ConfigState> config_state_{ConfigState::EMPTY};
   /// 仅保护中断寄存器访问 / Protects interrupt-register access only.
   DECLARE_CRIT_SECTION_LOCK_IN_STRUCT(irq_lock_)
 

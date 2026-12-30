@@ -7,7 +7,7 @@ Zero-build Tier-1 static architecture boundary checker for LibXR.
 1. no-umbrella-include: 生产代码（src/、driver/、system/）禁止直接 #include "libxr.hpp"；
 2. no-vendor-sdk-in-system: system/* 禁止直接包含已登记的厂商芯片 SDK 头文件；
 3. no-byte-atomic-shim: *_atomic_shim.c 禁止恢复 1/2 字节或 __atomic_test_and_set 兼容垫片；
-4. no-narrow-atomic: 禁止新增小于 32 位的窄原子类型（std::atomic<bool>/8/16-bit、std::atomic_ref 及 std::atomic_flag）；
+4. no-narrow-atomic: MCU 及跨平台共享生产代码禁止新增小于 32 位的窄原子类型（std::atomic<bool>/8/16-bit、std::atomic_ref 及 std::atomic_flag），豁免纯宿主平台文件（driver|system/{linux,webots,webasm}/*）；
 5. no-heavy-stl-in-mcu: MCU 生产文件及非纯宿主分支禁止包含 <stdexcept>/<iostream>/<sstream>/<regex>；
 6. include-dag: 强制无条件头文件有向无环图（layer-no-driver、structure-no-mutex、no-src-include-cycle）；
 7. no-ifdef-single-core: 禁止独立的 LIBXR_SINGLE_CORE 存在性判断分支（#ifdef/#elifdef/#elifndef/纯 defined(LIBXR_SINGLE_CORE)）。
@@ -783,30 +783,31 @@ def analyze_repository(repo_root: Path) -> list[Finding]:
                         detail=_line_snippet(code_only, m_shim.start()),
                     )
                 )
-        for m_atomic in ATOMIC_TMPL_CANDIDATE_RE.finditer(code_only):
-            inner = _normalize_narrow_atomic_inner(m_atomic.group(2))
-            if inner is not None:
-                lineno = 1 + code_only.count("\n", 0, m_atomic.start())
+        if is_mcu_file:
+            for m_atomic in ATOMIC_TMPL_CANDIDATE_RE.finditer(code_only):
+                inner = _normalize_narrow_atomic_inner(m_atomic.group(2))
+                if inner is not None:
+                    lineno = 1 + code_only.count("\n", 0, m_atomic.start())
+                    findings.append(
+                        Finding(
+                            rule="no-narrow-atomic",
+                            path=rel_path,
+                            target=f"std::{m_atomic.group(1)}<{inner}>",
+                            line=lineno,
+                            detail=_line_snippet(code_only, m_atomic.start()),
+                        )
+                    )
+            for m_alias in NARROW_ATOMIC_ALIAS_RE.finditer(code_only):
+                lineno = 1 + code_only.count("\n", 0, m_alias.start())
                 findings.append(
                     Finding(
                         rule="no-narrow-atomic",
                         path=rel_path,
-                        target=f"std::{m_atomic.group(1)}<{inner}>",
+                        target=f"std::atomic_{m_alias.group(1)}",
                         line=lineno,
-                        detail=_line_snippet(code_only, m_atomic.start()),
+                        detail=_line_snippet(code_only, m_alias.start()),
                     )
                 )
-        for m_alias in NARROW_ATOMIC_ALIAS_RE.finditer(code_only):
-            lineno = 1 + code_only.count("\n", 0, m_alias.start())
-            findings.append(
-                Finding(
-                    rule="no-narrow-atomic",
-                    path=rel_path,
-                    target=f"std::atomic_{m_alias.group(1)}",
-                    line=lineno,
-                    detail=_line_snippet(code_only, m_alias.start()),
-                )
-            )
 
         # Rule 8: ban kCamelCase and g_/s_/m_ Hungarian prefixes in LibXR code
         _scan_forbidden_naming(rel_path, raw_code_only, findings)

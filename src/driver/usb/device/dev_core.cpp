@@ -127,10 +127,15 @@ void DeviceCore::OnBusReset(bool in_isr, Speed speed)
 {
   ASSERT_FROM_CALLBACK(static_cast<uint8_t>(speed) <= static_cast<uint8_t>(max_speed_),
                        in_isr);
+  if (state_ == LifecycleState::FAULT)
+  {
+    return;
+  }
   Deinitialize(in_isr);
   service_.SetSpeed(speed);
   suspended_ = false;
-  if (enable_requested_.load(std::memory_order_acquire) != 0U && !detach_pending_)
+  if (enable_requested_.load(std::memory_order_acquire) != 0U &&
+      state_ != LifecycleState::STOPPING)
   {
     Initialize(in_isr);
   }
@@ -139,6 +144,10 @@ void DeviceCore::OnBusReset(bool in_isr, Speed speed)
 void DeviceCore::OnSuspend(bool in_isr)
 {
   UNUSED(in_isr);
+  if (state_ == LifecycleState::FAULT)
+  {
+    return;
+  }
   suspended_ = true;
   UpdateGate();
 }
@@ -146,119 +155,34 @@ void DeviceCore::OnSuspend(bool in_isr)
 void DeviceCore::OnResume(bool in_isr)
 {
   UNUSED(in_isr);
+  if (state_ == LifecycleState::FAULT)
+  {
+    return;
+  }
   suspended_ = false;
   UpdateGate();
 }
 
 void DeviceCore::OnDisconnect(bool in_isr)
 {
+  if (state_ == LifecycleState::FAULT)
+  {
+    return;
+  }
   Deinitialize(in_isr);
   suspended_ = false;
 }
 
 void DeviceCore::Start(bool in_isr)
 {
-  // 用单原子状态字协调 StartController() 与 Stop 的 owner 退场，避免阻塞等待或
-  // StartController()/StopController()/Deinitialize() 并发重叠。
-  // Coordinate StartController() and Stop's owner unwind via one atomic state so neither
-  // spins nor overlaps StartController() with AbortTransfer/Deinitialize/StopController.
-  uint32_t busy = stop_busy_.load(std::memory_order_acquire);
-  for (;;)
-  {
-    const uint32_t state = busy & STOP_STATE_MASK;
-    if (state == STOP_IDLE || state == STOP_QUEUED)
-    {
-      if (!stop_busy_.compare_exchange_weak(busy, START_ACTIVE, std::memory_order_acq_rel,
-                                            std::memory_order_acquire))
-      {
-        continue;
-      }
-      StartController(in_isr, false);
-      FinishStartBusy(in_isr);
-      return;
-    }
-    if (state == START_STOP_PENDING)
-    {
-      if (stop_busy_.compare_exchange_weak(busy, START_ACTIVE, std::memory_order_acq_rel,
-                                           std::memory_order_acquire))
-      {
-        return;
-      }
-      continue;
-    }
-    if (state == START_STOP_FAIL_PENDING)
-    {
-      if (stop_busy_.compare_exchange_weak(busy, START_FAIL_PENDING,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_acquire))
-      {
-        return;
-      }
-      continue;
-    }
-    if (state == STOP_ACTIVE || state == STOP_ACTIVE_STOP)
-    {
-      if (stop_busy_.compare_exchange_weak(busy, STOP_RESTART, std::memory_order_acq_rel,
-                                           std::memory_order_acquire))
-      {
-        return;
-      }
-      continue;
-    }
-    return;
-  }
+  running_requested_.store(INTENT_RUNNING, std::memory_order_release);
+  service_.Request(DeviceService::LIFECYCLE_EVENT, in_isr);
 }
 
 void DeviceCore::Stop(bool in_isr)
 {
-  uint32_t busy = stop_busy_.load(std::memory_order_acquire);
-  for (;;)
-  {
-    const uint32_t state = busy & STOP_STATE_MASK;
-    if (state == STOP_IDLE)
-    {
-      if (stop_busy_.compare_exchange_weak(busy, STOP_QUEUED | STOPPED_INTENT_BIT,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_acquire))
-      {
-        service_.Request(STOP_EVENT, in_isr);
-        return;
-      }
-      continue;
-    }
-    if (state == START_ACTIVE)
-    {
-      if (stop_busy_.compare_exchange_weak(busy, START_STOP_PENDING | STOPPED_INTENT_BIT,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_acquire))
-      {
-        return;
-      }
-      continue;
-    }
-    if (state == START_FAIL_PENDING)
-    {
-      if (stop_busy_.compare_exchange_weak(
-              busy, START_STOP_FAIL_PENDING | STOPPED_INTENT_BIT,
-              std::memory_order_acq_rel, std::memory_order_acquire))
-      {
-        return;
-      }
-      continue;
-    }
-    if (state == STOP_ACTIVE || state == STOP_RESTART)
-    {
-      if (stop_busy_.compare_exchange_weak(busy, STOP_ACTIVE_STOP | STOPPED_INTENT_BIT,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_acquire))
-      {
-        service_.Request(STOP_EVENT, in_isr);
-        return;
-      }
-      continue;
-    }
-    return;
-  }
+  running_requested_.store(INTENT_STOP_PENDING, std::memory_order_release);
+  service_.Request(DeviceService::LIFECYCLE_EVENT, in_isr);
 }
 
 void DeviceCore::OnStartOfFrame(bool in_isr, uint16_t frame, uint8_t microframe)
@@ -268,118 +192,40 @@ void DeviceCore::OnStartOfFrame(bool in_isr, uint16_t frame, uint8_t microframe)
 
 void DeviceCore::HandleDeviceEvents(bool in_isr, uint32_t events)
 {
-  if ((events & (DeviceService::STOP_FAILED_EVENT | RESET_RECOVERY_EVENT)) != 0U)
+  if (state_ != LifecycleState::FAULT)
   {
-    bool run_fail = false;
-    bool stop_detached = false;
-    uint32_t busy = stop_busy_.load(std::memory_order_acquire);
-    for (;;)
+    bool run_lifecycle =
+        (events & (DeviceService::LIFECYCLE_EVENT | DeviceService::STOPS_ENDED_EVENT)) !=
+            0U ||
+        state_ == LifecycleState::STOPPING;
+    if ((events & DeviceService::STOP_FAILED_EVENT) != 0U)
     {
-      const uint32_t state = busy & STOP_STATE_MASK;
-      const uint32_t intent = busy & STOPPED_INTENT_BIT;
-      if (state == START_ACTIVE)
+      if (state_ != LifecycleState::STOPPED || inited_)
       {
-        if (stop_busy_.compare_exchange_weak(busy, START_FAIL_PENDING | intent,
-                                             std::memory_order_acq_rel,
-                                             std::memory_order_acquire))
+        AbortTransfer(in_isr);
+        service_.WatchStops(false);
+        FinishHalt(in_isr);
+        if (state_ != LifecycleState::FAULT)
         {
-          break;
+          run_lifecycle = true;
         }
-        continue;
       }
-      if (state == START_STOP_PENDING)
-      {
-        if (stop_busy_.compare_exchange_weak(busy, START_STOP_FAIL_PENDING | intent,
-                                             std::memory_order_acq_rel,
-                                             std::memory_order_acquire))
-        {
-          break;
-        }
-        continue;
-      }
-      if (state == START_FAIL_PENDING || state == START_STOP_FAIL_PENDING)
-      {
-        break;
-      }
-      if (state == STOP_IDLE || state == STOP_QUEUED)
-      {
-        const bool want_detach = (state == STOP_QUEUED) || (intent != 0U);
-        if (stop_busy_.compare_exchange_weak(busy, STOP_ACTIVE | intent,
-                                             std::memory_order_acq_rel,
-                                             std::memory_order_acquire))
-        {
-          stop_detached = want_detach;
-          run_fail = true;
-          break;
-        }
-        continue;
-      }
-      stop_detached = (intent != 0U);
-      run_fail = true;
-      break;
     }
-    if (run_fail)
+    if (state_ != LifecycleState::FAULT && run_lifecycle)
     {
-      AbortTransfer(in_isr);
-      if (detach_pending_ || stop_detached)
+      AdvanceLifecycle(in_isr);
+    }
+    if (state_ != LifecycleState::FAULT && (events & ENABLE_EVENT) != 0U)
+    {
+      const bool enable = enable_requested_.load(std::memory_order_acquire) != 0U;
+      if (enable && !inited_ && state_ != LifecycleState::STOPPING)
       {
-        // 等断开、已排队 Stop() 或仍持停止意图时遇到停止失败：不重连，保持断开。
-        // A stop failed while awaiting detach, with Stop() queued or intent active: no
-        // re-attach, make the controller quiescent and keep it detached.
-        FinishDetach(in_isr);
+        Initialize(in_isr);
       }
-      else
+      else if (!enable && inited_)
       {
-        ResetController(in_isr);
-        // 复位后每个停止立即结束：被卡住的槽在这里变空闲，所有端点关闭。
-        // After the reset every stop ends at once: the stuck slot becomes free here and
-        // every endpoint is closed.
-        service_.CloseAllEndpoints(in_isr);
         Deinitialize(in_isr);
-        SettleStopBusy(in_isr);
       }
-    }
-  }
-  if ((events & STOP_EVENT) != 0U)
-  {
-    bool run_stop = false;
-    uint32_t busy = stop_busy_.load(std::memory_order_acquire);
-    while ((busy & STOP_STATE_MASK) == STOP_QUEUED ||
-           (busy & STOP_STATE_MASK) == STOP_ACTIVE_STOP)
-    {
-      if (stop_busy_.compare_exchange_weak(
-              busy, STOP_ACTIVE | (busy & STOPPED_INTENT_BIT), std::memory_order_acq_rel,
-              std::memory_order_acquire))
-      {
-        run_stop = true;
-        break;
-      }
-    }
-    if (run_stop && !detach_pending_)
-    {
-      // 按平常的路径收尾，不等总线：没有停稳的停止之后由后端结束。
-      // Wind up the ordinary way without waiting for the bus: a stop that is not
-      // quiescent is ended by the backend later.
-      AbortTransfer(in_isr);
-      Deinitialize(in_isr);
-      detach_pending_ = true;
-      service_.WatchStops(true);
-    }
-  }
-  if (detach_pending_ && !service_.AnyStopPending())
-  {
-    FinishDetach(in_isr);
-  }
-  if ((events & ENABLE_EVENT) != 0U)
-  {
-    const bool enable = enable_requested_.load(std::memory_order_acquire) != 0U;
-    if (enable && !inited_ && !detach_pending_)
-    {
-      Initialize(in_isr);
-    }
-    else if (!enable && inited_)
-    {
-      Deinitialize(in_isr);
     }
   }
   if ((events & DeviceClass::SERVICE_EVENT) != 0U)
@@ -388,103 +234,40 @@ void DeviceCore::HandleDeviceEvents(bool in_isr, uint32_t events)
   }
 }
 
-void DeviceCore::FinishDetach(bool in_isr)
+void DeviceCore::AdvanceLifecycle(bool in_isr)
 {
-  service_.WatchStops(false);
-  StopController(in_isr);
-  // 等断开期间的总线复位可能又打开了 EP0；控制器静止之后每个停止立即结束。
-  // A bus reset while the detach was awaited may have reopened EP0; with the controller
-  // quiescent every stop ends at once.
+  uint32_t pending = INTENT_STOP_PENDING;
+  if (running_requested_.compare_exchange_strong(
+          pending, INTENT_STOPPED, std::memory_order_acq_rel, std::memory_order_acquire))
+  {
+    if (state_ == LifecycleState::RUNNING ||
+        (state_ == LifecycleState::STOPPED && inited_))
+    {
+      Deinitialize(in_isr);
+      state_ = LifecycleState::STOPPING;
+      service_.WatchStops(true);
+    }
+  }
+  if (state_ == LifecycleState::STOPPING && !service_.AnyStopPending())
+  {
+    service_.WatchStops(false);
+    FinishHalt(in_isr);
+  }
+  if (state_ == LifecycleState::STOPPED &&
+      running_requested_.load(std::memory_order_acquire) == INTENT_RUNNING && CanAttach())
+  {
+    StartController(in_isr);
+    state_ = LifecycleState::RUNNING;
+  }
+}
+
+void DeviceCore::FinishHalt(bool in_isr)
+{
+  const HaltResult result = HaltController(in_isr);
+  state_ =
+      (result == HaltResult::FAULT) ? LifecycleState::FAULT : LifecycleState::STOPPED;
   service_.CloseAllEndpoints(in_isr);
   Deinitialize(in_isr);
-  detach_pending_ = false;
-  SettleStopBusy(in_isr);
-}
-
-void DeviceCore::SettleStopBusy(bool in_isr)
-{
-  uint32_t busy = stop_busy_.load(std::memory_order_acquire);
-  for (;;)
-  {
-    const uint32_t state = busy & STOP_STATE_MASK;
-    const uint32_t intent = busy & STOPPED_INTENT_BIT;
-    if (state == STOP_ACTIVE)
-    {
-      if (stop_busy_.compare_exchange_weak(busy, STOP_IDLE | intent,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_acquire))
-      {
-        return;
-      }
-      continue;
-    }
-    if (state == STOP_ACTIVE_STOP)
-    {
-      if (stop_busy_.compare_exchange_weak(busy, STOP_QUEUED | STOPPED_INTENT_BIT,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_acquire))
-      {
-        service_.Request(STOP_EVENT, in_isr);
-        return;
-      }
-      continue;
-    }
-    if (state == STOP_RESTART)
-    {
-      if (stop_busy_.compare_exchange_weak(busy, START_ACTIVE, std::memory_order_acq_rel,
-                                           std::memory_order_acquire))
-      {
-        StartController(in_isr, true);
-        FinishStartBusy(in_isr);
-        return;
-      }
-      continue;
-    }
-    return;
-  }
-}
-
-void DeviceCore::FinishStartBusy(bool in_isr)
-{
-  uint32_t done = stop_busy_.load(std::memory_order_acquire);
-  for (;;)
-  {
-    const uint32_t done_state = done & STOP_STATE_MASK;
-    if (done_state == START_ACTIVE)
-    {
-      if (stop_busy_.compare_exchange_weak(done, STOP_IDLE, std::memory_order_acq_rel,
-                                           std::memory_order_acquire))
-      {
-        return;
-      }
-    }
-    else if (done_state == START_STOP_PENDING)
-    {
-      if (stop_busy_.compare_exchange_weak(done, STOP_QUEUED | STOPPED_INTENT_BIT,
-                                           std::memory_order_acq_rel,
-                                           std::memory_order_acquire))
-      {
-        service_.Request(STOP_EVENT, in_isr);
-        return;
-      }
-    }
-    else if (done_state == START_FAIL_PENDING)
-    {
-      if (stop_busy_.compare_exchange_weak(done, STOP_IDLE, std::memory_order_acq_rel,
-                                           std::memory_order_acquire))
-      {
-        service_.Request(RESET_RECOVERY_EVENT, in_isr);
-        return;
-      }
-    }
-    else if (stop_busy_.compare_exchange_weak(done, STOP_QUEUED | STOPPED_INTENT_BIT,
-                                              std::memory_order_acq_rel,
-                                              std::memory_order_acquire))
-    {
-      service_.Request(STOP_EVENT | RESET_RECOVERY_EVENT, in_isr);
-      return;
-    }
-  }
 }
 
 void DeviceCore::Initialize(bool in_isr)

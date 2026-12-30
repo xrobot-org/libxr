@@ -60,9 +60,7 @@ class CDCUart : public CDCBase, public LibXR::UART
 {
  public:
   using LibXR::UART::Read;
-  using LibXR::UART::read_port_;
   using LibXR::UART::Write;
-  using LibXR::UART::write_port_;
 
   /**
    * @brief 构造 / Construct

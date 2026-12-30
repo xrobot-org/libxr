@@ -19,14 +19,12 @@ void TestStreamBackedPrintFailureKeepsPrefix()
   LibXR::WritePort& write = pipe.GetWritePort();
 
   uint8_t rx[sizeof(EXPECTED) - 1] = {0};
-  LibXR::ReadOperation read_op;
-  if (read(LibXR::RawData{rx, sizeof(rx)}, read_op) != LibXR::ErrorCode::OK)
+  if (!read(LibXR::RawData{rx, sizeof(rx)}).Ok())
   {
     Fail("stream-backed print failure read arm failed");
   }
 
-  LibXR::WriteOperation write_op;
-  LibXR::WritePort::Stream stream(&write, write_op);
+  LibXR::WritePort::Stream stream(&write);
   auto ec = LibXR::Print::Write(stream, PrefixThenBrokenFormat{});
   if (ec != LibXR::ErrorCode::STATE_ERR)
   {

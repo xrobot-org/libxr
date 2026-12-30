@@ -72,36 +72,7 @@ class CH32USBOtgFS : public USB::DeviceService,
                ConstRawData uid = {nullptr, 0},
                std::optional<uint8_t> irq_priority = std::nullopt);
 
-  /**
-   * @brief 开时钟、复位 SIE、使能中断和上拉，最后使能 USBFS 中断线 / Enable the clock,
-   *        reset the SIE, enable interrupts and the pull-up, then enable the USBFS line
-   * @note 调用者：应用（in_owner = false）或 SettleStopBusy 在 owner 内补调
-   *       （in_owner = true），见 DeviceCore::StartController。 / Caller: the
-   *       application (in_owner = false), or SettleStopBusy inside the owner
-   *       (in_owner = true); see DeviceCore::StartController.
-   * @note 不等待：断开时间未到时只记下"要接上"并使能中断线，见 detach_。
-   *       Never waits: while the detach time has not passed it only records "attach
-   *       wanted" and enables the line, see detach_.
-   */
-  void StartController(bool in_isr, bool in_owner) override;
-
-  /**
-   * @brief 断开总线并让控制器静止 / Detach from the bus and make the controller
-   *        quiescent
-   * @note 仅 owner，处理 Stop 的请求时调用，见 DeviceCore::StopController。与
-   *       ResetController 的前半相同，只是不再接上总线，并关掉控制器的中断源。
-   *       Owner only, called when the Stop request is served, see
-   *       DeviceCore::StopController. The same as the first half of ResetController,
-   *       except that the bus is not attached again and the controller's interrupt
-   *       sources are switched off.
-   */
-  void StopController(bool in_isr) override;
-
-  /**
-   * @brief 已启动的实例，供中断函数使用 / Started instance used by the interrupt handler
-   * @note 写：Start、Stop；读：USBFS_IRQHandler。 / Written by Start and Stop; read by
-   *       USBFS_IRQHandler.
-   */
+  /// 构造末尾发布的静态实例指针（供中断入口分派）/ Published instance for ISR dispatch
   static inline CH32USBOtgFS* self_ = nullptr;
 
  protected:
@@ -116,13 +87,12 @@ class CH32USBOtgFS : public USB::DeviceService,
   void SetAddress(uint8_t address, AddressStage stage) override;
   /// EP0 RX 置 ACK / EP0 RX to ACK
   void OnControlReady() override;
-  /**
-   * @brief 复位 SIE、断开总线，到点后 owner 重新接上 / Reset the SIE and detach; the
-   *        owner attaches again once the detach time has passed
-   * @note 只做前半段（HaltController、DetachTimer::OnHalted(true)），不等待。
-   *       First half only (HaltController, DetachTimer::OnHalted(true)); never waits.
-   */
-  void ResetController(bool in_isr) override;
+  /// 仅 owner：复位 SIE、使能中断和上拉 / Owner only: set up SIE and attach
+  void StartController(bool in_isr) override;
+  /// 仅 owner：断开、复位 SIE 并启动最短断开计时 / Owner only: detach, reset SIE, arm
+  USB::HaltResult HaltController(bool in_isr) override;
+  /// 仅 owner：最短断开时间是否已满足 / Owner only: whether minimum detach elapsed
+  bool CanAttach() const override { return detach_.Elapsed(); }
 
  private:
   /// 建端点、登记到端点池和设备服务 / Build the endpoints, register them with the pool
@@ -130,35 +100,13 @@ class CH32USBOtgFS : public USB::DeviceService,
   static USB::EndpointPool& AddEndpoints(CH32USBOtgFS& self,
                                          const std::initializer_list<RawData>& rx,
                                          const std::initializer_list<RawData>& tx);
-  /**
-   * @brief 断开总线，让硬件不再为任何端点工作，作废未结束的停止 / Detach, make the
-   *        hardware stop working for every endpoint and void the pending stops
-   * @note StopController 和 ResetController 共用。
-   *       Shared by StopController and ResetController.
-   */
-  void HaltController();
-  /**
-   * @brief 最短断开时间（5 ms）/ Minimum detach time (5 ms)
-   * @note HaltController 之后调用 OnHalted：ResetController 传 true，StopController 传
-   *       false，都立即返回。StartController 用 WantAttach：true 时就地 SetUpController
-   *       并接上拉，false 时只使能中断线。ServiceHardware 开头 BeginAttach 为 true 时做
-   *       后半段（SetUpController、接上拉、EndAttach）。断开期间（Detached()）不报告挂
-   *       起。时间按节拍计数（5 个 1 ms 节拍）。
-   *       OnHalted after HaltController: true from ResetController, false from
-   *       StopController; both return at once. StartController uses WantAttach: on true
-   *       it runs SetUpController and connects the pull-up in place, on false it only
-   *       enables the interrupt line. At the start of ServiceHardware, when BeginAttach
-   *       returns true, the second half runs (SetUpController, pull-up, EndAttach). While
-   *       detached (Detached()) no suspend is reported. The time is a tick count (5 ticks
-   *       of 1 ms).
-   */
+  /// 最短断开时间（5 ms）/ Minimum detach time (5 ms)
   USB::DetachTimer detach_{*this, 5U};
   /// 已向设备核心报告挂起（之后还没有报告恢复或复位）；仅 owner / A suspend was
   /// reported to the device core (no resume or reset since); owner only
   bool suspended_ = false;
-  std::optional<uint8_t> irq_priority_ = std::nullopt;
-  /// 控制器寄存器初始化，Start 和 ResetController 共用 / Controller register set-up
-  /// shared by Start and ResetController
+  /// 控制器寄存器初始化，由 StartController 调用 / Controller register set-up called by
+  /// StartController
   static void SetUpController();
   /// EP0 两个方向 NAK，下一包 DATA1；总线复位和 SETUP 时 / Both EP0 directions NAK,
   /// DATA1 next; on bus reset and SETUP
@@ -219,37 +167,7 @@ class CH32USBOtgHS : public USB::DeviceService,
                const Configs& configs, ConstRawData uid = {nullptr, 0},
                std::optional<uint8_t> irq_priority = std::nullopt);
 
-  /**
-   * @brief 开时钟、复位 SIE、以高速使能 DMA、中断和上拉，最后使能 USBHS 中断线
-   *        Enable the clock, reset the SIE, enable DMA, interrupts and the pull-up at
-   *        high speed, then enable the USBHS line
-   * @note 调用者：应用（in_owner = false）或 SettleStopBusy 在 owner 内补调
-   *       （in_owner = true），见 DeviceCore::StartController。 / Caller: the
-   *       application (in_owner = false), or SettleStopBusy inside the owner
-   *       (in_owner = true); see DeviceCore::StartController.
-   * @note 不等待：断开时间未到时只记下"要接上"并使能中断线，见 detach_。
-   *       Never waits: while the detach time has not passed it only records "attach
-   *       wanted" and enables the line, see detach_.
-   */
-  void StartController(bool in_isr, bool in_owner) override;
-
-  /**
-   * @brief 断开总线并让控制器静止 / Detach from the bus and make the controller
-   *        quiescent
-   * @note 仅 owner，处理 Stop 的请求时调用，见 DeviceCore::StopController。与
-   *       ResetController 的前半相同，只是不再接上总线，并关掉控制器的中断源。
-   *       Owner only, called when the Stop request is served, see
-   *       DeviceCore::StopController. The same as the first half of ResetController,
-   *       except that the bus is not attached again and the controller's interrupt
-   *       sources are switched off.
-   */
-  void StopController(bool in_isr) override;
-
-  /**
-   * @brief 已启动的实例，供中断函数使用 / Started instance used by the interrupt handler
-   * @note 写：Start、Stop；读：USBHS_IRQHandler。 / Written by Start and Stop; read by
-   *       USBHS_IRQHandler.
-   */
+  /// 构造末尾发布的静态实例指针（供中断入口分派）/ Published instance for ISR dispatch
   static inline CH32USBOtgHS* self_ = nullptr;
 
  protected:
@@ -264,13 +182,12 @@ class CH32USBOtgHS : public USB::DeviceService,
   void SetAddress(uint8_t address, AddressStage stage) override;
   /// EP0 RX 置 ACK / EP0 RX to ACK
   void OnControlReady() override;
-  /**
-   * @brief 复位 SIE、断开总线，到点后 owner 重新接上 / Reset the SIE and detach; the
-   *        owner attaches again once the detach time has passed
-   * @note 只做前半段（HaltController、DetachTimer::OnHalted(true)），不等待。
-   *       First half only (HaltController, DetachTimer::OnHalted(true)); never waits.
-   */
-  void ResetController(bool in_isr) override;
+  /// 仅 owner：复位 SIE、以高速使能 DMA、中断和上拉 / Owner only: set up SIE & attach
+  void StartController(bool in_isr) override;
+  /// 仅 owner：断开、复位 SIE 并启动最短断开计时 / Owner only: detach, reset SIE, arm
+  USB::HaltResult HaltController(bool in_isr) override;
+  /// 仅 owner：最短断开时间是否已满足 / Owner only: whether minimum detach elapsed
+  bool CanAttach() const override { return detach_.Elapsed(); }
 
  private:
   /// 建端点、登记到端点池和设备服务 / Build the endpoints, register them with the pool
@@ -278,31 +195,10 @@ class CH32USBOtgHS : public USB::DeviceService,
   static USB::EndpointPool& AddEndpoints(CH32USBOtgHS& self,
                                          const std::initializer_list<RawData>& rx,
                                          const std::initializer_list<RawData>& tx);
-  /**
-   * @brief 断开总线，让硬件不再为任何端点工作，作废未结束的停止 / Detach, make the
-   *        hardware stop working for every endpoint and void the pending stops
-   * @note StopController 和 ResetController 共用。
-   *       Shared by StopController and ResetController.
-   */
-  void HaltController();
-  /**
-   * @brief 最短断开时间（5 ms）/ Minimum detach time (5 ms)
-   * @note HaltController 之后调用 OnHalted：ResetController 传 true，StopController 传
-   *       false，都立即返回。StartController 用 WantAttach：true 时就地 SetUpController
-   *       并接上拉，false 时只使能中断线。ServiceHardware 开头 BeginAttach 为 true 时做
-   *       后半段（SetUpController、接上拉、EndAttach）。断开期间（Detached()）不报告挂
-   *       起。时间按节拍计数（5 个 1 ms 节拍）。
-   *       OnHalted after HaltController: true from ResetController, false from
-   *       StopController; both return at once. StartController uses WantAttach: on true
-   *       it runs SetUpController and connects the pull-up in place, on false it only
-   *       enables the interrupt line. At the start of ServiceHardware, when BeginAttach
-   *       returns true, the second half runs (SetUpController, pull-up, EndAttach). While
-   *       detached (Detached()) no suspend is reported. The time is a tick count (5 ticks
-   *       of 1 ms).
-   */
+  /// 最短断开时间（5 ms）/ Minimum detach time (5 ms)
   USB::DetachTimer detach_{*this, 5U};
-  /// 控制器寄存器初始化，Start 和 ResetController 共用 / Controller register set-up
-  /// shared by Start and ResetController
+  /// 控制器寄存器初始化，由 StartController 调用 / Controller register set-up called by
+  /// StartController
   static void SetUpController();
   /// SPEED_TYPE 给出的当前速度 / The current speed from SPEED_TYPE
   static USB::Speed ReadBusSpeed();
@@ -372,7 +268,6 @@ class CH32USBOtgHS : public USB::DeviceService,
    *       second reset.
    */
   bool setup_since_reset_ = false;
-  std::optional<uint8_t> irq_priority_ = std::nullopt;
 };
 
 #endif  // LIBXR_CH32_HAS_USBHS || defined(__DOXYGEN__)

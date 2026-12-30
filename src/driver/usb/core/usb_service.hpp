@@ -13,6 +13,15 @@ namespace LibXR::USB
 {
 
 /**
+ * @brief 控制器停机结果 / Outcome of halting a USB controller
+ */
+enum class HaltResult : uint8_t
+{
+  QUIESCENT,  ///< 控制器已断开并确认静止 / Controller detached and confirmed quiescent
+  FAULT       ///< 停机握手失败；锁存故障直至硬复位 / Halt handshake failed; fault latched
+};
+
+/**
  * @class DeviceService
  * @brief USB 设备的串行执行入口 / Serialized execution entry of a USB device
  *
@@ -44,31 +53,38 @@ class DeviceService
  public:
   /**
    * @brief 设备核心可用的事件位 / Event bits available to the device core
-   * @note 位 26 是 STOPS_ENDED_EVENT，27 是 POLL_EVENT，28-30 是本类的其他事件，31 属于
-   *       SerializedService。
-   *       Bit 26 is STOPS_ENDED_EVENT, 27 is POLL_EVENT, 28-30 are this class's other
-   *       events and 31 belongs to SerializedService.
+   * @note 位 25 是 LIFECYCLE_EVENT，26 是 STOPS_ENDED_EVENT，27 是 POLL_EVENT，28-30
+   *       是本类的其他事件，31 属于 SerializedService。
+   *       Bit 25 is LIFECYCLE_EVENT, 26 is STOPS_ENDED_EVENT, 27 is POLL_EVENT, 28-30
+   *       are this class's other events and 31 belongs to SerializedService.
    */
   static constexpr uint32_t DEVICE_EVENTS = (1U << 26U) - 1U;
+  /**
+   * @brief 生命周期状态需要重新检查 / Re-evaluate the device core lifecycle state
+   * @note 由 Start、Stop 与 DetachTimer 到期发布；只表示“重新检查”，不计次数。
+   *       Published by Start, Stop and DetachTimer expiration; means "re-check", not a
+   *       count.
+   */
+  static constexpr uint32_t LIFECYCLE_EVENT = 1U << 25U;
   /**
    * @brief 某个端点的停止失败 / An endpoint stop failed
    * @note 后端把某个未结束的停止报告为 TIMEOUT（或在自发停止失败时调用
    *       NotifyStopFailed()）：它在自己的上限内没有确认停稳。若无停止请求且控制器的
    *       HaltController() 成功，设备核心复位控制器（主机重新枚举）并调用
    *       CloseAllEndpoints() 释放槽；若控制器停机失败，则锁存
-   *       halt_failed_/controller_fault_ 并将未停稳的直驱 DMA 槽保留至硬件复位
-   *       （StopHardware() 返回 PENDING）；若已有停止请求或处于停止意图，则改走
-   *       FinishDetach() 断开并保持断开。停止的正常结束平时不通知设备核心，见
-   *       STOPS_ENDED_EVENT。
+   *       LifecycleState::FAULT 并将未停稳的直驱 DMA 槽保留至硬件复位
+   *       （StopHardware() 返回 PENDING）；若 running_requested_ != INTENT_RUNNING
+   *       则保持断开。
+   *       停止的正常结束平时不通知设备核心，见 STOPS_ENDED_EVENT。
    *       The backend reported a pending stop as TIMEOUT (or called NotifyStopFailed()
    *       on a backend-issued stop failure): it could not confirm quiescence within its
    *       bound. When no stop is requested and HaltController() succeeds, the device core
    *       resets the controller (re-enumeration) and calls CloseAllEndpoints() to free
-   *       slots; if halting fails, halt_failed_/controller_fault_ is latched and
+   *       slots; if halting fails, LifecycleState::FAULT is latched and
    *       stalled direct-DMA slots remain pinned (StopHardware() returns PENDING) until
-   *       hardware reset; when Stop() is queued or stopped intent is active,
-   *       FinishDetach() detaches and stays detached. Normal stop completion is not
-   *       signalled except through STOPS_ENDED_EVENT.
+   *       hardware reset; when running_requested_ != INTENT_RUNNING, the device stays
+   *       detached.
+   *       Normal stop completion is not signalled except through STOPS_ENDED_EVENT.
    */
   static constexpr uint32_t STOP_FAILED_EVENT = 1U << 28U;
   /**
@@ -126,11 +142,10 @@ class DeviceService
    *       With PendInterrupt it publishes, then pends the controller interrupt and the
    *       owner runs there; otherwise it tries to own in place. The handler may run
    *       before this returns.
-   * @note 一次请求的位可能在两轮里各出现一次（另一个 owner 在发布与本调用尝试成为 owner
-   *       之间先取走了它）。位只表示需要重新检查，不计次数。
-   *       The bits of one call may show up in two passes (another owner took them
-   *       between the publish and this call's attempt to own). A bit means "check
-   *       again", not a count.
+   * @note 无 Pend 回退经 SerializedService::Claim() 只认领仍待处理的位，不会重复发布
+   *       已被其他 owner 消费的事件位。
+   *       The no-pend fallback uses SerializedService::Claim() so bits already consumed
+   *       by another owner are not re-published.
    */
   void Request(uint32_t events, bool in_isr);
 
@@ -177,14 +192,15 @@ class DeviceService
   /**
    * @brief 控制器复位后关闭所有已登记端点 / Close every registered endpoint after a
    *        controller reset
-   * @note 调用者：设备核心，仅 owner，收到 STOP_FAILED_EVENT 并 ResetController 之后。
+   * @note 调用者：设备核心，仅 owner，在 HaltController 之后。
    *       每个端点：未结束或失败的停止经 StopHardware 结束，停稳后返回 ABORTED 并释放槽；
-   *       若硬件停机失败，仍返回 PENDING 的直驱 DMA 槽保留至硬复位；然后
-   * Close。包括已交回 端点池的端点和 EP0。 Caller: the device core, owner only, after
-   * STOP_FAILED_EVENT and ResetController. For each endpoint a pending or failed stop is
-   * queried via StopHardware; once halted it returns ABORTED and frees the slot, whereas
-   * a failed halt keeps direct-DMA slots pinned (PENDING) until hardware reset. Then
-   *       Close is called. Endpoints handed back to the pool and EP0 are included.
+   *       若硬件停机失败，仍返回 PENDING 的直驱 DMA 槽保留至硬复位；然后 Close。
+   *       包括已交回端点池的端点和 EP0。
+   *       Caller: the device core, owner only, after HaltController. For each endpoint a
+   *       pending or failed stop is queried via StopHardware; once halted it returns
+   *       ABORTED and frees the slot, whereas a failed halt keeps direct-DMA slots pinned
+   *       (PENDING) until hardware reset. Then Close is called. Endpoints handed back to
+   *       the pool and EP0 are included.
    */
   void CloseAllEndpoints(bool in_isr);
 
@@ -213,29 +229,25 @@ class DeviceService
    * @note 只在 owner 中调用，原因是控制器中断（HARDWARE_EVENT）或 RequestPoll
    *       （POLL_EVENT）。读状态、搬数据，并向核心报告完成和停止的结束
    *       （OnHardwareComplete）以及 SETUP；推进挂起的停止（查一次是否停稳、按节拍数判
-   *       超时）。处理完返回；只有控制器中断引起且 ShouldUnmaskAfterHardware() 返回 true
-   *       时核心随后开中断线。不等总线。
+   *       超时）。处理完返回；只有控制器中断引起时核心随后开中断线。不等总线。
    *       Called in the owner only, because of the controller interrupt
    *       (HARDWARE_EVENT) or RequestPoll (POLL_EVENT). Reads status, moves data and
    *       reports completions and the ends of stops (OnHardwareComplete) and SETUP to
    *       the core; advances pending stops (checks quiescence once, times them out by
    *       counted ticks). Returns when done; the core unmasks the line afterwards only
-   *       when the controller interrupt caused the call and ShouldUnmaskAfterHardware()
-   *       returns true. Never waits for the bus.
+   *       when the controller interrupt caused the call. Never waits for the bus.
    */
   virtual void ServiceHardware(bool in_isr) = 0;
 
-  /**
-   * @brief 本轮 HARDWARE_EVENT 之后是否解除中断线屏蔽 / Whether to unmask after
-   *        this HARDWARE_EVENT pass
-   * @return true：Serve() 在 ServiceHardware() 后解除屏蔽（默认）；false：硬件处理因外部
-   *         活跃条件（如 FSDev pre-owner / hold）被推迟，保留 OnControllerInterrupt() 的
-   *         屏蔽直到推迟方退出后再补服务并解除屏蔽。
-   *         true: Serve() unmasks after ServiceHardware() (default); false: hardware
-   *         servicing was deferred for an active pre-owner/hold frame, so keep the
-   *         mask until the active frame drains or re-pends.
-   */
-  virtual bool ShouldUnmaskAfterHardware() const { return true; }
+  /// 是否有待处理的非硬件软件事件 / Whether non-hardware software events are pending
+  bool HasPendingSoftwareWork() const
+  {
+    return service_.HasPendingEvents(HARDWARE_EVENT | POLL_EVENT);
+  }
+
+  /// 在控制器时钟关闭/保持期间仅运行软件事件，不触碰硬件或开线 / Run only software
+  /// events while the controller is held, without ServiceHardware or unmasking
+  void OnSoftwareInterrupt() { InvokeServe(LIFECYCLE_EVENT, true); }
 
   /**
    * @brief 节拍请求一轮 ServiceHardware（发布事件、挂起中断）/ The tick asks for one
@@ -247,12 +259,6 @@ class DeviceService
    *       on the tick, that is pending stops that end by time, and state that can only
    *       be read from a register (the frame number where the start-of-frame interrupt
    *       is not enabled, for instance).
-   * @note 新增用途：最短断开时间到点且要接上时（DetachTimer 的结果函数），owner 在这一轮
-   *       ServiceHardware 开头接上总线。断开期间控制器没有中断，这是唯一的唤醒。
-   *       Added purpose: when the minimum detach time has passed and an attach is wanted
-   *       (DetachTimer's result function), the owner attaches at the start of that
-   *       pass's ServiceHardware. A detached controller raises no interrupt, so this is
-   *       the only wake-up.
    * @note 调用者：后端自己持有的毫秒节拍对象（DriverAsyncCondition）的结果函数，在时基
    *       上下文里，后端需要时每个节拍一次。只发布 POLL_EVENT 并挂起控制器中断，不碰
    *       USB 寄存器；当前的 owner（控制器中断，或持有 owner 的线程）在它的下一轮以
@@ -268,49 +274,31 @@ class DeviceService
    *       otherwise the tick interrupt would own in place and class callbacks would run
    *       in the tick context. A backend without pend has no tick fallback and ends
    *       stops only on quiescence interrupts.
-   * @note 例外：没有 pend 的后端可以在线程里调用（in_isr 为 false），调用者就地成为
-   *       owner 做这一轮；ESP32 的定时器服务任务这样接上总线，见
-   *       ESP32USBDevice::detach_。在中断里调用仍然断言。
-   *       Exception: a backend without pend may call it in a thread (in_isr false), and
-   *       the caller owns in place for that pass; ESP32's timer service task attaches
-   *       the bus this way, see ESP32USBDevice::detach_. A call in an interrupt still
-   *       asserts.
    */
   void RequestPoll(bool in_isr);
 
   /**
    * @brief 在中断控制器屏蔽本控制器的中断线 / Mask this controller's line at the
    *        interrupt controller
-   * @note 由 OnControllerInterrupt 开头或在 owner 外的 StartController(in_isr, false)
-   *       期间调用。返回时屏蔽对任何核都已生效。不得改控制器自己的中断使能寄存器。
-   *       Called at the start of OnControllerInterrupt or during StartController(in_isr,
-   *       false) outside the owner. Effective for every core on return. Must not touch
-   *       the controller's own interrupt-enable registers.
-   * @note 例外（FSDEV）：D+ 被拉住、控制器时钟关着时，FSDev 后端在 Dispatch 里屏蔽自己
-   *       的中断线，断开时间到点时由节拍（DetachTimer 的结果函数，FSDevDevice::WakeHeld）
-   *       打开并挂起。原因：时钟关着时控制器的中断请求停在关时钟那一刻，可能一直有效；
-   *       STM32F103 实测，不屏蔽时中断线反复进入、优先级更低的节拍得不到运行，第 4 次
-   *       强制复位就再也没有接上；屏蔽后 70/70 次复位、30/30 次停止再启动都接上了。
-   *       Exception (FSDEV): while D+ is held with the controller clock off, the FSDev
-   *       backend masks its own line in Dispatch, and the tick (DetachTimer's result
-   *       function, FSDevDevice::WakeHeld) unmasks and pends it when the detach time has
-   *       passed. Reason: with the clock off the controller's interrupt request stays as
-   *       it was when the clock went off and may stay active; measured on an STM32F103,
-   *       without the mask the line kept entering, the lower-priority tick never ran and
-   *       the device never attached again from the 4th forced reset on; with the mask
-   *       70/70 resets and 30/30 stop-then-start cycles attached again.
+   * @note 由 OnControllerInterrupt 开头调用。返回时屏蔽对任何核都已生效。不得改控制器
+   *       自己的中断使能寄存器。
+   *       Called at the start of OnControllerInterrupt. Effective for every core on
+   *       return. Must not touch the controller's own interrupt-enable registers.
+   * @note 例外（FSDEV）：hw_held_ 为真、控制器时钟关着时，FSDev 后端在独立中断线
+   *       的 Dispatch 入口屏蔽自己的中断线，随后 WakeHeldOnPend() 在软件挂起后打开。
+   *       Exception (FSDEV): while hw_held_ with the controller clock off, the FSDev
+   *       backend masks a dedicated line at Dispatch entry and WakeHeldOnPend() unmasks
+   *       it after pending software work.
    */
   virtual void MaskInterrupt() = 0;
 
   /**
    * @brief 解除屏蔽 / Unmask
-   * @note 由 owner 处理完 HARDWARE_EVENT（Serve() 且 ShouldUnmaskAfterHardware() 为
-   *       true）后或 owner 外的 StartController(in_isr, false) 结束时调用；FSDEV 的推迟
-   *       与拉住 D+ 期间例外见 MaskInterrupt 及 TryCompleteHold。
-   *       Called by the owner after handling HARDWARE_EVENT (Serve() when
-   *       ShouldUnmaskAfterHardware() is true) or at the end of
-   *       StartController(in_isr, false) outside the owner; for FSDEV deferred/hold
-   *       exceptions see MaskInterrupt and TryCompleteHold.
+   * @note 由 owner 处理完 HARDWARE_EVENT 后调用；FSDEV 独立线在 hw_held_ 期间保持屏蔽，
+   *       直到 Start() / DetachTimer 到期经 WakeHeldOnPend() 或 StartController() 打开。
+   *       Called by the owner after handling HARDWARE_EVENT; a dedicated FSDEV line
+   *       stays masked while hw_held_ until Start() or DetachTimer expiry wakes it via
+   *       WakeHeldOnPend() or StartController() exits the hold.
    */
   virtual void UnmaskInterrupt() = 0;
 
@@ -331,7 +319,6 @@ class DeviceService
   friend class Endpoint;
   friend class SingleEndpoint;
   friend class PipelinedEndpoint;
-  friend class DetachTimer;
 
   /// SerializedService 中的硬件事件位 / Hardware event bit in the SerializedService
   static constexpr uint32_t HARDWARE_EVENT = 1U << 30U;
@@ -349,9 +336,11 @@ class DeviceService
    * @brief 非中断入口：发布，然后挂起中断或就地尝试成为 owner / Entry from outside the
    *        controller interrupt: publish, then pend or try to own in place
    * @param events 要发布的 SerializedService 事件位 / SerializedService bits to publish
-   * @note Request、RequestEndpoint 和 RequestPoll 共用。发布一定先于 PendInterrupt。
-   *       Shared by Request, RequestEndpoint and RequestPoll. Publishing always
-   *       precedes PendInterrupt.
+   * @note Request、RequestEndpoint 与 RequestPoll 共用；发布一定先于 PendInterrupt，
+   *       无 Pend 回退使用 Claim（POLL_EVENT 仍断言 !in_isr）。
+   *       Shared by Request, RequestEndpoint and RequestPoll; publishing precedes
+   *       PendInterrupt, and the no-pend fallback uses Claim (POLL_EVENT asserts
+   *       !in_isr).
    */
   void Enter(uint32_t events, bool in_isr);
 

@@ -1,5 +1,7 @@
 #include "read_port.hpp"
 
+#include "libxr_assert.hpp"
+
 using namespace LibXR;
 
 ReadPort::ReadPort(size_t buffer_size)
@@ -62,7 +64,7 @@ size_t ReadPort::Capacity() const
 
 bool ReadPort::Readable() const { return queue_data_ != nullptr; }
 
-bool ReadPort::TryClaimIdle()
+bool ReadPort::TryClaimIdle(uint32_t& out_prev_gen)
 {
   uint32_t observed = state_.load(std::memory_order_acquire);
   for (;;)
@@ -72,10 +74,16 @@ bool ReadPort::TryClaimIdle()
       return false;
     }
 
-    if (state_.compare_exchange_weak(observed, static_cast<uint32_t>(Phase::CLAIMED),
-                                     std::memory_order_acq_rel,
+    const uint32_t prev_gen = GetGen(observed);
+    // 准备期间保持 gen == 0，防止旧代次 CancelByGen 误命中；
+    // 未进入 PENDING 的快速路径不消耗 28 位票据。
+    // Keep gen == 0 during setup so stale CancelByGen cannot match and
+    // non-PENDING fast paths consume zero tickets.
+    const uint32_t desired = MakeState(0U, Phase::CLAIMED, false);
+    if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
                                      std::memory_order_acquire))
     {
+      out_prev_gen = prev_gen;
       return true;
     }
   }
@@ -91,8 +99,8 @@ void ReadPort::ReleaseClaimed([[maybe_unused]] bool in_isr)
   uint32_t observed = state_.load(std::memory_order_acquire);
   for (;;)
   {
-    DEV_ASSERT_FROM_CALLBACK(GetPhase(observed) == Phase::CLAIMED, in_isr);
-    const uint32_t desired = WithPhase(observed, Phase::IDLE);
+    DEV_ASSERT_FROM_CALLBACK(IsClaimedPhase(GetPhase(observed)), in_isr);
+    const uint32_t desired = MakeState(GetGen(observed), Phase::IDLE, HasEvent(observed));
     if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
                                      std::memory_order_acquire))
     {
@@ -101,37 +109,13 @@ void ReadPort::ReleaseClaimed([[maybe_unused]] bool in_isr)
   }
 }
 
-bool ReadPort::ClaimBlockCompletion()
+void ReadPort::ReleaseClaimedWithGen(uint32_t gen_to_keep, [[maybe_unused]] bool in_isr)
 {
   uint32_t observed = state_.load(std::memory_order_acquire);
   for (;;)
   {
-    const Phase phase = GetPhase(observed);
-    if (phase == Phase::BLOCK_CLAIMED)
-    {
-      return true;
-    }
-    if (phase != Phase::CLAIMED && phase != Phase::CLAIMED_WITH_WAITER)
-    {
-      return false;
-    }
-
-    const uint32_t desired = WithPhase(observed, Phase::BLOCK_CLAIMED);
-    if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
-                                     std::memory_order_acquire))
-    {
-      return true;
-    }
-  }
-}
-
-void ReadPort::ReleaseBlockCompletion([[maybe_unused]] bool in_isr)
-{
-  uint32_t observed = state_.load(std::memory_order_acquire);
-  for (;;)
-  {
-    DEV_ASSERT_FROM_CALLBACK(GetPhase(observed) == Phase::BLOCK_CLAIMED, in_isr);
-    const uint32_t desired = WithPhase(observed, Phase::IDLE);
+    DEV_ASSERT_FROM_CALLBACK(GetPhase(observed) == Phase::CLAIMED, in_isr);
+    const uint32_t desired = MakeState(gen_to_keep, Phase::IDLE, HasEvent(observed));
     if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
                                      std::memory_order_acquire))
     {
@@ -152,27 +136,26 @@ void ReadPort::NotifyDataAvailable(bool in_isr)
   ProcessPendingReads(in_isr);
 }
 
-ErrorCode ReadPort::operator()(RawData data, ReadOperation& op, bool in_isr)
+AsyncRequest ReadPort::operator()(RawData data, Callback<ErrorCode> done, bool in_isr)
 {
   if (!Readable())
   {
-    return ErrorCode::NOT_SUPPORT;
+    return AsyncRequest(ErrorCode::NOT_SUPPORT);
   }
 
-  if (!TryClaimIdle())
+  uint32_t prev_gen = 0U;
+  if (!TryClaimIdle(prev_gen))
   {
-    return ErrorCode::BUSY;
+    return AsyncRequest(ErrorCode::BUSY);
   }
-
-  const bool is_block = op.type == ReadOperation::OperationType::BLOCK;
 
   if (data.size_ != 0U)
   {
     ASSERT_FROM_CALLBACK(data.addr_ != nullptr, in_isr);
     if (data.size_ > Capacity())
     {
-      ReleaseClaimed(in_isr);
-      return ErrorCode::SIZE_ERR;
+      ReleaseClaimedWithGen(prev_gen, in_isr);
+      return AsyncRequest(ErrorCode::SIZE_ERR);
     }
   }
 
@@ -180,36 +163,35 @@ ErrorCode ReadPort::operator()(RawData data, ReadOperation& op, bool in_isr)
   {
     if (data.size_ != 0U)
     {
-      [[maybe_unused]] const auto pop_batch_result =
+      [[maybe_unused]] const auto pop_result =
           queue_data_->PopBatch(reinterpret_cast<uint8_t*>(data.addr_), data.size_);
-      DEV_ASSERT_FROM_CALLBACK(pop_batch_result == ErrorCode::OK, in_isr);
+      DEV_ASSERT_FROM_CALLBACK(pop_result == ErrorCode::OK, in_isr);
     }
 
-    Request completed{data, op};
-    ReleaseClaimed(in_isr);
+    ReleaseClaimedWithGen(prev_gen, in_isr);
     if (data.size_ != 0U)
     {
       OnReadQueueSpaceAvailable(in_isr);
     }
-    if (completed.op.type != ReadOperation::OperationType::BLOCK)
+    if (!done.Empty())
     {
-      completed.op.UpdateStatus(in_isr, ErrorCode::OK);
+      done.Run(in_isr, ErrorCode::OK);
     }
-    return ErrorCode::OK;
+    return AsyncRequest(ErrorCode::OK);
   }
 
-  info_ = Request{data, op};
-  info_.op.MarkAsRunning();
+  info_ = Request{data, done};
 
   for (;;)
   {
     uint32_t observed = state_.load(std::memory_order_acquire);
-    DEV_ASSERT_FROM_CALLBACK(GetPhase(observed) == Phase::CLAIMED, in_isr);
+    DEV_ASSERT_FROM_CALLBACK(
+        GetPhase(observed) == Phase::CLAIMED && GetGen(observed) == 0U, in_isr);
 
     if (HasEvent(observed))
     {
-      if (!state_.compare_exchange_weak(observed, static_cast<uint32_t>(Phase::CLAIMED),
-                                        std::memory_order_acq_rel,
+      const uint32_t cleared = MakeState(0U, Phase::CLAIMED, false);
+      if (!state_.compare_exchange_weak(observed, cleared, std::memory_order_acq_rel,
                                         std::memory_order_acquire))
       {
         continue;
@@ -217,27 +199,36 @@ ErrorCode ReadPort::operator()(RawData data, ReadOperation& op, bool in_isr)
 
       if (HasEnough(queue_data_->Size(), data.size_))
       {
-        if (info_.op.type == ReadOperation::OperationType::BLOCK)
+        if (data.size_ != 0U)
         {
-          CompleteClaimedBlock(in_isr);
-          return WaitForBlock(op);
+          [[maybe_unused]] const auto pop_result =
+              queue_data_->PopBatch(reinterpret_cast<uint8_t*>(data.addr_), data.size_);
+          DEV_ASSERT_FROM_CALLBACK(pop_result == ErrorCode::OK, in_isr);
         }
-        CompleteClaimedRead(in_isr);
-        return ErrorCode::OK;
+        ReleaseClaimedWithGen(prev_gen, in_isr);
+        if (data.size_ != 0U)
+        {
+          OnReadQueueSpaceAvailable(in_isr);
+        }
+        if (!done.Empty())
+        {
+          done.Run(in_isr, ErrorCode::OK);
+        }
+        return AsyncRequest(ErrorCode::OK);
       }
       continue;
     }
 
-    uint32_t expected = observed;
-    if (state_.compare_exchange_weak(expected, static_cast<uint32_t>(Phase::PENDING),
-                                     std::memory_order_acq_rel,
+    // 仅在真正挂起进入 PENDING 时发放新的 28 位代次号。
+    // Issue a 28-bit generation ticket ONLY when actually parking into PENDING.
+    const uint32_t live_gen = NextGen(prev_gen);
+    const uint32_t desired = MakeState(live_gen, Phase::PENDING, false);
+    if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
                                      std::memory_order_acquire))
     {
-      break;
+      return AsyncRequest(this, AsyncRequest::Kind::READ_PORT, live_gen);
     }
   }
-
-  return is_block ? WaitForBlock(op) : ErrorCode::OK;
 }
 
 void ReadPort::ProcessPendingReads(bool in_isr)
@@ -250,7 +241,8 @@ void ReadPort::ProcessPendingReads(bool in_isr)
       return;
     }
 
-    if (!state_.compare_exchange_weak(observed, static_cast<uint32_t>(Phase::CLAIMED),
+    const uint32_t gen = GetGen(observed);
+    if (!state_.compare_exchange_weak(observed, MakeState(gen, Phase::CLAIMED, false),
                                       std::memory_order_acq_rel,
                                       std::memory_order_acquire))
     {
@@ -263,22 +255,28 @@ void ReadPort::ProcessPendingReads(bool in_isr)
       {
         uint32_t current = state_.load(std::memory_order_acquire);
         const Phase current_phase = GetPhase(current);
-        if (current_phase == Phase::CLAIMED_WITH_WAITER)
+        DEV_ASSERT_FROM_CALLBACK(IsClaimedPhase(current_phase), in_isr);
+
+        if (current_phase == Phase::CLAIMED_ABORT ||
+            current_phase == Phase::CLAIMED_TIMEOUT)
         {
-          Semaphore* const waiter = info_.op.data.sem_info.sem;
-          DEV_ASSERT_FROM_CALLBACK(waiter != nullptr, in_isr);
-          const uint32_t desired = WithPhase(current, Phase::IDLE);
+          Callback<ErrorCode> done = info_.done;
+          const uint32_t desired =
+              MakeState(GetGen(current), Phase::IDLE, HasEvent(current));
           if (state_.compare_exchange_weak(current, desired, std::memory_order_acq_rel,
                                            std::memory_order_acquire))
           {
-            waiter->PostFromCallback(in_isr);
+            if (!done.Empty())
+            {
+              done.Run(in_isr, CancelError(current_phase));
+            }
             return;
           }
           continue;
         }
 
-        DEV_ASSERT_FROM_CALLBACK(current_phase == Phase::CLAIMED, in_isr);
-        const uint32_t desired = WithPhase(current, Phase::PENDING);
+        const uint32_t desired =
+            MakeState(GetGen(current), Phase::PENDING, HasEvent(current));
         if (state_.compare_exchange_weak(current, desired, std::memory_order_acq_rel,
                                          std::memory_order_acquire))
         {
@@ -292,14 +290,7 @@ void ReadPort::ProcessPendingReads(bool in_isr)
       continue;
     }
 
-    if (info_.op.type == ReadOperation::OperationType::BLOCK)
-    {
-      CompleteClaimedBlock(in_isr);
-    }
-    else
-    {
-      CompleteClaimedRead(in_isr);
-    }
+    CompleteClaimedRead(in_isr);
     return;
   }
 }
@@ -307,14 +298,12 @@ void ReadPort::ProcessPendingReads(bool in_isr)
 void ReadPort::CompleteClaimedRead(bool in_isr)
 {
   Request completed = info_;
-  DEV_ASSERT_FROM_CALLBACK(completed.op.type != ReadOperation::OperationType::BLOCK,
-                           in_isr);
 
   if (completed.data.size_ != 0U)
   {
-    [[maybe_unused]] const auto pop_batch_result = queue_data_->PopBatch(
+    [[maybe_unused]] const auto pop_result = queue_data_->PopBatch(
         reinterpret_cast<uint8_t*>(completed.data.addr_), completed.data.size_);
-    DEV_ASSERT_FROM_CALLBACK(pop_batch_result == ErrorCode::OK, in_isr);
+    DEV_ASSERT_FROM_CALLBACK(pop_result == ErrorCode::OK, in_isr);
   }
 
   ReleaseClaimed(in_isr);
@@ -322,81 +311,55 @@ void ReadPort::CompleteClaimedRead(bool in_isr)
   {
     OnReadQueueSpaceAvailable(in_isr);
   }
-  completed.op.UpdateStatus(in_isr, ErrorCode::OK);
+  if (!completed.done.Empty())
+  {
+    completed.done.Run(in_isr, ErrorCode::OK);
+  }
 }
 
-void ReadPort::CompleteClaimedBlock(bool in_isr)
+void ReadPort::CancelByGen(uint32_t target_gen, CancelReason reason, bool in_isr) noexcept
 {
-  Request completed = info_;
-  DEV_ASSERT_FROM_CALLBACK(completed.op.type == ReadOperation::OperationType::BLOCK,
-                           in_isr);
-  [[maybe_unused]] const auto claim_block_completion_result = ClaimBlockCompletion();
-  DEV_ASSERT_FROM_CALLBACK(claim_block_completion_result, in_isr);
-
-  if (completed.data.size_ != 0U)
+  if (target_gen == 0U)
   {
-    [[maybe_unused]] const auto pop_batch_result = queue_data_->PopBatch(
-        reinterpret_cast<uint8_t*>(completed.data.addr_), completed.data.size_);
-    DEV_ASSERT_FROM_CALLBACK(pop_batch_result == ErrorCode::OK, in_isr);
-    OnReadQueueSpaceAvailable(in_isr);
+    return;
   }
 
-  block_result_ = ErrorCode::OK;
-  completed.op.data.sem_info.sem->PostFromCallback(in_isr);
-}
-
-ErrorCode ReadPort::WaitForBlock(ReadOperation& op)
-{
-  ErrorCode wait_result = op.data.sem_info.sem->Wait(op.data.sem_info.timeout);
-  if (wait_result == ErrorCode::OK)
-  {
-    DEV_ASSERT(GetPhase(state_.load(std::memory_order_acquire)) == Phase::BLOCK_CLAIMED);
-    const ErrorCode result = block_result_;
-    ReleaseBlockCompletion(false);
-    return result;
-  }
-
+  const Phase cancel_phase = CancelPhase(reason);
+  uint32_t observed = state_.load(std::memory_order_acquire);
   for (;;)
   {
-    uint32_t observed = state_.load(std::memory_order_acquire);
     const Phase phase = GetPhase(observed);
+    if (GetGen(observed) != target_gen || phase == Phase::IDLE ||
+        phase == Phase::CLAIMED_ABORT || phase == Phase::CLAIMED_TIMEOUT)
+    {
+      return;
+    }
+
     if (phase == Phase::PENDING)
     {
-      const uint32_t desired = WithPhase(observed, Phase::IDLE);
+      const uint32_t desired = MakeState(target_gen, Phase::CLAIMED, HasEvent(observed));
       if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
                                        std::memory_order_acquire))
       {
-        return ErrorCode::TIMEOUT;
+        Callback<ErrorCode> done = info_.done;
+        ReleaseClaimed(in_isr);
+        if (!done.Empty())
+        {
+          done.Run(in_isr, CancelError(cancel_phase));
+        }
+        return;
       }
       continue;
     }
 
-    if (phase == Phase::CLAIMED)
+    DEV_ASSERT_FROM_CALLBACK(phase == Phase::CLAIMED, in_isr);
+    const uint32_t desired = MakeState(target_gen, cancel_phase, HasEvent(observed));
+    if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
+                                     std::memory_order_acquire))
     {
-      const uint32_t desired = WithPhase(observed, Phase::CLAIMED_WITH_WAITER);
-      if (state_.compare_exchange_weak(observed, desired, std::memory_order_acq_rel,
-                                       std::memory_order_acquire))
-      {
-        break;
-      }
-      continue;
+      return;
     }
-
-    DEV_ASSERT(phase == Phase::CLAIMED_WITH_WAITER || phase == Phase::BLOCK_CLAIMED);
-    break;
   }
-
-  Detail::WaitClaimedNotification(*op.data.sem_info.sem);
-  const Phase completed_phase = GetPhase(state_.load(std::memory_order_acquire));
-  if (completed_phase == Phase::IDLE)
-  {
-    return ErrorCode::TIMEOUT;
-  }
-
-  DEV_ASSERT(completed_phase == Phase::BLOCK_CLAIMED);
-  const ErrorCode result = block_result_;
-  ReleaseBlockCompletion(false);
-  return result;
 }
 
 ErrorCode ReadPort::ClearQueuedData(bool in_isr)
@@ -405,13 +368,15 @@ ErrorCode ReadPort::ClearQueuedData(bool in_isr)
   {
     return ErrorCode::NOT_SUPPORT;
   }
-  if (!TryClaimIdle())
+
+  uint32_t prev_gen = 0U;
+  if (!TryClaimIdle(prev_gen))
   {
     return ErrorCode::BUSY;
   }
 
   queue_data_->Reset();
-  ReleaseClaimed(in_isr);
+  ReleaseClaimedWithGen(prev_gen, in_isr);
   OnReadQueueSpaceAvailable(in_isr);
   return ErrorCode::OK;
 }

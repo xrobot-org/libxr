@@ -177,9 +177,6 @@ class DapLinkV2Framing
     }
   }
 
-  /// @brief 查询命令是否支持按内容判定长度 / Return whether command length can be
-  ///        scanned from content
-  bool IsScannableCommand(uint8_t id) const;
   /// @brief 解析批命令流中单条命令长度 / Parse length of one command inside a batch
   bool ParseQueuedCommandLength(const uint8_t* req, uint16_t avail,
                                 uint16_t& cmd_len) const;
@@ -225,6 +222,14 @@ class DapLinkV2Framing
                                  uint16_t& out_len);
 
  private:
+  /// @brief 按三态解析单条非批命令的长度 / Parse one non-batch command length in 3 states
+  DapCommandScan ScanSingleCommand(const uint8_t* req, uint16_t avail,
+                                   uint16_t& cmd_len) const;
+  /// @brief 按三态解析批命令容器及全部子命令边界 / Scan batch command container and
+  /// children
+  DapCommandScan ScanCommandBatch(const uint8_t* req, uint16_t avail,
+                                  uint16_t& total_len) const;
+
   static ErrorCode BuildInfoStringResponse(uint8_t cmd, const char* str, uint8_t* resp,
                                            uint16_t resp_cap, uint16_t& out_len);
   static ErrorCode BuildInfoU8Response(uint8_t cmd, uint8_t val, uint8_t* resp,

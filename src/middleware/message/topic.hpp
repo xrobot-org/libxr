@@ -944,9 +944,3 @@ class Topic
   }
 };
 }  // namespace LibXR
-
-#include "packet/packet.hpp"
-#include "server/server.hpp"
-#include "subscriber/async.hpp"
-#include "subscriber/callback.hpp"
-#include "subscriber/sync.hpp"

@@ -921,7 +921,7 @@ SPI::Prescaler CH32SPI::MapCH32PrescalerToEnum(uint16_t p)
 extern "C"
 {
 #if defined(SPI1)
-  void SPI1_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+  void SPI1_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
   void SPI1_IRQHandler(void)
   {
     auto* p = LibXR::CH32SPI::map_[ch32_spi_get_id(SPI1)];
@@ -933,7 +933,7 @@ extern "C"
 #endif
 
 #if defined(SPI2)
-  void SPI2_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+  void SPI2_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
   void SPI2_IRQHandler(void)
   {
     auto* p = LibXR::CH32SPI::map_[ch32_spi_get_id(SPI2)];
@@ -945,7 +945,7 @@ extern "C"
 #endif
 
 #if defined(SPI3)
-  void SPI3_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+  void SPI3_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
   void SPI3_IRQHandler(void)
   {
     auto* p = LibXR::CH32SPI::map_[ch32_spi_get_id(SPI3)];

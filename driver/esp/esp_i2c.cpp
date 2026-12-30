@@ -5,7 +5,12 @@
 #include "esp_clk_tree.h"
 #include "esp_private/periph_ctrl.h"
 #include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
+#include "hal/gpio_hal.h"
 #include "libxr_def.hpp"
+#if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S2
+#include "soc/dport_reg.h"
+#endif
 
 namespace LibXR
 {
@@ -35,7 +40,32 @@ inline void ResetBusRegisterAtomic(i2c_port_t port)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
 #endif
-  PERIPH_RCC_ATOMIC() { i2c_ll_reset_register(port); }
+  PERIPH_RCC_ATOMIC()
+  {
+#if CONFIG_IDF_TARGET_ESP32
+    // hal/esp32/include/hal/i2c_ll.h writes whole words to DPORT_PERIP_RST_EN_REG,
+    // which clobbers held reset bits of unrelated peripherals. Toggle only this I2C bit.
+    const uint32_t rst_mask = (port == I2C_NUM_0)
+                                  ? DPORT_I2C_EXT0_RST
+                                  : ((port == I2C_NUM_1) ? DPORT_I2C_EXT1_RST : 0U);
+    if (rst_mask != 0U)
+    {
+      DPORT_SET_PERI_REG_MASK(DPORT_PERIP_RST_EN_REG, rst_mask);
+      DPORT_CLEAR_PERI_REG_MASK(DPORT_PERIP_RST_EN_REG, rst_mask);
+    }
+#elif CONFIG_IDF_TARGET_ESP32S2
+    const uint32_t rst_mask = (port == I2C_NUM_0)
+                                  ? DPORT_I2C_EXT0_RST_M
+                                  : ((port == I2C_NUM_1) ? DPORT_I2C_EXT1_RST_M : 0U);
+    if (rst_mask != 0U)
+    {
+      SET_PERI_REG_MASK(DPORT_PERIP_RST_EN0_REG, rst_mask);
+      CLEAR_PERI_REG_MASK(DPORT_PERIP_RST_EN0_REG, rst_mask);
+    }
+#else
+    i2c_ll_reset_register(port);
+#endif
+  }
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
@@ -144,7 +174,11 @@ ErrorCode ESP32I2C::ApplyConfig()
 #endif
 
   source_clock_hz_ = source_clock_hz;
-  PERIPH_RCC_ATOMIC() { i2c_ll_set_source_clk(hal_.dev, I2C_CLK_SRC_DEFAULT); }
+  PERIPH_RCC_ATOMIC()
+  {
+    (void)__DECLARE_RCC_ATOMIC_ENV;
+    i2c_ll_set_source_clk(hal_.dev, I2C_CLK_SRC_DEFAULT);
+  }
   // ESP32's timing calculation compensates for the currently selected filter.
   i2c_ll_master_set_filter(hal_.dev, 7U);
   _i2c_hal_set_bus_timing(&hal_, static_cast<int>(config_.clock_speed),
@@ -576,10 +610,27 @@ void ESP32I2C::HandleInterrupt()
     i2c_hal_master_fsm_rst(&hal_);
     i2c_ll_update(hal_.dev);
 #if CONFIG_IDF_TARGET_ESP32
-    // Classic ESP32 lacks FSM_RST; reset the controller and re-apply config on error.
+    // Classic ESP32 lacks FSM_RST: first reset releases open-drain drivers; wait
+    // bounded pull-up rise time so un-reset does not sample SDA=0 and latch bus_busy.
     ResetBusRegisterAtomic(port_num_);
-    i2c_hal_init(&hal_, port_num_);
+    gpio_hal_context_t gpio_hal = {.dev = GPIO_HAL_GET_HW(0)};
+    const gpio_num_t scl_gpio = static_cast<gpio_num_t>(scl_pin_);
+    const gpio_num_t sda_gpio = static_cast<gpio_num_t>(sda_pin_);
+    for (uint32_t k = 0U; k < 20U; ++k)
+    {
+      if ((gpio_hal_get_level(&gpio_hal, scl_gpio) != 0) &&
+          (gpio_hal_get_level(&gpio_hal, sda_gpio) != 0))
+      {
+        break;
+      }
+      esp_rom_delay_us(1U);
+    }
+    ResetBusRegisterAtomic(port_num_);
+    _i2c_hal_init(&hal_, static_cast<int>(port_num_));
     i2c_hal_master_init(&hal_);
+    i2c_ll_enable_fifo_mode(hal_.dev, true);
+    i2c_ll_disable_intr_mask(hal_.dev, I2C_LL_INTR_MASK);
+    i2c_ll_clear_intr_mask(hal_.dev, I2C_LL_INTR_MASK);
     (void)ApplyConfig();
 #endif
     FinishAsync(true, ec);

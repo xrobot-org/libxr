@@ -24,20 +24,18 @@ class STM32OtgEndpoint;
  *        controller: registers, FIFOs and every endpoint object
  *
  * 设备核心在构造时就要用到 EP0，所以端点必须在它之前建好；本类作为设备的第一个基类，
- * 负责 core 初始化和建端点。不使用 PCD 句柄：构造时用临时句柄调用 CubeMX 生成的
- * HAL_PCD_MspInit()（时钟、引脚、NVIC），再用 LL 函数初始化 core。CubeMX 保持默认
- * 设置：链接时包装 HAL_PCD_Init() 和 HAL_PCD_IRQHandler()（stm32_usb_wrap.cpp）。
- * The device core needs EP0 at construction, so the endpoints are built before it; this
+ * 负责 core 初始化和建端点。运行期不使用 PCD 句柄：构造时调用一次 `HAL_PCD_MspInit()`
+ * 完成时钟、引脚和 NVIC 配置，再用寄存器与 LL 函数直接初始化 core。CubeMX 保持默认设置，
+ * 链接时包装 `HAL_PCD_Init()` 和 `HAL_PCD_IRQHandler()`（stm32_usb_wrap.cpp）。
+ * The device core needs EP0 at construction, so endpoints are built before it; this
  * class, the device's first base, initializes the core and builds the endpoints. No PCD
- * handle is used: the constructor calls the CubeMX-generated HAL_PCD_MspInit() (clocks,
- * pins, NVIC) through a temporary handle and initializes the core with the LL functions.
- * CubeMX keeps its default settings: the link wraps HAL_PCD_Init() and
- * HAL_PCD_IRQHandler() (stm32_usb_wrap.cpp).
+ * handle is used at run time: construction invokes `HAL_PCD_MspInit()` once for clocks,
+ * pins and NVIC, then initializes the core directly. CubeMX keeps its default settings
+ * while the link wraps `HAL_PCD_Init()` and `HAL_PCD_IRQHandler()` (stm32_usb_wrap.cpp).
  *
- * @note 构造之后寄存器只在设备的 owner 中访问（STM32USBOtgDevice 的 Start、Stop 例外，
- *       见其说明）。
- *       After construction the registers are touched only in the device's owner (except
- *       Start and Stop of STM32USBOtgDevice, see there).
+ * @note 构造之后控制器寄存器只在设备的 owner 中访问。
+ *       After construction the controller registers are accessed only in the device's
+ *       owner.
  */
 class STM32OtgController : public USB::EndpointPool
 {
@@ -150,8 +148,8 @@ class STM32OtgController : public USB::EndpointPool
    */
   void RequestGlobalOutNak();
 
-  /// 清中断状态、打开中断、接上总线；调用者：Start、ResetController / Clear status,
-  /// enable interrupts and attach; callers: Start, ResetController
+  /// 清中断状态、打开中断、接上总线；调用者：StartController / Clear status,
+  /// enable interrupts and attach; caller: StartController
   void Connect();
 
   USB_OTG_GlobalTypeDef* const core_;  ///< core 寄存器；构造时写 / Core registers
@@ -213,12 +211,16 @@ class STM32OtgController : public USB::EndpointPool
  *
  * 实现设备服务的四个入口：ServiceHardware、MaskInterrupt、UnmaskInterrupt、
  * PendInterrupt。PendInterrupt 置本控制器的 NVIC 挂起位，所以 owner 总在 OTG 中断里
- * 运行；屏蔽只用 NVIC 的本线，不关全部中断。端点停止是同步的，见 STM32OtgEndpoint。
+ * 运行；屏蔽只用 NVIC 的本线，不关全部中断。端点停止不在调用内等待总线，未立即停稳时返回
+ * PENDING（正常运行时由后续中断收尾；若 HaltController 未能停稳硬件则关闭控制器中断并保
+ * 持占用直至硬件复位），见 STM32OtgEndpoint。
  * Implements the four entries of the device service: ServiceHardware, MaskInterrupt,
  * UnmaskInterrupt, PendInterrupt. PendInterrupt sets this controller's NVIC pending bit,
  * so the owner always runs in the OTG interrupt; masking uses only this line at the
- * NVIC and never disables all interrupts. Endpoint stops are synchronous, see
- * STM32OtgEndpoint.
+ * NVIC and never disables all interrupts. Endpoint stops never spin on the bus,
+ * returning PENDING when not immediately quiescent (finished on interrupt during normal
+ * operation, or held with controller interrupts silenced until hardware reset if
+ * HaltController failed to quiesce hardware); see STM32OtgEndpoint.
  */
 class STM32USBOtgDevice : public STM32OtgController,
                           public USB::DeviceService,
@@ -233,31 +235,6 @@ class STM32USBOtgDevice : public STM32OtgController,
    *       OnControllerInterrupt once the device is constructed, otherwise clears GINT.
    */
   static void Dispatch(USB_OTG_GlobalTypeDef* core);
-
-  /**
-   * @brief 打开中断并接上总线 / Enable interrupts and attach to the bus
-   * @note 调用者：应用（in_owner = false）或在与 Stop 重叠时由 SettleStopBusy 在 owner
-   *       内补调（in_owner = true）。in_owner = false 时在 owner 之外写
-   * GINTSTS、GINTMSK、 GAHBCFG、DCTL 并期间屏蔽本中断线；in_owner = true 时不触碰
-   *       MaskInterrupt/UnmaskInterrupt（见 DeviceCore::StartController）。
-   *       Caller: the application (in_owner = false), or SettleStopBusy inside the owner
-   *       when overlapping an in-flight Stop (in_owner = true). Writes GINTSTS, GINTMSK,
-   *       GAHBCFG and DCTL; masks the line when in_owner = false and leaves IRQ mask
-   *       management alone when in_owner = true (see DeviceCore::StartController).
-   */
-  void StartController(bool in_isr, bool in_owner) override;
-
-  /**
-   * @brief 断开总线并让控制器静止 / Detach from the bus and make the controller
-   *        quiescent
-   * @note 仅 owner，处理 Stop 的请求时调用，见 DeviceCore::StopController。与
-   *       ResetController 的前半相同，只是不再接上总线，并关掉控制器的中断源。
-   *       Owner only, called when the Stop request is served, see
-   *       DeviceCore::StopController. The same as the first half of ResetController,
-   *       except that the bus is not attached again and the controller's interrupt
-   *       sources are switched off.
-   */
-  void StopController(bool in_isr) override;
 
  protected:
   /**
@@ -321,55 +298,28 @@ class STM32USBOtgDevice : public STM32OtgController,
   void SetAddress(uint8_t address, AddressStage stage) override;
   /// ArmSetup
   void OnControlReady() override;
-  /**
-   * @brief 断开、禁用可禁用端点、清空 FIFO，再接上总线 / Detach, disable disableable
-   *        endpoints, flush the FIFOs and attach again
-   * @note 停机成功时可禁用端点（IN 与非 EP0 OUT）的 EPENA 和 XFRC 都为 0，之后每个
-   *       StopHardware 立即返回 ABORTED；EP0 OUT 在硬件上不能禁用（RM0468 p.2736），仅置
-   *       SNAK 并保持 EPENA/STUPCNT（DMA 只写入专用 EP0 缓冲而不写入槽内存）。若
-   *       HaltController 失败则锁存 halt_failed_ 并保持断开至硬复位，未停稳的直驱 DMA 槽
-   *       继续钉住。成功时只做前半段（HaltController、detach_.OnHalted(true)），不等待；
-   *       断开保持 RESET_DETACH_MS 由 detach_ 按节拍计时，到点后 owner 接上（Connect），
-   *       主机才会复位总线。
-   *       When halting succeeds, disableable endpoints (IN and non-EP0 OUT) have EPENA ==
-   * 0 and XFRC == 0 so every later StopHardware returns ABORTED at once; EP0 OUT cannot
-   *       be disabled in hardware (RM0468 p.2736) and is placed in SNAK with
-   * EPENA/STUPCNT retained (safe for slots because EP0 OUT DMA targets the dedicated EP0
-   * buffer). If HaltController fails, halt_failed_ is latched and the controller stays
-   * detached until hardware reset while failed direct-DMA slots remain pinned. First half
-   * only (HaltController, detach_.OnHalted(true)), no wait; the detach lasts
-   *       RESET_DETACH_MS, counted on the tick by detach_, and the owner attaches once it
-   *       has passed (Connect), so that the host resets the bus.
-   */
-  void ResetController(bool in_isr) override;
+  /// 仅 owner：打开中断并接上总线 / Owner only: enable interrupts and attach
+  void StartController(bool in_isr) override;
+  /// 仅 owner：断开、停稳端点并启动最短断开计时 / Owner only: detach, quiesce and arm
+  /// the minimum detach timer
+  USB::HaltResult HaltController(bool in_isr) override;
+  /// 仅 owner：最短断开时间已满足 / Owner only: minimum detach time elapsed
+  bool CanAttach() const override { return detach_.Elapsed(); }
   /// @}
 
  private:
   static constexpr uint8_t MAX_DEVICES = 2;
-  /**
-   * @brief 断开总线，让硬件不再为任何端点工作，作废未结束的停止 / Detach, make the
-   *        hardware stop working for every endpoint and void the pending stops
-   * @note StopController 和 ResetController 共用；若未能停稳则锁存 halt_failed_。
-   *       Shared by StopController and ResetController; latches halt_failed_ on failure.
-   */
-  bool HaltController();
+  /// 断开总线，让硬件不再为任何端点工作；失败时锁存 halt_failed_ / Detach and quiesce
+  /// hardware; latches halt_failed_ on failure
+  bool HaltHardware();
   /// 最短断开时长（毫秒，节拍计数）/ Minimum detach time (ms, counted in ticks)
   static constexpr uint32_t RESET_DETACH_MS = 10U;
   /**
-   * @brief 最短断开时间 / Minimum detach time
-   * @note HaltController 之后调用 OnHalted：ResetController 传 true，StopController 传
-   *       false，都立即返回。StartController 用 WantAttach：true 时就地接上，false 时只
-   *       使能中断线。ServiceHardware 开头 BeginAttach 为 true 时做后半段（接上、
-   *       EndAttach）。
-   *       OnHalted after HaltController: true from ResetController, false from
-   *       StopController; both return at once. StartController uses WantAttach: on true
-   *       it attaches in place, on false it only enables the interrupt line. At the start
-   *       of ServiceHardware, when BeginAttach returns true, the second half runs and
-   * ends with EndAttach.
-   * @note HaltController 里的 Spin 循环（等 GINTSTS.GINAKEFF / BOUTNAKEFF、EPDISD、
-   *       FIFO 刷新、core 软复位）是芯片定上限的握手，不属于断开等待。
-   *       The Spin loops in HaltController (GINAKEFF / BOUTNAKEFF, EPDISD, FIFO flush,
-   *       core soft reset) are handshakes bounded by the chip, not the detach wait.
+   * @brief 最短断开计时 / Minimum detach timer
+   * @note `HaltController()` 停稳后启动；`HaltHardware()` 中的 `Spin` 仅用于与总线无关的
+   *       片内寄存器握手。
+   *       Armed by `HaltController()` once quiescent; `Spin` loops in `HaltHardware()`
+   *       cover chip-bounded register handshakes only.
    */
   USB::DetachTimer detach_{*this, RESET_DETACH_MS};
   /// DSTS.FNSOF 是 14 位，用作“没有”的值 / DSTS.FNSOF has 14 bits; the "none" value
@@ -444,32 +394,20 @@ class STM32USBOtgDevice : public STM32OtgController,
  * flush) run inside the call, bounded by HANDSHAKE_SPINS register reads (measured on an
  * STM32H723: EPDIS to EPDISD at most 0.33 µs, TX FIFO flush at most 0.45 µs).
  *
- * @note 停止，对应 Endpoint::StopHardware 的规则。
- *       停稳的证据：硬件的停稳事件（IN 是 INEPNE，OUT 是全局 OUT NAK 生效）和请求自己的
- *       XFRC。协议上界用帧起始计数：满 STOP_TIMEOUT_SOFS 个仍未确认才报 TIMEOUT。
- *       缺陷一，停稳的事件会丢：全局 OUT NAK 的“已生效”偶尔不来（STM32H723，FIFO 模式
- *       134 219 次请求里 4 次，DMA 模式也见到）。请求过了一帧仍未生效就撤销后重新
- *       请求；实测 FIFO 模式 8 次、DMA 模式 3 次，全部恢复。
- *       缺陷二，停止的手段影响别的端点：全局 OUT NAK 期间所有 OUT 端点回 NAK，主机会
- *       重发，不丢数据；但控制器丢掉这期间别的等时 OUT 端点的包（RM0468 p.2798），
- *       反复停止批量 OUT 的压力下实测丢 1.2%-3.6%。IN 的停止只影响本端点。
- *       另外两类在实测中没有出现。
- *       Stops, against the rules of Endpoint::StopHardware.
- *       Evidence of quiescence: the hardware's quiescence events (INEPNE for IN, global
- *       OUT NAK effective for OUT) and the request's own XFRC. The protocol bound is
- *       counted in starts of frame: TIMEOUT only when STOP_TIMEOUT_SOFS of them passed
- *       without confirmation.
- *       Flaw one, the quiescence event can be lost: the "effective" of global OUT NAK
- *       sometimes never comes (STM32H723: 4 of 134,219 requests in FIFO mode, seen in
- *       DMA mode as well). A request still not effective one frame later is withdrawn
- *       and made again; measured 8 times in FIFO mode and 3 times in DMA mode, all
- *       recovered.
- *       Flaw two, the means of stopping affects other endpoints: during global OUT NAK
- *       every OUT endpoint answers NAK, which the host retries without loss; but the
- *       controller drops the packets of other isochronous OUT endpoints meanwhile
- *       (RM0468 p.2798), measured as 1.2-3.6 % under repeated stops of a bulk OUT. A
- *       stop of an IN affects that endpoint only.
- *       The other two kinds did not show in the measurements.
+ * @note 停止契约（`Endpoint::StopHardware`）：停稳由 `INEPNE`（IN）、全局 OUT NAK 生效
+ *       （OUT）或请求自身 `XFRC` 确认，满 `STOP_TIMEOUT_SOFS` 个 SOF 仍未确认报
+ *       `TIMEOUT`。全局 OUT NAK 若跨一帧仍未生效（FIFO 模式下同时要求 RX FIFO 为空），则
+ *       撤销并重发；其生效窗口内控制端点仍接收 `SETUP`，非等时 OUT 数据包回 NAK 由主机重
+ *       发，等时 OUT 包则被控制器直接丢弃（RM0090 p.1361、RM0468 p.2798）。IN 停止仅影响
+ *       本端点。
+ *       Stop contract (`Endpoint::StopHardware`): quiescence is confirmed by `INEPNE`
+ *       (IN), global OUT NAK effective (OUT) or the request's `XFRC`, reporting
+ *       `TIMEOUT` after `STOP_TIMEOUT_SOFS` SOFs. A global OUT NAK still pending after
+ *       one frame (with an empty RX FIFO in FIFO mode) is withdrawn and reissued; while
+ *       active, `SETUP` packets are still accepted, non-isochronous OUT data packets
+ *       answer NAK for host retry, and isochronous OUT packets are dropped by the
+ *       controller (RM0090 p.1361, RM0468 p.2798). An IN stop affects its own endpoint
+ *       only.
  */
 class STM32OtgEndpoint : public USB::SingleEndpoint
 {

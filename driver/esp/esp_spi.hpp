@@ -45,10 +45,15 @@ class ESP32SPI : public SPI
    *               `double_buffer` is enabled, each half-buffer (`size / 2`) must also
    *               be non-zero and satisfy the alignment and size-multiple requirement).
    * @param config 初始 SPI 总线配置 / Initial SPI bus configuration.
-   * @param dma_enable_min_size 触发 DMA/IT 的最小字节阈值（仅按字节数阈值分流；低速 SCK
-   *                            下如需避免短传输轮询，可设为 `0`）/ Min transfer bytes for
-   *                            DMA/IT (byte-count threshold only; set to `0` on low-SCK
-   *                            buses to avoid polling transfers).
+   * @param dma_enable_min_size 轮询传输的最大字节数阈值（GDMA 芯片或 `enable_dma=false`
+   *                            时，长度不超过该值走轮询，超过该值优先走 DMA、否则走中断；
+   *                            `ESP32`/`ESP32-S2` 在 `enable_dma=true` 时，所有通过容量与
+   *                            DMA 上限检查的非零传输均走 DMA）/
+   *                            Polling transfer byte threshold (on GDMA targets or with
+   *                            DMA disabled, transfers of at most this size use polling,
+   *                            while larger transfers use DMA when available or
+   *                            interrupts otherwise; on `ESP32` and `ESP32-S2` with DMA
+   *                            enabled, all accepted non-zero transfers use DMA).
    * @param enable_dma 是否允许使用 DMA / Whether DMA mode is enabled.
    */
   ESP32SPI(spi_host_device_t host, int sclk_pin, int miso_pin, int mosi_pin,
@@ -108,11 +113,11 @@ class ESP32SPI : public SPI
 
   static ErrorCode FinalizeSyncResult(Callback callback, bool in_isr, ErrorCode ec);
 
-  ErrorCode ReturnAsyncStartResult(ErrorCode ec, bool started);
+  ErrorCode ReturnAsyncStartResult(ErrorCode ec, bool started, bool dma_active);
 
   ErrorCode StartAsyncTransfer(const uint8_t* tx, uint8_t* rx, size_t size,
                                bool enable_rx, RawData read_back, Callback callback,
-                               bool& started);
+                               bool& started, bool& dma_active);
 
   ErrorCode StartItTransfer(const uint8_t* tx, uint8_t* rx, size_t size, bool enable_rx,
                             RawData read_back, Callback callback);

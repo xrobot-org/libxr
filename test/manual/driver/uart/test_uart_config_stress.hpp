@@ -11,6 +11,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 
 #include "test_uart.hpp"
@@ -21,6 +22,26 @@
 
 namespace LibXR::Test
 {
+/**
+ * @brief 调用方常驻持有的 UART 配置压力测试同步上下文（避免栈上析构信号量及多任务串轮）
+ *        Caller-retained synchronization state for UART concurrent configuration stress.
+ */
+struct UARTConfigStressSync
+{
+  UARTTestSync io;
+#if !defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
+  Semaphore round_start{0};
+  Semaphore round_done{0};
+#endif
+
+  explicit UARTConfigStressSync(UART& uart) : io(uart) {}
+
+  UARTConfigStressSync(const UARTConfigStressSync&) = delete;
+  UARTConfigStressSync& operator=(const UARTConfigStressSync&) = delete;
+  UARTConfigStressSync(UARTConfigStressSync&&) = delete;
+  UARTConfigStressSync& operator=(UARTConfigStressSync&&) = delete;
+};
+
 /** @brief 压力阶段的观测计数 / Observed counts from the stress phase. */
 struct UARTConfigStressResult
 {
@@ -44,8 +65,8 @@ struct UARTConfigStressResult
  *      tx/rx are separate equal-size work RAM meeting backend requirements and both
  *      port capacities. They must not overlap active backend buffers.
  * @param uart 已初始化的串口 / Initialized UART.
- * @param semaphore 调用方保留的 BLOCK 完成信号量 / Caller-retained semaphore for BLOCK
- * completion.
+ * @param sync 调用方常驻保留的压力测试同步上下文（绑定该 uart 实例） / Caller-retained
+ *        stress synchronization state bound to `uart`.
  * @param tx 发送工作区，其大小为每包长度 / TX work buffer; its size is the packet length.
  * @param rx 接收工作区 / RX work buffer.
  * @param configs 每轮轮换起点的合法配置列表，尝试间隔 1 ms / Legal configurations tried
@@ -69,34 +90,41 @@ struct UARTConfigStressResult
  * passes before return.
  */
 inline UARTConfigStressResult TestUARTConfigStress(
-    UART& uart, Semaphore& semaphore, RawData tx, RawData rx,
+    UART& uart, UARTConfigStressSync& sync, RawData tx, RawData rx,
     std::initializer_list<UART::Configuration> configs, UART::Configuration stable_config,
     uint32_t quiet_ms, size_t stack_depth,
     Thread::Priority priority = Thread::Priority::MEDIUM, uint32_t timeout_ms = 1000,
     uint32_t iterations = 100)
 {
+  TEST_ASSERT(sync.io.owner == &uart);
 #if !defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
   TEST_ASSERT(stack_depth > 0U);
 #else
   UNUSED(stack_depth);
   UNUSED(priority);
 #endif
-  TEST_ASSERT(iterations > 0 && configs.size() > 0 &&
+  TEST_ASSERT(iterations > 0U && configs.size() > 0U &&
               configs.size() <= UINT32_MAX / iterations);
-  TEST_ASSERT(timeout_ms > 0 && timeout_ms < UINT32_MAX / 2U);
-  TEST_ASSERT(quiet_ms > 0 && quiet_ms < UINT32_MAX / 2U && stable_config.data_bits == 8);
-  TEST_ASSERT(uart.read_port_ && uart.write_port_);
-  TEST_ASSERT(uart.read_port_->Readable() && uart.write_port_->Writable());
-  TEST_ASSERT(tx.addr_ && rx.addr_ && tx.size_ > 0 && tx.size_ == rx.size_);
-  TEST_ASSERT(tx.size_ <= uart.read_port_->Capacity() &&
-              tx.size_ <= uart.write_port_->Capacity());
+  TEST_ASSERT(timeout_ms > 0U && timeout_ms < UINT32_MAX / 2U);
+  TEST_ASSERT(quiet_ms > 0U && quiet_ms < UINT32_MAX / 2U &&
+              stable_config.data_bits == 8U);
+  TEST_ASSERT(uart.Read.Port() != nullptr && uart.Write.Port() != nullptr);
+  TEST_ASSERT(uart.Read->Readable() && uart.Write->Writable());
+  TEST_ASSERT(tx.addr_ != nullptr && rx.addr_ != nullptr && tx.size_ > 0U &&
+              tx.size_ == rx.size_);
+  TEST_ASSERT(tx.size_ <= uart.Read->Capacity() && tx.size_ <= uart.Write->Capacity());
   const auto tx_begin = reinterpret_cast<uintptr_t>(tx.addr_);
   const auto rx_begin = reinterpret_cast<uintptr_t>(rx.addr_);
   TEST_ASSERT(tx_begin >= rx_begin ? tx_begin - rx_begin >= rx.size_
                                    : rx_begin - tx_begin >= tx.size_);
-  TEST_ASSERT(uart.read_port_->Size() == 0);
+  TEST_ASSERT(uart.Read->Size() == 0U);
   TEST_ASSERT(uart.SetConfig(stable_config) == ErrorCode::OK);
   Thread::Sleep(quiet_ms);
+
+#if !defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
+  TEST_ASSERT(sync.round_start.Wait(0U) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(sync.round_done.Wait(0U) == ErrorCode::TIMEOUT);
+#endif
 
   struct Context
   {
@@ -110,8 +138,8 @@ inline UARTConfigStressResult TestUARTConfigStress(
 #if defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
     std::atomic<uint32_t> step_pending{0};
 #else
-    Semaphore round_start{0};
-    Semaphore round_done{0};
+    Semaphore& round_start;
+    Semaphore& round_done;
     std::atomic<uint32_t> done{0};
 #endif
 
@@ -135,7 +163,12 @@ inline UARTConfigStressResult TestUARTConfigStress(
         Thread::Sleep(1);
       }
     }
+#if defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
   } context{uart, configs, {}, 0, timeout_ms, iterations};
+#else
+  } context{uart, configs, {},  0,   timeout_ms,       iterations,
+            {0},  {0},     {0}, {0}, sync.round_start, sync.round_done};
+#endif
 
 #if defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
   static std::atomic<Context*> active_context{nullptr};
@@ -186,20 +219,19 @@ inline UARTConfigStressResult TestUARTConfigStress(
       "xr_uart_stress", stack_depth, priority);
 #endif
 
-  auto callback = WriteOperation::Callback::Create(
+  auto callback = Callback<ErrorCode>::Create(
       [](bool, Context* self, ErrorCode ec)
       {
         if (ec == ErrorCode::FAILED)
-          self->tx_failed.fetch_add(1, std::memory_order_relaxed);
+          self->tx_failed.fetch_add(1U, std::memory_order_relaxed);
         else if (ec != ErrorCode::OK)
-          self->bad_result.store(1, std::memory_order_relaxed);
+          self->bad_result.store(1U, std::memory_order_relaxed);
         // 最后一次访问上下文才发布计数，ISR 不打印或断言。
         // Publish on the last context access; no logging or assertions in ISR.
-        self->tx_calls.fetch_add(1, std::memory_order_release);
+        self->tx_calls.fetch_add(1U, std::memory_order_release);
       },
       &context);
-  WriteOperation write(callback);
-  ReadOperation read(semaphore, timeout_ms);
+  const auto timeout = std::chrono::milliseconds(timeout_ms);
   auto wait_until = [&](auto finished)
   {
     const uint32_t start = Thread::GetTime();
@@ -213,14 +245,14 @@ inline UARTConfigStressResult TestUARTConfigStress(
   {
     const uint32_t calls = context.tx_calls.load(std::memory_order_acquire);
     TEST_ASSERT(calls <= context.result.write_ok);
-    TEST_ASSERT(context.bad_result.load(std::memory_order_relaxed) == 0);
+    TEST_ASSERT(context.bad_result.load(std::memory_order_relaxed) == 0U);
     return calls == context.result.write_ok;
   };
   for (uint32_t round = 0; round < iterations; ++round)
   {
     auto* sent = static_cast<uint8_t*>(tx.addr_);
     for (size_t i = 0; i < tx.size_; ++i) sent[i] = (i * 37U + round) & 0x7FU;
-    const auto written = uart.Write({tx.addr_, tx.size_}, write);
+    const auto written = uart.Write({tx.addr_, tx.size_}, callback);
     TEST_ASSERT(written == ErrorCode::OK || written == ErrorCode::BUSY ||
                 written == ErrorCode::FULL);
     if (written == ErrorCode::OK)
@@ -228,9 +260,9 @@ inline UARTConfigStressResult TestUARTConfigStress(
     else
       ++context.result.write_rejected;
     // 轮换起点，避免总由同一配置占住唯一待处理槽；先唤醒协作任务再置 reading=1 包围
-    // uart.Read()，不引入额外睡眠假设。
+    // read_sync()，不引入额外睡眠假设。
     // Rotate the first attempt; wake the helper before setting reading=1 around
-    // uart.Read() without extra sleep heuristics.
+    // read_sync() without extra sleep heuristics.
     context.first_config = round % configs.size();
 #if defined(LIBXR_NOT_SUPPORT_MUTI_THREAD)
     context.step_pending.store(1U, std::memory_order_release);
@@ -238,7 +270,7 @@ inline UARTConfigStressResult TestUARTConfigStress(
     context.round_start.Post();
 #endif
     context.reading.store(1U, std::memory_order_release);
-    const auto received = uart.Read(rx, read);
+    const auto received = sync.io.read.WithTimeout(timeout, rx);
     context.reading.store(0U, std::memory_order_release);
     TEST_ASSERT(received == ErrorCode::OK || received == ErrorCode::TIMEOUT);
     if (received == ErrorCode::OK)
@@ -261,8 +293,8 @@ inline UARTConfigStressResult TestUARTConfigStress(
 #else
   wait_until([&]() { return context.done.load(std::memory_order_acquire) != 0U; });
 #endif
-  TEST_ASSERT(context.result.config_ok > 0 && context.result.during_read > 0 &&
-              context.result.write_ok > 0);
+  TEST_ASSERT(context.result.config_ok > 0U && context.result.during_read > 0U &&
+              context.result.write_ok > 0U);
   wait_until(
       [&]()
       {
@@ -273,8 +305,8 @@ inline UARTConfigStressResult TestUARTConfigStress(
   // 所有请求已结束，再等线路排空，最后丢弃切换期间的接收残留。
   // After request completion, wait for wire drain before discarding switching residue.
   Thread::Sleep(quiet_ms);
-  TEST_ASSERT(uart.read_port_->ClearQueuedData() == ErrorCode::OK);
-  TestUARTLoopback(uart, semaphore, tx, rx, {tx.size_}, timeout_ms, 1);
+  TEST_ASSERT(uart.Read->ClearQueuedData() == ErrorCode::OK);
+  TestUARTLoopback(uart, sync.io, tx, rx, {tx.size_}, timeout_ms, 1);
   TEST_ASSERT(check_tx());
   context.result.write_failed = context.tx_failed.load(std::memory_order_relaxed);
   return context.result;

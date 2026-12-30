@@ -111,6 +111,28 @@ class CheckArchitectureTests(unittest.TestCase):
 
     def test_rule4_no_narrow_atomic(self) -> None:
         self.write(
+            "driver/linux/host_atom.hpp",
+            "#include <atomic>\n"
+            "std::atomic<bool> host_ok_bool{false};\n"
+            "std::atomic<uint8_t> host_ok_u8{0};\n"
+            "std::atomic_flag host_ok_flag = ATOMIC_FLAG_INIT;\n",
+        )
+        self.write(
+            "system/webots/host_atom.hpp",
+            "#include <atomic>\n"
+            "std::atomic_flag webots_ok_flag = ATOMIC_FLAG_INIT;\n",
+        )
+        self.write(
+            "driver/hpm/mcu_atom.hpp",
+            "#include <atomic>\n"
+            "std::atomic_flag mcu_bad_flag = ATOMIC_FLAG_INIT;\n",
+        )
+        self.write(
+            "system/freertos/rtos_atom.hpp",
+            "#include <atomic>\n"
+            "std::atomic<bool> rtos_bad_bool{false};\n",
+        )
+        self.write(
             "src/core/atom.hpp",
             "#include <atomic>\n"
             'const char* s = "std::atomic<bool>";\n'
@@ -132,6 +154,7 @@ class CheckArchitectureTests(unittest.TestCase):
         self.assertEqual(
             self.keys(),
             {
+                ("no-narrow-atomic", "driver/hpm/mcu_atom.hpp", "std::atomic_flag"): 1,
                 ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic<bool>"): 2,
                 ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic<char8_t>"): 1,
                 ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic<char>"): 1,
@@ -140,6 +163,7 @@ class CheckArchitectureTests(unittest.TestCase):
                 ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic_ref<const short unsigned int>"): 1,
                 ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic_ref<volatile uint8_t>"): 1,
                 ("no-narrow-atomic", "src/core/atom.hpp", "std::atomic_uint16_t"): 1,
+                ("no-narrow-atomic", "system/freertos/rtos_atom.hpp", "std::atomic<bool>"): 1,
             },
         )
 

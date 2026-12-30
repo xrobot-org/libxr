@@ -83,6 +83,10 @@ inline void ClearDmaEnableBits(spi_dev_t* hw)
 {
   spi_ll_dma_rx_enable(hw, false);
   spi_ll_dma_tx_enable(hw, false);
+#if CONFIG_IDF_TARGET_ESP32S2
+  spi_dma_ll_rx_disable(hw);
+  spi_dma_ll_tx_disable(hw);
+#endif
 }
 
 bool ApplySpiConfigBounded(spi_dev_t* hw)
@@ -607,8 +611,15 @@ ErrorCode ESP32SPI::SetConfig(SPI::Configuration config)
 
 bool ESP32SPI::CanUseDma(size_t size) const
 {
-  return dma_requested_ && dma_enabled_ && (dma_ctx_ != nullptr) &&
-         (size > dma_enable_min_size_) && (size <= dma_max_transfer_bytes_);
+#if SOC_GDMA_SUPPORTED
+  const bool above_threshold = (size > dma_enable_min_size_);
+#else
+  // Classic ESP32 / ESP32-S2 bind SPI_DMA permanently when DMA is enabled;
+  // mixing CPU buffer writes (W0..W15) desynchronizes the SPI_DMA FIFO.
+  const bool above_threshold = (size > 0U);
+#endif
+  return dma_requested_ && dma_enabled_ && (dma_ctx_ != nullptr) && above_threshold &&
+         (size <= dma_max_transfer_bytes_);
 }
 
 ErrorCode ESP32SPI::EnsureReadyAndAcquire()
@@ -630,18 +641,27 @@ ErrorCode ESP32SPI::FinalizeSyncResult(Callback callback, bool in_isr, ErrorCode
   return ErrorCode::OK;
 }
 
-ErrorCode ESP32SPI::ReturnAsyncStartResult(ErrorCode ec, bool started)
+ErrorCode ESP32SPI::ReturnAsyncStartResult(ErrorCode ec, bool started, bool dma_active)
 {
   if (!started)
   {
-    if (auto* ctx = ToDmaCtx(dma_ctx_))
+    if (dma_active)
     {
+      if (auto* ctx = ToDmaCtx(dma_ctx_))
+      {
 #if SOC_GDMA_SUPPORTED
-      (void)gdma_stop(ctx->rx_dma_chan);
-      (void)gdma_stop(ctx->tx_dma_chan);
+        (void)gdma_stop(ctx->rx_dma_chan);
+        (void)gdma_stop(ctx->tx_dma_chan);
 #endif
-      (void)DmaReset(ctx->rx_dma_chan);
-      (void)DmaReset(ctx->tx_dma_chan);
+        (void)DmaReset(ctx->rx_dma_chan);
+        (void)DmaReset(ctx->tx_dma_chan);
+#if CONFIG_IDF_TARGET_ESP32
+        if (dma_enabled_)
+        {
+          spicommon_dmaworkaround_idle(ctx->tx_dma_chan.chan_id);
+        }
+#endif
+      }
     }
     spi_ll_disable_int(hw_);
     spi_ll_clear_int_stat(hw_);
@@ -672,9 +692,10 @@ void ESP32SPI::ConfigureTransferRegisters(size_t size)
 
 ErrorCode ESP32SPI::StartAsyncTransfer(const uint8_t* tx, uint8_t* rx, size_t size,
                                        bool enable_rx, RawData read_back,
-                                       Callback callback, bool& started)
+                                       Callback callback, bool& started, bool& dma_active)
 {
   started = false;
+  dma_active = false;
 
   if (!CanUseDma(size))
   {
@@ -690,6 +711,13 @@ ErrorCode ESP32SPI::StartAsyncTransfer(const uint8_t* tx, uint8_t* rx, size_t si
   {
     return ErrorCode::INIT_ERR;
   }
+
+  dma_active = true;
+#if CONFIG_IDF_TARGET_ESP32
+  // Mark channel active before touching shared Classic ESP32 SPI_DMA registers so
+  // a concurrent controller reset defers until this channel becomes idle.
+  spicommon_dmaworkaround_transfer_active(ctx->tx_dma_chan.chan_id);
+#endif
 
   const bool rx_enabled = enable_rx && (rx != nullptr);
   ConfigureTransferRegisters(size);
@@ -745,10 +773,6 @@ ErrorCode ESP32SPI::StartAsyncTransfer(const uint8_t* tx, uint8_t* rx, size_t si
   {
     return ErrorCode::INIT_ERR;
   }
-
-#if CONFIG_IDF_TARGET_ESP32
-  spicommon_dmaworkaround_transfer_active(ctx->tx_dma_chan.chan_id);
-#endif
 
   completion_ = callback;
   read_back_ = read_back;
@@ -981,15 +1005,24 @@ ErrorCode ESP32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
     Memory::FastSet(tx_ptr + write_data.size_, 0x00, need - write_data.size_);
   }
 
+  if (CanUseDma(need))
+  {
+    bool started = false;
+    bool dma_active = false;
+    const ErrorCode ec =
+        StartAsyncTransfer(tx_ptr, static_cast<uint8_t*>(rx.addr_), need, true, read_data,
+                           callback, started, dma_active);
+    return ReturnAsyncStartResult(ec, started, dma_active);
+  }
+#if !SOC_GDMA_SUPPORTED
+  if (dma_enabled_)
+  {
+    Release();
+    return (need > dma_max_transfer_bytes_) ? ErrorCode::SIZE_ERR : ErrorCode::INIT_ERR;
+  }
+#endif
   if (need > dma_enable_min_size_)
   {
-    if (CanUseDma(need))
-    {
-      bool started = false;
-      const ErrorCode ec = StartAsyncTransfer(tx_ptr, static_cast<uint8_t*>(rx.addr_),
-                                              need, true, read_data, callback, started);
-      return ReturnAsyncStartResult(ec, started);
-    }
     if (intr_installed_)
     {
       return StartItTransfer(tx_ptr, static_cast<uint8_t*>(rx.addr_), need, true,
@@ -1034,16 +1067,24 @@ ErrorCode ESP32SPI::Transfer(bool second, size_t size, Callback callback, bool i
     return ErrorCode::SIZE_ERR;
   }
 
+  if (CanUseDma(size))
+  {
+    bool started = false;
+    bool dma_active = false;
+    const ErrorCode ec = StartAsyncTransfer(static_cast<const uint8_t*>(tx.addr_),
+                                            static_cast<uint8_t*>(rx.addr_), size, true,
+                                            {nullptr, 0}, callback, started, dma_active);
+    return ReturnAsyncStartResult(ec, started, dma_active);
+  }
+#if !SOC_GDMA_SUPPORTED
+  if (dma_enabled_)
+  {
+    Release();
+    return (size > dma_max_transfer_bytes_) ? ErrorCode::SIZE_ERR : ErrorCode::INIT_ERR;
+  }
+#endif
   if (size > dma_enable_min_size_)
   {
-    if (CanUseDma(size))
-    {
-      bool started = false;
-      const ErrorCode ec = StartAsyncTransfer(static_cast<const uint8_t*>(tx.addr_),
-                                              static_cast<uint8_t*>(rx.addr_), size, true,
-                                              {nullptr, 0}, callback, started);
-      return ReturnAsyncStartResult(ec, started);
-    }
     if (intr_installed_)
     {
       return StartItTransfer(static_cast<const uint8_t*>(tx.addr_),

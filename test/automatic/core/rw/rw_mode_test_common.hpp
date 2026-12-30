@@ -1,20 +1,23 @@
 /**
  * @file rw_mode_test_common.hpp
- * @brief 读写测试共用的操作模式和完成结果检查。 /
- * Shared operation modes and completion checks for read/write tests.
+ * @brief 读写测试共用的异步回调与同步模式检查辅助。 /
+ * Shared async callback and sync mode helpers for read/write tests.
  *
- * 为无通知、轮询、回调和阻塞模式准备操作对象及等待数据。
- * Prepares operations and observation state for none, polling, callback and block modes.
+ * 为无通知、回调和 MakeSync 阻塞模式准备观察状态与超时参数。
+ * Prepares observation state and timeout settings for none, callback, and MakeSync modes.
  */
 
 #pragma once
 
 #include <atomic>
+#include <chrono>
 
+#include "async_request.hpp"
 #include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "libxr_pipe.hpp"
 #include "libxr_rw.hpp"
+#include "make_sync.hpp"
 #include "test.hpp"
 #include "test_assert.hpp"
 
@@ -27,15 +30,13 @@ inline constexpr uint32_t SHORT_WAIT_MS = 100;
 enum class TestMode : uint8_t
 {
   NONE,
-  POLLING,
   CALLBACK,
   BLOCK
 };
 
-inline constexpr TestMode ALL_MODES[] = {TestMode::NONE, TestMode::POLLING,
-                                         TestMode::CALLBACK, TestMode::BLOCK};
-inline constexpr TestMode ASYNC_MODES[] = {TestMode::NONE, TestMode::POLLING,
-                                           TestMode::CALLBACK};
+inline constexpr TestMode ALL_MODES[] = {TestMode::NONE, TestMode::CALLBACK,
+                                         TestMode::BLOCK};
+inline constexpr TestMode ASYNC_MODES[] = {TestMode::NONE, TestMode::CALLBACK};
 
 struct CompletionProbe
 {
@@ -52,98 +53,58 @@ struct CompletionProbe
   }
 };
 
-template <typename Op>
-struct ModeHarness
+struct CallbackHarness
 {
-  using CallbackType = typename Op::Callback;
-  using PollingStatus = typename Op::OperationPollingStatus;
-
-  explicit ModeHarness(TestMode mode, uint32_t timeout = ASYNC_TIMEOUT_MS)
-      : mode(mode), callback(CallbackType::Create(OnCallback, this)), sem(0), op()
+  explicit CallbackHarness(TestMode test_mode,
+                           uint32_t test_timeout_ms = ASYNC_TIMEOUT_MS)
+      : mode(test_mode),
+        timeout_ms(test_timeout_ms),
+        callback(test_mode == TestMode::CALLBACK
+                     ? LibXR::Callback<LibXR::ErrorCode>::Create(OnCallback, this)
+                     : LibXR::Callback<LibXR::ErrorCode>{})
   {
-    Bind(timeout);
     Reset();
   }
 
-  ModeHarness(const ModeHarness&) = delete;
-  ModeHarness& operator=(const ModeHarness&) = delete;
+  CallbackHarness(const CallbackHarness&) = delete;
+  CallbackHarness& operator=(const CallbackHarness&) = delete;
 
-  void Reset()
-  {
-    polling_status.store(PollingStatus::READY, std::memory_order_release);
-    probe.Reset();
-  }
+  void Reset() { probe.Reset(); }
 
   void ExpectPendingSubmitted() const
   {
-    if (mode == TestMode::POLLING)
+    if (mode == TestMode::CALLBACK)
     {
-      TEST_ASSERT(polling_status.load(std::memory_order_acquire) ==
-                  PollingStatus::RUNNING);
-    }
-    else if (mode == TestMode::CALLBACK)
-    {
-      TEST_ASSERT(probe.count.load(std::memory_order_acquire) == 0);
+      TEST_ASSERT(probe.count.load(std::memory_order_acquire) == 0U);
     }
   }
 
   void ExpectFinal(LibXR::ErrorCode expected)
   {
-    switch (mode)
+    if (mode != TestMode::CALLBACK)
     {
-      case TestMode::NONE:
-        return;
-      case TestMode::POLLING:
-        TEST_ASSERT(polling_status.load(std::memory_order_acquire) ==
-                    ((expected == LibXR::ErrorCode::OK) ? PollingStatus::DONE
-                                                        : PollingStatus::ERROR));
-        return;
-      case TestMode::CALLBACK:
-        TEST_ASSERT(probe.sem.Wait(ASYNC_TIMEOUT_MS) == LibXR::ErrorCode::OK);
-        TEST_ASSERT(probe.count.load(std::memory_order_acquire) == 1);
-        TEST_ASSERT(static_cast<LibXR::ErrorCode>(
-                        probe.last.load(std::memory_order_acquire)) == expected);
-        return;
-      case TestMode::BLOCK:
-        return;
+      return;
     }
+    TEST_ASSERT(probe.sem.Wait(ASYNC_TIMEOUT_MS) == LibXR::ErrorCode::OK);
+    TEST_ASSERT(probe.count.load(std::memory_order_acquire) == 1U);
+    TEST_ASSERT(static_cast<LibXR::ErrorCode>(
+                    probe.last.load(std::memory_order_acquire)) == expected);
   }
 
-  static void OnCallback(bool in_isr, ModeHarness* self, LibXR::ErrorCode status)
+  static void OnCallback(bool in_isr, CallbackHarness* self, LibXR::ErrorCode status)
   {
     self->probe.last.store(static_cast<int>(status), std::memory_order_release);
-    self->probe.count.fetch_add(1, std::memory_order_acq_rel);
+    self->probe.count.fetch_add(1U, std::memory_order_acq_rel);
     self->probe.sem.PostFromCallback(in_isr);
   }
 
-  void Bind(uint32_t timeout)
-  {
-    switch (mode)
-    {
-      case TestMode::NONE:
-        op = Op();
-        return;
-      case TestMode::POLLING:
-        op = Op(polling_status);
-        return;
-      case TestMode::CALLBACK:
-        op = Op(callback);
-        return;
-      case TestMode::BLOCK:
-        op = Op(sem, timeout);
-        return;
-    }
-  }
-
   TestMode mode;
-  std::atomic<PollingStatus> polling_status{PollingStatus::READY};
+  uint32_t timeout_ms;
   CompletionProbe probe;
-  CallbackType callback;
-  LibXR::Semaphore sem;
-  Op op;
+  LibXR::Callback<LibXR::ErrorCode> callback;
 };
 
-using ReadHarness = ModeHarness<LibXR::ReadOperation>;
-using WriteHarness = ModeHarness<LibXR::WriteOperation>;
+using ReadHarness = CallbackHarness;
+using WriteHarness = CallbackHarness;
 
 }  // namespace LibXRTest

@@ -55,12 +55,17 @@ class CH32UART : public UART
    *                     effective bits are mainly `[7:5]`, split per chip/nesting
    *                     config) for UART and enabled DMA IRQs; `std::nullopt` keeps BSP
    *                     settings.
+   * @param rx_queue_size 接收软件队列字节容量；默认 0 取 `dma_rx.size_`，启用接收且无流控
+   *                      连续高速输入时建议大于 `dma_rx.size_` / RX software queue byte
+   *                      capacity; 0 defaults to `dma_rx.size_`, and a value larger than
+   *                      `dma_rx.size_` is recommended for sustained high-rate RX without
+   *                      flow control.
    */
   CH32UART(ch32_uart_id_t id, RawData dma_rx, RawData dma_tx, GPIO_TypeDef* tx_gpio_port,
            uint16_t tx_gpio_pin, GPIO_TypeDef* rx_gpio_port, uint16_t rx_gpio_pin,
            uint32_t pin_remap = 0, uint32_t tx_queue_size = 5,
            UART::Configuration config = {115200, UART::Parity::NO_PARITY, 8, 1},
-           std::optional<uint8_t> irq_priority = std::nullopt);
+           std::optional<uint8_t> irq_priority = std::nullopt, size_t rx_queue_size = 0);
 
   /**
    * @brief 提交串口配置请求 / Submit a UART configuration request.

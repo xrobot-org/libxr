@@ -23,18 +23,13 @@ extern "C" BaseType_t __wrap_xTaskIncrementTick(void)
   return switch_required;
 }
 
-namespace
+/// 供 DriverAsyncCondition::HasTickSource 弱符号探测并核验 --wrap 链接已生效（不依赖
+/// .init_array） Weak-probed by DriverAsyncCondition::HasTickSource to verify --wrap is
+/// active in link
+extern "C" bool libxr_wrapped_tick_source_present()
 {
-/// 本目标文件被包装引用时随之链接，静态构造登记节拍源 / Linked along with the wrap
-/// that references this object file; its static construction registers the tick source
-struct TickSourceRegistration
-{
-  TickSourceRegistration() { LibXR::DriverAsyncCondition::RegisterTickSource(); }
-};
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((init_priority(101)))
-#endif
-const TickSourceRegistration TICK_SOURCE_REGISTRATION;
-}  // namespace
+  BaseType_t (*volatile fn)(void) = &xTaskIncrementTick;
+  return fn == &__wrap_xTaskIncrementTick;
+}
 
 #endif

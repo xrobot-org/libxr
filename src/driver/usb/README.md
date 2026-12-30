@@ -45,7 +45,6 @@ device controller used by XRUSB. `CDC-JTAG` on ESP32-C3 and ESP32-C6 is implemen
 | HID | `device/hid/hid_keyboard.hpp`、`hid_mouse.hpp`、`hid_gamepad.hpp` | 键盘、鼠标和手柄；其他报告由 `HID` 派生 / Keyboard, mouse and gamepad; other reports derive from `HID` |
 | UAC | `device/uac/uac_mic.hpp` | UAC1 麦克风 / UAC1 microphone |
 | GS USB | `device/gsusb/gs_usb.hpp` | CAN 与 CAN FD 适配器，Linux 内核自带的 gs_usb 驱动把它作为 SocketCAN 接口 / CAN and CAN FD adapter that the gs_usb driver of the Linux kernel exposes as a SocketCAN interface |
-| DAPLink V1 | `device/dap/daplink_v1.hpp` | CMSIS-DAP v1（HID），SWD 与 JTAG / CMSIS-DAP v1 (HID), SWD and JTAG |
 | DAPLink V2 | `device/dap/daplink_v2.hpp` | CMSIS-DAP v2（Bulk），SWD 与 JTAG，可用于 Keil 和 OpenOCD / CMSIS-DAP v2 (Bulk), SWD and JTAG, works with Keil and OpenOCD |
 | DFU | `device/dfu/dfu.hpp`、`dfu_bootloader.hpp` | DFU 运行时接口和单镜像 bootloader / DFU runtime interface and single-image bootloader |
 | BOS | `device/bos/webusb.hpp`、`winusb_msos20.hpp` | WebUSB 与 WinUSB MS OS 2.0 描述符 / WebUSB and WinUSB MS OS 2.0 descriptors |

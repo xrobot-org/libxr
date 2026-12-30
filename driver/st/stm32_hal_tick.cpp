@@ -18,18 +18,11 @@ extern "C" void __wrap_HAL_IncTick(void)
 }
 // NOLINTEND(bugprone-reserved-identifier,readability-identifier-naming)
 
-namespace
+// 通过 volatile 函数指针比较最终链接地址 / Compare final linked address via volatile ptr.
+extern "C" bool libxr_wrapped_tick_source_present()
 {
-/// 本目标文件被包装引用时随之链接，静态构造登记节拍源 / Linked along with the wrap
-/// that references this object file; its static construction registers the tick source
-struct TickSourceRegistration
-{
-  TickSourceRegistration() { LibXR::DriverAsyncCondition::RegisterTickSource(); }
-};
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((init_priority(101)))
-#endif
-const TickSourceRegistration TICK_SOURCE_REGISTRATION;
-}  // namespace
+  void (*volatile fn)(void) = &HAL_IncTick;
+  return fn == &__wrap_HAL_IncTick;
+}
 
 #endif

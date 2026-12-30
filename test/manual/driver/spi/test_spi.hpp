@@ -2,16 +2,20 @@
  * @file test_spi.hpp
  * @brief SPI 全双工接线回环测试 / Wired full-duplex SPI loopback test.
  *
- * 在指定长度下反复同时收发，检查三种完成方式、接收内容和发送缓冲区保持不变。
- * Repeat equal-length transfers in three completion modes; check received bytes
- * and that the transmitted bytes remain unchanged. Requires MOSI wired to MISO.
+ * 在指定长度下反复同时收发，检查 MakeSync
+ * 阻塞与回调完成方式、接收内容和发送缓冲区保持不变。 Repeat equal-length transfers in
+ * MakeSync blocking and callback modes; check received bytes and that the transmitted
+ * bytes remain unchanged. Requires MOSI wired to MISO.
  * 配置测试另检查指定配置下的回环数据和传输耗时。
  * A separate configuration test checks loopback data and transfer time after setup.
  */
 #pragma once
 
+#include <chrono>
 #include <initializer_list>
+#include <utility>
 
+#include "make_sync.hpp"
 #include "spi.hpp"
 #include "test_assert.hpp"
 #include "timebase.hpp"
@@ -19,6 +23,27 @@
 
 namespace LibXR::Test
 {
+/**
+ * @brief 调用方常驻持有的 SPI 同步测试上下文（避免栈上析构信号量与回调头悬垂）
+ *        Caller-retained SPI sync test state (prevents stack Semaphore destruction and
+ *        dangling callback headers).
+ */
+struct SPITestSync
+{
+  SPIDevice* owner = nullptr;
+  decltype(MakeSync(std::declval<SPIDevice&>().Lock)) lock;
+  decltype(MakeSync(std::declval<SPIDevice&>().ReadAndWrite)) rw;
+
+  explicit SPITestSync(SPIDevice& spi)
+      : owner(&spi), lock(MakeSync(spi.Lock)), rw(MakeSync(spi.ReadAndWrite))
+  {
+  }
+
+  SPITestSync(const SPITestSync&) = delete;
+  SPITestSync& operator=(const SPITestSync&) = delete;
+  SPITestSync(SPITestSync&&) = delete;
+  SPITestSync& operator=(SPITestSync&&) = delete;
+};
 /**
  * @brief 检查不同长度下的全双工回环 / Check full-duplex loopback at selected lengths.
  * @pre 初始化为 8 位帧全双工主机，MOSI 接 MISO，MISO 不连接其他输出。
@@ -28,24 +53,25 @@ namespace LibXR::Test
  *      Reserve the bus; tx/rx must be separate work RAM, disjoint from each other and
  * active backend buffers.
  * @param spi 已注册的 SPI 设备 / Registered SPI device.
- * @param semaphore 调用方保留的 BLOCK 完成信号量 / Caller-retained semaphore for BLOCK
- * completion.
+ * @param sync 调用方常驻保留的 SPI 同步测试上下文（绑定该 spi 实例） / Caller-retained
+ *        SPI sync test state bound to `spi`.
  * @param tx 发送工作缓冲区，内容会被覆盖 / Transmit work buffer; contents are
  * overwritten.
  * @param rx 接收工作缓冲区，内容会被覆盖 / Receive work buffer; contents are overwritten.
  * @param lengths 每轮测试的字节数列表，须满足后端容量和对齐要求 /
  *        Byte lengths tested each round, within backend capacity/alignment requirements.
- * @param timeout_ms BLOCK 超时及返回后的完成等待上限 / BLOCK timeout and post-return wait
- * limit.
- * @param iterations 重复轮数，每个长度均测试三种完成方式 /
- *        Rounds; every length uses all three completion modes.
+ * @param timeout_ms MakeSync 阻塞超时及回调返回后的完成等待上限 / MakeSync timeout and
+ *        post-return callback wait limit.
+ * @param iterations 重复轮数，每个长度测试 BLOCK 与 CALLBACK 两种完成方式 /
+ *        Rounds; every length tests both BLOCK (MakeSync) and CALLBACK completion modes.
  */
-inline void TestSPILoopback(SPIDevice& spi, Semaphore& semaphore, RawData tx, RawData rx,
+inline void TestSPILoopback(SPIDevice& spi, SPITestSync& sync, RawData tx, RawData rx,
                             std::initializer_list<size_t> lengths,
                             uint32_t timeout_ms = 1000, uint32_t iterations = 1000)
 {
+  TEST_ASSERT(sync.owner == &spi);
   TEST_ASSERT(tx.addr_ != nullptr && rx.addr_ != nullptr);
-  TEST_ASSERT(iterations > 0 && lengths.size() > 0 &&
+  TEST_ASSERT(iterations > 0U && lengths.size() > 0U &&
               lengths.size() <= UINT32_MAX / iterations);
   const auto tx_begin = reinterpret_cast<uintptr_t>(tx.addr_);
   const auto rx_begin = reinterpret_cast<uintptr_t>(rx.addr_);
@@ -53,32 +79,43 @@ inline void TestSPILoopback(SPIDevice& spi, Semaphore& semaphore, RawData tx, Ra
                                    : rx_begin - tx_begin >= tx.size_);
   for (size_t length : lengths)
   {
-    TEST_ASSERT(length > 0 && length <= tx.size_ && length <= rx.size_);
+    TEST_ASSERT(length > 0U && length <= tx.size_ && length <= rx.size_);
   }
   auto* sent = static_cast<uint8_t*>(tx.addr_);
   auto* received = static_cast<uint8_t*>(rx.addr_);
-  auto guard = spi.Lock(timeout_ms);
+  const auto timeout = std::chrono::milliseconds(timeout_ms);
+  auto guard = sync.lock.WithTimeout(timeout);
   TEST_ASSERT(guard.Error() == ErrorCode::OK);
-  Detail::TransferTestCompletion completion(semaphore, timeout_ms);
+  constexpr Detail::TransferMode MODES[] = {Detail::TransferMode::BLOCK,
+                                            Detail::TransferMode::CALLBACK};
+  Detail::TransferTestCompletion completion(timeout_ms);
   for (uint32_t round = 0; round < iterations; ++round)
   {
     for (size_t length : lengths)
     {
-      for (unsigned mode = 0; mode < 3; ++mode)
+      for (size_t mode_index = 0U; mode_index < sizeof(MODES) / sizeof(MODES[0]);
+           ++mode_index)
       {
-        const auto seed = static_cast<uint8_t>(round + length + mode * 85U);
+        const auto mode = MODES[mode_index];
+        const auto seed = static_cast<uint8_t>(round + length + mode_index * 85U);
         auto expected = [&](size_t i) { return static_cast<uint8_t>((i % 251U) ^ seed); };
         for (size_t i = 0; i < length; ++i)
         {
           sent[i] = expected(i);
           received[i] = static_cast<uint8_t>(~expected(i));
         }
-        completion.Run(mode,
-                       [&](SPI::OperationRW& operation)
-                       {
-                         return spi.ReadAndWrite({received, length}, {sent, length},
-                                                 operation, guard.GetLock(), false);
-                       });
+        completion.Run(
+            mode,
+            [&]()
+            {
+              return sync.rw.WithTimeout(timeout, {received, length}, {sent, length},
+                                         guard.GetLock());
+            },
+            [&](Callback<ErrorCode> cb)
+            {
+              return spi.ReadAndWrite({received, length}, {sent, length}, cb,
+                                      guard.GetLock(), false);
+            });
         // 分别对照生成规则，避免收发缓冲区被同时改坏后仍相等。
         // Check both against the pattern, not just each other, to catch shared
         // corruption.
@@ -92,6 +129,7 @@ inline void TestSPILoopback(SPIDevice& spi, Semaphore& semaphore, RawData tx, Ra
     }
   }
 }
+
 /**
  * @brief 检查配置后的 SPI 回环数据和耗时 / Check SPI loopback data and timing after
  * setup.
@@ -101,8 +139,8 @@ inline void TestSPILoopback(SPIDevice& spi, Semaphore& semaphore, RawData tx, Ra
  *      buffering disabled. Call from a normal task with an idle bus and a ready
  *      microsecond timebase.
  * @param spi 已注册的 SPI 设备 / Registered SPI device.
- * @param semaphore 调用方保留的 BLOCK 完成信号量 / Caller-retained semaphore for BLOCK
- * completion.
+ * @param sync 调用方常驻保留的 SPI 同步测试上下文（绑定该 spi 实例） / Caller-retained
+ *        SPI sync test state bound to `spi`.
  * @param config 后端支持的配置 / Configuration supported by the backend.
  * @param tx 发送工作区，其大小为每次传输长度 / Transmit work buffer; its size is the
  * transfer length.
@@ -121,23 +159,24 @@ inline void TestSPILoopback(SPIDevice& spi, Semaphore& semaphore, RawData tx, Ra
  *       setup and A-B-A switching. Loopback and timing do not independently verify
  *       the electrical clock polarity or phase.
  */
-inline uint64_t TestSPIConfig(SPIDevice& spi, Semaphore& semaphore,
+inline uint64_t TestSPIConfig(SPIDevice& spi, SPITestSync& sync,
                               SPI::Configuration config, RawData tx, RawData rx,
                               uint64_t min_elapsed_us, uint64_t max_elapsed_us,
                               uint32_t iterations = 100, uint32_t timeout_ms = 1000)
 {
-  TEST_ASSERT(Timebase::IsReady() && iterations > 0);
-  TEST_ASSERT(min_elapsed_us > 0 && max_elapsed_us >= min_elapsed_us);
-  TEST_ASSERT(timeout_ms > 0 && timeout_ms < UINT32_MAX / 2U);
+  TEST_ASSERT(sync.owner == &spi);
+  TEST_ASSERT(Timebase::IsReady() && iterations > 0U);
+  TEST_ASSERT(min_elapsed_us > 0U && max_elapsed_us >= min_elapsed_us);
+  TEST_ASSERT(timeout_ms > 0U && timeout_ms < UINT32_MAX / 2U);
   TEST_ASSERT(!config.double_buffer);
-  TEST_ASSERT(tx.addr_ != nullptr && rx.addr_ != nullptr && tx.size_ > 0 &&
+  TEST_ASSERT(tx.addr_ != nullptr && rx.addr_ != nullptr && tx.size_ > 0U &&
               tx.size_ == rx.size_);
   const auto tx_begin = reinterpret_cast<uintptr_t>(tx.addr_);
   const auto rx_begin = reinterpret_cast<uintptr_t>(rx.addr_);
   TEST_ASSERT(tx_begin >= rx_begin ? tx_begin - rx_begin >= rx.size_
                                    : rx_begin - tx_begin >= tx.size_);
-  SPI::OperationRW operation(semaphore, timeout_ms);
-  auto guard = spi.Lock(timeout_ms);
+  const auto timeout = std::chrono::milliseconds(timeout_ms);
+  auto guard = sync.lock.WithTimeout(timeout);
   TEST_ASSERT(guard.Error() == ErrorCode::OK);
   TEST_ASSERT(spi.GetBus().SetConfig(config) == ErrorCode::OK);
   auto* sent = static_cast<uint8_t*>(tx.addr_);
@@ -152,10 +191,10 @@ inline uint64_t TestSPIConfig(SPIDevice& spi, Semaphore& semaphore,
       sent[i] = expected(i);
       received[i] = static_cast<uint8_t>(~expected(i));
     }
-    // BLOCK 返回时传输已完成；准备和检查放在计时区间外。
-    // BLOCK returns after completion; prepare and check outside the measured interval.
+    // MakeSync 阻塞返回时传输已完成；准备和检查放在计时区间外。
+    // MakeSync returns after completion; prepare and check outside the measured interval.
     const auto start = Timebase::GetMicroseconds();
-    TEST_ASSERT(spi.ReadAndWrite(rx, {sent, tx.size_}, operation, guard.GetLock()) ==
+    TEST_ASSERT(sync.rw.WithTimeout(timeout, rx, {sent, tx.size_}, guard.GetLock()) ==
                 ErrorCode::OK);
     elapsed_us += (Timebase::GetMicroseconds() - start).ToMicrosecond();
     TEST_ASSERT(elapsed_us <= max_elapsed_us);

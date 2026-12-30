@@ -1074,14 +1074,14 @@ void HPMI2C::StopAsyncDma()
 void HPMI2C::AsyncCompletionStateMachine::Reset(AsyncTransferContext& ctx)
 {
   ctx.final_status.store(status_success, std::memory_order_release);
-  ctx.should_recover.store(false, std::memory_order_release);
-  ctx.dma_done.store(false, std::memory_order_release);
-  ctx.cmpl_done.store(false, std::memory_order_release);
+  ctx.should_recover.store(0U, std::memory_order_release);
+  ctx.dma_done.store(0U, std::memory_order_release);
+  ctx.cmpl_done.store(0U, std::memory_order_release);
 }
 
 void HPMI2C::AsyncCompletionStateMachine::MarkDmaDone(AsyncTransferContext& ctx)
 {
-  ctx.dma_done.store(true, std::memory_order_release);
+  ctx.dma_done.store(1U, std::memory_order_release);
 }
 
 void HPMI2C::AsyncCompletionStateMachine::MarkI2cDone(AsyncTransferContext& ctx,
@@ -1092,7 +1092,7 @@ void HPMI2C::AsyncCompletionStateMachine::MarkI2cDone(AsyncTransferContext& ctx,
   {
     MarkFailure(ctx, status, recover);
   }
-  ctx.cmpl_done.store(true, std::memory_order_release);
+  ctx.cmpl_done.store(1U, std::memory_order_release);
 }
 
 void HPMI2C::AsyncCompletionStateMachine::MarkFailure(AsyncTransferContext& ctx,
@@ -1100,7 +1100,7 @@ void HPMI2C::AsyncCompletionStateMachine::MarkFailure(AsyncTransferContext& ctx,
 {
   if (recover)
   {
-    ctx.should_recover.store(true, std::memory_order_release);
+    ctx.should_recover.store(1U, std::memory_order_release);
   }
   hpm_stat_t expected = status_success;
   ctx.final_status.compare_exchange_strong(expected, status, std::memory_order_acq_rel,
@@ -1115,12 +1115,12 @@ void HPMI2C::AsyncCompletionStateMachine::SetFinalStatus(AsyncTransferContext& c
 
 bool HPMI2C::AsyncCompletionStateMachine::DmaDone(const AsyncTransferContext& ctx)
 {
-  return ctx.dma_done.load(std::memory_order_acquire);
+  return ctx.dma_done.load(std::memory_order_acquire) != 0U;
 }
 
 bool HPMI2C::AsyncCompletionStateMachine::Ready(const AsyncTransferContext& ctx)
 {
-  return DmaDone(ctx) && ctx.cmpl_done.load(std::memory_order_acquire);
+  return DmaDone(ctx) && (ctx.cmpl_done.load(std::memory_order_acquire) != 0U);
 }
 
 hpm_stat_t HPMI2C::AsyncCompletionStateMachine::FinalStatus(
@@ -1131,7 +1131,7 @@ hpm_stat_t HPMI2C::AsyncCompletionStateMachine::FinalStatus(
 
 bool HPMI2C::AsyncCompletionStateMachine::ShouldRecover(const AsyncTransferContext& ctx)
 {
-  return ctx.should_recover.load(std::memory_order_acquire);
+  return ctx.should_recover.load(std::memory_order_acquire) != 0U;
 }
 
 void HPMI2C::ClearAsyncContext()

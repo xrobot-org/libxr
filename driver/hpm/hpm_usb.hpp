@@ -65,13 +65,11 @@ struct HPMUSBEndpointMemory
  * and builds the endpoints. The BSP sets the clock and the pins before construction
  * (init_usb0_clock and the like).
  *
- * @note 构造之后寄存器只在设备的 owner 中访问（HPMUSBDevice 的 StartController 例外，
- *       见其说明）。队列头和描述符放在本对象里，对象必须放在 USB DMA 能访问、没有数据
- *       缓存的内存里（HPM5301 的 DLM）。
- *       After construction the registers are touched only in the device's owner
- *       (except StartController of HPMUSBDevice, see there). The queue heads and
- *       descriptors live in this object, which must sit in memory the USB DMA reaches
- *       and no data cache covers (the DLM on an HPM5301).
+ * @note 构造之后寄存器只在设备的 owner 中访问。队列头和描述符放在本对象里，对象必须
+ *       放在 USB DMA 能访问、没有数据缓存的内存里（HPM5301 的 DLM）。
+ *       After construction the registers are touched only in the device's owner. The
+ *       queue heads and descriptors live in this object, which must sit in memory the
+ *       USB DMA reaches and no data cache covers (the DLM on an HPM5301).
  */
 class HPMUSBController : public USB::EndpointPool
 {
@@ -298,31 +296,6 @@ class HPMUSBDevice : public HPMUSBController,
    */
   static void Dispatch(USB_Type* regs = HPM_USB0);
 
-  /**
-   * @brief 打开中断并接上总线 / Enable interrupts and attach to the bus
-   * @note 调用者：应用（in_owner = false）或在与 Stop 重叠时由 SettleStopBusy 在 owner
-   *       内补调（in_owner = true）。写 USBSTS、USBINTR 和 USBCMD；仅 in_owner = false
-   *       时屏蔽本中断线，in_owner = true 时不触碰 MaskInterrupt/UnmaskInterrupt（见
-   *       DeviceCore::StartController）。
-   *       Caller: the application (in_owner = false), or SettleStopBusy inside the owner
-   *       when overlapping an in-flight Stop (in_owner = true). Writes USBSTS, USBINTR
-   *       and USBCMD; masks the line only when in_owner = false and skips
-   *       MaskInterrupt/UnmaskInterrupt when in_owner = true (see
-   *       DeviceCore::StartController).
-   */
-  void StartController(bool in_isr, bool in_owner) override;
-
-  /**
-   * @brief 断开总线并让控制器静止 / Detach from the bus and make the controller
-   *        quiescent
-   * @note 仅 owner，见 DeviceCore::StopController。与 ResetController 的前半相同，只是不
-   *       再接上总线，并关掉控制器的中断源。
-   *       Owner only, see DeviceCore::StopController. The same as the first half of
-   *       ResetController, except that the bus is not attached again and the
-   *       controller's interrupt sources are switched off.
-   */
-  void StopController(bool in_isr) override;
-
  protected:
   /// @name 设备服务的入口 / Entries of the device service
   /// @{
@@ -348,41 +321,24 @@ class HPMUSBDevice : public HPMUSBController,
    *       ACKed (DEVICEADDR in the SDK's hpm_usb_regs.h).
    */
   void SetAddress(uint8_t address, AddressStage stage) override;
-  /**
-   * @brief 断开、静止，再接上总线 / Detach, quiesce and attach again
-   * @note HaltController() 成功时硬件上没有任何请求，之后每个 StopHardware 立即返回
-   *       ABORTED；若停机失败则锁存 controller_fault_ 并保持断开至硬复位，未停稳的端点
-   *       保留 stop_failed_（直驱 DMA 槽继续钉住）。只做前半段（HaltController、
-   *       detach_.OnHalted(true)），不等待；断开保持 RESET_DETACH_MS 由 detach_ 按节拍
-   *       计时，到点后 owner 接上，主机才会复位总线。
-   *       When HaltController() succeeds, StopHardware() returns ABORTED at once; if
-   *       halting fails, controller_fault_ is latched and the controller stays detached
-   *       until hardware reset while failed endpoints keep stop_failed_ (keeping
-   *       direct-DMA slots pinned). First half only (HaltController,
-   *       detach_.OnHalted(true)), no wait; the detach lasts RESET_DETACH_MS, counted on
-   *       the tick by detach_, and the owner attaches once it has passed, so that the
-   *       host resets the bus.
-   */
-  void ResetController(bool in_isr) override;
+  /// 仅 owner：打开中断并接上总线 / Owner only: enable interrupts and attach
+  void StartController(bool in_isr) override;
+  /// 仅 owner：断开、停稳端点并启动最短断开计时 / Owner only: detach, quiesce and arm
+  /// the minimum detach timer
+  USB::HaltResult HaltController(bool in_isr) override;
+  /// 仅 owner：最短断开时间已满足 / Owner only: minimum detach time elapsed
+  bool CanAttach() const override { return detach_.Elapsed(); }
   /// @}
 
  private:
   /// 最短断开时长（毫秒，节拍计数）/ Minimum detach time (ms, counted in ticks)
   static constexpr uint32_t RESET_DETACH_MS = 10U;
 
-  /**
-   * @brief 断开总线，让硬件不再为任何端点工作，作废未结束的停止 / Detach, make the
-   *        hardware stop working for every endpoint and void the pending stops
-   * @note StopController 和 ResetController 共用；若 FlushAll 失败则尝试 USBCMD.RST
-   *       软复位并重配寄存器，仍失败则锁存 controller_fault_。
-   *       Shared by StopController and ResetController; falls back to USBCMD.RST soft
-   *       reset on FlushAll failure and latches controller_fault_ if reset fails.
-   * @return 控制器已停稳 / true if hardware quiesced
-   */
-  bool HaltController();
-  /// 清状态、打开中断源、接上总线；调用者：StartController、ResetController、
-  /// ServiceHardware（到点的接上）/ Clear the status, enable the interrupt sources and
-  /// attach; callers: StartController, ResetController, ServiceHardware (a due attach)
+  /// 断开并尝试停稳硬件；失败时锁存 controller_fault_ / Detach and quiesce hardware;
+  /// latches controller_fault_ on failure
+  bool HaltHardware();
+  /// 清状态、打开中断源、接上总线；调用者：StartController / Clear the status, enable
+  /// the interrupt sources and attach; caller: StartController
   void Attach();
   /// 总线复位的收尾（URI）/ Wind-up of a bus reset (URI)
   void OnUsbReset(bool in_isr);
@@ -422,15 +378,11 @@ class HPMUSBDevice : public HPMUSBController,
 
   /**
    * @brief 最短断开时间 / Minimum detach time
-   * @note HaltController 之后调用 OnHalted：ResetController 传 true，StopController 传
-   *       false，都立即返回。StartController 用 WantAttach：true 时就地接上，false 时只
-   *       使能中断线。ServiceHardware 开头 BeginAttach 为 true 时做后半段（接上、
-   *       EndAttach）。
-   *       OnHalted after HaltController: true from ResetController, false from
-   *       StopController; both return at once. StartController uses WantAttach: on true
-   *       it attaches in place, on false it only enables the interrupt line. At the start
-   *       of ServiceHardware, when BeginAttach returns true, the second half runs and
-   * ends with EndAttach. 节拍来自系统层（FreeRTOS、ThreadX
+   * @note HaltController 之后调用 detach_.Arm()；到点后发布 LIFECYCLE_EVENT，由 owner
+   *       在 CanAttach() 为 true 且 running_requested_ 为 1 时调用 StartController()。
+   *       Called via detach_.Arm() after HaltController; expiry publishes
+   *       LIFECYCLE_EVENT so the owner attaches when CanAttach() && running_requested_.
+   *       节拍来自系统层（FreeRTOS、ThreadX
    * 的包装）；裸机时板级工程每毫秒调用 DriverAsyncCondition::OnTick，见 HPMTimebase。 The
    * tick comes from the system layer (the FreeRTOS or ThreadX wrap); bare-metal, the
    * board project calls DriverAsyncCondition::OnTick every millisecond, see HPMTimebase.

@@ -1,6 +1,6 @@
 /**
  * @file test_dap.cpp
- * @brief DAP v1、v2 类的假后端测试 / Fake-backend tests of the DAP v1 and v2 classes
+ * @brief DAP v2 类的假后端测试 / Fake-backend tests of the DAP v2 class
  *
  * 用真实的设备核心、组合层、端点和 DAP 类；假后端设备同时派生 DeviceService 和
  * DeviceCore，测试把"硬件事件"排进它的队列再调用控制器中断入口，假端点记录每次启动，由
@@ -27,7 +27,6 @@
 #include <vector>
 
 #include "../debug/sim/jtag_target.hpp"
-#include "daplink_v1.hpp"
 #include "daplink_v2.hpp"
 #include "debug/jtag_general_gpio.hpp"
 #include "debug/swd.hpp"
@@ -37,7 +36,6 @@
 namespace
 {
 using namespace FakeUsbTest;
-using LibXR::USB::DapLinkV1Class;
 using LibXR::USB::DapLinkV2Class;
 using CommandId = LibXR::USB::DapLinkV2Def::CommandId;
 using InfoId = LibXR::USB::DapLinkV2Def::InfoId;
@@ -1307,549 +1305,6 @@ void TestV2RebindRace()
   TEST_ASSERT(b.hw.ep1_in.InFlight() == (Bytes{INFO, 1U, 0x04U}));
 }
 
-// ---- DAP v1 ----
-
-using Dap1 = DapLinkV1Class<FakeSwd>;
-
-/// 以给定字节开头、其余为零的 64 字节报告 / A 64-byte report starting with the given
-/// bytes, the rest zero
-Bytes Report(std::initializer_list<uint8_t> prefix)
-{
-  Bytes report(64U, 0U);
-  std::copy(prefix.begin(), prefix.end(), report.begin());
-  return report;
-}
-
-/// 一个 DAP v1 的设备 / A device with one DAP v1
-struct V1Bench
-{
-  explicit V1Bench(Speed speed = Speed::FULL, uint8_t slots = 0U)
-      : hw(2048U, slots), dap(EPNumber::EP1, EPNumber::EP2, swd), dev(hw, {{&dap}}, speed)
-  {
-  }
-
-  /// 主机发一个报告，Step 执行到没有工作 / The host sends a report; Step runs until idle
-  void Send(const Bytes& report)
-  {
-    HostOut(dev, hw.ep2_out, report);
-    Run(dap);
-  }
-
-  /// 主机取走 IN 上全部报告，每次之后 Step 执行 / The host takes every IN report, with
-  /// Step running after each
-  void DrainIn()
-  {
-    for (size_t guard = 0; hw.ep1_in.inflight; ++guard)
-    {
-      TEST_ASSERT(guard < 10000U);
-      InDone(dev, hw.ep1_in);
-      Run(dap);
-    }
-  }
-
-  Hw hw;
-  FakeSwd swd;
-  Dap1 dap;
-  FakeUsb dev;
-};
-
-/// 响应是 [INFO, n, 字符串 + NUL] 且其余为零 / The response is [INFO, n, string + NUL]
-/// and zero after it
-bool IsInfoString(const Bytes& report, const char* text)
-{
-  const size_t n = std::strlen(text) + 1U;
-  return report.size() == 64U && report[0] == INFO && report[1] == n &&
-         std::memcmp(&report[2], text, n) == 0 &&
-         std::all_of(report.begin() + 2 + static_cast<std::ptrdiff_t>(n), report.end(),
-                     [](uint8_t byte) { return byte == 0U; });
-}
-
-/// HID 描述符、报告描述符、HID 类请求、设备类字段、与 v2 复合 / HID descriptors, the
-/// report descriptor, HID class requests, the device class fields, composite with v2
-void TestV1Enumeration()
-{
-  {
-    V1Bench b(Speed::HIGH);
-    b.dev.Init(false);
-    b.dev.Reset(Speed::FULL);
-    TEST_ASSERT(!b.dap.IsInited());
-    // 接口级识别：设备类为 PER_INTERFACE，HID 类在接口描述符上 / Interface-level class:
-    // device class is PER_INTERFACE, HID class sits on the interface descriptor
-    const Bytes device = GetDescriptor(b.dev, b.hw, 1U, 0U, 18U);
-    TEST_ASSERT(device.size() == 18U && device[4] == 0x00U);
-
-    // 配置头、接口、HID、IN、OUT，共 41 字节 / Header, interface, HID, IN, OUT: 41
-    const Bytes fs = GetDescriptor(b.dev, b.hw, 2U, 0U, 255U);
-    TEST_ASSERT(fs.size() == 41U && fs[2] == 41U && fs[4] == 1U);
-    TEST_ASSERT(fs[9] == 9U && fs[13] == 2U && fs[14] == 0x03U && fs[17] == 4U);
-    TEST_ASSERT(fs[18] == 9U && fs[19] == 0x21U && fs[20] == 0x11U && fs[21] == 0x01U);
-    TEST_ASSERT(fs[23] == 1U && fs[24] == 0x22U && fs[25] == 33U && fs[26] == 0U);
-    TEST_ASSERT(fs[29] == 0x81U && fs[30] == 3U && fs[31] == 64U && fs[33] == 1U);
-    TEST_ASSERT(fs[36] == 0x02U && fs[37] == 3U && fs[38] == 64U && fs[40] == 1U);
-    // 高速也是 64 字节的报告 / High speed keeps 64-byte reports
-    const Bytes hs = GetDescriptor(b.dev, b.hw, 7U, 0U, 255U);
-    TEST_ASSERT(hs.size() == 41U && hs[31] == 64U && hs[38] == 64U);
-    const Bytes text = GetDescriptor(b.dev, b.hw, 3U, 4U, 255U, 0x0409U);
-    TEST_ASSERT(text.size() == 2U + 2U * 9U && text[2] == 'C');
-
-    // 未配置时接口请求找不到类 / Unconfigured, an interface request finds no class
-    Refused(b.dev, b.hw, Make(0x81U, 6U, 0x2200U, 0U, 255U));
-    ControlNone(b.dev, b.hw, Make(0x00U, 5U, 7U, 0U, 0U));
-    SetConfiguration(b.dev, b.hw, 1U);
-    TEST_ASSERT(b.hw.ep2_out.inflight && b.hw.ep2_out.LastLength() == 64U);
-    TEST_ASSERT(b.hw.ep2_out.starts.size() == 1U);
-
-    const Bytes report = ControlIn(b.dev, b.hw, Make(0x81U, 6U, 0x2200U, 0U, 255U));
-    TEST_ASSERT(report.size() == 33U && report[0] == 0x06U && report[32] == 0xC0U);
-    const Bytes hid = ControlIn(b.dev, b.hw, Make(0x81U, 6U, 0x2100U, 0U, 255U));
-    TEST_ASSERT(hid == Bytes(fs.begin() + 18, fs.begin() + 27));
-    Refused(b.dev, b.hw, Make(0x81U, 6U, 0x2300U, 0U, 255U));
-
-    // SET_IDLE / GET_IDLE；报告和协议请求被拒 / SET_IDLE and GET_IDLE; report and
-    // protocol requests are refused
-    TEST_ASSERT(ControlIn(b.dev, b.hw, Make(0xA1U, 0x02U, 0U, 0U, 1U)) == Bytes{0U});
-    ControlNone(b.dev, b.hw, Make(0x21U, 0x0AU, 0x0400U, 0U, 0U));
-    TEST_ASSERT(ControlIn(b.dev, b.hw, Make(0xA1U, 0x02U, 0U, 0U, 1U)) == Bytes{4U});
-    Refused(b.dev, b.hw, Make(0x21U, 0x0AU, 0x0401U, 0U, 0U));
-    Refused(b.dev, b.hw, Make(0xA1U, 0x02U, 0U, 0U, 2U));
-    Refused(b.dev, b.hw, Make(0xA1U, 0x01U, 0x0100U, 0U, 64U));
-    Refused(b.dev, b.hw, Make(0x21U, 0x09U, 0x0200U, 0U, 64U));
-    Refused(b.dev, b.hw, Make(0x21U, 0x0BU, 0U, 0U, 0U));
-    Refused(b.dev, b.hw, Make(0xA1U, 0x03U, 0U, 0U, 1U));
-    // 重新绑定后空闲率归零 / A new bind resets the idle rate
-    SetConfiguration(b.dev, b.hw, 1U);
-    TEST_ASSERT(ControlIn(b.dev, b.hw, Make(0xA1U, 0x02U, 0U, 0U, 1U)) == Bytes{0U});
-    TEST_ASSERT(b.swd.callers.empty());
-  }
-
-  // 与 v2 组成复合设备：设备类不改，接口 0 是 HID、接口 1 是厂商 / Composite with v2:
-  // the device class is left alone; interface 0 is HID, interface 1 vendor
-  {
-    Hw hw;
-    FakeSwd swd_a;
-    FakeSwd swd_b;
-    Dap1 a(EPNumber::EP1, EPNumber::EP2, swd_a);
-    Dap2 b(EPNumber::EP3, EPNumber::EP4, swd_b);
-    FakeUsb dev(hw, {{&a, &b}});
-    dev.Init(false);
-    dev.Reset();
-    TEST_ASSERT(GetDescriptor(dev, hw, 1U, 0U, 18U)[4] == 0xEFU);
-    const Bytes config = GetDescriptor(dev, hw, 2U, 0U, 255U);
-    TEST_ASSERT(config.size() == 9U + 32U + 23U && config[4] == 2U);
-    TEST_ASSERT(config[14] == 0x03U && config[43] == 1U && config[46] == 0xFFU);
-    Enumerate(dev, hw);
-    TEST_ASSERT(hw.ep2_out.inflight && hw.ep4_out.inflight);
-    const Bytes report = ControlIn(dev, hw, Make(0x81U, 6U, 0x2200U, 0U, 255U));
-    TEST_ASSERT(report.size() == 33U);
-    Refused(dev, hw, Make(0x81U, 6U, 0x2200U, 1U, 255U));
-  }
-}
-
-/**
- * @brief 往返、背压、IN 槽用完、两报告按序 / Round trip, backpressure, IN slots used
- *        up and two reports in order
- */
-void TestV1Commands()
-{
-  // 往返：响应是 64 字节报告，提交后 OUT 槽交回并补挂 / Round trip: the response is a
-  // 64-byte report; once it is submitted the OUT slot goes back and is armed again
-  {
-    V1Bench b;
-    Enumerate(b.dev, b.hw);
-    Run(b.dap);
-    TEST_ASSERT(b.hw.ep1_in.starts.empty());
-    HostOut(b.dev, b.hw.ep2_out, Report({INFO, VENDOR_ID}));
-    // 另一个槽开始接收；第一个槽借给 Step / The other slot starts receiving; the first
-    // one is lent to Step
-    TEST_ASSERT(b.hw.ep2_out.inflight && b.hw.ep2_out.starts.size() == 2U);
-    Run(b.dap);
-    TEST_ASSERT(IsInfoString(b.hw.ep1_in.InFlight(), "XRobot"));
-    // 交回的槽已排在在途接收之后 / The returned slot is queued behind the receive in
-    // flight
-    HostOut(b.dev, b.hw.ep2_out, Report({INFO, PRODUCT_ID}));
-    TEST_ASSERT(b.hw.ep2_out.inflight && b.hw.ep2_out.starts.size() == 3U);
-    Run(b.dap);
-    b.DrainIn();
-    TEST_ASSERT(b.hw.ep1_in.transfers.size() == 2U &&
-                IsInfoString(b.hw.ep1_in.transfers[1], "DAPLinkV1"));
-  }
-
-  // 背压：Step 没跑时两个报告占住两个 OUT 槽，主机被 NAK；Step 跑完后恢复接收 /
-  // Backpressure: with Step not running two reports hold both OUT slots and the host is
-  // NAKed; receiving resumes once Step ran
-  {
-    V1Bench b;
-    Enumerate(b.dev, b.hw);
-    HostOut(b.dev, b.hw.ep2_out, Report({INFO, VENDOR_ID}));
-    HostOut(b.dev, b.hw.ep2_out, Report({INFO, PRODUCT_ID}));
-    TEST_ASSERT(!b.hw.ep2_out.inflight && b.hw.ep1_in.starts.empty());
-    Run(b.dap);
-    TEST_ASSERT(b.hw.ep2_out.inflight && b.hw.ep1_in.starts.size() == 1U);
-    b.DrainIn();
-    TEST_ASSERT(IsInfoString(b.hw.ep1_in.transfers[0], "XRobot") &&
-                IsInfoString(b.hw.ep1_in.transfers[1], "DAPLinkV1"));
-  }
-
-  // 连接、延时、未知命令 / Connect, delay, unknown command
-  {
-    V1Bench b;
-    Enumerate(b.dev, b.hw);
-    b.Send(Report({CONNECT, SWD}));
-    TEST_ASSERT(b.hw.ep1_in.InFlight()[0] == CONNECT && b.hw.ep1_in.InFlight()[1] == SWD);
-    TEST_ASSERT(b.swd.enters == 1U && b.swd.clock_hz == 1000000U);
-    InDone(b.dev, b.hw.ep1_in);
-    b.Send(Report({DELAY, 0x64U, 0x00U}));
-    TEST_ASSERT(b.hw.ep1_in.InFlight()[0] == DELAY && b.hw.ep1_in.InFlight()[1] == 0U);
-    InDone(b.dev, b.hw.ep1_in);
-    b.Send(Report({0x42U}));
-    TEST_ASSERT(b.hw.ep1_in.InFlight()[0] == 0xFFU);
-    InDone(b.dev, b.hw.ep1_in);
-    TEST_ASSERT(b.hw.ep2_out.inflight);
-  }
-
-  // IN 槽用完：第三个响应在 Step 里等，主机取走一个后下一次 Step 提交 / IN slots used
-  // up: the third response waits in Step, and the next Step submits it once the host
-  // took one
-  {
-    V1Bench b;
-    Enumerate(b.dev, b.hw);
-    const Bytes info = Report({INFO, PRODUCT_ID});
-    b.Send(info);
-    b.Send(info);
-    TEST_ASSERT(b.hw.ep1_in.starts.size() == 1U);
-    HostOut(b.dev, b.hw.ep2_out, info);
-    TEST_ASSERT(b.dap.Step(0) == ErrorCode::TIMEOUT);
-    TEST_ASSERT(b.dap.Step(0) == ErrorCode::TIMEOUT);
-    TEST_ASSERT(b.hw.ep1_in.starts.size() == 1U);
-    // Step 拿着一个 OUT 槽，另一个在收 / Step holds one OUT slot, the other receives
-    TEST_ASSERT(b.hw.ep2_out.inflight);
-    InDone(b.dev, b.hw.ep1_in);
-    TEST_ASSERT(b.hw.ep1_in.starts.size() == 2U);
-    Run(b.dap);
-    b.DrainIn();
-    TEST_ASSERT(b.hw.ep1_in.transfers.size() == 3U && b.hw.ep2_out.inflight);
-  }
-
-  // HALT 之后连发两个报告：两条都按到达顺序应答 / Two reports back to back after a
-  // HALT: both answered in arrival order
-  {
-    V1Bench b;
-    Enumerate(b.dev, b.hw);
-    SetHalt(b.dev, b.hw, 0x02U);
-    TEST_ASSERT(!b.hw.ep2_out.inflight);
-    ClearHalt(b.dev, b.hw, 0x02U);
-    HostOut(b.dev, b.hw.ep2_out, Report({INFO, VENDOR_ID}));
-    HostOut(b.dev, b.hw.ep2_out, Report({INFO, PRODUCT_ID}));
-    Run(b.dap);
-    b.DrainIn();
-    TEST_ASSERT(b.hw.ep1_in.transfers.size() == 2U);
-    TEST_ASSERT(IsInfoString(b.hw.ep1_in.transfers[0], "XRobot") &&
-                IsInfoString(b.hw.ep1_in.transfers[1], "DAPLinkV1"));
-    TEST_ASSERT(b.hw.ep2_out.inflight);
-    HostOut(b.dev, b.hw.ep2_out, Report({INFO, VENDOR_ID}));
-    TEST_ASSERT(b.hw.ep2_out.inflight);
-  }
-
-  // 未绑定时 Step 没有工作，也不碰端点 / Unbound, Step has no work and touches no
-  // endpoint
-  {
-    V1Bench b;
-    TEST_ASSERT(b.dap.Step(0) == ErrorCode::TIMEOUT);
-    TEST_ASSERT(b.hw.ep1_in.starts.empty() && b.swd.callers.empty());
-  }
-}
-
-/// IN Configure 失败、读回 CHECK_ERR、包长不是 64、两个 v1 同一组端点 / IN Configure
-/// fails, read-back CHECK_ERR, a packet that is not 64, two v1 on the same endpoints
-void TestV1BindFailure()
-{
-  {
-    V1Bench b;
-    b.hw.ep1_in.configure_result = ErrorCode::FAILED;
-    b.dev.Init(false);
-    b.dev.Reset();
-    Refused(b.dev, b.hw, Make(0x00U, 9U, 1U, 0U, 0U));
-    TEST_ASSERT(b.hw.ep1_in.configures == 0U && b.hw.ep2_out.configures == 0U);
-    TEST_ASSERT(b.hw.ep1_in.closes == 0U && b.hw.ep2_out.starts.empty());
-    b.hw.ep1_in.configure_result = ErrorCode::OK;
-    SetConfiguration(b.dev, b.hw, 1U);
-    b.Send(Report({INFO, VENDOR_ID}));
-    TEST_ASSERT(IsInfoString(b.hw.ep1_in.InFlight(), "XRobot"));
-  }
-  {
-    V1Bench b;
-    b.dev.Init(false);
-    b.dev.Reset();
-    b.hw.ep2_out.shrink_after = b.hw.ep2_out.limit_calls + 1;
-    Refused(b.dev, b.hw, Make(0x00U, 9U, 1U, 0U, 0U));
-    TEST_ASSERT(b.hw.ep2_out.MaxPacketSize() == 32U && b.hw.ep2_out.closes == 1U);
-    TEST_ASSERT(b.hw.ep1_in.closes == 1U && b.hw.ep2_out.starts.empty());
-    b.hw.ep2_out.shrink_after = -1;
-    SetConfiguration(b.dev, b.hw, 1U);
-    TEST_ASSERT(b.hw.ep2_out.inflight);
-  }
-  // 后端只给 32 字节包：报告不是一个包，描述符写不出 / The backend gives 32-byte
-  // packets only: a report would not be one packet, so no descriptor is written
-  {
-    V1Bench b;
-    b.hw.ep1_in.shrink_after = 0;
-    b.dev.Init(false);
-    b.dev.Reset();
-    Refused(b.dev, b.hw, Make(0x80U, 6U, 0x0200U, 0U, 255U));
-    Refused(b.dev, b.hw, Make(0x00U, 9U, 1U, 0U, 0U));
-    TEST_ASSERT(b.hw.ep1_in.configures == 0U);
-  }
-  {
-    Hw hw;
-    FakeSwd swd;
-    Dap1 first(EPNumber::EP1, EPNumber::EP2, swd);
-    Dap1 second(EPNumber::EP1, EPNumber::EP2, swd);
-    FakeUsb dev(hw, {{&first, &second}});
-    dev.Init(false);
-    dev.Reset();
-    Refused(dev, hw, Make(0x00U, 9U, 1U, 0U, 0U));
-    TEST_ASSERT(hw.ep1_in.closes == 1U && hw.ep2_out.closes == 1U);
-    TEST_ASSERT(hw.ep2_out.starts.empty() && swd.callers.empty());
-  }
-}
-
-/**
- * 带在途请求解绑：IN 一个在途一个排队，两个报告在环里（OUT 没有接收），Step 拿着一个已
- * 执行、等 IN 槽的响应。四种解绑。Step 交回作废的槽；同一配置再设时绑定只能先挂上零个
- * 接收，Step 交回之后由 OnService 补上。旧会话的响应一个不发。
- * Unbind with requests in flight: one IN in flight and one queued, two reports in the
- * ring (OUT has no receive), and Step holding an executed response that waits for an IN
- * slot. Four ways to unbind. Step hands the stale slots back; when the same
- * configuration is set again the bind can arm no receive at first, and OnService arms
- * them after Step handed the slots back. No response of the old session is sent.
- */
-void TestV1UnbindInFlight()
-{
-  for (int how = 0; how < 4; ++how)
-  {
-    V1Bench b;
-    Enumerate(b.dev, b.hw);
-    TEST_ASSERT(b.dap.IsInited());
-    b.Send(Report({INFO, VENDOR_ID}));
-    b.Send(Report({INFO, VENDOR_ID}));
-    HostOut(b.dev, b.hw.ep2_out, Report({CONNECT, SWD}));
-    HostOut(b.dev, b.hw.ep2_out, Report({CONNECT, SWD}));
-    TEST_ASSERT(!b.hw.ep2_out.inflight);
-    TEST_ASSERT(b.dap.Step(0) == ErrorCode::TIMEOUT);
-    TEST_ASSERT(b.swd.enters == 1U);
-    const unsigned closes = b.swd.closes;
-    switch (how)
-    {
-      case 0:
-        SetConfiguration(b.dev, b.hw, 0U);
-        break;
-      case 1:
-        b.dev.Reset();
-        break;
-      case 2:
-        SetConfiguration(b.dev, b.hw, 1U);
-        // 两个 OUT 槽都作废、仍在 Step 手里：一个接收也挂不上 / Both OUT slots are stale
-        // and still with Step: not a single receive can be armed
-        TEST_ASSERT(!b.hw.ep2_out.inflight);
-        break;
-      default:
-        b.dev.Deinit(false);
-        break;
-    }
-    TEST_ASSERT(b.hw.ep1_in.stops == 1U && b.hw.ep1_in.closes == 1U);
-    TEST_ASSERT(b.hw.ep2_out.stops == 0U && b.hw.ep2_out.closes == 1U);
-    TEST_ASSERT(b.dap.IsInited() == (how == 2));
-    Run(b.dap);
-    TEST_ASSERT(b.swd.enters == 1U && b.swd.closes == closes + 1U);
-    if (how != 2)
-    {
-      if (how == 3)
-      {
-        b.dev.Init(false);
-      }
-      if (how != 0)
-      {
-        b.dev.Reset();
-        ControlNone(b.dev, b.hw, Make(0x00U, 5U, 7U, 0U, 0U));
-      }
-      SetConfiguration(b.dev, b.hw, 1U);
-    }
-    TEST_ASSERT(b.hw.ep1_in.starts.size() == 1U && b.hw.ep1_in.transfers.empty());
-    TEST_ASSERT(b.hw.ep2_out.inflight);
-    HostOut(b.dev, b.hw.ep2_out, Report({INFO, PRODUCT_ID}));
-    TEST_ASSERT(b.hw.ep2_out.inflight);
-    b.Send(Report({INFO, VENDOR_ID}));
-    b.DrainIn();
-    TEST_ASSERT(b.hw.ep1_in.transfers.size() == 2U);
-    TEST_ASSERT(IsInfoString(b.hw.ep1_in.transfers[0], "DAPLinkV1") &&
-                IsInfoString(b.hw.ep1_in.transfers[1], "XRobot"));
-    BothInSlotsFree(b.hw.ep1_in);
-  }
-
-  // 延时执行中重新绑定：响应不进新绑定 / Rebound while a delay executes: the response
-  // does not reach the new binding
-  {
-    V1Bench b;
-    Enumerate(b.dev, b.hw);
-    HostOut(b.dev, b.hw.ep2_out, Report({DELAY, 0xFFU, 0xFFU}));
-    std::atomic<bool> returned{false};
-    std::thread step(
-        [&]
-        {
-          (void)b.dap.Step(1000);
-          returned.store(true);
-        });
-    TEST_ASSERT(WaitUntil([&] { return b.swd.clock_calls.load() != 0U; }));
-    SetConfiguration(b.dev, b.hw, 1U);
-    TEST_ASSERT(!returned.load());
-    step.join();
-    Run(b.dap);
-    TEST_ASSERT(b.hw.ep1_in.starts.empty());
-    b.Send(Report({INFO, VENDOR_ID}));
-    TEST_ASSERT(IsInfoString(b.hw.ep1_in.InFlight(), "XRobot"));
-    InDone(b.dev, b.hw.ep1_in);
-    BothInSlotsFree(b.hw.ep1_in);
-  }
-
-  // SWD 只归 Step 线程 / SWD belongs to the Step thread
-  {
-    V1Bench b;
-    Enumerate(b.dev, b.hw);
-    SetConfiguration(b.dev, b.hw, 0U);
-    SetConfiguration(b.dev, b.hw, 1U);
-    TEST_ASSERT(b.swd.callers.empty());
-    HostOut(b.dev, b.hw.ep2_out, Report({CONNECT, SWD}));
-    std::thread first([&] { Run(b.dap); });
-    const std::thread::id first_id = first.get_id();
-    first.join();
-    TEST_ASSERT(b.hw.ep1_in.InFlight()[0] == CONNECT);
-    TEST_ASSERT(b.hw.ep1_in.start_threads.back() == first_id);
-    TEST_ASSERT(b.swd.enters == 1U && b.swd.closes == 1U);
-    SetConfiguration(b.dev, b.hw, 0U);
-    std::thread second([&] { Run(b.dap); });
-    second.join();
-    TEST_ASSERT(b.swd.closes == 2U);
-    for (const auto& id : b.swd.callers)
-    {
-      TEST_ASSERT(id != std::this_thread::get_id());
-    }
-  }
-}
-
-/**
- * Step 在自己的线程里提交，中断线程完成 IN、送报告；第二遍每 23 轮在 owner 里重新绑定。
- * 第一遍响应与报告一一对应；第二遍只检查响应都合法，之后两个 OUT 槽、两个 IN 槽都在。
- * Step submits from its own thread while the interrupt thread completes IN and sends
- * reports; in the second pass it rebinds inside the owner every 23 rounds. In the first
- * pass the responses match the reports one by one; in the second only that every
- * response is well formed, and afterwards both OUT and both IN slots are there.
- */
-void TestV1Threads()
-{
-  for (int variant = 0; variant < 2; ++variant)
-  {
-    V1Bench b;
-    Enumerate(b.dev, b.hw);
-    const Bytes reports[] = {Report({INFO, VENDOR_ID}), Report({INFO, PRODUCT_ID}),
-                             Report({DELAY, 1U, 0U})};
-    constexpr size_t COUNT = 600U;
-    size_t sent = 0;  // 只在 owner 中 / Owner only
-    size_t steps = 0;
-    size_t rebinds = 0;
-    std::atomic<bool> done{false};
-    std::atomic<bool> stop{false};
-
-    auto irq = [&](bool isr)
-    {
-      ++steps;
-      if (b.hw.in0.inflight)
-      {
-        b.hw.in0.Done(isr, 0U);
-      }
-      if (b.hw.ep1_in.inflight)
-      {
-        b.hw.ep1_in.Done(isr, b.hw.ep1_in.LastLength());
-      }
-      if (b.hw.ep2_out.inflight && sent < COUNT)
-      {
-        b.hw.ep2_out.HostSends(isr, reports[sent % 3U]);
-        ++sent;
-      }
-      if (variant == 1 && steps % 23U == 0U && rebinds < 100U)
-      {
-        b.dev.HwSetup(isr, Make(0x00U, 9U, 1U, 0U, 0U));
-        if (++rebinds == 100U)
-        {
-          done.store(true, std::memory_order_release);
-        }
-      }
-    };
-    std::thread step(
-        [&]
-        {
-          while (!stop.load(std::memory_order_acquire))
-          {
-            (void)b.dap.Step(1);
-          }
-        });
-    std::thread interrupt(
-        [&]
-        {
-          while (!stop.load(std::memory_order_acquire))
-          {
-            b.dev.Irq(irq);
-            std::this_thread::sleep_for(std::chrono::microseconds(20));
-          }
-        });
-    if (variant == 0)
-    {
-      TEST_ASSERT(
-          WaitUntil([&] { return b.hw.ep1_in.transfer_count.load() >= COUNT; }, 120));
-    }
-    else
-    {
-      TEST_ASSERT(WaitUntil([&] { return done.load(); }, 120));
-    }
-    stop.store(true, std::memory_order_release);
-    step.join();
-    interrupt.join();
-    if (b.hw.in0.inflight)
-    {
-      InDone(b.dev, b.hw.in0);
-    }
-    Run(b.dap);
-    b.DrainIn();
-
-    if (variant == 0)
-    {
-      TEST_ASSERT(b.hw.ep1_in.transfers.size() == COUNT);
-      for (size_t i = 0; i < COUNT; ++i)
-      {
-        const Bytes& response = b.hw.ep1_in.transfers[i];
-        TEST_ASSERT(i % 3U == 0U   ? IsInfoString(response, "XRobot")
-                    : i % 3U == 1U ? IsInfoString(response, "DAPLinkV1")
-                                   : response[0] == DELAY && response[1] == 0U);
-      }
-    }
-    else
-    {
-      for (const Bytes& response : b.hw.ep1_in.transfers)
-      {
-        TEST_ASSERT(IsInfoString(response, "XRobot") ||
-                    IsInfoString(response, "DAPLinkV1") ||
-                    (response[0] == DELAY && response[1] == 0U));
-      }
-      TEST_ASSERT(b.hw.ep1_in.transfers.size() > 100U);
-    }
-    BothInSlotsFree(b.hw.ep1_in);
-    TEST_ASSERT(b.hw.ep2_out.inflight);
-    HostOut(b.dev, b.hw.ep2_out, Report({INFO, VENDOR_ID}));
-    TEST_ASSERT(b.hw.ep2_out.inflight);
-    Run(b.dap);
-    TEST_ASSERT(IsInfoString(b.hw.ep1_in.InFlight(), "XRobot"));
-  }
-}
-
 /**
  * @brief DAP v2 在默认、1、3、8 个槽下的命令池满反压 / DAP v2 backpressure with the
  *        command pool full, with the default, 1, 3 and 8 slots
@@ -1910,55 +1365,11 @@ void TestV2SlotCounts()
   }
 }
 
-/**
- * @brief DAP v1 在默认、1、3、8 个槽下的反压 / DAP v1 backpressure with the default, 1,
- *        3 and 8 slots
- * @note Step 不跑时每个 OUT 槽借出一个报告，全部借出时主机被 NAK；Step 跑完后按到达
- *       顺序应答，所有槽重新接收。
- *       With Step not running every OUT slot lends one report and the host is NAKed once
- *       all are lent; after Step ran they are answered in arrival order and every slot
- *       receives again.
- */
-void TestV1SlotCounts()
-{
-  for (uint8_t slots : SLOT_COUNTS)
-  {
-    V1Bench b(Speed::FULL, slots);
-    Enumerate(b.dev, b.hw);
-    TEST_ASSERT(AllReceiving(b.hw.ep2_out));
-    size_t reports = 0;
-    for (; b.hw.ep2_out.inflight; ++reports)
-    {
-      TEST_ASSERT(reports < 32U);
-      HostOut(b.dev, b.hw.ep2_out,
-              Report({INFO, reports % 2U == 0U ? VENDOR_ID : PRODUCT_ID}));
-    }
-    TEST_ASSERT(reports == SlotsOf(slots));
-    Run(b.dap);
-    b.DrainIn();
-    TEST_ASSERT(b.hw.ep1_in.transfers.size() == reports);
-    for (size_t i = 0; i < reports; ++i)
-    {
-      TEST_ASSERT(
-          IsInfoString(b.hw.ep1_in.transfers[i], i % 2U == 0U ? "XRobot" : "DAPLinkV1"));
-    }
-    TEST_ASSERT(AllReceiving(b.hw.ep2_out));
-    // HALT 再清除：所有槽仍在收 / A halt and its clear: every slot still receives
-    SetHalt(b.dev, b.hw, 0x02U);
-    ClearHalt(b.dev, b.hw, 0x02U);
-    TEST_ASSERT(AllReceiving(b.hw.ep2_out));
-  }
-}
-
 /// 发送一次 DAP 命令并取回唯一 IN 响应包 / Send one DAP command and collect the single IN
 /// response packet
 template <typename Bench>
-Bytes ExchangeDapCmd(Bench& b, Bytes req, bool pad_to_64)
+Bytes ExchangeDapCmd(Bench& b, Bytes req)
 {
-  if (pad_to_64 && req.size() < 64U)
-  {
-    req.resize(64U, 0U);
-  }
   b.Send(req);
   TEST_ASSERT(b.hw.ep1_in.inflight);
   const Bytes resp = b.hw.ep1_in.InFlight();
@@ -1983,10 +1394,10 @@ uint32_t ReadLe32(const Bytes& buf, size_t off)
          (static_cast<uint32_t>(buf[off + 3U]) << 24);
 }
 
-/// 经 JtagGeneralGPIO + JtagTarget 测 DAP v1/v2 的完整 JTAG 路径 / Full JTAG protocol
-/// path for DAP v1/v2 over JtagGeneralGPIO and pin-level JtagTarget
+/// 经 JtagGeneralGPIO + JtagTarget 测 DAP v2 的完整 JTAG 路径 / Full JTAG protocol
+/// path for DAP v2 over JtagGeneralGPIO and pin-level JtagTarget
 template <typename Bench>
-void RunDapJtagSuite(bool pad_to_64)
+void RunDapJtagSuite()
 {
   namespace JSim = LibXR::Debug::Sim;
   namespace DDef = LibXR::USB::DapLinkV2Def;
@@ -2022,39 +1433,39 @@ void RunDapJtagSuite(bool pad_to_64)
   Bench b;
   Enumerate(b.dev, b.hw);
 
-  Bytes caps = ExchangeDapCmd(b, {INFO, CAPABILITIES}, pad_to_64);
+  Bytes caps = ExchangeDapCmd(b, {INFO, CAPABILITIES});
   TEST_ASSERT(caps[0] == INFO && caps[1] == 1U && (caps[2] & DDef::DAP_CAP_JTAG) == 0U &&
               (caps[2] & DDef::DAP_CAP_SWD) != 0U);
 
   b.dap.SetJtag(&jtag);
-  caps = ExchangeDapCmd(b, {INFO, CAPABILITIES}, pad_to_64);
+  caps = ExchangeDapCmd(b, {INFO, CAPABILITIES});
   TEST_ASSERT(caps[0] == INFO && caps[1] == 1U && (caps[2] & DDef::DAP_CAP_JTAG) != 0U);
 
   // 2. CONNECT(JTAG) + SWJ_CLOCK + 3-TAP CONFIGURE + IDCODE（含 5-bit 0x01 回退与越界）/
   // CONNECT(JTAG), SWJ_CLOCK, 3-TAP CONFIGURE and IDCODE (incl. 5-bit 0x01 &
   // out-of-range)
-  const Bytes conn = ExchangeDapCmd(b, {CONNECT, JTAG_PORT}, pad_to_64);
+  const Bytes conn = ExchangeDapCmd(b, {CONNECT, JTAG_PORT});
   TEST_ASSERT(conn[0] == CONNECT && conn[1] == JTAG_PORT);
 
   Bytes clk_req{SWJ_CLOCK};
   AppendLe32(clk_req, 1'000'000U);
-  const Bytes clk_resp = ExchangeDapCmd(b, clk_req, pad_to_64);
+  const Bytes clk_resp = ExchangeDapCmd(b, clk_req);
   TEST_ASSERT(clk_resp[0] == SWJ_CLOCK && clk_resp[1] == 0U);
 
-  const Bytes cfg_resp = ExchangeDapCmd(b, {JTAG_CONFIGURE, 3U, 5U, 4U, 4U}, pad_to_64);
+  const Bytes cfg_resp = ExchangeDapCmd(b, {JTAG_CONFIGURE, 3U, 5U, 4U, 4U});
   TEST_ASSERT(cfg_resp[0] == JTAG_CONFIGURE && cfg_resp[1] == 0U);
 
-  const Bytes id0 = ExchangeDapCmd(b, {JTAG_IDCODE, 0U}, pad_to_64);
+  const Bytes id0 = ExchangeDapCmd(b, {JTAG_IDCODE, 0U});
   TEST_ASSERT(id0[0] == JTAG_IDCODE && id0[1] == 0U && ReadLe32(id0, 2U) == 0x1BA00477U);
 
-  const Bytes id1 = ExchangeDapCmd(b, {JTAG_IDCODE, 1U}, pad_to_64);
+  const Bytes id1 = ExchangeDapCmd(b, {JTAG_IDCODE, 1U});
   TEST_ASSERT(id1[0] == JTAG_IDCODE && id1[1] == 0U &&
               ReadLe32(id1, 2U) == JSim::JtagDebugPort::JTAG_DP_IDCODE);
 
-  const Bytes id2 = ExchangeDapCmd(b, {JTAG_IDCODE, 2U}, pad_to_64);
+  const Bytes id2 = ExchangeDapCmd(b, {JTAG_IDCODE, 2U});
   TEST_ASSERT(id2[0] == JTAG_IDCODE && id2[1] == 0U && ReadLe32(id2, 2U) == 0x2BA00477U);
 
-  const Bytes id3 = ExchangeDapCmd(b, {JTAG_IDCODE, 3U}, pad_to_64);
+  const Bytes id3 = ExchangeDapCmd(b, {JTAG_IDCODE, 3U});
   TEST_ASSERT(id3[0] == JTAG_IDCODE && id3[1] == 0xFFU);
 
   // 3. JTAG_SEQUENCE（含 TMS=1、count=0->64、TDO 采集，并故意停在非 IDLE 状态）紧跟
@@ -2077,12 +1488,9 @@ void RunDapJtagSuite(bool pad_to_64)
         0xBCU,
     };
     const unsigned edges_before = target.wire.tck_rising_edges;
-    const Bytes jseq_long_resp = ExchangeDapCmd(b, jseq_long, pad_to_64);
+    const Bytes jseq_long_resp = ExchangeDapCmd(b, jseq_long);
     TEST_ASSERT(jseq_long_resp[0] == JTAG_SEQUENCE && jseq_long_resp[1] == 0U);
-    if (!pad_to_64)
-    {
-      TEST_ASSERT(jseq_long_resp.size() == 2U + 8U);
-    }
+    TEST_ASSERT(jseq_long_resp.size() == 2U + 8U);
     TEST_ASSERT(target.wire.tck_rising_edges == edges_before + 69U);
   }
 
@@ -2101,7 +1509,7 @@ void RunDapJtagSuite(bool pad_to_64)
         0x02U,
         0x00U,  // 2 cycles TMS=0 -> CAPTURE_DR -> SHIFT_DR
     };
-    const Bytes cap_enter = ExchangeDapCmd(b, cap_seq, pad_to_64);
+    const Bytes cap_enter = ExchangeDapCmd(b, cap_seq);
     TEST_ASSERT(cap_enter[0] == JTAG_SEQUENCE && cap_enter[1] == 0U);
     TEST_ASSERT(target.wire.State() == LibXR::Debug::TapState::SHIFT_DR);
 
@@ -2110,7 +1518,7 @@ void RunDapJtagSuite(bool pad_to_64)
         0x00U,         0x00U, 0x00U,
         0x00U,
     };
-    const Bytes cap_resp = ExchangeDapCmd(b, cap_tdo, pad_to_64);
+    const Bytes cap_resp = ExchangeDapCmd(b, cap_tdo);
     TEST_ASSERT(cap_resp[0] == JTAG_SEQUENCE && cap_resp[1] == 0U);
     TEST_ASSERT(ReadLe32(cap_resp, 2U) == 0x1BA00477U);
     TEST_ASSERT(target.wire.State() == LibXR::Debug::TapState::SHIFT_DR);
@@ -2124,7 +1532,7 @@ void RunDapJtagSuite(bool pad_to_64)
     xfer.push_back(DDef::DAP_TRANSFER_A2);  // DP write CTRL/STAT
     AppendLe32(xfer, 0x50000000U);
     xfer.push_back(DDef::DAP_TRANSFER_RNW | DDef::DAP_TRANSFER_A2);  // DP read CTRL/STAT
-    const Bytes xresp = ExchangeDapCmd(b, xfer, pad_to_64);
+    const Bytes xresp = ExchangeDapCmd(b, xfer);
     TEST_ASSERT(xresp[0] == TRANSFER && xresp[1] == 2U &&
                 xresp[2] == DDef::DAP_TRANSFER_OK);
     TEST_ASSERT((ReadLe32(xresp, 3U) & 0xF0000000U) == 0xF0000000U);
@@ -2137,7 +1545,7 @@ void RunDapJtagSuite(bool pad_to_64)
     const unsigned swd_seqs_before = b.swd.sequences;
     const unsigned tck_before = target.wire.tck_rising_edges;
     // 7 位 LSB-first: 1,1,1,1,1,0,1 (0x5FU) -> TLR -> RTI -> SELECT_DR_SCAN
-    const Bytes swj_resp = ExchangeDapCmd(b, {SWJ_SEQUENCE, 7U, 0x5FU}, pad_to_64);
+    const Bytes swj_resp = ExchangeDapCmd(b, {SWJ_SEQUENCE, 7U, 0x5FU});
     TEST_ASSERT(swj_resp[0] == SWJ_SEQUENCE && swj_resp[1] == 0U);
     TEST_ASSERT(b.swd.sequences == swd_seqs_before);
     TEST_ASSERT(target.wire.tck_rising_edges == tck_before + 7U);
@@ -2160,7 +1568,7 @@ void RunDapJtagSuite(bool pad_to_64)
     AppendLe32(xfer, 0x20000100U);
     xfer.push_back(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
                    DDef::DAP_TRANSFER_A3 | DDef::DAP_TRANSFER_A2);  // AP read DRW
-    const Bytes xresp = ExchangeDapCmd(b, xfer, pad_to_64);
+    const Bytes xresp = ExchangeDapCmd(b, xfer);
     TEST_ASSERT(xresp[0] == TRANSFER && xresp[1] == 6U &&
                 xresp[2] == DDef::DAP_TRANSFER_OK);
     TEST_ASSERT(ReadLe32(xresp, 3U) == 0xCAFEBABEU);
@@ -2172,7 +1580,7 @@ void RunDapJtagSuite(bool pad_to_64)
     AppendLe32(xfer, JSim::TargetMemory::CPUID);
     xfer.push_back(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
                    DDef::DAP_TRANSFER_A3 | DDef::DAP_TRANSFER_A2);  // AP read DRW
-    const Bytes xresp = ExchangeDapCmd(b, xfer, pad_to_64);
+    const Bytes xresp = ExchangeDapCmd(b, xfer);
     TEST_ASSERT(xresp[0] == TRANSFER && xresp[1] == 2U &&
                 xresp[2] == DDef::DAP_TRANSFER_OK);
     TEST_ASSERT(ReadLe32(xresp, 3U) == 0x410FC241U);
@@ -2181,8 +1589,7 @@ void RunDapJtagSuite(bool pad_to_64)
   // 6. MATCH_MASK 与 MATCH_VALUE（不匹配返回 MISMATCH，匹配返回 OK）/ MATCH_MASK &
   // MATCH_VALUE
   {
-    const Bytes cfg =
-        ExchangeDapCmd(b, {TRANSFER_CONFIGURE, 2U, 8U, 0U, 4U, 0U}, pad_to_64);
+    const Bytes cfg = ExchangeDapCmd(b, {TRANSFER_CONFIGURE, 2U, 8U, 0U, 4U, 0U});
     TEST_ASSERT(cfg[0] == TRANSFER_CONFIGURE && cfg[1] == 0U);
 
     Bytes mismatch_req{TRANSFER, 1U, 2U};
@@ -2192,7 +1599,7 @@ void RunDapJtagSuite(bool pad_to_64)
                            DDef::DAP_TRANSFER_A3 | DDef::DAP_TRANSFER_A2 |
                            DDef::DAP_TRANSFER_MATCH_VALUE);
     AppendLe32(mismatch_req, 0x0000DEADU);
-    const Bytes mismatch_resp = ExchangeDapCmd(b, mismatch_req, pad_to_64);
+    const Bytes mismatch_resp = ExchangeDapCmd(b, mismatch_req);
     TEST_ASSERT(mismatch_resp[0] == TRANSFER &&
                 mismatch_resp[2] ==
                     (DDef::DAP_TRANSFER_OK | DDef::DAP_TRANSFER_MISMATCH));
@@ -2207,7 +1614,7 @@ void RunDapJtagSuite(bool pad_to_64)
                         DDef::DAP_TRANSFER_A3 | DDef::DAP_TRANSFER_A2 |
                         DDef::DAP_TRANSFER_MATCH_VALUE);
     AppendLe32(match_req, 0x0000C241U);
-    const Bytes match_resp = ExchangeDapCmd(b, match_req, pad_to_64);
+    const Bytes match_resp = ExchangeDapCmd(b, match_req);
     TEST_ASSERT(match_resp[0] == TRANSFER && match_resp[1] == 3U &&
                 match_resp[2] == DDef::DAP_TRANSFER_OK);
   }
@@ -2215,32 +1622,30 @@ void RunDapJtagSuite(bool pad_to_64)
   // 7. WAIT 重试成功 + 重试耗尽 -> WRITE_ABORT 恢复 + 总线错误置 STICKYERR 与 W1C 清除 /
   // WAIT retry recovery, WRITE_ABORT after WAIT exhaustion, bus error STICKYERR + W1C
   {
-    TEST_ASSERT(
-        ExchangeDapCmd(b, {TRANSFER_CONFIGURE, 0U, 4U, 0U, 0U, 0U}, pad_to_64)[1] == 0U);
+    TEST_ASSERT(ExchangeDapCmd(b, {TRANSFER_CONFIGURE, 0U, 4U, 0U, 0U, 0U})[1] == 0U);
     target.dp.inject_wait = 3U;
     Bytes read_ram{TRANSFER, 1U, 2U};
     read_ram.push_back(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_A2);
     AppendLe32(read_ram, 0x20000100U);
     read_ram.push_back(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
                        DDef::DAP_TRANSFER_A3 | DDef::DAP_TRANSFER_A2);
-    const Bytes r_ok = ExchangeDapCmd(b, read_ram, pad_to_64);
+    const Bytes r_ok = ExchangeDapCmd(b, read_ram);
     TEST_ASSERT(r_ok[0] == TRANSFER && r_ok[1] == 2U && r_ok[2] == DDef::DAP_TRANSFER_OK);
     TEST_ASSERT(ReadLe32(r_ok, 3U) == 0xCAFEBABEU);
     TEST_ASSERT(target.dp.inject_wait == 0U);
 
     // 等待重试耗尽后发 WRITE_ABORT 清挂起请求 / Exhaust wait retries then WRITE_ABORT
-    TEST_ASSERT(
-        ExchangeDapCmd(b, {TRANSFER_CONFIGURE, 0U, 1U, 0U, 0U, 0U}, pad_to_64)[1] == 0U);
+    TEST_ASSERT(ExchangeDapCmd(b, {TRANSFER_CONFIGURE, 0U, 1U, 0U, 0U, 0U})[1] == 0U);
     target.dp.inject_wait = 10U;
-    const Bytes r_wait = ExchangeDapCmd(b, read_ram, pad_to_64);
+    const Bytes r_wait = ExchangeDapCmd(b, read_ram);
     TEST_ASSERT(r_wait[0] == TRANSFER && r_wait[2] == DDef::DAP_TRANSFER_WAIT);
 
     Bytes abort_req{WRITE_ABORT, 1U};
     AppendLe32(abort_req, 0x00000001U);  // DAPABORT
-    TEST_ASSERT(ExchangeDapCmd(b, abort_req, pad_to_64)[1] == 0U);
+    TEST_ASSERT(ExchangeDapCmd(b, abort_req)[1] == 0U);
     TEST_ASSERT(target.dp.inject_wait == 0U);
 
-    const Bytes r_after_abort = ExchangeDapCmd(b, read_ram, pad_to_64);
+    const Bytes r_after_abort = ExchangeDapCmd(b, read_ram);
     TEST_ASSERT(r_after_abort[0] == TRANSFER &&
                 r_after_abort[2] == DDef::DAP_TRANSFER_OK &&
                 ReadLe32(r_after_abort, 3U) == 0xCAFEBABEU);
@@ -2255,7 +1660,7 @@ void RunDapJtagSuite(bool pad_to_64)
     AppendLe32(fault_req, 0x11223344U);
     fault_req.push_back(DDef::DAP_TRANSFER_RNW |
                         DDef::DAP_TRANSFER_A2);  // read CTRL/STAT
-    const Bytes f_resp = ExchangeDapCmd(b, fault_req, pad_to_64);
+    const Bytes f_resp = ExchangeDapCmd(b, fault_req);
     TEST_ASSERT(f_resp[0] == TRANSFER && f_resp[1] == 3U &&
                 f_resp[2] == DDef::DAP_TRANSFER_OK);
     TEST_ASSERT((ReadLe32(f_resp, 3U) & JSim::JtagDebugPort::STICKYERR) != 0U);
@@ -2264,19 +1669,19 @@ void RunDapJtagSuite(bool pad_to_64)
     clear_err.push_back(DDef::DAP_TRANSFER_A2);
     AppendLe32(clear_err, 0x50000000U | JSim::JtagDebugPort::STICKYERR);
     clear_err.push_back(DDef::DAP_TRANSFER_RNW | DDef::DAP_TRANSFER_A2);
-    const Bytes c_resp = ExchangeDapCmd(b, clear_err, pad_to_64);
+    const Bytes c_resp = ExchangeDapCmd(b, clear_err);
     TEST_ASSERT(c_resp[0] == TRANSFER && c_resp[1] == 2U &&
                 c_resp[2] == DDef::DAP_TRANSFER_OK);
     TEST_ASSERT((ReadLe32(c_resp, 3U) & JSim::JtagDebugPort::STICKYERR) == 0U);
   }
 
-  // 8. TRANSFER_BLOCK 多字连续写入与回读（8 字 = 36 字节，适配 v1 64 字节报告和 v2）/
-  // TRANSFER_BLOCK multi-word SRAM write & read (8 words fits v1 64-byte report and v2)
+  // 8. TRANSFER_BLOCK 多字连续写入与回读（8 字 = 36 字节）/
+  // TRANSFER_BLOCK multi-word SRAM write & read (8 words = 36 bytes)
   {
     Bytes set_tar{TRANSFER, 1U, 1U};
     set_tar.push_back(DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_A2);
     AppendLe32(set_tar, 0x20000200U);
-    TEST_ASSERT(ExchangeDapCmd(b, set_tar, pad_to_64)[2] == DDef::DAP_TRANSFER_OK);
+    TEST_ASSERT(ExchangeDapCmd(b, set_tar)[2] == DDef::DAP_TRANSFER_OK);
 
     Bytes blk_w{TRANSFER_BLOCK, 1U, 8U, 0U,
                 DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_A3 | DDef::DAP_TRANSFER_A2};
@@ -2284,17 +1689,15 @@ void RunDapJtagSuite(bool pad_to_64)
     {
       AppendLe32(blk_w, 0xA1000000U + i);
     }
-    const Bytes bw_resp = ExchangeDapCmd(b, blk_w, pad_to_64);
+    const Bytes bw_resp = ExchangeDapCmd(b, blk_w);
     TEST_ASSERT(bw_resp[0] == TRANSFER_BLOCK && (bw_resp[1] | (bw_resp[2] << 8)) == 8U &&
                 bw_resp[3] == DDef::DAP_TRANSFER_OK);
 
-    TEST_ASSERT(ExchangeDapCmd(b, set_tar, pad_to_64)[2] == DDef::DAP_TRANSFER_OK);
+    TEST_ASSERT(ExchangeDapCmd(b, set_tar)[2] == DDef::DAP_TRANSFER_OK);
     const Bytes blk_r =
-        ExchangeDapCmd(b,
-                       {TRANSFER_BLOCK, 1U, 8U, 0U,
-                        DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
-                            DDef::DAP_TRANSFER_A3 | DDef::DAP_TRANSFER_A2},
-                       pad_to_64);
+        ExchangeDapCmd(b, {TRANSFER_BLOCK, 1U, 8U, 0U,
+                           DDef::DAP_TRANSFER_APNDP | DDef::DAP_TRANSFER_RNW |
+                               DDef::DAP_TRANSFER_A3 | DDef::DAP_TRANSFER_A2});
     TEST_ASSERT(blk_r[0] == TRANSFER_BLOCK && (blk_r[1] | (blk_r[2] << 8)) == 8U &&
                 blk_r[3] == DDef::DAP_TRANSFER_OK);
     for (uint32_t i = 0; i < 8U; ++i)
@@ -2306,32 +1709,31 @@ void RunDapJtagSuite(bool pad_to_64)
   // 9. DISCONNECT + 第二次 CONNECT(JTAG) 会话状态复位校验 + USB 重绑 /
   // DISCONNECT, second CONNECT(JTAG) state reset check, and USB rebind
   {
-    const Bytes disc = ExchangeDapCmd(b, {DISCONNECT}, pad_to_64);
+    const Bytes disc = ExchangeDapCmd(b, {DISCONNECT});
     TEST_ASSERT(disc[0] == DISCONNECT && disc[1] == 0U);
-    TEST_ASSERT(ExchangeDapCmd(b, {JTAG_IDCODE, 1U}, pad_to_64)[1] == 0xFFU);
+    TEST_ASSERT(ExchangeDapCmd(b, {JTAG_IDCODE, 1U})[1] == 0xFFU);
 
     // 重连 JTAG 后链状态应被清空，重新 CONFIGURE 前 IDCODE 应报错 / Re-connecting JTAG
     // resets the configured chain until JTAG_CONFIGURE runs again
-    TEST_ASSERT(ExchangeDapCmd(b, {CONNECT, JTAG_PORT}, pad_to_64)[1] == JTAG_PORT);
-    TEST_ASSERT(ExchangeDapCmd(b, {JTAG_IDCODE, 1U}, pad_to_64)[1] == 0xFFU);
-    TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 3U, 5U, 4U, 4U}, pad_to_64)[1] == 0U);
-    TEST_ASSERT(ReadLe32(ExchangeDapCmd(b, {JTAG_IDCODE, 1U}, pad_to_64), 2U) ==
+    TEST_ASSERT(ExchangeDapCmd(b, {CONNECT, JTAG_PORT})[1] == JTAG_PORT);
+    TEST_ASSERT(ExchangeDapCmd(b, {JTAG_IDCODE, 1U})[1] == 0xFFU);
+    TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 3U, 5U, 4U, 4U})[1] == 0U);
+    TEST_ASSERT(ReadLe32(ExchangeDapCmd(b, {JTAG_IDCODE, 1U}), 2U) ==
                 JSim::JtagDebugPort::JTAG_DP_IDCODE);
 
     // USB 解绑重绑：重绑后再次 JTAG 连接与传输 / USB unbind + rebind
     SetConfiguration(b.dev, b.hw, 0U);
     SetConfiguration(b.dev, b.hw, 1U);
-    TEST_ASSERT(ExchangeDapCmd(b, {CONNECT, JTAG_PORT}, pad_to_64)[1] == JTAG_PORT);
-    TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 3U, 5U, 4U, 4U}, pad_to_64)[1] == 0U);
-    TEST_ASSERT(ReadLe32(ExchangeDapCmd(b, {JTAG_IDCODE, 1U}, pad_to_64), 2U) ==
+    TEST_ASSERT(ExchangeDapCmd(b, {CONNECT, JTAG_PORT})[1] == JTAG_PORT);
+    TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 3U, 5U, 4U, 4U})[1] == 0U);
+    TEST_ASSERT(ReadLe32(ExchangeDapCmd(b, {JTAG_IDCODE, 1U}), 2U) ==
                 JSim::JtagDebugPort::JTAG_DP_IDCODE);
   }
 
   TEST_ASSERT(target.wire.protocol_errors == 0U);
 }
 
-void TestV1Jtag() { RunDapJtagSuite<V1Bench>(true); }
-void TestV2Jtag() { RunDapJtagSuite<V2Bench>(false); }
+void TestV2Jtag() { RunDapJtagSuite<V2Bench>(); }
 
 /**
  * @brief CommandLengthHook：单包与多包厂商命令拼装、批命令混排 0x80..0x9F、无钩子
@@ -3493,13 +2895,13 @@ void TestV2JtagConfigureValidation()
   b.dap.SetJtag(&jtag);
   Enumerate(b.dev, b.hw);
 
-  TEST_ASSERT(ExchangeDapCmd(b, {CONNECT, JTAG_PORT}, false)[1] == JTAG_PORT);
-  TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 2U, 5U, 4U}, false)[1] == 0U);
-  TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 1U, 33U}, false)[1] == 0xFFU);
-  TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 2U, 4U, 0U}, false)[1] == 0xFFU);
+  TEST_ASSERT(ExchangeDapCmd(b, {CONNECT, JTAG_PORT})[1] == JTAG_PORT);
+  TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 2U, 5U, 4U})[1] == 0U);
+  TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 1U, 33U})[1] == 0xFFU);
+  TEST_ASSERT(ExchangeDapCmd(b, {JTAG_CONFIGURE, 2U, 4U, 0U})[1] == 0xFFU);
 
   // 非法配置不得破坏原有 2-TAP 链 / Invalid configure must leave prior chain intact
-  const Bytes id1 = ExchangeDapCmd(b, {JTAG_IDCODE, 1U}, false);
+  const Bytes id1 = ExchangeDapCmd(b, {JTAG_IDCODE, 1U});
   TEST_ASSERT(id1[0] == JTAG_IDCODE && id1[1] == 0U &&
               ReadLe32(id1, 2U) == JSim::JtagDebugPort::JTAG_DP_IDCODE);
 
@@ -3880,7 +3282,7 @@ void TestV2JtagFullSpeed64AndBatchedQueue()
   V2Bench b(Speed::FULL);
   b.dap.SetJtag(&jtag);
   Enumerate(b.dev, b.hw);
-  TEST_ASSERT(ExchangeDapCmd(b, {CONNECT, static_cast<uint8_t>(Port::JTAG)}, false)[1] ==
+  TEST_ASSERT(ExchangeDapCmd(b, {CONNECT, static_cast<uint8_t>(Port::JTAG)})[1] ==
               static_cast<uint8_t>(Port::JTAG));
 
   // 构造正好 64 字节的 JTAG_SEQUENCE：2 字节头 + 6*9 字节(64 周期 TMS=1) + 1*8 字节(56
@@ -3921,7 +3323,7 @@ void TestV2JtagFullSpeed64AndBatchedQueue()
                       1U,
                       static_cast<uint8_t>(DDef::JTAG_SEQUENCE_TMS | 5U),
                       0x00U};
-  const Bytes qr = ExchangeDapCmd(b, batch_q, false);
+  const Bytes qr = ExchangeDapCmd(b, batch_q);
   TEST_ASSERT(qr[0] == EXECUTE && qr[1] == 3U);
   TEST_ASSERT(qr[2] == JTAG_CONFIGURE && qr[3] == 0U);
   TEST_ASSERT(qr[4] == JTAG_IDCODE && qr[5] == 0U &&
@@ -3930,7 +3332,7 @@ void TestV2JtagFullSpeed64AndBatchedQueue()
 
   Bytes batch_e = batch_q;
   batch_e[0] = EXECUTE;
-  const Bytes er = ExchangeDapCmd(b, batch_e, false);
+  const Bytes er = ExchangeDapCmd(b, batch_e);
   TEST_ASSERT(er[0] == EXECUTE && er[1] == 3U);
   TEST_ASSERT(er[2] == JTAG_CONFIGURE && er[3] == 0U);
   TEST_ASSERT(er[4] == JTAG_IDCODE && er[5] == 0U &&
@@ -7321,11 +6723,6 @@ void TestJtagDpFastAndLongChainParity()
 
 void test_usb_dap()
 {
-  TestV1Enumeration();
-  TestV1Commands();
-  TestV1BindFailure();
-  TestV1UnbindInFlight();
-  TestV1Threads();
   TestV2Enumeration();
   TestV2Commands();
   TestV2ClosingZlp();
@@ -7333,9 +6730,7 @@ void test_usb_dap()
   TestV2UnbindInFlight();
   TestV2Threads();
   TestV2RebindRace();
-  TestV1SlotCounts();
   TestV2SlotCounts();
-  TestV1Jtag();
   TestV2Jtag();
   TestV2CommandLengthHook();
   TestV2SessionResetGate();

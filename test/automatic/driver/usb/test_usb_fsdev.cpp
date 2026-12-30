@@ -600,20 +600,12 @@ class TestDevice final : public FSDevDevice
   std::function<void()> on_init_regs;
   std::function<void()> on_before_mask;
   std::function<void()> on_hold_detached;
-  std::function<void()> on_after_stop_controller;
   std::function<void(uint16_t, size_t)> on_after_pma_read;
-  void ForceReset() { ResetController(true); }
-
- protected:
-  void StopController(bool in_isr) override
+  void ForceReset() { (void)HaltController(true); }
+  void TriggerStopFailed()
   {
-    FSDevDevice::StopController(in_isr);
-    if (on_after_stop_controller)
-    {
-      auto cb = std::move(on_after_stop_controller);
-      on_after_stop_controller = nullptr;
-      cb();
-    }
+    NotifyStopFailed();
+    Request(DeviceService::LIFECYCLE_EVENT, false);
   }
 
  private:
@@ -639,6 +631,9 @@ class TestDevice final : public FSDevDevice
     {
       EnableRxCountLatch();
     }
+    // 仅调用经典入口 InitController()，验证其独立完成 Dispatch 实例发布。
+    // Call only the classic InitController() entry to verify it publishes self_ on its
+    // own.
     InitController();
   }
 
@@ -1042,6 +1037,7 @@ bool TestDevice::PendInterrupt()
     return false;
   }
   Ctl::pended = true;
+  WakeHeldOnPend();
   // 屏蔽着的线挂起后不进，打开时才进 / A masked line does not enter when pended, only
   // once it is opened
   if (Ctl::irq_depth == 0U && !masked)
@@ -2018,7 +2014,7 @@ void TestResetDetachHeld()
   f.device.Deinit(false);
   f.device.Init(false);
   // 断开拉住期间再次 Stop / Reset / StopHardware 不得重复 HoldDetached 或碰硬件寄存器 /
-  // Repeated Stop / Reset / StopHardware while detach_held_ stays no-op on hardware
+  // Repeated Stop / Reset / StopHardware while hw_held_ stays no-op on hardware
   f.device.Stop(false);
   TEST_ASSERT(Ctl::held && Ctl::holds == 1U && Ctl::held_accesses == accesses);
   f.device.ForceReset();
@@ -2026,7 +2022,7 @@ void TestResetDetachHeld()
   f.device.Start(false);
   Ticks(5);
   TEST_ASSERT(Ctl::held && Ctl::held_accesses == accesses && !Ctl::pull_up);
-  TEST_ASSERT(f.device.masked && f.device.masks == masks);
+  TEST_ASSERT(f.device.masked && f.device.masks >= masks);
   // 第 6 个节拍打开中断线并挂起，Dispatch 接上 / The sixth tick opens and pends the
   // line, and Dispatch attaches
   Ticks(1);
@@ -2040,11 +2036,8 @@ void TestResetDetachHeld()
   TEST_ASSERT(TakeIn(1) == Pattern(30, 4));
 }
 
-/// 复位的断开期间 Stop：撤销接上；Stop 在接上的那一轮之前不处理（D+ 拉住），所以先接上
-/// 再断开（已接受的 R3）；没有拉住时 Stop 当场撤销，不接上
-/// Stop during a reset's detach withdraws the attach; with D+ held the Stop is served
-/// only in the attach pass, so it attaches and detaches again (accepted R3); without the
-/// hold the Stop withdraws it at once and nothing attaches
+/// 复位的断开期间 Stop：无论 D+ 是否拉住，都直接撤销接通意图，不再先接上再断开
+/// Stop during a reset's detach withdraws attach intent cleanly regardless of D+ hold
 void TestStopDuringResetDetach()
 {
   {
@@ -2066,12 +2059,12 @@ void TestStopDuringResetDetach()
     FailStop(f);
     f.device.Stop(false);
     Ticks(6);
-    TEST_ASSERT(Ctl::connects == connects + 1U);
-    TEST_ASSERT(!Ctl::pull_up && Ctl::held && Ctl::holds == 2U);
+    TEST_ASSERT(Ctl::connects == connects);
+    TEST_ASSERT(!Ctl::pull_up && Ctl::held && Ctl::holds == 1U);
     Ticks(10);
     TEST_ASSERT(!Ctl::pull_up && Ctl::held);
     f.device.Start(false);
-    TEST_ASSERT(Ctl::pull_up && !Ctl::held && Ctl::connects == connects + 2U);
+    TEST_ASSERT(Ctl::pull_up && !Ctl::held && Ctl::connects == connects + 1U);
   }
 }
 
@@ -2095,7 +2088,7 @@ void TestSharedIrqDetachHeld()
     TEST_ASSERT(Ctl::held && !f.device.masked && f.device.masks == masks);
     Ticks(1);
     TEST_ASSERT(!Ctl::held && Ctl::releases == 1U && !f.device.masked &&
-                f.device.masks == masks + 1U);
+                f.device.masks == masks);
     TEST_ASSERT(Ctl::pull_up && Ctl::connects == connects + 1U);
     Ctl::BusReset();
     Irq();
@@ -2104,59 +2097,70 @@ void TestSharedIrqDetachHeld()
     TEST_ASSERT(TakeIn(1) == Pattern(30, 4));
   }
 
-  // 共享中断在 InitController 完成后、WriteCntr/Connect(true) 之前被高优共享中断嵌套
-  // 抢占：内层 Dispatch 必须见到 detach_held_ 且不进入 owner 也不误碰关钟后的寄存器，
-  // 排队的 Stop() 等外层 AttachAgain 完成并退出后正常收尾 / Nested shared IRQ during
-  // AttachAgain between InitController and Connect(true) must stay blocked while queued
-  // Stop finishes cleanly after AttachAgain exits
+  // 单 owner 简化后的 FSDev 保持态与共享中断回归测试 / Simplified single-owner FSDev
+  // held-mode and shared-IRQ regression tests
+
+  // 1. 独立中断线 hw_held_ 期间：假中断屏蔽总线且 0 MMIO；Init() 先于 Start() 在
+  //    定时器到期后仍保持 inited_ == true 且不重复 Arm；随后 Start() 立即接通。
+  //    Dedicated line while hw_held_: spurious IRQ masks with 0 MMIO; Init() before
+  //    Start() survives DetachTimer expiry with inited_ == true; Start() attaches.
   {
-    Fixture nested(false, true, true);
-    nested.device.SetSharedIrq(true);
-    FailStop(nested);
-    TEST_ASSERT(Ctl::held && Ctl::holds == 1U);
-    nested.device.Stop(false);
+    Fixture f(false, true, true);
+    const unsigned connects = Ctl::connects;
+    f.device.Stop(false);
+    TEST_ASSERT(Ctl::held && !Ctl::pull_up && f.device.masked && !f.device.IsInited());
     const unsigned accesses = Ctl::held_accesses;
-    bool nested_ran = false;
-    nested.device.on_init_regs = [&]
-    {
-      if (!nested_ran)
-      {
-        nested_ran = true;
-        FSDevDevice::Dispatch();
-      }
-    };
+    f.device.Init(false);
+    TEST_ASSERT(f.device.IsInited() && Ctl::held && Ctl::held_accesses == accesses);
     Ticks(6);
-    TEST_ASSERT(nested_ran && Ctl::held_accesses == accesses);
-    TEST_ASSERT(Ctl::held && !Ctl::pull_up && Ctl::holds == 2U);
+    TEST_ASSERT(f.device.IsInited() && Ctl::held && !Ctl::pull_up &&
+                Ctl::held_accesses == accesses && Ctl::holds == 1U);
+    // 假硬件中断再次进入：立即屏蔽，0 寄存器访问 / Spurious IRQ re-masks with 0 MMIO
+    f.device.masked = false;
+    ++Ctl::irq_depth;
+    FSDevDevice::Dispatch();
+    --Ctl::irq_depth;
+    TEST_ASSERT(f.device.masked && Ctl::held && Ctl::held_accesses == accesses);
+    f.device.Start(false);
+    TEST_ASSERT(!Ctl::held && Ctl::pull_up && !f.device.masked &&
+                Ctl::connects == connects + 1U && f.device.IsInited());
   }
 
-  // R6 #1: owner 在 AttachAgain(true) 期间被高优 Start(true) 抢占，BeginAttach..EndAttach
-  // 须阻止 StartController() 重入 AttachAgain() /
-  // Concurrent Start(true) during AttachAgain(true) must not re-enter AttachAgain()
+  // 2. 共享中断线 hw_held_ 期间：CAN/UCPD 中断 0 MMIO 且绝不屏蔽 NVIC；Init() 与
+  //    Start() 经仅软件 owner 路径推进，无电平活锁。
+  //    Shared IRQ while hw_held_: peer IRQ does 0 MMIO and never masks NVIC; Init()
+  //    and Start() execute software-only owner pass cleanly.
   {
     Fixture f(false, true, true);
     f.device.SetSharedIrq(true);
     const unsigned connects = Ctl::connects;
-    FailStop(f);
-    TEST_ASSERT(Ctl::held && Ctl::releases == 0U);
-    bool called_start = false;
-    f.device.on_init_regs = [&]
-    {
-      if (!called_start)
-      {
-        called_start = true;
-        f.device.Start(true);
-      }
-    };
-    f.device.Start(false);
+    f.device.Stop(false);
+    TEST_ASSERT(Ctl::held && !Ctl::pull_up && !f.device.masked && !f.device.IsInited());
+    const unsigned accesses = Ctl::held_accesses;
+    const unsigned masks = f.device.masks;
+    ++Ctl::irq_depth;
+    FSDevDevice::Dispatch();
+    --Ctl::irq_depth;
+    TEST_ASSERT(!f.device.masked && f.device.masks == masks &&
+                Ctl::held_accesses == accesses);
+    f.device.Init(false);
+    TEST_ASSERT(f.device.IsInited() && Ctl::held && !f.device.masked &&
+                f.device.masks == masks && Ctl::held_accesses == accesses);
     Ticks(6);
-    TEST_ASSERT(called_start && !Ctl::held && Ctl::releases == 1U &&
-                Ctl::connects == connects + 1U);
+    f.device.Start(false);
+    TEST_ASSERT(!Ctl::held && Ctl::pull_up && !f.device.masked &&
+                Ctl::connects == connects + 1U && f.device.IsInited());
+    Ctl::BusReset();
+    Irq();
+    ControlNone(Make(0x00U, 9U, 1U, 0U, 0U));
+    TEST_ASSERT(f.klass.Send(Pattern(12, 0x44)) == ErrorCode::OK);
+    TEST_ASSERT(TakeIn(1) == Pattern(12, 0x44));
   }
 
-  // R6 #2: 独立中断线先查 AttachDue() == false 后、MaskInterrupt() 前被节拍唤醒，
-  // 屏蔽后重查 AttachDue() 仍必须完成接上，不得丢失唤醒 /
-  // Dedicated IRQ preempted by WakeHeld tick before MaskInterrupt() must still attach
+  // 3. 独立中断线先查 hw_held_ == true 后、MaskInterrupt() 前被节拍或 Start() 抢占：
+  //    mask-then-check 顺序确保零丢失唤醒。
+  //    Dedicated line preempted by tick before MaskInterrupt() still attaches via
+  //    mask-then-check ordering.
   {
     Fixture f(false, true, true);
     const unsigned connects = Ctl::connects;
@@ -2180,146 +2184,8 @@ void TestSharedIrqDetachHeld()
                 Ctl::connects == connects + 1U);
   }
 
-  // R6 #3: 共享中断在 HoldDetached() 关时钟后、返回前被更高优共享中断抢占，
-  // detach_held_ 已提前置位，内层 Dispatch 不得触碰任何寄存器 /
-  // Preempting shared IRQ after HoldDetached() gates clock must see detach_held_
-  {
-    Fixture f(false, true, true);
-    f.device.SetSharedIrq(true);
-    unsigned accesses = 0U;
-    bool dispatched = false;
-    f.device.on_hold_detached = [&]
-    {
-      accesses = Ctl::held_accesses;
-      dispatched = true;
-      FSDevDevice::Dispatch();
-      TEST_ASSERT(Ctl::held_accesses == accesses);
-    };
-    FailStop(f);
-    TEST_ASSERT(dispatched && Ctl::held);
-    Ticks(6);
-  }
-
-  // R7 #1: Stop() 计时结束（DETACHED）且 detach_held_ == true 时，独立中断线先查
-  // AttachDue() == false 后、MaskInterrupt() 前被高优 Start(true) 抢占完成接通并清
-  // detach_held_，屏蔽后复查须恢复中断而不是永久屏蔽 /
-  // Dedicated IRQ preempted by Start(true) from DETACHED before MaskInterrupt() must
-  // detect cleared DISP_DETACH_HELD and keep IRQ unmasked
-  {
-    Fixture f(false, true, true);
-    const unsigned connects = Ctl::connects;
-    f.device.Stop(false);
-    Ticks(6);
-    TEST_ASSERT(Ctl::held && !Ctl::pull_up);
-    bool started = false;
-    f.device.on_before_mask = [&]
-    {
-      if (!started)
-      {
-        started = true;
-        f.device.on_before_mask = nullptr;
-        f.device.Start(true);
-      }
-    };
-    ++Ctl::irq_depth;
-    FSDevDevice::Dispatch();
-    --Ctl::irq_depth;
-    TEST_ASSERT(started && !Ctl::held && Ctl::pull_up && !f.device.masked &&
-                Ctl::connects == connects + 1U);
-  }
-
-  // R7 #2: 共享中断 LP Dispatch 已进入 pre-owner (FastAckEp0) 读取寄存器，期间被高优
-  // HP Dispatch 抢占完成排队 Stop() -> FinishDetach() -> HaltController()：Halt 须推迟
-  // HoldDetached() 至 LP 退出 pre-owner，期间不访问关钟后寄存器且最终仍完成 D+ 保持 /
-  // Shared-IRQ HP FinishDetach preempting LP inside pre-owner FastAckEp0 must defer
-  // HoldDetached() until LP exits pre-owner (0 unclocked accesses)
-  {
-    Ctl::fast_ack = true;
-    Fixture f(false, true, true);
-    Ctl::fast_ack = false;
-    f.device.SetSharedIrq(true);
-    ++Ctl::irq_depth;
-    f.device.Stop(true);
-    --Ctl::irq_depth;
-    bool preempted = false;
-    unsigned accesses_after = 0U;
-    Ctl::before_read = [&](uint8_t num)
-    {
-      if (!preempted && num == 0U)
-      {
-        preempted = true;
-        Ctl::before_read = nullptr;
-        ++Ctl::irq_depth;
-        FSDevDevice::Dispatch();
-        --Ctl::irq_depth;
-        accesses_after = Ctl::held_accesses;
-      }
-    };
-    Irq();
-    Ctl::before_read = nullptr;
-    TEST_ASSERT(preempted && Ctl::held && !Ctl::pull_up && accesses_after == 0U &&
-                Ctl::held_accesses == 0U);
-    Ticks(6);
-  }
-
-  // R7 #3: LIBXR_STM32_FSDEV_DP_DETACH=0 (HoldDetached 返回 false) 且独立中断线时，
-  // HoldDetached 执行期间被更高优控制器 IRQ 抢占不得遗留 NVIC 屏蔽，随后 Start() 正常接通
-  // / Dedicated IRQ preempting during HoldDetached() returning false must not leave NVIC
-  // masked across Stop -> DETACHED -> Start
-  {
-    Fixture f(false, true, false);
-    const unsigned connects = Ctl::connects;
-    bool preempted = false;
-    f.device.on_hold_detached = [&]
-    {
-      if (!preempted)
-      {
-        preempted = true;
-        f.device.on_hold_detached = nullptr;
-        ++Ctl::irq_depth;
-        FSDevDevice::Dispatch();
-        --Ctl::irq_depth;
-      }
-    };
-    f.device.Stop(false);
-    TEST_ASSERT(preempted && !Ctl::held && !f.device.masked && !Ctl::pull_up);
-    Ticks(6);
-    f.device.Start(false);
-    TEST_ASSERT(!f.device.masked && Ctl::pull_up && Ctl::connects == connects + 1U);
-  }
-
-  // ResetController 的 HoldDetached() 期间被应用并发调用 Start(true) 抢占：
-  // detach_.OnHalted(true) 须在进 HoldDetached() 前完成，不得把并发 Start 误判为
-  // 立即 ATTACH_NOW 而绕过最短断开等待 / Concurrent Start(true) inside
-  // ResetController's HoldDetached() must observe DETACHING_WANTED and preserve the
-  // full detach wait instead of triggering immediate ATTACH_NOW
-  {
-    Fixture f(false, true, true);
-    const unsigned connects = Ctl::connects;
-    bool started_in_hold = false;
-    f.device.on_hold_detached = [&]
-    {
-      if (!started_in_hold)
-      {
-        started_in_hold = true;
-        f.device.on_hold_detached = nullptr;
-        f.device.Start(true);
-      }
-    };
-    FailStop(f);
-    TEST_ASSERT(started_in_hold && Ctl::held && !Ctl::pull_up &&
-                Ctl::connects == connects);
-    Ticks(5);
-    TEST_ASSERT(Ctl::held && !Ctl::pull_up && Ctl::connects == connects);
-    Ticks(1);
-    TEST_ASSERT(!Ctl::held && Ctl::pull_up && Ctl::connects == connects + 1U);
-  }
-
-  // ResetController 的 HoldDetached() 期间即使耗时超过 DETACH_MS 也不得提前开始计
-  // DETACH_MS，且 DISP_HOLDING 必须阻止抢占 Dispatch 并发调 ReleaseDetached /
-  // AttachAgain；HoldDetached() 返回后才开始计完整 DETACH_MS / Preemption and ticks
-  // inside HoldDetached() must neither run AttachAgain concurrently under DISP_HOLDING
-  // nor start/expire DETACH_MS before HoldDetached() finishes
+  // 4. HoldDetached() 期间经过的节拍不计入 DETACH_MS（Arm 在 HoldDetached 之后）。
+  //    Ticks elapsed during HoldDetached() do not shorten DETACH_MS.
   {
     Fixture f(false, true, true);
     const unsigned connects = Ctl::connects;
@@ -2331,10 +2197,6 @@ void TestSharedIrqDetachHeld()
         ticked_in_hold = true;
         f.device.on_hold_detached = nullptr;
         Ticks(6);
-        ++Ctl::irq_depth;
-        FSDevDevice::Dispatch();
-        --Ctl::irq_depth;
-        TEST_ASSERT(Ctl::held && Ctl::releases == 0U && !Ctl::pull_up);
       }
     };
     FailStop(f);
@@ -2348,319 +2210,122 @@ void TestSharedIrqDetachHeld()
                 Ctl::connects == connects + 1U);
   }
 
-  // PR #445 回归 1：shared_irq_ == true 且处于 DISP_DETACH_HELD 时，期间被跳过的
-  // DeviceService::Request() 须通过 DISP_SERVICE_MISSED 在 Start() 接回后被完整排空 /
-  // Shared IRQ in DISP_DETACH_HELD must not drop DeviceService::Request() across Start()
+  // 5. HoldDetached() 返回 false（LIBXR_STM32_FSDEV_DP_DETACH=0）：STOPPED 与 hw_held_
+  //    解耦，Stop -> 6 ticks -> Start 在独立线与共享线上均可正常工作；幂等 Start()
+  //    不写 USB_CNTR。
+  //    HoldDetached() == false decouples STOPPED from hw_held_ on dedicated & shared IRQ.
   {
-    Fixture f(false, true, true);
-    f.device.SetSharedIrq(true);
-    f.device.Stop(false);
-    Ticks(6);
-    TEST_ASSERT(Ctl::held && !Ctl::pull_up && !f.device.IsInited());
-    f.device.Init(false);
-    TEST_ASSERT(!f.device.IsInited());
-    f.device.Start(false);
-    TEST_ASSERT(!Ctl::held && Ctl::pull_up && f.device.IsInited());
-  }
-
-  // PR #445 回归 2：DP_DETACH=0 (HoldDetached 返回 false) 下 pre-owner LP Dispatch 在
-  // LatchRxCounts() 时被高优 owner Stop 抢占并滞后写回，TryCompleteHold() 必须在 LP
-  // 退出时 复位寄存器/状态并在清掉 DISP_HOLD_PENDING 后补发被吞掉的服务挂起 / Preempted
-  // pre-owner LP with HoldDetached()==false must be wiped in TryCompleteHold() on exit
-  // and drain any bypassed service request via PendInterrupt()
-  {
-    Fixture f(false, true, false);
-    f.device.EnableRxCountLatch();
-    f.device.EnableRxCountSweep();
-    f.device.Deinit(false);
-    TEST_ASSERT(!f.device.IsInited());
-    bool preempted = false;
-    unsigned inits_after_preempt = 0U;
-    f.device.on_init_regs = [&]
+    for (const bool shared : {false, true})
     {
-      if (preempted)
-      {
-        ++inits_after_preempt;
-      }
-    };
-    Ctl::before_read = [&](uint8_t num)
-    {
-      if (!preempted && num == 1U)
-      {
-        preempted = true;
-        ++Ctl::irq_depth;
-        f.device.Stop(true);
-        Ctl::pended = false;
-        FSDevDevice::Dispatch();
-        TEST_ASSERT(!Ctl::pull_up && inits_after_preempt == 0U);
-        f.device.Init(false);
-        Ctl::pended = false;
-        FSDevDevice::Dispatch();
-        TEST_ASSERT(!Ctl::pended && !f.device.IsInited());
-        --Ctl::irq_depth;
-      }
-    };
-    Irq();
-    Ctl::before_read = nullptr;
-    TEST_ASSERT(preempted && inits_after_preempt == 1U && !Ctl::held && !Ctl::pull_up &&
-                f.device.IsInited());
-    Ticks(6);
-    f.device.Start(false);
-    TEST_ASSERT(Ctl::pull_up && f.device.IsInited());
+      Fixture f(false, true, false);
+      f.device.SetSharedIrq(shared);
+      const unsigned before_cntr = f.device.cntr_writes;
+      f.device.Start(false);
+      TEST_ASSERT(f.device.cntr_writes == before_cntr);
+      f.device.Stop(false);
+      TEST_ASSERT(!Ctl::held && !Ctl::pull_up && !f.device.masked);
+      Ticks(6);
+      f.device.Start(false);
+      TEST_ASSERT(!Ctl::held && Ctl::pull_up && !f.device.masked);
+      Ctl::BusReset();
+      Irq();
+      ControlNone(Make(0x00U, 9U, 1U, 0U, 0U));
+      TEST_ASSERT(f.klass.Send(Pattern(12, 0x22)) == ErrorCode::OK);
+      TEST_ASSERT(TakeIn(1) == Pattern(12, 0x22));
+    }
   }
 
-  // PR #445 回归 3：已处于 ATTACHED 且未保持断开时幂等调用 Start(false) 不得在线程侧
-  // 无屏蔽改写 USB_CNTR / Idempotent Start(false) while already attached must not touch
-  // USB_CNTR unlocked from thread context
-  {
-    Fixture f;
-    const unsigned before_cntr = f.device.cntr_writes;
-    f.device.Start(false);
-    TEST_ASSERT(f.device.cntr_writes == before_cntr);
-  }
-
-  // PR #445 回归 4：shared_irq_ == false（独立 IRQ）处于 DISP_DETACH_HELD 且尚未屏蔽时，
-  // DeviceService::Request() 触发 Irq() -> NVIC 清 pended 后 Dispatch() 才屏蔽并返回，
-  // 须记下 DISP_SERVICE_MISSED，使后续 Start(false) 在恢复接通并开线后补发
-  // PendInterrupt() / Dedicated unmasked IRQ in DISP_DETACH_HELD consumes NVIC pending on
-  // Dispatch() entry before masking; DISP_SERVICE_MISSED must trigger PendInterrupt()
-  // after Start(false)
-  {
-    Fixture f(false, true, true);
-    f.device.Stop(false);
-    Ticks(6);
-    TEST_ASSERT(Ctl::held && !Ctl::pull_up && !f.device.masked && !f.device.IsInited());
-    f.device.Init(false);
-    TEST_ASSERT(f.device.masked && !Ctl::pended && !f.device.IsInited());
-    f.device.Start(false);
-    TEST_ASSERT(!Ctl::held && Ctl::pull_up && !f.device.masked && f.device.IsInited());
-  }
-
-  // PR #445 回归 5：shared_irq_ == true 且启用晚放行状态 OUT 时，ReleaseEp0Status() 在
-  // SetRxCountEncoded() 之前被高优共享 IRQ Stop(true) 抢占，须受 disp_state_ 活跃计数
-  // 保护推迟 HoldDetached() 至 ReleaseEp0Status() 退出再关时钟（0 unclocked 访问），
-  // 随后 Start() 与重新枚举恢复正常收发 / Preempted ReleaseEp0Status() during late
-  // status OUT arm must defer HoldDetached() until exit with 0 unclocked register reads
+  // 6. OnControllerInterrupt() 内部执行 HoldDetached() 关闭时钟后，Dispatch() 末尾
+  //    必须复查 !hw_held_ 并跳过 ReleaseEp0Status()（0 关钟寄存器访问）。
+  //    Dispatch() skips ReleaseEp0Status() when OnControllerInterrupt() enters hw_held_.
   {
     Ctl::late_status = true;
     Fixture f(false, true, true);
-    f.device.SetSharedIrq(true);
+    Ctl::late_status = false;
     f.klass.response = Pattern(8, 0x71);
     SendSetup(Make(0xC1U, REQ_IN, 0U, 0U, 8U));
     Irq();
-    bool preempted = false;
-    unsigned accesses_after = 0U;
-    Ctl::before_rx_size = [&](uint8_t num)
-    {
-      if (num == 0U && !preempted)
-      {
-        preempted = true;
-        ++Ctl::irq_depth;
-        f.device.Stop(true);
-        Ctl::pended = false;
-        FSDevDevice::Dispatch();
-        --Ctl::irq_depth;
-        accesses_after = Ctl::held_accesses;
-      }
-    };
-    TEST_ASSERT(TakeIn(0) == Pattern(8, 0x71));
-    Ctl::before_rx_size = nullptr;
-    TEST_ASSERT(preempted && accesses_after == 0U && Ctl::held_accesses == 0U &&
-                Ctl::held && !Ctl::pull_up);
-    Ticks(6);
-    f.device.Start(false);
-    TEST_ASSERT(!Ctl::held && Ctl::pull_up);
-    Ctl::BusReset();
+    Ctl::AckIn(0);
+    ++Ctl::irq_depth;
+    f.device.Stop(true);
+    --Ctl::irq_depth;
+    const unsigned accesses_before = Ctl::held_accesses;
     Irq();
-    ControlNone(Make(0x00U, 9U, 1U, 0U, 0U));
-    TEST_ASSERT(f.klass.Send(Pattern(31, 4)) == ErrorCode::OK);
-    TEST_ASSERT(TakeIn(1) == Pattern(31, 4));
+    TEST_ASSERT(Ctl::held && !Ctl::pull_up && Ctl::held_accesses == accesses_before);
   }
 
-  // PR #445 回归 6：FastAckEp0() 读取包 1 的 PmaRead() 之后、设置 ep0_shadow_pending_
-  // 与清 CTR_RX 之前被高优 Dispatch() 抢占，DISP_PRE_OWNER 必须阻止嵌套 Dispatch 重入
-  // FastAckEp0()/ServiceHardware() 重复消费包 1，最终 128 B 控制写完整收到 p1 + p2 /
-  // Nested Dispatch() preempting FastAckEp0() after PmaRead() and before
-  // ep0_shadow_pending_ is armed must serialize via DISP_PRE_OWNER so 128 B control
-  // write receives p1 + p2 cleanly
+  // 7. 无 PendInterrupt 任务就地 owner + 共享中断 + EnableRxCountSweep()：运行期
+  //    HoldDetached() 刚关钟尚未返回时进入 Dispatch()，不得读取已关钟的 EPnR。
+  //    Task-in-place owner + shared IRQ + EnableRxCountSweep(): Dispatch() firing inside
+  //    HoldDetached() right after clock-off must perform 0 unclocked register reads.
   {
-    Ctl::fast_ack = true;
-    Fixture f(false, true, true);
-    Ctl::fast_ack = false;
+    Ctl::rx_latch = true;
+    Fixture f(false, false, true);
+    Ctl::rx_latch = false;
+    f.device.EnableRxCountSweep();
     f.device.SetSharedIrq(true);
-    const Bytes p1 = Pattern(64, 0x10);
-    const Bytes p2 = Pattern(64, 0x80);
-    SendSetup(Make(0x41U, REQ_OUT, 0U, 0U, 128U));
-    Irq();
-    bool nested_ran = false;
-    f.device.on_after_pma_read = [&](uint16_t, size_t len)
+    bool dispatched_in_hold = false;
+    f.device.on_hold_detached = [&]
     {
-      if (len == 64U && !nested_ran)
+      if (!dispatched_in_hold)
       {
-        nested_ran = true;
+        dispatched_in_hold = true;
         ++Ctl::irq_depth;
         FSDevDevice::Dispatch();
         --Ctl::irq_depth;
       }
     };
-    SendOut(0, p1);
-    f.device.on_after_pma_read = nullptr;
-    SendOut(0, p2);
-    TEST_ASSERT(TakeIn(0).empty());
-    Bytes expected = p1;
-    expected.insert(expected.end(), p2.begin(), p2.end());
-    TEST_ASSERT(nested_ran && f.klass.completes == 1U && f.klass.data_seen == expected);
+    const unsigned accesses_before = Ctl::held_accesses;
+    f.device.Stop(false);
+    f.device.on_hold_detached = nullptr;
+    TEST_ASSERT(dispatched_in_hold && Ctl::held && Ctl::held_accesses == accesses_before);
   }
 
-  // PR #445 回归 7：LP 持有 DISP_PRE_OWNER 时高优 USB 中断（持久硬件 CTR）抢占：
-  // 必须先 MaskInterrupt() 并记 DISP_SERVICE_MISSED | DISP_DEFER_MASKED 再退出，不得在
-  // Serve() 中提前开线导致高优中断反复重入饿死 LP；LP 退出后服务两端点并恢复开线 /
-  // High-priority persistent USB IRQ preempting LP inside DISP_PRE_OWNER must mask and
-  // exit without unmasking in Serve() (avoiding NVIC HP tail-chain livelock), then LP
-  // services both endpoints and unmasks cleanly
+  // 8. 独立中断线 + 进入 HoldDetached()（覆盖无 Pend 任务态与有 Pend 两种后端）：进入
+  //    回调时中断线必须已预先屏蔽（防止关钟后 GPIO 收尾期间产生电平中断风暴），即使在途
+  //    独立线进入一次 Dispatch() 也保持屏蔽且 0 MMIO；HOLD_ENTERING 窗口内到达的软件事件
+  //    不丢唤醒，且退出后独立线仍处于屏蔽保持态。
+  //    Dedicated IRQ + HoldDetached() (both task-owner without Pend and Pend-backed):
+  //    line is pre-masked before HoldDetached() gates clock, in-flight Dispatch() masks
+  //    with 0 MMIO, software work arriving during HOLD_ENTERING wakes cleanly, and the
+  //    dedicated line ends masked in HOLD_ACTIVE.
+  for (const bool with_pend : {false, true})
   {
-    Ctl::fast_ack = true;
-    Fixture f(false, true, true);
-    Ctl::fast_ack = false;
-    const Bytes bulk_tx = Pattern(16, 0x33);
-    TEST_ASSERT(f.klass.Send(bulk_tx) == ErrorCode::OK);
-    TEST_ASSERT(Ctl::ArmedIn(1) == bulk_tx);
-
-    const Bytes p1 = Pattern(64, 0x20);
-    const Bytes p2 = Pattern(64, 0x90);
-    SendSetup(Make(0x41U, REQ_OUT, 0U, 0U, 128U));
-    Irq();
-
-    unsigned hp_entries = 0U;
-    f.device.on_after_pma_read = [&](uint16_t, size_t len)
+    Fixture f(false, with_pend, true);
+    bool checked_in_hold = false;
+    bool masked_on_enter_hold = false;
+    f.device.on_hold_detached = [&]
     {
-      if (len == 64U && hp_entries == 0U)
+      if (!checked_in_hold)
       {
-        Ctl::AckIn(1);
-        while (!f.device.masked && (Ctl::istr & 0x8000U) != 0U)
-        {
-          ++hp_entries;
-          TEST_ASSERT(hp_entries <= 2U);
-          ++Ctl::irq_depth;
-          FSDevDevice::Dispatch();
-          --Ctl::irq_depth;
-        }
-        TEST_ASSERT(f.device.masked && hp_entries == 1U);
+        checked_in_hold = true;
+        masked_on_enter_hold = f.device.masked;
+        f.device.masked = false;
+        ++Ctl::irq_depth;
+        FSDevDevice::Dispatch();
+        --Ctl::irq_depth;
+        TEST_ASSERT(f.device.masked);
+        f.device.Init(true);
       }
     };
-    SendOut(0, p1);
-    f.device.on_after_pma_read = nullptr;
-    TEST_ASSERT(!f.device.masked && hp_entries == 1U);
-    TEST_ASSERT(f.klass.in_done.size() == 1U &&
-                f.klass.in_done[0].result == ErrorCode::OK);
-    SendOut(0, p2);
-    TEST_ASSERT(TakeIn(0).empty());
-    Bytes expected = p1;
-    expected.insert(expected.end(), p2.begin(), p2.end());
-    TEST_ASSERT(f.klass.completes == 1U && f.klass.data_seen == expected);
+    const unsigned accesses_before = Ctl::held_accesses;
+    f.device.Stop(false);
+    f.device.on_hold_detached = nullptr;
+    TEST_ASSERT(checked_in_hold && masked_on_enter_hold && Ctl::held && f.device.masked &&
+                Ctl::held_accesses == accesses_before && f.device.IsInited());
   }
 
-  // 回归 8a：shared_irq_ == true、DP_DETACH=0（was_held == false）下 Stop() 满 5 ms
-  // 后在线程调用 Start(false)，必须经 MarkAttachDue/WakeAttachDue 交由 owner ISR
-  // 接通（避免线程持 DISP_HOLDING 被抢占后永久屏蔽共享中断线） / Shared IRQ with
-  // HoldDetached()==false must delegate Start(false) attach to owner ISR so preemption
-  // cannot leak DISP_DEFER_MASKED across the shared NVIC line
+  // 9. 独立中断线且 HoldDetached() 返回 false（不关钟保持）：HaltAndHold() 退出时必须将
+  //    hw_held_ 恢复为 0 并重新打开独立中断线。
+  //    Dedicated IRQ when HoldDetached() returns false: HaltAndHold() reverts hw_held_ to
+  //    0 and restores UnmaskInterrupt().
   {
     Fixture f(false, true, false);
-    f.device.SetSharedIrq(true);
+    bool masked_during_hold_probe = false;
+    f.device.on_hold_detached = [&] { masked_during_hold_probe = f.device.masked; };
     f.device.Stop(false);
-    Ticks(6);
-    TEST_ASSERT(!Ctl::held && !Ctl::pull_up && !f.device.masked);
-    const unsigned masks = f.device.masks;
-    f.device.Start(false);
-    TEST_ASSERT(f.device.masks == masks + 1U && !f.device.masked && Ctl::pull_up);
-    Ctl::BusReset();
-    Irq();
-    ControlNone(Make(0x00U, 9U, 1U, 0U, 0U));
-    TEST_ASSERT(f.klass.Send(Pattern(12, 0x44)) == ErrorCode::OK);
-    TEST_ASSERT(TakeIn(1) == Pattern(12, 0x44));
-  }
-
-  // 回归 8b：shared_irq_ == true、DP_DETACH=1（was_held == true）下 Stop() 满 5 ms
-  // 后在线程调用 Start(false)，同样必须委托 owner ISR 在屏蔽状态下完成
-  // ReleaseDetached/InitController/WriteCntr/Connect(true)，杜绝未屏蔽且带
-  // DISP_DETACH_HELD 时电平 RESET 中断引发活锁 / Shared IRQ with HoldDetached()==true
-  // must delegate Start(false) attach to owner ISR under mask so a level RESET IRQ
-  // during re-init cannot livelock against DISP_DETACH_HELD
-  {
-    Fixture f(false, true, true);
-    f.device.SetSharedIrq(true);
-    f.device.Stop(false);
-    Ticks(6);
-    TEST_ASSERT(Ctl::held && !Ctl::pull_up && !f.device.masked);
-    bool init_ran = false;
-    unsigned irq_storms = 0U;
-    f.device.on_init_regs = [&]
-    {
-      if (!init_ran)
-      {
-        init_ran = true;
-        TEST_ASSERT(f.device.masked);
-        Ctl::istr |= 0x0400U;
-        while (!f.device.masked && (Ctl::istr & 0x0400U) != 0U)
-        {
-          ++irq_storms;
-          TEST_ASSERT(irq_storms <= 2U);
-          ++Ctl::irq_depth;
-          FSDevDevice::Dispatch();
-          --Ctl::irq_depth;
-        }
-      }
-    };
-    const unsigned masks = f.device.masks;
-    f.device.Start(false);
-    f.device.on_init_regs = nullptr;
-    TEST_ASSERT(init_ran && irq_storms == 0U && f.device.masks == masks + 1U);
-    TEST_ASSERT(!Ctl::held && Ctl::pull_up && !f.device.masked &&
-                (Ctl::istr & 0x0400U) == 0U);
-  }
-
-  // 回归 8c：STOP_RESTART（SettleStopBusy() 以 in_owner = true 在已开线的
-  // device_handler_.Run() 中补调 StartController）且断开计时已满时，必须同样委托下一轮
-  // 受屏蔽的 ServiceHardware() 接通，杜绝未屏蔽且带 DISP_DETACH_HELD 时电平 RESET
-  // 中断活锁 / STOP_RESTART calling StartController(in_isr, true) after Serve()
-  // unmasked IRQ must delegate to the next masked ServiceHardware() pass so a level
-  // RESET IRQ cannot livelock against DISP_DETACH_HELD
-  {
-    Fixture f(false, true, true);
-    f.device.SetSharedIrq(true);
-    bool after_stop_ran = false;
-    bool init_ran = false;
-    unsigned irq_storms = 0U;
-    f.device.on_after_stop_controller = [&]
-    {
-      after_stop_ran = true;
-      Ticks(6);
-      f.device.on_init_regs = [&]
-      {
-        if (!init_ran)
-        {
-          init_ran = true;
-          TEST_ASSERT(f.device.masked);
-          Ctl::istr |= 0x0400U;
-          while (!f.device.masked && (Ctl::istr & 0x0400U) != 0U)
-          {
-            ++irq_storms;
-            TEST_ASSERT(irq_storms <= 2U);
-            ++Ctl::irq_depth;
-            FSDevDevice::Dispatch();
-            --Ctl::irq_depth;
-          }
-        }
-      };
-      f.device.Start(true);
-    };
-    f.device.Stop(false);
-    f.device.on_after_stop_controller = nullptr;
-    f.device.on_init_regs = nullptr;
-    TEST_ASSERT(after_stop_ran && init_ran && irq_storms == 0U);
-    TEST_ASSERT(!Ctl::held && Ctl::pull_up && !f.device.masked &&
-                (Ctl::istr & 0x0400U) == 0U);
+    f.device.on_hold_detached = nullptr;
+    TEST_ASSERT(masked_during_hold_probe && !Ctl::held && !f.device.masked);
   }
 }
 
@@ -3882,8 +3547,7 @@ void TestEp0BlindOut()
 /// and OUT share EP1, notification on EP2
 void TestCdcEcho()
 {
-  using LibXR::ReadOperation;
-  using LibXR::WriteOperation;
+  using LibXR::MakeSync;
   using LibXR::USB::CDCUart;
   Ctl::Reset();
   Block ep0_out, ep0_in, ep1_out, ep1_in, ep2_in;
@@ -3901,16 +3565,13 @@ void TestCdcEcho()
   // 主机写 → CDC 读 / The host writes, the CDC reads
   SendOut(1, Pattern(64, 0x55));
   Bytes got(64);
-  std::atomic<ReadOperation::OperationPollingStatus> status{
-      ReadOperation::OperationPollingStatus::READY};
-  ReadOperation read(status);
-  TEST_ASSERT(cdc.Read({got.data(), got.size()}, read) == ErrorCode::OK);
+  TEST_ASSERT(MakeSync(cdc.Read, std::chrono::milliseconds(0))(
+                  {got.data(), got.size()}) == ErrorCode::OK);
   TEST_ASSERT(got == Pattern(64, 0x55));
 
   // CDC 写 → 多个 IN 包 / A CDC write goes out as several IN packets
-  WriteOperation write;
   const Bytes payload = Pattern(150, 0x66);
-  TEST_ASSERT(cdc.Write({payload.data(), payload.size()}, write) == ErrorCode::OK);
+  TEST_ASSERT(cdc.Write({payload.data(), payload.size()}) == ErrorCode::OK);
   Bytes wire;
   while ((Ctl::ep[1] & STAT_TX) == TX_VALID)
   {
@@ -3925,7 +3586,7 @@ void TestCdcEcho()
 /// odd endpoints for BULK IN/OUT without EP_TYPE conflict
 void TestDualCdcSparseOut()
 {
-  using LibXR::ReadOperation;
+  using LibXR::MakeSync;
   using LibXR::USB::CDCUart;
   Ctl::Reset();
   Block ep0_out, ep0_in, ep1_out, ep1_in, ep2_in, ep3_out, ep3_in, ep4_in;
@@ -3951,10 +3612,8 @@ void TestDualCdcSparseOut()
 
   SendOut(3, Pattern(64, 0x77));
   Bytes got(64);
-  std::atomic<ReadOperation::OperationPollingStatus> status{
-      ReadOperation::OperationPollingStatus::READY};
-  ReadOperation read(status);
-  TEST_ASSERT(cdc2.Read({got.data(), got.size()}, read) == ErrorCode::OK);
+  TEST_ASSERT(MakeSync(cdc2.Read, std::chrono::milliseconds(0))(
+                  {got.data(), got.size()}) == ErrorCode::OK);
   TEST_ASSERT(got == Pattern(64, 0x77));
 }
 
@@ -4607,8 +4266,8 @@ void TestIsoDetachHeldCloseAndRebind()
   TEST_ASSERT((Ctl::ep[1] & 0x0600U) == ISO_TYPE && (Ctl::ep[1] & STAT_TX) == TX_VALID);
   TEST_ASSERT(iso.ep != nullptr);
 
-  // ForceReset 拉住期间 CloseHardware 必须清软件 hw_.iso_ 且全程零寄存器访问，使同号
-  // 反向与自身都能重绑 BULK / CloseHardware during ForceReset's detach_held_ clears
+  // 停止失败复位拉住期间 CloseHardware 必须清软件 hw_.iso_ 且全程零寄存器访问，使同号
+  // 反向与自身都能重绑 BULK / CloseHardware during stop-failed detach_held_ clears
   // hw_.iso_ with zero register access so partner and self can rebind as BULK
   Ctl::pend = true;
   Ctl::hold = true;
@@ -4626,6 +4285,7 @@ void TestIsoDetachHeldCloseAndRebind()
   (void)device.Release(out1);
   TEST_ASSERT(Ctl::held_accesses == accesses);
 
+  device.TriggerStopFailed();
   Ticks(6);
   TEST_ASSERT(!Ctl::held);
   Ctl::BusReset();

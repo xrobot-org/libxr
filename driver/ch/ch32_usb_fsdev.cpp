@@ -157,13 +157,10 @@ void CH32USBDeviceFS::InitPlatform(std::optional<uint8_t> irq_priority)
     NVIC_SetPriority(USB_LP_CAN1_RX0_IRQn, *irq_priority);
   }
   MatchHighPriority();
-  // 构造时断开一次（含 D+ 拉低，见类说明），DETACH_MS 之后由 Start 或 owner 接上。
-  // Dispatch 在 D+ 被拉住期间不进。
-  // Detach once at construction (with D+ held low, see the class notes); Start or the
-  // owner attaches after DETACH_MS. Dispatch stays out while D+ is held.
+  // 构造时断开一次（含 D+ 拉低，见类说明），DETACH_MS 之后由 owner 接上。
+  // Detach once at construction (with D+ held low, see the class notes); the owner
+  // attaches after DETACH_MS.
   DetachAtConstruction();
-  NVIC_EnableIRQ(USB_LP_CAN1_RX0_IRQn);
-  NVIC_EnableIRQ(USB_HP_CAN1_TX_IRQn);
 }
 
 bool CH32USBDeviceFS::HoldDetached()
@@ -200,9 +197,10 @@ bool CH32USBDeviceFS::HoldDetached()
 void CH32USBDeviceFS::ReleaseDetached()
 {
 #if LIBXR_CH32_USBD_DP_DETACH
-  // 引脚先回到原来的配置（构造时是浮空输入），再开时钟；InitController 随后清 PDWN。
-  // The pin returns to its previous configuration first (floating input since the
-  // construction), then the clock comes on; InitController clears PDWN afterwards.
+  // 引脚先回到原来的配置（构造时是浮空输入），再开时钟；ResetControllerBaseline 随后清
+  // PDWN。 The pin returns to its previous configuration first (floating input since the
+  // construction), then the clock comes on; ResetControllerBaseline clears PDWN
+  // afterwards.
   GPIOA->CFGHR = (GPIOA->CFGHR & ~(0xFUL << 16U)) | dp_saved_[0];
   if (dp_saved_[1] != 0U)
   {
@@ -242,6 +240,7 @@ void CH32USBDeviceFS::UnmaskInterrupt()
 bool CH32USBDeviceFS::PendInterrupt()
 {
   NVIC_SetPendingIRQ(USB_LP_CAN1_RX0_IRQn);
+  WakeHeldOnPend();
   return true;
 }
 

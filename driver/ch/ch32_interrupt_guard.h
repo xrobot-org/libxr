@@ -6,6 +6,17 @@
 #error "CH32 interrupt guards require the RISC-V Zicsr and Zifencei extensions"
 #endif
 
+// GCC -Os / -flto 下 ipa-icf 会把函数体相同的 interrupt 入口合并为 jal 包装器，
+// 被调入口末尾的 mret 会提前退出中断态并错位栈指针；noipa 阻止跨过程合并与克隆。
+// Under GCC -Os / -flto, ipa-icf folds identical interrupt handlers into a jal wrapper
+// whose callee returns via mret, exiting interrupt mode early with a shifted sp;
+// noipa prevents interprocedural folding and cloning.
+#if defined(__GNUC__) && !defined(__clang__)
+#define LIBXR_CH32_WCH_FAST_ISR __attribute__((interrupt("WCH-Interrupt-fast"), noipa))
+#else
+#define LIBXR_CH32_WCH_FAST_ISR __attribute__((interrupt("WCH-Interrupt-fast")))
+#endif
+
 enum
 {
   LIBXR_CH32_INTERRUPT_ENABLE_MASK = 0x88U,

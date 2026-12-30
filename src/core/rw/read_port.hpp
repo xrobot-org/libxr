@@ -4,7 +4,10 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "operation.hpp"
+#include "async_request.hpp"
+#include "libxr_cb.hpp"
+#include "libxr_def.hpp"
+#include "libxr_type.hpp"
 #include "queue.hpp"
 
 namespace LibXR
@@ -13,17 +16,21 @@ namespace LibXR
 class Pipe;
 
 /**
- * @brief 基于 SPSC 字节队列的读端口 / Read endpoint backed by an SPSC byte queue.
+ * @brief 基于 SPSC 字节队列的纯异步读端口 / Async-only ReadPort backed by an SPSC byte
+ * queue.
  *
  * 后端持续向队列写入数据并通知端口；端口最多保存一个尚未满足的读请求。
+ * 同步等待与超时计时均由类外 `MakeSync` 承担；仅当请求进入 `Phase::PENDING`
+ * 时才分配非零 28 位代次号并返回可取消的 `AsyncRequest` 句柄。
  * The backend feeds the queue and notifies the port, which retains at most one
- * pending read request.
+ * pending read request. Synchronous waiting and timeouts live outside in `MakeSync`.
+ * A nonzero 28-bit generation ticket and live `AsyncRequest` handle are issued only
+ * when the request transitions into `Phase::PENDING`.
  *
- * @pre 后端负责串行化接收生产者。同一端口的 BLOCK 与非 BLOCK 操作不得重叠或嵌套。
- *      The backend serializes RX production. BLOCK and non-BLOCK operations on the
- *      same port must not overlap or nest.
- * @note 端口、所属后端和通知对象须在所有可能访问它们的调用与回调返回前保持有效。
- *       The port, its backend, and notification targets must outlive all calls and
+ * @pre 后端负责串行化接收生产者。同一端口同时最多有一个活动读请求。
+ *      The backend serializes RX production. At most one read request may be active.
+ * @note 端口、所属后端和回调目标须在所有可能访问它们的调用与回调返回前保持有效。
+ *       The port, its backend, and callback targets must outlive all calls and
  *       callbacks that may access them.
  */
 class ReadPort
@@ -32,59 +39,92 @@ class ReadPort
   /// 请求处理阶段 / Request processing phase.
   enum class Phase : uint32_t
   {
-    IDLE = 0U,     ///< 可接纳请求 / Available for a request.
-    CLAIMED = 1U,  ///< 独占请求处理或出队 / Exclusive request or dequeue access.
-    PENDING = 2U,  ///< 请求等待数据 / Published request waiting for data.
-    CLAIMED_WITH_WAITER = 3U,  ///< 超时方等待安全交接 / Timeout awaits a safe handoff.
-    BLOCK_CLAIMED = 4U,        ///< BLOCK 完成已认领 / BLOCK completion has been claimed.
+    IDLE = 0U,             ///< 可接纳请求 / Available for a request.
+    CLAIMED = 1U,          ///< 独占请求处理或出队 / Exclusive request or dequeue access.
+    PENDING = 2U,          ///< 请求等待数据 / Published request waiting for data.
+    CLAIMED_ABORT = 3U,    ///< 已认领期间收到主动取消 / Aborted while claimed.
+    CLAIMED_TIMEOUT = 4U,  ///< 已认领期间收到超时取消 / Timed out while claimed.
   };
 
   /// 数据发布通知，可与任一阶段共存；不计数字节 / Publication hint, not a byte count.
   static constexpr uint32_t EVENT_BIT = 1U << 31U;
-  /// 请求阶段所占的位 / Bits containing the request phase.
-  static constexpr uint32_t PHASE_MASK = EVENT_BIT - 1U;
+  /// 代次号在状态字中的位偏移 / Bit shift of the 28-bit generation ticket.
+  static constexpr uint32_t GEN_SHIFT = 3U;
+  /// 28 位代次号掩码（1..0x0FFFFFFF，回绕跳过 0）/ 28-bit generation mask (skips 0).
+  static constexpr uint32_t GEN_MASK = 0x0FFFFFFFU;
+  /// 请求阶段掩码 / Bits containing the request phase.
+  static constexpr uint32_t PHASE_MASK = 0x7U;
 
   /// 挂起读请求 / Pending read request.
   struct Request
   {
-    RawData data;      ///< 借用的接收缓冲区 / Borrowed destination buffer.
-    ReadOperation op;  ///< 完成通知方式 / Completion notification.
+    RawData data{};            ///< 借用的接收缓冲区 / Borrowed destination buffer.
+    Callback<ErrorCode> done;  ///< 完成回调 / Completion callback.
   };
 
   /// 提取请求阶段 / Extract the request phase.
-  static Phase GetPhase(uint32_t state) { return static_cast<Phase>(state & PHASE_MASK); }
-
-  /// 替换阶段并保留数据通知 / Replace the phase while preserving the publication hint.
-  static uint32_t WithPhase(uint32_t state, Phase phase)
+  static constexpr Phase GetPhase(uint32_t state) noexcept
   {
-    return (state & EVENT_BIT) | static_cast<uint32_t>(phase);
+    return static_cast<Phase>(state & PHASE_MASK);
+  }
+  /// 提取 28 位代次号 / Extract the 28-bit generation ticket.
+  static constexpr uint32_t GetGen(uint32_t state) noexcept
+  {
+    return (state >> GEN_SHIFT) & GEN_MASK;
+  }
+  /// 检查是否有待处理的数据通知 / Check for a publication hint.
+  static constexpr bool HasEvent(uint32_t state) noexcept
+  {
+    return (state & EVENT_BIT) != 0U;
+  }
+  /// 合并事件位、代次号与阶段 / Encode event bit, generation ticket, and phase.
+  static constexpr uint32_t MakeState(uint32_t gen, Phase phase, bool event) noexcept
+  {
+    return (event ? EVENT_BIT : 0U) | ((gen & GEN_MASK) << GEN_SHIFT) |
+           static_cast<uint32_t>(phase);
+  }
+  /// 计算下一个非零 28 位代次号 / Compute the next nonzero 28-bit generation ticket.
+  static constexpr uint32_t NextGen(uint32_t gen) noexcept
+  {
+    const uint32_t next = (gen + 1U) & GEN_MASK;
+    return next == 0U ? 1U : next;
+  }
+  /// 判断阶段是否处于独占认领态 / True when phase holds exclusive claim ownership.
+  static constexpr bool IsClaimedPhase(Phase phase) noexcept
+  {
+    return phase == Phase::CLAIMED || phase == Phase::CLAIMED_ABORT ||
+           phase == Phase::CLAIMED_TIMEOUT;
+  }
+  /// 将取消认领阶段映射为完成错误码 / Map a cancelled claimed phase to an ErrorCode.
+  static constexpr ErrorCode CancelError(Phase phase) noexcept
+  {
+    return phase == Phase::CLAIMED_TIMEOUT ? ErrorCode::TIMEOUT : ErrorCode::ABORTED;
+  }
+  /// 将取消原因映射为认领阶段 / Map a CancelReason to its claimed phase.
+  static constexpr Phase CancelPhase(CancelReason reason) noexcept
+  {
+    return reason == CancelReason::TIMEOUT ? Phase::CLAIMED_TIMEOUT
+                                           : Phase::CLAIMED_ABORT;
   }
 
-  /// 检查是否有待处理的数据通知 / Check for a publication hint.
-  static bool HasEvent(uint32_t state) { return (state & EVENT_BIT) != 0U; }
-
-  /// 尝试独占空闲端口并清除已观察到的通知 / Claim IDLE and clear the observed hint.
-  [[nodiscard]] bool TryClaimIdle();
+  /// 尝试独占空闲端口并暂存旧代次号 / Claim IDLE with gen=0 and save prior generation.
+  [[nodiscard]] bool TryClaimIdle(uint32_t& out_prev_gen);
   /// 判断数据是否足够；零长度请求等待非空 / Test availability, or nonempty for zero size.
   [[nodiscard]] bool HasEnough(size_t available, size_t requested) const;
-  /// 释放 CLAIMED 并保留数据通知 / Release CLAIMED while preserving publication hints.
+  /// 释放 CLAIMED 并保留当前代次与数据通知 / Release CLAIMED keeping gen and event bit.
   void ReleaseClaimed(bool in_isr);
-  /// 在写入 BLOCK 接收缓冲区前认领完成 / Claim BLOCK completion before copying data.
-  [[nodiscard]] bool ClaimBlockCompletion();
-  /// 等待方取走结果后释放端口 / Release the port after the waiter takes its result.
-  void ReleaseBlockCompletion(bool in_isr);
+  /// 释放未进入 PENDING 的认领态并恢复旧代次 / Release fast-path claim restoring prev
+  /// gen.
+  void ReleaseClaimedWithGen(uint32_t gen_to_keep, bool in_isr);
   /// 发布接收入队通知并处理挂起读 / Signal RX production and process a pending read.
   void PublishProduced(bool in_isr);
   /// 处理 Pipe 共享队列的数据通知 / Handle data notification from the shared Pipe queue.
   void NotifyDataAvailable(bool in_isr);
   /// 认领挂起请求，数据足够时完成 / Claim a pending request and complete it if possible.
   void ProcessPendingReads(bool in_isr);
-  /// 复制数据，释放处理权，再通知非 BLOCK 操作 / Copy, release, then notify non-BLOCK.
+  /// 复制数据，释放处理权，再调用完成回调 / Copy, release, then invoke completion
+  /// callback.
   void CompleteClaimedRead(bool in_isr);
-  /// 复制数据并唤醒 BLOCK 等待者，由等待者释放端口 / Copy and wake; the waiter releases.
-  void CompleteClaimedBlock(bool in_isr);
-  /// 等待完成，超时时与处理方安全交接 / Wait for completion or a safe timeout handoff.
-  [[nodiscard]] ErrorCode WaitForBlock(ReadOperation& op);
   /// 在 Pipe 构造时绑定借用队列 / Bind the borrowed queue during Pipe construction.
   void BindQueue(SPSCQueue<uint8_t>* queue);
 
@@ -150,10 +190,10 @@ class ReadPort
           limit,
           [&](void* first, size_t first_size, void* second, size_t second_size) -> size_t
           {
-            const size_t produced = writer(static_cast<uint8_t*>(first), first_size,
-                                           static_cast<uint8_t*>(second), second_size);
-            ASSERT_FROM_CALLBACK(produced <= first_size + second_size, in_isr_);
-            return produced;
+            const size_t n = writer(static_cast<uint8_t*>(first), first_size,
+                                    static_cast<uint8_t*>(second), second_size);
+            ASSERT_FROM_CALLBACK(n <= first_size + second_size, in_isr_);
+            return n;
           });
       dirty_ = dirty_ || (produced != 0U);
       return produced;
@@ -249,44 +289,53 @@ class ReadPort
   [[nodiscard]] bool Readable() const;
 
   /**
-   * @brief 提交读请求 / Submit a read request.
+   * @brief 提交异步读请求 / Submit an asynchronous read request.
    * @param data 接收地址和字节数。正长度请求须有有效地址，数据足够时才一次性复制；
    *        零长度请求等待队列非空，不消费字节，地址可为空。
    *        Destination and byte count. Positive reads require a valid address and copy
    *        only when the full request is available. Zero size waits for a nonempty queue
    *        without consuming bytes and permits a null address.
-   * @param op 完成通知方式；其回调、轮询状态或信号量在操作结束前须保持有效。
-   *        Completion descriptor; its callback, polling state, or semaphore must remain
-   *        valid until the operation ends.
+   * @param done 完成回调；在请求完成或被取消前须保持有效。
+   *        Completion callback; targets must remain valid until completion or
+   * cancellation.
    * @param in_isr 当前调用是否位于中断 / Whether this call is in an ISR.
-   * @return 非 BLOCK 的 OK 表示请求已接纳，可能同步完成，也可能等待后续数据；
-   *         BLOCK 的 OK 表示读取完成，超时取消返回 TIMEOUT。未绑定返回 NOT_SUPPORT，
-   *         请求处理状态被占用返回 BUSY，正长度超过队列容量返回 SIZE_ERR。
-   *         Non-BLOCK OK means admitted, with inline or deferred completion. BLOCK OK
-   *         means completed; timeout cancellation returns TIMEOUT. NOT_SUPPORT when
-   *         unbound, BUSY when request processing is occupied, SIZE_ERR above capacity.
-   * @pre BLOCK 只能在线程中调用；返回前不可在同一端口再 Read 或 ClearQueuedData，
-   *      也不可与尚未结束的非 BLOCK 操作重叠。每个信号量只服务一个活动 BLOCK 调用。
-   *      BLOCK is task-only; no same-port Read or ClearQueuedData before it returns,
-   *      and no overlap with a live non-BLOCK operation. Use a dedicated semaphore.
-   * @note 接收缓冲区须保持有效直到完成或取消；BLOCK 缓冲区须保持到调用返回。
-   *       超时与处理方竞争时，须等处理方停止访问缓冲区后才返回，可能超过指定时间；
-   *       若完成方赢得交接则返回完成结果。
-   *       Keep the destination valid until completion or cancellation, and through return
-   *       for BLOCK. A timeout racing progress waits until buffer access ends, possibly
-   *       exceeding the requested duration; completion wins if already claimed.
-   * @note 非 BLOCK 回调可提交后续非 BLOCK 读；跨线程回调顺序不保证。立即满足的
-   *       BLOCK 直接返回，不释放信号量；拒绝接纳的请求不发送完成通知。
-   *       Non-BLOCK callbacks may submit another non-BLOCK read; cross-thread callback
-   *       order is not guaranteed. Immediate BLOCK completion does not post a semaphore;
-   *       rejected requests emit no completion notification.
-   * @note 回调在实际完成读取的上下文执行，可能位于本次调用或后端 Publish 内；
-   *       轮询状态应以 acquire 读取。不可阻塞等待依赖当前调用返回才能推进的操作。
-   *       Callbacks run in the context completing the read, possibly inside this call or
-   *       backend Publish. Load polling status with acquire ordering. Do not block on
-   *       progress that requires the current call to return.
+   * @return 拒绝或内联同步完成时返回惰性回执（`SubmitResult()` 为 `NOT_SUPPORT`、
+   *         `BUSY`、`SIZE_ERR` 或 `OK`）；进入 `PENDING` 后返回可按代次取消的句柄。
+   *         Returns an inert receipt on rejection or inline completion (`NOT_SUPPORT`,
+   *         `BUSY`, `SIZE_ERR`, or `OK`), or a live generation-checked handle once
+   *         parked in `PENDING`.
+   * @note 拒绝接纳的请求不触发 `done`；回调在实际完成或取消的上下文执行，可能位于
+   *       本次调用内。需要阻塞等待或超时语义时请使用 `MakeSync`。
+   *       Rejected requests do not invoke `done`; callbacks run in the completing or
+   *       cancelling context, possibly inline. Use `MakeSync` for blocking or timeouts.
    */
-  ErrorCode operator()(RawData data, ReadOperation& op, bool in_isr = false);
+  AsyncRequest operator()(RawData data, Callback<ErrorCode> done = {},
+                          bool in_isr = false);
+
+  /**
+   * @brief 按 28 位代次号请求软件取消 / Request software cancel matching the 28-bit gen.
+   * @param target_gen 目标请求的非零代次号 / Target request's nonzero generation ticket.
+   * @param reason 取消原因 / Cancellation reason.
+   * @param in_isr 当前调用是否位于中断 / Whether this call is in an ISR.
+   * @note 代次号为零或与当前挂起请求不匹配时为空操作。
+   *       No-op when `target_gen` is zero or does not match the active request.
+   */
+  void CancelByGen(uint32_t target_gen, CancelReason reason = CancelReason::ABORTED,
+                   bool in_isr = false) noexcept;
+
+  /**
+   * @brief 丢弃当前已排队的接收字节 / Discard currently queued RX bytes.
+   * @param in_isr 当前调用是否位于中断 / Whether this call is in an ISR.
+   * @return 成功返回 OK，未绑定返回 NOT_SUPPORT，存在活动请求或出队处理时返回 BUSY。
+   *         OK on success, NOT_SUPPORT when unbound, BUSY during an active request or
+   *         dequeue operation.
+   * @note 只推进消费者位置，可与唯一生产者并发。不消耗代次号，不取消挂起请求；
+   *       成功后释放处理权并通知队列空间可用。
+   *       Advances only the consumer index and may overlap the sole producer. Consumes
+   *       no generation ticket and does not cancel pending reads; releases request
+   *       processing and notifies available space on success.
+   */
+  [[nodiscard]] ErrorCode ClearQueuedData(bool in_isr = false);
 
  protected:
   /**
@@ -304,31 +353,13 @@ class ReadPort
    */
   virtual void OnReadQueueSpaceAvailable(bool) {}
 
- public:
-  /**
-   * @brief 丢弃当前已排队的接收字节 / Discard currently queued RX bytes.
-   * @param in_isr 当前调用是否位于中断 / Whether this call is in an ISR.
-   * @return 成功返回 OK，未绑定返回 NOT_SUPPORT，存在活动请求或出队处理时返回 BUSY。
-   *         OK on success, NOT_SUPPORT when unbound, BUSY during an active request or
-   *         dequeue operation.
-   * @pre 同一端口的 BLOCK 调用已返回 / Any same-port BLOCK call has returned.
-   * @note 只推进消费者位置，可与唯一生产者并发。并发到达的数据可能保留或被丢弃。
-   *       不取消挂起请求；成功后释放处理权并通知队列空间可用。
-   *       Advances only the consumer index and may overlap the sole producer. Racing
-   *       data may survive or be discarded. Does not cancel pending reads; releases
-   *       request processing and notifies available space on success.
-   */
-  [[nodiscard]] ErrorCode ClearQueuedData(bool in_isr = false);
-
  private:
   /// 普通端口分配、Pipe 端口借用的字节队列 / Allocated RX queue, or borrowed Pipe queue.
   SPSCQueue<uint8_t>* queue_data_ = nullptr;
-  /// 请求阶段与可合并的数据通知 / Request phase and coalescible publication hint.
-  std::atomic<uint32_t> state_{static_cast<uint32_t>(Phase::IDLE)};
+  /// 事件位 + 28 位代次号 + 请求阶段 / Event bit + 28-bit generation + request phase.
+  std::atomic<uint32_t> state_{MakeState(0U, Phase::IDLE, false)};
   /// 通过请求阶段保护的唯一挂起请求 / Single pending request protected by the phase.
   Request info_{};
-  /// Post 前写入，Wait 成功后读取 / Written before Post, read after a successful Wait.
-  ErrorCode block_result_ = ErrorCode::OK;
 };
 
 }  // namespace LibXR

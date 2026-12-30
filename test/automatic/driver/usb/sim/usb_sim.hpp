@@ -533,9 +533,8 @@ class SimDevice : public Controller, public DeviceService, public DeviceCore
   void UnmaskInterrupt() override;
   bool PendInterrupt() override;
   void SetAddress(uint8_t address, AddressStage stage) override;
-  void ResetController(bool in_isr) override;
-  void StartController(bool in_isr, bool in_owner) override;
-  void StopController(bool in_isr) override;
+  void StartController(bool in_isr) override;
+  HaltResult HaltController(bool in_isr) override;
   void RaiseLine() override;
 
  private:
@@ -545,7 +544,6 @@ class SimDevice : public Controller, public DeviceService, public DeviceCore
 
   std::atomic<bool> line_pending_{false};
   std::atomic<bool> line_masked_{false};
-  std::atomic<bool> line_enabled_{false};
   std::atomic<bool> isr_active_{false};
 };
 
@@ -1607,7 +1605,7 @@ inline void SimDevice::RaiseLine()
 
 inline void SimDevice::TryFire()
 {
-  while (line_pending_.load() && !line_masked_.load() && line_enabled_.load())
+  while (line_pending_.load() && !line_masked_.load())
   {
     bool idle = false;
     if (!isr_active_.compare_exchange_strong(idle, true))
@@ -1697,35 +1695,19 @@ inline void SimDevice::SetAddress(uint8_t address, AddressStage stage)
   }
 }
 
-inline void SimDevice::ResetController(bool in_isr)
+inline void SimDevice::StartController(bool in_isr)
 {
   UNUSED(in_isr);
   BackendScope scope(owner_check);
-  ++controller_resets_;
-  // 复位后重新接上；主机看到断开再接上，重新枚举。
-  // Attached again after the reset; the host sees a detach and an attach and
-  // enumerates again.
-  HardwareReset(true);
-}
-
-inline void SimDevice::StartController(bool in_isr, bool in_owner)
-{
-  UNUSED(in_isr);
   SetPullup(true);
-  line_enabled_.store(true);
-  if (!in_owner)
-  {
-    TryFire();
-  }
 }
 
-inline void SimDevice::StopController(bool in_isr)
+inline HaltResult SimDevice::HaltController(bool in_isr)
 {
   UNUSED(in_isr);
   BackendScope scope(owner_check);
-  ++controller_stops_;
-  // 平常的 Stop：所有端点已关闭、没有停止。停止失败时代替复位：硬件静止。
-  // An ordinary Stop: every endpoint closed and no stop. After a failed stop it stands
+  // 平常的 Halt：所有端点已关闭、没有停止。停止失败时代替复位：硬件静止。
+  // An ordinary Halt: every endpoint closed and no stop. After a failed stop it stands
   // for the reset: the hardware is made quiescent.
   bool failed = false;
   for (uint8_t n = 0; n < 16; ++n)
@@ -1735,11 +1717,17 @@ inline void SimDevice::StopController(bool in_isr)
       failed = failed || (ep != nullptr && ep->StopPending());
     }
   }
-  if (!failed)
+  if (failed)
   {
+    ++controller_resets_;
+  }
+  else
+  {
+    ++controller_stops_;
     TEST_ASSERT(HardwareIdle());
   }
   HardwareReset(Ablated(17));
+  return HaltResult::QUIESCENT;
 }
 
 inline SetupPacket MakeSetup(uint8_t type, uint8_t request, uint16_t value,

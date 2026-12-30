@@ -12,10 +12,10 @@ struct SPINode : Detail::BusNode
         select_level_(level)
   {
   }
-  GPIO* select_;
-  bool select_level_;
-  RawData rx_;
-  ConstRawData tx_;
+  GPIO* select_ = nullptr;
+  bool select_level_ = false;
+  RawData rx_{};
+  ConstRawData tx_{};
   size_t size_ = 0;
   bool shared_ = false;
   bool second_ = false;
@@ -51,6 +51,49 @@ struct SPINode : Detail::BusNode
 };
 }  // namespace
 
+namespace Detail
+{
+AsyncRequest SpiReadAndWriteImpl(BusNode* node, RawData rx, ConstRawData tx,
+                                 Callback<ErrorCode> cb, BusLock* lock, bool in_isr)
+{
+  if (node == nullptr || (rx.size_ && rx.addr_ == nullptr) ||
+      (tx.size_ && tx.addr_ == nullptr))
+  {
+    return AsyncRequest(ErrorCode::ARG_ERR);
+  }
+  return SPIDevice::SubmitNode(*node, cb, lock, in_isr,
+                               [&]
+                               {
+                                 auto& n = static_cast<SPINode&>(*node);
+                                 n.rx_ = rx;
+                                 n.tx_ = tx;
+                                 n.shared_ = false;
+                               });
+}
+
+AsyncRequest SpiTransferImpl(BusNode* node, bool second, size_t size,
+                             Callback<ErrorCode> cb, BusLock* lock, bool in_isr)
+{
+  if (node == nullptr || lock == nullptr)
+  {
+    return AsyncRequest(ErrorCode::ARG_ERR);
+  }
+  auto& spi = static_cast<SPI&>(node->bus_);
+  if (size > spi.GetTxBuffer(second).size_ || size > spi.GetRxBuffer(second).size_)
+  {
+    return AsyncRequest(ErrorCode::SIZE_ERR);
+  }
+  return SPIDevice::SubmitNode(*node, cb, lock, in_isr,
+                               [&]
+                               {
+                                 auto& n = static_cast<SPINode&>(*node);
+                                 n.shared_ = true;
+                                 n.second_ = second;
+                                 n.size_ = size;
+                               });
+}
+}  // namespace Detail
+
 SPIDevice SPI::RegisterDevice(GPIO* select, bool select_level)
 {
   auto* node = new SPINode(*this, select, select_level);
@@ -63,48 +106,9 @@ SPIDevice SPI::RegisterDevice(GPIO* select, bool select_level)
   return SPIDevice(*node);
 }
 
-ErrorCode SPIDevice::ReadAndWrite(RawData rx, ConstRawData tx, OperationRW& op,
-                                  BusLock* lock, bool in_isr)
-{
-  if ((rx.size_ && rx.addr_ == nullptr) || (tx.size_ && tx.addr_ == nullptr))
-  {
-    return ErrorCode::ARG_ERR;
-  }
-  return Submit(op, lock, in_isr,
-                [&]
-                {
-                  auto& n = static_cast<SPINode&>(*node_);
-                  n.rx_ = rx;
-                  n.tx_ = tx;
-                  n.shared_ = false;
-                });
-}
-
-ErrorCode SPIDevice::Transfer(bool second, size_t size, OperationRW& op, BusLock* lock,
-                              bool in_isr)
-{
-  if (lock == nullptr)
-  {
-    return ErrorCode::ARG_ERR;
-  }
-  if (size > GetBus().GetTxBuffer(second).size_ ||
-      size > GetBus().GetRxBuffer(second).size_)
-  {
-    return ErrorCode::SIZE_ERR;
-  }
-  return Submit(op, lock, in_isr,
-                [&]
-                {
-                  auto& n = static_cast<SPINode&>(*node_);
-                  n.shared_ = true;
-                  n.second_ = second;
-                  n.size_ = size;
-                });
-}
-
 ErrorCode SPIDevice::Select(BusLock* lock)
 {
-  auto& n = static_cast<SPINode&>(*node_);
+  auto& n = static_cast<SPINode&>(*GetNode());
   if (!n.select_)
   {
     return ErrorCode::NOT_SUPPORT;
@@ -121,7 +125,7 @@ ErrorCode SPIDevice::Select(BusLock* lock)
 
 ErrorCode SPIDevice::Deselect(BusLock* lock)
 {
-  auto& n = static_cast<SPINode&>(*node_);
+  auto& n = static_cast<SPINode&>(*GetNode());
   if (!n.select_)
   {
     return ErrorCode::NOT_SUPPORT;

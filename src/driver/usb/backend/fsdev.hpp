@@ -37,13 +37,16 @@
  * endpoint uses the PMA of both directions of its number as a double buffer, see the
  * class notes of FSDevEndpointCore and FSDevIsoEndpoint.
  *
- * 平台的设备类派生 FSDevDevice：构造时给出寄存器块和 PMA 的地址，打开时钟后调用
- * InitController；实现 Connect、MaskInterrupt、UnmaskInterrupt，可选
- * PendInterrupt；在控制器中断里调用 Dispatch。寄存器布局不同的变体（32 位寄存器的
+ * 平台的设备类派生 FSDevDevice：构造时给出寄存器块和 PMA 的地址，打开时钟后在构造末尾调用
+ * DetachAtConstruction（带拔出保持与最短断开计时）或 InitController（直接时钟常开基线初始
+ * 化；两者均会发布本实例以接入 Dispatch）；实现 Connect、MaskInterrupt、UnmaskInterrupt，
+ * 可选 PendInterrupt；在控制器中断里调用 Dispatch。寄存器布局不同的变体（32 位寄存器的
  * DRD）覆盖对应的虚函数。
  * The platform's device class derives from FSDevDevice: it gives the addresses of the
- * register block and the PMA at construction and calls InitController after enabling
- * the clocks; it implements Connect, MaskInterrupt, UnmaskInterrupt and optionally
+ * register block and the PMA at construction and finishes construction after enabling the
+ * clocks by calling DetachAtConstruction (detached hold with minimum detach timer) or
+ * InitController (clock-on baseline initialization; both publish the active instance for
+ * Dispatch); it implements Connect, MaskInterrupt, UnmaskInterrupt and optionally
  * PendInterrupt, and calls Dispatch from the controller interrupt. A variant with another
  * register layout (DRD with 32-bit registers) overrides the corresponding virtuals.
  */
@@ -551,48 +554,20 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
   ~FSDevDevice() override;
 
   /**
-   * @brief 打开 CTR、RESET、SUSP、WKUP、SOF 中断，最后接上拉 / Enable the CTR, RESET,
-   *        SUSP, WKUP and SOF interrupts, then connect the pull-up
-   * @note 调用者：应用，任何线程（in_owner = false），或由 SettleStopBusy() 在 owner 内
-   *       补调（in_owner = true），见 DeviceCore::StartController。 / Caller: the
-   *       application, any thread (in_owner = false), or SettleStopBusy() inside the
-   *       owner (in_owner = true); see DeviceCore::StartController.
-   * @note 不等待。detach_.WantAttach 为 true（断开时间已过）且未已完成接通、未在保持等待
-   *       时就地 AttachAgain；为 false 时什么也不做，到点后 Dispatch 做 AttachAgain。
-   *       Never waits. When detach_.WantAttach is true (the detach time has passed) and
-   *       not already attached or holding, it runs AttachAgain in place; when false it
-   *       does nothing more, and Dispatch runs AttachAgain once the time has passed.
-   */
-  void StartController(bool in_isr, bool in_owner) override;
-
-  /**
-   * @brief 断开总线并让控制器静止 / Detach from the bus and make the controller
-   *        quiescent
-   * @note 仅 owner，处理 Stop 的请求时调用，见 DeviceCore::StopController。与
-   *       ResetController 的前半相同，只是不再接上总线，并关掉控制器的中断源。
-   *       Owner only, called when the Stop request is served, see
-   *       DeviceCore::StopController. The same as the first half of ResetController,
-   *       except that the bus is not attached again and the controller's interrupt
-   *       sources are switched off.
-   */
-  void StopController(bool in_isr) override;
-
-  /**
    * @brief 中断入口 / Interrupt entry
-   * @note 调用者：平台的控制器中断函数。InitController 之前什么也不做（共享 CAN 向量时
-   *       CAN 中断也会进来）。
+   * @note 调用者：平台的控制器中断函数。PublishInstance() 之前什么也不做（共享 CAN
+   *       向量时 CAN 中断也会进来）。
    *       Caller: the platform's controller interrupt handler. Does nothing before
-   *       InitController (with a vector shared with CAN, CAN interrupts come here too).
-   * @note D+ 拉住期间（detach_held_）若尚未到接上时刻只按需屏蔽非共享中断线；已到
-   *       接上时刻（detach_.AttachDue()）则直接转交 owner，由 ServiceHardware 在持锁后
-   *       调用 AttachAgain 完成恢复，防止高优先级共享中断重入抢占在接通期间访问已关闭
-   *       的时钟或覆盖控制寄存器。
-   *       While D+ is held (detach_held_) and no attach is due yet, it masks only
-   *       dedicated IRQ lines so peer peripherals on shared vectors keep running; once
-   *       detach_.AttachDue() is set, Dispatch enters OnControllerInterrupt() so
-   *       ServiceHardware runs AttachAgain inside the owner before reading ISTR,
-   *       preventing nested shared-IRQ preemption from racing with clock gating or
-   *       FinishDetach().
+   *       PublishInstance() (with a vector shared with CAN, CAN interrupts come here).
+   * @note 硬件保持（hw_held_，时钟关闭）期间绝不访问 USB 寄存器：
+   *       - 独立中断线先屏蔽（防 F103 关钟中断风暴），再 seq_cst fence，最后检查并服务
+   *         待处理的软件事件（mask-then-check）；
+   *       - 共享中断线不屏蔽 NVIC（不饿死同线 CAN/UCPD），若有待处理软件事件则仅运行
+   *         软件事件。
+   *       While hw_held_ (clock gated), never touches USB registers:
+   *       - Dedicated lines mask first (preventing F103 clock-off IRQ storm), seq_cst
+   *         fence, then check and serve pending software work;
+   *       - Shared lines never mask NVIC and serve pending software work only.
    */
   static void Dispatch();
 
@@ -626,11 +601,14 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
       ConstRawData uid = {nullptr, 0}, size_t pma_limit = 0, uint8_t slot_count = 0);
 
   /**
-   * @brief 把控制器置为“已复位、中断源关、未接上拉” / Bring the controller to "reset,
-   *        interrupt sources off, pull-up off"
-   * @note 调用者：平台构造函数在打开时钟后一次；ResetController。
-   *       Callers: the platform constructor once after enabling the clocks;
-   *       ResetController.
+   * @brief 把控制器置为“已复位、中断源关、未接上拉”，并在尚未发布实例时发布 Dispatch 入口
+   *        Bring the controller to "reset, interrupt sources off, pull-up off" and
+   *        publish the Dispatch entry if not yet published
+   * @note 供不走 DetachAtConstruction 的派生类在开钟后完成构造收尾。内部保持态切换由
+   *       ResetControllerBaseline 处理，避免在 HoldDetached 关钟前提前暴露实例。
+   *       Used by derived constructors that finish clock-on initialization without
+   *       DetachAtConstruction. Internal hold transitions call ResetControllerBaseline
+   *       so the instance is never exposed before HoldDetached gates the clock.
    */
   void InitController();
 
@@ -807,12 +785,14 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
    * @brief 另在中断入口（EP0 的入口处理之后）和 CTR 循环每一轮扫一遍全部非等时 OUT 端点
    *        的计数 / Also sweep the counts of all non-isochronous OUT endpoints at the
    *        interrupt entry (after the EP0 entry steps) and in every pass of the CTR loop
-   * @note 要求 EnableRxCountLatch。缩小 COUNT_RX 被盖的窗口，但拉长中断；CH32V203 在
-   *       HSI 48 MHz 下 EP0 控制写的失败随之上升（CH32USBDeviceFS 类说明）。默认不开，
-   *       由应用按主频选择。
-   *       Requires EnableRxCountLatch. Narrows the window in which COUNT_RX is
-   *       overwritten but lengthens the interrupt; on a CH32V203 at HSI 48 MHz failed
-   *       control writes on EP0 go up with it (CH32USBDeviceFS class notes). Off by
+   * @note 要求 EnableRxCountLatch，且平台条件与 EnableEp0FastAck 相同（owner 总在控制器
+   *       中断里运行，否则与 owner 清 CTR_RX 并发）。缩小 COUNT_RX
+   * 被盖的窗口，但拉长中断； CH32V203 在 HSI 48 MHz 下 EP0
+   * 控制写的失败随之上升（CH32USBDeviceFS 类说明）。 默认不开，由应用按主频选择。
+   *       Requires EnableRxCountLatch and the same platform condition as EnableEp0FastAck
+   *       (the owner always runs in the controller interrupt). Narrows the window in
+   * which COUNT_RX is overwritten but lengthens the interrupt; on a CH32V203 at HSI 48
+   * MHz failed control writes on EP0 go up with it (CH32USBDeviceFS class notes). Off by
    *       default; the application chooses by its clock.
    */
   void EnableRxCountSweep() { rx_count_sweep_ = rx_count_latch_; }
@@ -829,6 +809,8 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
    * @param shared 是否共用中断线 / Whether the interrupt line is shared
    */
   void SetSharedIrq(bool shared) { shared_irq_ = shared; }
+  /// 本设备是否与其他外设共用硬件中断线 / Whether this device shares its IRQ line
+  bool IsSharedIrq() const { return shared_irq_; }
 
   /// 接通或断开 D+ 上拉；平台实现 / Connect or disconnect the D+ pull-up; platform
   virtual void Connect(bool on) = 0;
@@ -884,67 +866,59 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
   virtual void ResumeRegs();
   /**
    * @brief 断开期间平台把 D+ 拉低 / The platform holds D+ low while detached
-   * @note 调用者：HaltController，在 Connect(false) 和 InitController 之后，控制器中断源
-   *       已关。返回 true 表示平台动了控制器（例如关了它的时钟），ReleaseDetached 之后
-   *       要重新 InitController，其间控制器的寄存器不可访问。默认什么也不做。
-   *       Caller: HaltController, after Connect(false) and InitController, with the
-   *       controller's interrupt sources off. Returns true when the platform touched the
-   *       controller (for example switched its clock off): InitController runs again
-   *       after ReleaseDetached, and the controller's registers are not to be accessed in
-   *       between. Does nothing by default.
+   * @note 调用者：HaltController（经 HaltAndHold），在 Connect(false) 和
+   *       ResetControllerBaseline()
+   * 之后，控制器中断源已关（独立中断线亦已预先屏蔽）。返回 true
+   * 表示平台动了控制器（例如关了它的时钟），StartController 在 ReleaseDetached
+   *       之后会重新运行
+   * ResetControllerBaseline()，其间控制器的寄存器不可访问。默认什么也 不做。 Caller:
+   * HaltController (via HaltAndHold), after Connect(false) and ResetControllerBaseline(),
+   * with the controller's interrupt sources off (and a dedicated IRQ line already
+   * masked). Returns true when the platform touched the controller (for example switched
+   * its clock off): StartController runs ResetControllerBaseline() again after
+   * ReleaseDetached, and the controller's registers are not to be accessed in between.
+   * Does nothing by default.
    */
   virtual bool HoldDetached() { return false; }
   /**
    * @brief 断开时间到，平台放开 D+ / The detach time is over, the platform releases D+
-   * @note 调用者：AttachAgain（Dispatch 在 owner 里，或 StartController 就地），断开
-   *       时间已过、接上拉之前，仅在 HoldDetached 返回 true 之后。默认什么也不做。
-   *       Caller: AttachAgain (Dispatch in the owner, or StartController in place), after
-   *       the detach time and before the pull-up is connected, only after HoldDetached
-   *       returned true. Does nothing by default.
+   * @note 调用者：owner 的 StartController，在断开时间已过、接上拉之前，仅在 HoldDetached
+   *       返回 true 之后。默认什么也不做。
+   *       Caller: owner's StartController, after the detach time and before connecting
+   *       the pull-up, only after HoldDetached returned true. Does nothing by default.
    */
   virtual void ReleaseDetached() {}
   /**
-   * @brief 构造时断开一次，Start 时按 DETACH_MS 接上 / Detach once at construction; Start
-   *        attaches after DETACH_MS
-   * @note HaltController 内已调 detach_.OnHalted(false)：从构造起开始计时，Start 时已过
-   *       就地接上，未过则到点后由 owner 接上。构造时节拍可能还没开始（STM32 的 HAL
-   *       tick 在 HAL_Init 之后才有）；计时只会因此变长。
-   *       HaltController calls detach_.OnHalted(false): the count starts at construction;
-   *       Start attaches in place when it has passed, otherwise the owner attaches once
-   *       it has. The tick may not run yet at construction (on STM32 the HAL tick runs
-   *       only after HAL_Init); that only makes the count longer.
-   * @note 调用者：平台的构造函数，代替 InitController。复位后主机可能还以为设备在线（外部
-   *       上拉的板子），这一次断开让主机重新枚举。
-   *       Caller: the platform's constructor, instead of InitController. After a reset
-   *       the host may still believe the device is present (boards with an external
-   *       pull-up); this detach makes it enumerate again.
+   * @brief 构造时屏蔽独立线、断开并保持、发布 Dispatch 入口，再启动最短断开计时
+   *        Mask dedicated line, halt/hold, publish Dispatch entry, then arm detach timer
    */
-  void DetachAtConstruction() { HaltController(false, false); }
+  void DetachAtConstruction();
+
+  /**
+   * @brief 在派生类构造全部完成（含优先级对齐与 DetachAtConstruction）后发布
+   *        Dispatch 入口
+   *        Publish this instance as Dispatch()'s entry after derived initialization
+   */
+  void PublishInstance();
+
+  /**
+   * @brief 在软件挂起独立中断线后，若 hw_held_ 为真则打开中断线以唤醒 owner
+   *        Unmask a dedicated held line after pending it so the owner wakes
+   */
+  void WakeHeldOnPend();
 
   /// 处理硬件事件，见类说明 / Handle hardware events, see the class notes
   void ServiceHardware(bool in_isr) override;
-  bool ShouldUnmaskAfterHardware() const override { return !defer_unmask_; }
   /// 状态 IN 完成后写 DADDR / Write DADDR once the status IN has completed
   void SetAddress(uint8_t address, AddressStage stage) override;
-  /**
-   * @brief 停止失败后复位控制器 / Reset the controller after a failed stop
-   * @note 立即断开上拉并作废未结束的停止，在无活跃 pre-owner Dispatch 帧时立即执行
-   *       InitController() 复位 EPnR/BTABLE 与 HoldDetached()；若外层 pre-owner Dispatch
-   *       仍在栈上，则置 DISP_HOLD_PENDING 并将 InitController()、HoldDetached() 与
-   *       detach_.OnHalted(true) 延后至最后一个活跃帧退出 TryCompleteHold()
-   * 时执行，不等待。 到点后 Dispatch 做 AttachAgain（若原本已处于 DETACHED，则在
-   * TryCompleteHold() 退出时 安排 owner 就地接上）。InitController() 会清掉全部
-   * EPnR（STAT 为 DISABLED、没有 CTR），未结束的停止就此作废、不再报告，之后的
-   * StopHardware 返回 ABORTED。 Disconnects the pull-up and voids pending stops at once,
-   * then runs InitController() (EPnR/BTABLE reset) and HoldDetached() +
-   * detach_.OnHalted(true) immediately if no pre-owner Dispatch frame is active, or sets
-   * DISP_HOLD_PENDING and defers them until the last active frame exits into
-   * TryCompleteHold(), returning without waiting (if already DETACHED, TryCompleteHold()
-   * schedules owner attach via MarkAttachDue/WakeAttachDue). InitController() clears
-   * every EPnR (STAT DISABLED, no CTR); pending stops are void and reported no more, and
-   * a later StopHardware returns ABORTED.
-   */
-  void ResetController(bool in_isr) override;
+  /// 仅 owner：必要时恢复时钟并重新初始化，打开中断源并接上拉 / Owner only: release
+  /// hold if active, re-init, enable interrupts and connect pull-up
+  void StartController(bool in_isr) override;
+  /// 仅 owner：断开上拉、复位 EPnR、按需 HoldDetached() 并启动最短断开计时 / Owner
+  /// only: disconnect, reset EPnR, optionally hold detached, and arm detach timer
+  HaltResult HaltController(bool in_isr) override;
+  /// 仅 owner：最短断开时间是否已满足 / Owner only: whether minimum detach elapsed
+  bool CanAttach() const override { return detach_.Elapsed(); }
 
   /// 读 EPnR / Read EPnR
   uint32_t ReadEp(uint8_t num) { return ReadRegister(static_cast<uint32_t>(num) * 4U); }
@@ -1004,93 +978,26 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
   void CompleteEndpoint(FSDevEndpointCore& core, bool in_isr, size_t actual,
                         ErrorCode result);
 
-  /**
-   * @brief 断开总线，让硬件不再为任何端点工作，作废未结束的停止，并在 HoldDetached() 后
-   *        推进断开计时器 / Detach, make the hardware stop working for every endpoint,
-   *        void pending stops, and advance DetachTimer once HoldDetached() completes
-   * @note StopController、ResetController 和 DetachAtConstruction 共用。
-   *       Shared by StopController, ResetController, and DetachAtConstruction.
-   */
-  void HaltController(bool attach_wanted, bool in_isr);
-  /**
-   * @brief 后半段：detach_held_ 时 ReleaseDetached、InitController，再开中断源、接上拉
-   *        Second half: with detach_held_ ReleaseDetached and InitController, then the
-   *        interrupt sources and the pull-up
-   * @note 调用者：ServiceHardware（owner，in_owner = true，BeginAttach 为 true）或
-   *       StartController（WantAttach 为 true）。in_owner（SettleStopBusy 位于
-   *       device_handler_.Run()）、shared_irq_ 或尚有活跃 pre-owner 帧时，
-   *       StartController 通过 MarkAttachDue() / WakeAttachDue() 转交下一轮受屏蔽的
-   *       ServiceHardware() 执行 AttachAgain(true)；AttachAgain(false) 仅在 owner 外且
-   *       独立中断线上先屏蔽再接通并解除屏蔽，接上后清除 detach_held_。
-   *       Callers: ServiceHardware (owner, in_owner = true, BeginAttach true) or
-   *       StartController (WantAttach true). When called as in_owner (inside
-   *       device_handler_.Run() from SettleStopBusy()), on shared IRQ lines, or with
-   *       active pre-owner frames, StartController delegates via MarkAttachDue() /
-   *       WakeAttachDue() to AttachAgain(true) in the next masked ServiceHardware()
-   *       pass; AttachAgain(false) runs only outside the owner on dedicated lines under
-   *       MaskInterrupt() and clears detach_held_ only after Connect(true).
-   */
-  void AttachAgain(bool in_owner = false);
-  /// 若有推迟的 DISP_HOLD_PENDING 且无在途 pre-owner Dispatch，则完成 HoldDetached() 与
-  /// 断开计时起点推进 / Complete a deferred HoldDetached() and start DetachTimer once
-  /// active pre-owner Dispatch frames drop to 0
-  void TryCompleteHold(bool in_isr);
-  /// 是否已完成 HoldDetached 关钟保持 / Whether HoldDetached() clock-off hold is active
-  bool IsDetachHeld() const
-  {
-    return (disp_state_.load(std::memory_order_acquire) & DISP_DETACH_HELD) != 0U;
-  }
-  /// 硬件是否处于 HoldDetached 等待/保持区间 / Whether hold is pending, running, or held
-  bool IsHardwareHeld() const
-  {
-    return (disp_state_.load(std::memory_order_acquire) &
-            (DISP_HOLD_PENDING | DISP_HOLDING | DISP_DETACH_HELD)) != 0U;
-  }
+  static constexpr uint32_t HOLD_ACTIVE = 1U;
+  static constexpr uint32_t HOLD_ENTERING = 2U;
+  static constexpr uint32_t HOLD_WAKE_PENDED = 4U;
+  /// 硬件是否处于（或正在进入）HoldDetached 关钟保持 / Whether HoldDetached() clock-off
+  /// hold is active or being entered
+  bool IsHardwareHeld() const { return hw_held_.load(std::memory_order_acquire) != 0U; }
   /// 断开至少保持这么久主机才看得见（毫秒，节拍计数）/ Time a detach must last for the
   /// host to see it (ms, counted in ticks)
   static constexpr uint32_t DETACH_MS = 5U;
-  /**
-   * @brief 最短断开时间 / Minimum detach time
-   * @note TryCompleteHold 在 HoldDetached() 返回之后调 OnHalted（若已处于
-   *       DISP_DETACH_HELD 则在 HaltController 内直接调 OnHalted）：ResetController 传
-   *       true，StopController 和构造传 false。D+ 拉住、时钟关着时不会再碰寄存器：那期间
-   *       Dispatch 只屏蔽中断线，owner 不运行，StopController 和 ResetController 都要等
-   *       接上之后。
-   *       OnHalted runs after HoldDetached() in TryCompleteHold (or directly in
-   *       HaltController when already DISP_DETACH_HELD): true from ResetController,
-   *       false from StopController and construction. Registers are not touched while D+
-   *       is held with the clock off: Dispatch only masks the line then and the owner
-   *       does not run, so StopController and ResetController wait for the attach.
-   */
-  DetachTimer detach_{*this, DETACH_MS, WakeHeld, this};
-  /**
-   * @brief 到点的唤醒（节拍上下文，DetachTimer 的 defer）：打开中断线并挂起
-   *        Wake-up when the time has passed (tick context, DetachTimer's defer): open the
-   *        interrupt line and pend it
-   * @note 拉住期间 Dispatch 屏蔽了中断线（时钟关着时中断请求可能一直有效），所以不能只
-   *       挂起。没有拉住时打开是空操作。这是"只有 owner 屏蔽、打开中断线"的例外，原因和
-   *       F103 的实测见 DeviceService::MaskInterrupt。
-   *       Dispatch masked the line while held (with the clock off the interrupt request
-   *       may stay active), so a pend alone is not enough. Without a hold the unmask
-   *       changes nothing. This is the exception to "only the owner masks and unmasks
-   *       the line"; the reason and the F103 measurement are at
-   *       DeviceService::MaskInterrupt.
-   */
-  static bool WakeHeld(void* arg);
-  static constexpr uint32_t DISP_ACTIVE_MASK = 0x007FFFFFU;
-  static constexpr uint32_t DISP_DEFER_MASKED = 1U << 23U;
-  static constexpr uint32_t DISP_PRE_OWNER = 1U << 24U;
-  static constexpr uint32_t DISP_READY = 1U << 25U;
-  static constexpr uint32_t DISP_ATTACHED = 1U << 26U;
-  static constexpr uint32_t DISP_SERVICE_MISSED = 1U << 27U;
-  static constexpr uint32_t DISP_HOLD_PENDING = 1U << 30U;
-  static constexpr uint32_t DISP_HOLDING = 1U << 29U;
-  static constexpr uint32_t DISP_DETACH_HELD = 1U << 31U;
-  static constexpr uint32_t DISP_ATTACH_WANTED = 1U << 28U;
-
-  /// Dispatch pre-owner 活跃计数与 HoldDetached/D+ 保持协议字 /
-  /// Pre-owner Dispatch active count and HoldDetached/D+ hold coordination word
-  std::atomic<uint32_t> disp_state_{0U};
+  /// 最短断开计时器（纯时间门控，到期发布 LIFECYCLE_EVENT）/ Pure minimum-detach timer
+  DetachTimer detach_{*this, DETACH_MS};
+  /// 复位寄存器与 BTABLE 基线，不发布实例 / Reset register and BTABLE baseline without
+  /// publishing self_
+  void ResetControllerBaseline();
+  /// 断开并停稳控制器，若需要则进入 hw_held_（不启动计时器）/ Halt and optionally hold
+  /// detached without arming detach_
+  void HaltAndHold();
+  /// 平台 HoldDetached() 返回 true 后置位，期间禁止访问 USB 寄存器 / True while
+  /// HoldDetached() keeps the USB clock gated; blocks all USB MMIO
+  std::atomic<uint32_t> hw_held_{0U};
   /// CTR 循环，最多 8 轮 / CTR loop, at most 8 passes
   void HandleCtr(bool in_isr);
   /// 处理端点 num 的 CTR_TX、CTR_RX / Handle CTR_TX and CTR_RX of endpoint num
@@ -1194,9 +1101,6 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
   /// 是否与其他外设共用硬件中断线 / Whether the hardware IRQ line is shared with another
   /// peripheral
   bool shared_irq_ = false;
-  /// 本轮 ServiceHardware 因 pre-owner/hold 推迟而保留屏蔽 / True when this
-  /// ServiceHardware pass deferred and must retain MaskInterrupt() across Serve()
-  bool defer_unmask_ = false;
   /// 锁存的 COUNTn_RX 计数；位 n 表示端点 n 的有效 / Latched COUNTn_RX counts; bit n
   /// marks endpoint n's as valid
   uint16_t rx_counts_[MAX_EPS] = {};
@@ -1246,7 +1150,7 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
   volatile uint16_t* BtField(uint8_t num, unsigned field) const;
 
   /// 唯一实例，Dispatch 的入口 / The single instance, entry of Dispatch
-  static inline FSDevDevice* self_ = nullptr;
+  static inline std::atomic<FSDevDevice*> self_{nullptr};
 };
 
 }  // namespace LibXR::USB

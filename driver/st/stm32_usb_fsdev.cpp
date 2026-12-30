@@ -1,7 +1,6 @@
 #include "stm32_usb_fsdev.hpp"
 
 #include <cstddef>
-#include <cstring>
 
 #include "stm32_usb_wrap.hpp"
 
@@ -81,6 +80,30 @@ volatile uint32_t* Bd(uintptr_t packet_memory, uint8_t num, bool rx)
   return reinterpret_cast<volatile uint32_t*>(packet_memory) + num * 2U + (rx ? 1U : 0U);
 }
 
+uint16_t ReadRxCount(volatile uint32_t* bd)
+{
+  // ES0548 §2.16.1 / ES0561 §2.15.1：OUT 完成中断可能早于 RXBD 计数更新，与 HAL
+  // 一致先空转。 ES0548 2.16.1 / ES0561 2.15.1: RXBD count settles a few cycles after OUT
+  // IRQ; spin first.
+  volatile uint32_t settle = PCD_RX_PMA_CNT;
+  while (settle > 0U)
+  {
+    settle = settle - 1U;
+  }
+  return static_cast<uint16_t>((*bd >> 16U) & 0x03FFU);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+using RamWord = uint32_t __attribute__((may_alias));
+bool CanCopyWords(const void* ptr)
+{
+  return (reinterpret_cast<uintptr_t>(ptr) & 3U) == 0U;
+}
+#else
+using RamWord = uint32_t;
+bool CanCopyWords(const void*) { return false; }
+#endif
+
 #endif  // !defined(USB_DRD_FS)
 
 }  // namespace
@@ -120,25 +143,26 @@ void STM32USBDeviceDevFs::InitPlatform()
   ep_keep_mask_ = USB_CHEP_REG_MASK;
 #endif
 
-  // 时钟、引脚、NVIC 由 CubeMX 的 HAL_PCD_MspInit 提供；F3 的中断重映射也在其中。
-  // Clocks, pins and NVIC come from CubeMX's HAL_PCD_MspInit; so does F3's interrupt
-  // remap.
-  PCD_HandleTypeDef hpcd = {};
-  hpcd.Instance = Regs();
-  HAL_PCD_MspInit(&hpcd);
-  STM32USBRequireWrap();
-#if !defined(USB_BCDR_DPPU) && !defined(SYSCFG_PMC_USB_PU)
-  // F1/F3 的连接回调：HAL 会传的那个句柄，没有时分配一个只填 Instance 的，只此一次。
-  // F1/F3 connection hook: the handle HAL would pass, or else one allocated here once
-  // with only Instance set.
-  connection_handle_ = STM32USBInitHandle();
-  if (connection_handle_ == nullptr)
-  {
-    connection_handle_ = new PCD_HandleTypeDef();
-    connection_handle_->Instance = Regs();
-  }
+  constexpr bool KEEP_HANDLE =
+#if !defined(USB_DRD_FS) && !defined(USB_BCDR_DPPU) && !defined(SYSCFG_PMC_USB_PU)
+      true;
+#else
+      false;
 #endif
+  connection_handle_ = Detail::STM32USBMspInit(*Regs(), KEEP_HANDLE);
+  STM32USBRequireWrap();
+  InitInterrupts();
 
+  // owner 总在控制器中断里（PendInterrupt 挂起 NVIC 线），可启用 EP0
+  // 快速确认与状态晚放行。 Owner always runs in the controller IRQ, enabling EP0 fast-ack
+  // and late-status.
+  EnableEp0FastAck();
+  EnableEp0LateStatus();
+  DetachAtConstruction();
+}
+
+void STM32USBDeviceDevFs::InitInterrupts()
+{
 #if defined(LIBXR_STM32_FSDEV_IRQS)
   const IRQn_Type lines[] = {LIBXR_STM32_FSDEV_IRQS};
 #elif defined(STM32F1)
@@ -186,18 +210,31 @@ void STM32USBDeviceDevFs::InitPlatform()
 #elif defined(STM32G0) && defined(UCPD1)
   SetSharedIrq(true);
 #endif
-
-  // owner 总在控制器中断里（PendInterrupt 挂起 NVIC 线），可以用 EP0 的快速确认和状态
-  // OUT 的晚放行。
-  // The owner always runs in the controller interrupt (PendInterrupt pends the NVIC
-  // line), so the fast acknowledgement of EP0 and the late release of the status OUT
-  // may be used.
-  EnableEp0FastAck();
-  EnableEp0LateStatus();
-  // 构造时断开一次（含 D+ 拉低，见类说明），DETACH_MS 之后由 Start 或 owner 接上。
-  // Detach once at construction (with D+ held low, see the class notes); Start or the
-  // owner attaches after DETACH_MS.
-  DetachAtConstruction();
+#if defined(__NVIC_PRIO_BITS) && (__CORTEX_M >= 3U)
+  if (line_count_ == 2U)
+  {
+    const uint32_t priority_group = NVIC_GetPriorityGrouping();
+    uint32_t lp_preempt = 0U;
+    uint32_t lp_sub = 0U;
+    uint32_t hp_preempt = 0U;
+    uint32_t hp_sub = 0U;
+    NVIC_DecodePriority(NVIC_GetPriority(lines_[0]), priority_group, &lp_preempt,
+                        &lp_sub);
+    NVIC_DecodePriority(NVIC_GetPriority(lines_[1]), priority_group, &hp_preempt,
+                        &hp_sub);
+    if (IsSharedIrq())
+    {
+      REQUIRE(lp_preempt == hp_preempt);
+    }
+    else if (lp_preempt != hp_preempt)
+    {
+      // 按 LP 抢占优先级对齐 HP，不提高 LP 以免越过 FreeRTOS 系统调用上限。
+      // Align HP to LP's preemption priority without raising LP above FreeRTOS limits.
+      NVIC_SetPriority(lines_[1],
+                       NVIC_EncodePriority(priority_group, lp_preempt, hp_sub));
+    }
+  }
+#endif
 }
 
 #if LIBXR_STM32_FSDEV_DP_DETACH
@@ -205,7 +242,7 @@ namespace
 {
 /// USB 外设时钟：开 / 关；本系列没有 HAL 宏时什么也不做 / USB peripheral clock on / off;
 /// nothing where the family has no HAL macro
-bool UsbClock(bool on)
+void UsbClock(bool on)
 {
 #if defined(__HAL_RCC_USB_CLK_ENABLE) && defined(__HAL_RCC_USB_CLK_DISABLE)
   if (on)
@@ -216,7 +253,6 @@ bool UsbClock(bool on)
   {
     __HAL_RCC_USB_CLK_DISABLE();
   }
-  return true;
 #elif defined(__HAL_RCC_USB_FS_CLK_ENABLE) && defined(__HAL_RCC_USB_FS_CLK_DISABLE)
   if (on)
   {
@@ -226,10 +262,17 @@ bool UsbClock(bool on)
   {
     __HAL_RCC_USB_FS_CLK_DISABLE();
   }
-  return true;
+#elif defined(__HAL_RCC_USB1_CLK_ENABLE) && defined(__HAL_RCC_USB1_CLK_DISABLE)
+  if (on)
+  {
+    __HAL_RCC_USB1_CLK_ENABLE();
+  }
+  else
+  {
+    __HAL_RCC_USB1_CLK_DISABLE();
+  }
 #else
   UNUSED(on);
-  return false;
 #endif
 }
 }  // namespace
@@ -244,7 +287,7 @@ bool STM32USBDeviceDevFs::HoldDetached()
   WriteRegister(USB::FSDEV_REG_ISTR, 0U);
   (void)ReadIstr();
   __DSB();
-  const bool clock_off = UsbClock(false);
+  UsbClock(false);
   __HAL_RCC_GPIOA_CLK_ENABLE();
   // 先把输出锁存写 0，再切成推挽输出，切换时不会先出一个高电平。 / The output latch is
   // written 0 before the switch to push-pull output, so no high level appears first.
@@ -266,7 +309,6 @@ bool STM32USBDeviceDevFs::HoldDetached()
   GPIOA->PUPDR &= ~(3UL << 24U);
   GPIOA->MODER = (GPIOA->MODER & ~(3UL << 24U)) | (1UL << 24U);  // 通用输出 / output
 #endif
-  UNUSED(clock_off);
   return true;
 #else
   return false;
@@ -276,9 +318,9 @@ bool STM32USBDeviceDevFs::HoldDetached()
 void STM32USBDeviceDevFs::ReleaseDetached()
 {
 #if LIBXR_STM32_FSDEV_DP_DETACH
-  // 引脚先回到 USB 用的配置，再开时钟；InitController 随后清 PDWN。 / The pin returns to
-  // its USB configuration first, then the clock comes on; InitController clears PDWN
-  // afterwards.
+  // 引脚先回到 USB 用的配置，再开时钟；ResetControllerBaseline 随后清 PDWN。 / The pin
+  // returns to its USB configuration first, then the clock comes on;
+  // ResetControllerBaseline clears PDWN afterwards.
 #if defined(GPIO_CRH_MODE12)
   GPIOA->CRH = (GPIOA->CRH & ~(0xFUL << 16U)) | dp_saved_[0];
   GPIOA->BSRR = dp_saved_[1] != 0U ? (1UL << 12U) : (1UL << (12U + 16U));
@@ -289,7 +331,7 @@ void STM32USBDeviceDevFs::ReleaseDetached()
   GPIOA->BSRR = dp_saved_[1] != 0U ? (1UL << 12U) : (1UL << (12U + 16U));
   GPIOA->MODER = (GPIOA->MODER & ~(3UL << 24U)) | dp_saved_[0];
 #endif
-  (void)UsbClock(true);
+  UsbClock(true);
 #endif
 }
 
@@ -312,6 +354,7 @@ void STM32USBDeviceDevFs::UnmaskInterrupt()
 bool STM32USBDeviceDevFs::PendInterrupt()
 {
   NVIC_SetPendingIRQ(lines_[0]);
+  WakeHeldOnPend();
   return true;
 }
 
@@ -398,16 +441,7 @@ void STM32USBDeviceDevFs::SetRxCountEncoded(uint8_t num, uint16_t mps)
 
 uint16_t STM32USBDeviceDevFs::GetRxCount(uint8_t num)
 {
-  // 接收后 RXBD 计数要过几个周期才更新；HAL 的 PCD_GET_EP_RX_CNT 同样先空转。
-  // The RXBD count settles a few cycles after a reception; HAL's PCD_GET_EP_RX_CNT spins
-  // first too.
-  volatile uint32_t settle = PCD_RX_PMA_CNT;
-  while (settle > 0U)
-  {
-    settle = settle - 1U;
-  }
-  return static_cast<uint16_t>((*Bd(memory_map_.packet_memory, num, true) >> 16U) &
-                               0x03FFU);
+  return ReadRxCount(Bd(memory_map_.packet_memory, num, true));
 }
 
 // 等时双缓冲：缓冲 0 是 TXBD，缓冲 1 是 RXBD（与经典型的发送、接收位置对应）。
@@ -427,35 +461,39 @@ void STM32USBDeviceDevFs::SetIsoRxSize(uint8_t num, uint8_t buffer, uint16_t mps
 
 uint16_t STM32USBDeviceDevFs::GetIsoRxCount(uint8_t num, uint8_t buffer)
 {
-  // 与 GetRxCount 一样先空转，等计数更新。 / Spin first as GetRxCount does, until the
-  // count settles.
-  volatile uint32_t settle = PCD_RX_PMA_CNT;
-  while (settle > 0U)
-  {
-    settle = settle - 1U;
-  }
-  return static_cast<uint16_t>(
-      (*Bd(memory_map_.packet_memory, num, buffer == 1U) >> 16U) & 0x03FFU);
+  return ReadRxCount(Bd(memory_map_.packet_memory, num, buffer == 1U));
 }
 
 void STM32USBDeviceDevFs::PmaWrite(uint16_t addr, const uint8_t* src, size_t len)
 {
+  // DRD PMA 仅允许整字访问；RAM 未对齐或尾部不足一字时逐字节组装。
+  // DRD PMA requires word accesses; pack unaligned RAM or tail bytes bytewise.
   // NOLINTNEXTLINE(performance-no-int-to-ptr)
   volatile uint32_t* p =
       reinterpret_cast<volatile uint32_t*>(memory_map_.packet_memory + addr);
-  const size_t words = len / 4U;
-  for (size_t i = 0; i < words; ++i)
+  if (CanCopyWords(src))
   {
-    uint32_t value;
-    std::memcpy(&value, src + i * 4U, 4U);
-    *p++ = value;
+#if defined(__GNUC__) && !defined(__clang__)
+    static_assert(
+        __builtin_has_attribute(*reinterpret_cast<const RamWord*>(src), may_alias));
+#endif
+    while (len >= 4U)
+    {
+      *p++ = *reinterpret_cast<const RamWord*>(src);
+      src += 4U;
+      len -= 4U;
+    }
   }
-  const size_t rest = len % 4U;
-  if (rest != 0U)
+  while (len != 0U)
   {
-    uint32_t value = 0U;
-    std::memcpy(&value, src + words * 4U, rest);
-    *p = value;
+    const size_t count = len < 4U ? len : 4U;
+    uint32_t word = 0U;
+    for (size_t i = 0U; i < count; ++i)
+    {
+      word |= static_cast<uint32_t>(*src++) << (8U * i);
+    }
+    *p++ = word;
+    len -= count;
   }
 }
 
@@ -464,17 +502,27 @@ void STM32USBDeviceDevFs::PmaRead(uint8_t* dst, uint16_t addr, size_t len)
   // NOLINTNEXTLINE(performance-no-int-to-ptr)
   const volatile uint32_t* p =
       reinterpret_cast<const volatile uint32_t*>(memory_map_.packet_memory + addr);
-  const size_t words = len / 4U;
-  for (size_t i = 0; i < words; ++i)
+  if (CanCopyWords(dst))
   {
-    const uint32_t value = *p++;
-    std::memcpy(dst + i * 4U, &value, 4U);
+#if defined(__GNUC__) && !defined(__clang__)
+    static_assert(__builtin_has_attribute(*reinterpret_cast<RamWord*>(dst), may_alias));
+#endif
+    while (len >= 4U)
+    {
+      *reinterpret_cast<RamWord*>(dst) = *p++;
+      dst += 4U;
+      len -= 4U;
+    }
   }
-  const size_t rest = len % 4U;
-  if (rest != 0U)
+  while (len != 0U)
   {
-    const uint32_t value = *p;
-    std::memcpy(dst + words * 4U, &value, rest);
+    const size_t count = len < 4U ? len : 4U;
+    const uint32_t word = *p++;
+    for (size_t i = 0U; i < count; ++i)
+    {
+      *dst++ = static_cast<uint8_t>(word >> (8U * i));
+    }
+    len -= count;
   }
 }
 

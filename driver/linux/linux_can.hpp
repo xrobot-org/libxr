@@ -27,9 +27,19 @@ namespace LibXR
  *       bittiming/ctrlmode/FD through rtnetlink, brings the link up and opens the
  *       socket (CAP_NET_ADMIN required). Only kernel C APIs are used, so neither
  *       libsocketcan nor iproute2 is required.
- * @note 配置仅支持 bitrate 和 sample_point；显式位时序尚不支持，构造时会触发 REQUIRE。
- *       Configuration supports bitrate and sample_point; explicit timing is unsupported
- *       and triggers REQUIRE when supplied to a constructor.
+ * @note `vcan`/`vxcan` 虚拟链路支持无配置构造：MTU 为 `16` 时仅支持经典 CAN 收发，MTU 为
+ * `72` 或 Linux 6.18+ 默认 `CANXL_MTU = 2060` 时支持经典 CAN 与 CAN FD
+ * 收发；虚拟链路不支持 位时序/模式配置（`SetConfig` 返回 `NOT_SUPPORT`，带配置构造触发
+ * `REQUIRE`）。真实控制 器配置仅支持 bitrate 和 sample_point；显式位时序与开启了 CAN XL
+ * 模式的真实控制器均不 支持（`SetConfig` 返回 `NOT_SUPPORT`，构造触发 `REQUIRE`）。
+ *       Virtual `vcan`/`vxcan` links support unconfigured construction: MTU `16` supports
+ *       classic CAN frame I/O only, while MTU `72` or Linux 6.18+ default
+ *       `CANXL_MTU = 2060` supports both classic CAN and CAN FD frame I/O; virtual links
+ *       do not support link reconfiguration (`SetConfig` returns `NOT_SUPPORT`;
+ * configured constructors trigger `REQUIRE`). Physical controller configuration supports
+ *       bitrate and sample_point only; explicit timing and physical controllers in CAN XL
+ *       mode are unsupported (`SetConfig` returns `NOT_SUPPORT`; constructors trigger
+ *       `REQUIRE`).
  * @note CAN::Configuration 的 bitrate 和时序全为 0 时保留当前时序，mode 各开关始终写入。
  *       Zero bitrate/timing in CAN::Configuration preserves current timing; all mode
  *       switches are always applied, including those in a default configuration.

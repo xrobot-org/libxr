@@ -1,5 +1,6 @@
 #include "ch32_can.hpp"
 
+#include "ch32_interrupt_guard.h"
 #include "ch32_usbcan_shared.hpp"
 
 using namespace LibXR;
@@ -852,7 +853,7 @@ ErrorCode CH32CAN::GetErrorState(CAN::ErrorState& state) const
 
 #if defined(CAN1)
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN1_TX_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN1_TX_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN1_TX_IRQHandler(void)
 {
@@ -863,8 +864,7 @@ extern "C" void CAN1_TX_IRQHandler(void)
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN1_RX1_IRQHandler(void)
-    __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN1_RX1_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN1_RX1_IRQHandler(void)
 {
@@ -875,8 +875,7 @@ extern "C" void CAN1_RX1_IRQHandler(void)
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN1_SCE_IRQHandler(void)
-    __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN1_SCE_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN1_SCE_IRQHandler(void)
 {
@@ -889,7 +888,7 @@ extern "C" void CAN1_SCE_IRQHandler(void)
 
 #if LIBXR_CH32_HAS_CAN2
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN2_TX_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN2_TX_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN2_TX_IRQHandler(void)
 {
@@ -900,8 +899,7 @@ extern "C" void CAN2_TX_IRQHandler(void)
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN2_RX0_IRQHandler(void)
-    __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN2_RX0_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN2_RX0_IRQHandler(void)
 {
@@ -912,8 +910,7 @@ extern "C" void CAN2_RX0_IRQHandler(void)
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN2_RX1_IRQHandler(void)
-    __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN2_RX1_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN2_RX1_IRQHandler(void)
 {
@@ -924,8 +921,7 @@ extern "C" void CAN2_RX1_IRQHandler(void)
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN2_SCE_IRQHandler(void)
-    __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN2_SCE_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN2_SCE_IRQHandler(void)
 {

@@ -7,6 +7,7 @@
  * non-printable input.
  */
 
+#include <atomic>
 #include <cstring>
 #include <vector>
 
@@ -52,13 +53,12 @@ void TestTerminalDestructorUnbindsStdioStream()
   TEST_ASSERT(output.GetReadPort().Size() == sizeof(EXPECTED) - 1U);
 
   char rx[sizeof(EXPECTED)]{};
-  LibXR::ReadOperation read_op;
-  TEST_ASSERT(output.GetReadPort()(LibXR::RawData{rx, sizeof(EXPECTED) - 1U}, read_op) ==
-              LibXR::ErrorCode::OK);
+  const LibXR::AsyncRequest read_req =
+      output.GetReadPort()(LibXR::RawData{rx, sizeof(EXPECTED) - 1U});
+  TEST_ASSERT(read_req.SubmitResult() == LibXR::ErrorCode::OK);
   TEST_ASSERT(std::strcmp(rx, EXPECTED) == 0);
 
-  LibXR::WriteOperation external_op;
-  LibXR::WritePort::Stream external_stream(&output.GetWritePort(), external_op);
+  LibXR::WritePort::Stream external_stream(&output.GetWritePort());
   {
     LibXR::Terminal<> rebound_terminal(ramfs, nullptr, &input.GetReadPort(),
                                        LibXR::STDIO::write_);
@@ -130,7 +130,8 @@ void test_terminal()
     {
       LibXR::Terminal<>::TaskFun(&terminal);
       if (input.GetReadPort().Size() == 0 &&
-          terminal.read_status_ == LibXR::ReadOperation::OperationPollingStatus::RUNNING)
+          terminal.read_state_.load(std::memory_order_acquire) ==
+              LibXR::Terminal<>::ReadState::RUNNING)
       {
         return;
       }
@@ -140,8 +141,7 @@ void test_terminal()
 
   auto write_raw = [&](const void* data, size_t size)
   {
-    LibXR::WriteOperation write_op;
-    TEST_ASSERT(input.GetWritePort()(LibXR::ConstRawData{data, size}, write_op) ==
+    TEST_ASSERT(input.GetWritePort()(LibXR::ConstRawData{data, size}) ==
                 LibXR::ErrorCode::OK);
     run_terminal_until_idle();
   };
@@ -171,9 +171,9 @@ void test_terminal()
   TEST_ASSERT(output_size > 0);
 
   std::vector<char> terminal_output(output_size + 1, '\0');
-  LibXR::ReadOperation read_op;
-  TEST_ASSERT(output.GetReadPort()(LibXR::RawData{terminal_output.data(), output_size},
-                                   read_op) == LibXR::ErrorCode::OK);
+  const LibXR::AsyncRequest read_req =
+      output.GetReadPort()(LibXR::RawData{terminal_output.data(), output_size});
+  TEST_ASSERT(read_req.SubmitResult() == LibXR::ErrorCode::OK);
   TEST_ASSERT(std::strstr(terminal_output.data(), "Not an executable file.") != nullptr);
   TEST_ASSERT(std::strstr(terminal_output.data(), "Command not found.") != nullptr);
   TEST_ASSERT(std::memchr(terminal_output.data(), static_cast<unsigned char>(0xFF),
@@ -193,11 +193,10 @@ void test_terminal()
   // 结束前满足最后一笔挂起读请求，保证销毁 Terminal 和 Pipe 时没有在途异步读。
   // Settle the final pending read before ~Terminal() and ~Pipe() run.
   {
-    LibXR::WriteOperation settle_op;
-    TEST_ASSERT(input.GetWritePort()(LibXR::ConstRawData{"\n", 1U}, settle_op) ==
+    TEST_ASSERT(input.GetWritePort()(LibXR::ConstRawData{"\n", 1U}) ==
                 LibXR::ErrorCode::OK);
-    TEST_ASSERT(terminal.read_status_.load(std::memory_order_acquire) ==
-                LibXR::ReadOperation::OperationPollingStatus::DONE);
+    TEST_ASSERT(terminal.read_state_.load(std::memory_order_acquire) ==
+                LibXR::Terminal<>::ReadState::DONE);
   }
 
   TestTerminalDestructorUnbindsStdioStream();

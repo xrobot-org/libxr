@@ -7,9 +7,9 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/..")
 
 add_library(
   test_assert_disabled OBJECT
-  core/assert/libxr_assert/assert_disabled_headers.cpp ../../src/core/rw/operation.cpp
-  ../../src/core/rw/read_port.cpp ../../src/core/rw/write_port.cpp
-  ../../src/core/rw/write_stream.cpp
+  core/assert/libxr_assert/assert_disabled_headers.cpp ../../src/core/rw/async_request.cpp
+  ../../src/core/rw/make_sync.cpp ../../src/core/rw/read_port.cpp
+  ../../src/core/rw/write_port.cpp
 )
 target_include_directories(
   test_assert_disabled PRIVATE $<TARGET_PROPERTY:xr,INTERFACE_INCLUDE_DIRECTORIES>
@@ -304,7 +304,7 @@ add_executable(
   core/print/print_api/test_print_api.cpp
   core/print/printf/printf_frontend_parser/test_printf_frontend.cpp
   core/print/writer/test_print_failure.cpp
-  core/rw/operation/test_operation.cpp
+  core/rw/make_sync/test_make_sync.cpp
   core/rw/read_port/test_read_port.cpp
   core/rw/stdio/test_linux_stdio_print.cpp
   core/rw/write_port/test_write_port.cpp
@@ -520,6 +520,12 @@ add_test(
     "${CMAKE_CURRENT_SOURCE_DIR}/middleware/message/topic/check_linux_shm_topic_model.py"
 )
 set_tests_properties(linux_shm_topic_model PROPERTIES TIMEOUT 30)
+
+add_test(NAME rw_async_model
+         COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B
+                 "${CMAKE_CURRENT_SOURCE_DIR}/core/rw/check_rw_async_model.py"
+)
+set_tests_properties(rw_async_model PROPERTIES TIMEOUT 30)
 
 add_test(NAME architecture_check
          COMMAND "${XR_TEST_PYTHON3_EXECUTABLE}" -B

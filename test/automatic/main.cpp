@@ -41,7 +41,7 @@ void test_lpfilter();
 void test_kinematic();
 void test_latest_snapshot();
 void test_object_pool();
-void test_operation();
+void test_make_sync();
 void test_linux_stdio_print();
 void test_message_packet();
 void test_message_topic();
@@ -254,7 +254,7 @@ constexpr GroupedTestCase MAIN_TEST_CASES[] = {
     {"core_tests", {"assert", &RunVoidEntry<test_assert>, true, false}},
     {"core_tests", {"def", &RunVoidEntry<test_def>, false}},
     {"core_tests", {"callback", &RunVoidEntry<test_cb>, false}},
-    {"core_tests", {"operation", &RunVoidEntry<test_operation>, false}},
+    {"core_tests", {"make_sync", &RunVoidEntry<test_make_sync>, false}},
     {"core_tests", {"pipe", &RunVoidEntry<test_pipe>, false}},
     {"core_tests", {"read_port", &RunVoidEntry<test_read_port>, false}},
     {"core_tests", {"write_port", &RunVoidEntry<test_write_port>, false}},

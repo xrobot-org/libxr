@@ -9,97 +9,63 @@
 namespace LibXR::USB::Detail
 {
 
-bool DapLinkV2Framing::IsScannableCommand(uint8_t id) const
-{
-  if (IsVendorDapCommand(id))
-  {
-    return command_length_hook_ != nullptr;
-  }
-  switch (id)
-  {
-    case DapToU8(DapLinkV2Def::CommandId::INFO):
-    case DapToU8(DapLinkV2Def::CommandId::HOST_STATUS):
-    case DapToU8(DapLinkV2Def::CommandId::CONNECT):
-    case DapToU8(DapLinkV2Def::CommandId::DISCONNECT):
-    case DapToU8(DapLinkV2Def::CommandId::TRANSFER_CONFIGURE):
-    case DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT):
-    case DapToU8(DapLinkV2Def::CommandId::WRITE_ABORT):
-    case DapToU8(DapLinkV2Def::CommandId::DELAY):
-    case DapToU8(DapLinkV2Def::CommandId::RESET_TARGET):
-    case DapToU8(DapLinkV2Def::CommandId::SWJ_PINS):
-    case DapToU8(DapLinkV2Def::CommandId::SWJ_CLOCK):
-    case DapToU8(DapLinkV2Def::CommandId::SWD_CONFIGURE):
-    case DapToU8(DapLinkV2Def::CommandId::JTAG_SEQUENCE):
-    case DapToU8(DapLinkV2Def::CommandId::JTAG_CONFIGURE):
-    case DapToU8(DapLinkV2Def::CommandId::JTAG_IDCODE):
-    case DapToU8(DapLinkV2Def::CommandId::SWJ_SEQUENCE):
-    case DapToU8(DapLinkV2Def::CommandId::SWD_SEQUENCE):
-    case DapToU8(DapLinkV2Def::CommandId::TRANSFER):
-    case DapToU8(DapLinkV2Def::CommandId::TRANSFER_BLOCK):
-      return true;
-    default:
-      return false;
-  }
-}
-
-bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t avail,
-                                                uint16_t& cmd_len) const
+DapCommandScan DapLinkV2Framing::ScanSingleCommand(const uint8_t* req, uint16_t avail,
+                                                   uint16_t& cmd_len) const
 {
   cmd_len = 0u;
-  if (!req || avail < 1u)
+  if (!req)
   {
-    return false;
+    return DapCommandScan::UNKNOWN;
+  }
+  if (avail < 1u)
+  {
+    return DapCommandScan::NEED_MORE;
   }
 
+  uint32_t need = 0u;
   const uint8_t cmd = req[0];
   switch (cmd)
   {
+    case DapToU8(DapLinkV2Def::CommandId::DISCONNECT):
+    case DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT):
+    case DapToU8(DapLinkV2Def::CommandId::RESET_TARGET):
+      need = 1u;
+      break;
     case DapToU8(DapLinkV2Def::CommandId::INFO):
     case DapToU8(DapLinkV2Def::CommandId::CONNECT):
     case DapToU8(DapLinkV2Def::CommandId::SWD_CONFIGURE):
     case DapToU8(DapLinkV2Def::CommandId::JTAG_IDCODE):
-      cmd_len = 2u;
-      return avail >= cmd_len;
+      need = 2u;
+      break;
     case DapToU8(DapLinkV2Def::CommandId::HOST_STATUS):
     case DapToU8(DapLinkV2Def::CommandId::DELAY):
-      cmd_len = 3u;
-      return avail >= cmd_len;
-    case DapToU8(DapLinkV2Def::CommandId::DISCONNECT):
-    case DapToU8(DapLinkV2Def::CommandId::TRANSFER_ABORT):
-    case DapToU8(DapLinkV2Def::CommandId::RESET_TARGET):
-      cmd_len = 1u;
-      return avail >= cmd_len;
+      need = 3u;
+      break;
+    case DapToU8(DapLinkV2Def::CommandId::SWJ_CLOCK):
+      need = 5u;
+      break;
     case DapToU8(DapLinkV2Def::CommandId::TRANSFER_CONFIGURE):
     case DapToU8(DapLinkV2Def::CommandId::WRITE_ABORT):
-      cmd_len = 6u;
-      return avail >= cmd_len;
+      need = 6u;
+      break;
     case DapToU8(DapLinkV2Def::CommandId::SWJ_PINS):
-      cmd_len = 7u;
-      return avail >= cmd_len;
-    case DapToU8(DapLinkV2Def::CommandId::SWJ_CLOCK):
-      cmd_len = 5u;
-      return avail >= cmd_len;
+      need = 7u;
+      break;
     case DapToU8(DapLinkV2Def::CommandId::SWJ_SEQUENCE):
     {
       if (avail < 2u)
       {
-        return false;
+        return DapCommandScan::NEED_MORE;
       }
       const uint32_t bit_count = (req[1] == 0u) ? 256u : static_cast<uint32_t>(req[1]);
-      const uint32_t byte_count = (bit_count + 7u) / 8u;
-      const uint32_t need = 2u + byte_count;
-      if (need > avail)
-      {
-        return false;
-      }
-      cmd_len = static_cast<uint16_t>(need);
-      return true;
+      need = 2u + ((bit_count + 7u) / 8u);
+      break;
     }
     case DapToU8(DapLinkV2Def::CommandId::SWD_SEQUENCE):
     {
       if (avail < 2u)
       {
-        return false;
+        return DapCommandScan::NEED_MORE;
       }
       const uint8_t seq_cnt = req[1];
       uint32_t off = 2u;
@@ -107,7 +73,7 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
       {
         if (off >= avail)
         {
-          return false;
+          return DapCommandScan::NEED_MORE;
         }
         const uint8_t info = req[off++];
         uint32_t cycles = static_cast<uint32_t>(info & 0x3Fu);
@@ -115,39 +81,31 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
         {
           cycles = 64u;
         }
-        const bool mode_in = ((info & 0x80u) != 0u);
-        const uint32_t bytes = (cycles + 7u) / 8u;
-        if (!mode_in)
+        if ((info & 0x80u) == 0u)
         {
+          const uint32_t bytes = (cycles + 7u) / 8u;
           if (off + bytes > avail)
           {
-            return false;
+            return DapCommandScan::NEED_MORE;
           }
           off += bytes;
         }
       }
-      cmd_len = static_cast<uint16_t>(off);
-      return true;
+      need = off;
+      break;
     }
     case DapToU8(DapLinkV2Def::CommandId::JTAG_CONFIGURE):
-    {
       if (avail < 2u)
       {
-        return false;
+        return DapCommandScan::NEED_MORE;
       }
-      const uint32_t need = 2u + static_cast<uint32_t>(req[1]);
-      if (need > avail)
-      {
-        return false;
-      }
-      cmd_len = static_cast<uint16_t>(need);
-      return true;
-    }
+      need = 2u + static_cast<uint32_t>(req[1]);
+      break;
     case DapToU8(DapLinkV2Def::CommandId::JTAG_SEQUENCE):
     {
       if (avail < 2u)
       {
-        return false;
+        return DapCommandScan::NEED_MORE;
       }
       const uint8_t seq_cnt = req[1];
       uint32_t off = 2u;
@@ -155,7 +113,7 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
       {
         if (off >= avail)
         {
-          return false;
+          return DapCommandScan::NEED_MORE;
         }
         const uint8_t info = req[off++];
         uint32_t cycles = static_cast<uint32_t>(info & 0x3Fu);
@@ -166,18 +124,18 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
         const uint32_t bytes = (cycles + 7u) / 8u;
         if (off + bytes > avail)
         {
-          return false;
+          return DapCommandScan::NEED_MORE;
         }
         off += bytes;
       }
-      cmd_len = static_cast<uint16_t>(off);
-      return true;
+      need = off;
+      break;
     }
     case DapToU8(DapLinkV2Def::CommandId::TRANSFER):
     {
       if (avail < 3u)
       {
-        return false;
+        return DapCommandScan::NEED_MORE;
       }
       const uint8_t count = req[2];
       uint32_t off = 3u;
@@ -185,7 +143,7 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
       {
         if (off >= avail)
         {
-          return false;
+          return DapCommandScan::NEED_MORE;
         }
         const uint8_t rq = req[off++];
         const bool rnw = DapLinkV2Def::ReqIsRead(rq);
@@ -194,60 +152,101 @@ bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t ava
         {
           if (off + 4u > avail)
           {
-            return false;
+            return DapCommandScan::NEED_MORE;
           }
           off += 4u;
         }
       }
-      cmd_len = static_cast<uint16_t>(off);
-      return true;
+      need = off;
+      break;
     }
     case DapToU8(DapLinkV2Def::CommandId::TRANSFER_BLOCK):
     {
       if (avail < 5u)
       {
-        return false;
+        return DapCommandScan::NEED_MORE;
       }
       const uint16_t count = LoadU16Le(&req[2]);
       const bool rnw = DapLinkV2Def::ReqIsRead(req[4]);
-      uint32_t need = 5u;
-      if (!rnw)
-      {
-        need += static_cast<uint32_t>(count) * 4u;
-      }
-      if (need > avail)
-      {
-        return false;
-      }
-      cmd_len = static_cast<uint16_t>(need);
-      return true;
+      need = 5u + (rnw ? 0u : (static_cast<uint32_t>(count) * 4u));
+      break;
     }
     // 拒绝队列流中嵌套的 queue/execute / Reject nested queue/execute in queued stream.
     case DapToU8(DapLinkV2Def::CommandId::QUEUE_COMMANDS):
     case DapToU8(DapLinkV2Def::CommandId::EXECUTE_COMMANDS):
-      return false;
+      return DapCommandScan::UNKNOWN;
     default:
       if (!IsVendorDapCommand(cmd) || command_length_hook_ == nullptr)
       {
-        return false;
+        return DapCommandScan::UNKNOWN;
       }
       {
         uint16_t len = 0u;
         if (!command_length_hook_(command_hook_ctx_, req, avail, len) || len == 0u ||
             len > avail)
         {
-          return false;
+          return DapCommandScan::NEED_MORE;
         }
         cmd_len = len;
-        return true;
+        return DapCommandScan::COMPLETE;
       }
   }
+
+  if (need > avail)
+  {
+    return DapCommandScan::NEED_MORE;
+  }
+  cmd_len = static_cast<uint16_t>(need);
+  return DapCommandScan::COMPLETE;
+}
+
+bool DapLinkV2Framing::ParseQueuedCommandLength(const uint8_t* req, uint16_t avail,
+                                                uint16_t& cmd_len) const
+{
+  return ScanSingleCommand(req, avail, cmd_len) == DapCommandScan::COMPLETE;
+}
+
+DapCommandScan DapLinkV2Framing::ScanCommandBatch(const uint8_t* req, uint16_t avail,
+                                                  uint16_t& total_len) const
+{
+  total_len = 0u;
+  if (!req)
+  {
+    return DapCommandScan::UNKNOWN;
+  }
+  if (avail < 2u)
+  {
+    return DapCommandScan::NEED_MORE;
+  }
+  uint16_t off = 2u;
+  const uint8_t count = req[1];
+  for (uint8_t i = 0u; i < count; ++i)
+  {
+    if (off >= avail)
+    {
+      return DapCommandScan::NEED_MORE;
+    }
+    uint16_t sub = 0u;
+    const DapCommandScan st =
+        ScanSingleCommand(req + off, static_cast<uint16_t>(avail - off), sub);
+    if (st != DapCommandScan::COMPLETE)
+    {
+      return st;
+    }
+    off = static_cast<uint16_t>(off + sub);
+  }
+  total_len = off;
+  return DapCommandScan::COMPLETE;
 }
 
 DapCommandScan DapLinkV2Framing::ScanCommand(const uint8_t* req, uint16_t avail,
                                              uint16_t& length) const
 {
   length = 0u;
+  if (!req)
+  {
+    return DapCommandScan::UNKNOWN;
+  }
   if (avail < 1u)
   {
     return DapCommandScan::NEED_MORE;
@@ -256,64 +255,15 @@ DapCommandScan DapLinkV2Framing::ScanCommand(const uint8_t* req, uint16_t avail,
   if (id == DapToU8(DapLinkV2Def::CommandId::QUEUE_COMMANDS) ||
       id == DapToU8(DapLinkV2Def::CommandId::EXECUTE_COMMANDS))
   {
-    if (avail < 2u)
-    {
-      return DapCommandScan::NEED_MORE;
-    }
-    uint16_t off = 2u;
-    for (uint8_t i = 0u; i < req[1]; ++i)
-    {
-      if (off >= avail)
-      {
-        return DapCommandScan::NEED_MORE;
-      }
-      if (!IsScannableCommand(req[off]))
-      {
-        return DapCommandScan::UNKNOWN;
-      }
-      uint16_t sub = 0u;
-      if (!ParseQueuedCommandLength(req + off, static_cast<uint16_t>(avail - off), sub))
-      {
-        return DapCommandScan::NEED_MORE;
-      }
-      off = static_cast<uint16_t>(off + sub);
-    }
-    length = off;
-    return DapCommandScan::COMPLETE;
+    return ScanCommandBatch(req, avail, length);
   }
-  if (!IsScannableCommand(id))
-  {
-    return DapCommandScan::UNKNOWN;
-  }
-  return ParseQueuedCommandLength(req, avail, length) ? DapCommandScan::COMPLETE
-                                                      : DapCommandScan::NEED_MORE;
+  return ScanSingleCommand(req, avail, length);
 }
 
 bool DapLinkV2Framing::ValidateInlineCommands(const uint8_t* req, uint16_t req_len) const
 {
-  if (!req || req_len < 2u)
-  {
-    return false;
-  }
-
-  const uint8_t num = req[1];
-  uint16_t req_off = 2u;
-  for (uint32_t i = 0u; i < num; ++i)
-  {
-    if (req_off >= req_len)
-    {
-      return false;
-    }
-    uint16_t cmd_len = 0u;
-    if (!ParseQueuedCommandLength(&req[req_off], static_cast<uint16_t>(req_len - req_off),
-                                  cmd_len) ||
-        cmd_len == 0u)
-    {
-      return false;
-    }
-    req_off = static_cast<uint16_t>(req_off + cmd_len);
-  }
-  return req_off <= req_len;
+  uint16_t total_len = 0u;
+  return ScanCommandBatch(req, req_len, total_len) == DapCommandScan::COMPLETE;
 }
 
 ErrorCode DapLinkV2Framing::HandleInfo(bool jtag_active, uint8_t packet_count,

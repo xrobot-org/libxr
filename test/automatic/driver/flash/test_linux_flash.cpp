@@ -407,8 +407,10 @@ void TestPathsSymlinksAndModes()
     TEST_ASSERT(::chmod(xw_dir.path.c_str(), 0755) == 0);
     if (::geteuid() == 0)
     {
-      (void)::chown(xw_dir.path.c_str(), 65534, 65534);
-      (void)::chown(xw_file.c_str(), 65534, 65534);
+      [[maybe_unused]] const int dir_chown_result =
+          ::chown(xw_dir.path.c_str(), 65534, 65534);
+      [[maybe_unused]] const int file_chown_result =
+          ::chown(xw_file.c_str(), 65534, 65534);
     }
     TEST_ASSERT(::chmod(xw_file.c_str(), 0600) == 0);
     TEST_ASSERT(::chmod(xw_dir.path.c_str(), 0300) == 0);

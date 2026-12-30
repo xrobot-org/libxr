@@ -82,14 +82,15 @@ namespace LibXR
  * 通用 I2C 接口与 HPM 扩展接口均采用异步/同步回调模型；仅当返回 `ErrorCode::OK` 时
  * 触发完成回调。通用主机 `Read` / `Write` / `WriteRead`（含 7-bit 与 10-bit）在开启 DMA
  * 时优先走 DMA 后台路径（由 HPM SDK `dma_mgr` 管理，`CONFIG_DMA_MGR=1`，见
- * `hpm_dma.hpp`）， 无 DMA 或多段写回退到 FIFO 中断全异步路径；HPM 扩展序列与自定义 flags
- * 路径执行硬件同步 阶段传输并在返回前触发回调。 Common and HPM extension transfer APIs
- * use a callback-only contract; completion callbacks run only when the call returns
+ * `hpm_dma.hpp`），无 DMA 时使用 FIFO 中断全异步路径；多段写可在暂存区内拼接后使用
+ * DMA，暂存区不足时回退到 FIFO 中断；HPM 扩展序列与自定义 flags 路径执行硬件同步
+ * 阶段传输并在返回前触发回调。 Common and HPM extension transfer APIs use a
+ * callback-only contract; completion callbacks run only when the call returns
  * `ErrorCode::OK`. Master `Read` / `Write` / `WriteRead` (both 7-bit and 10-bit) run
- * asynchronously via `dma_mgr`
- * (`CONFIG_DMA_MGR=1`, see `hpm_dma.hpp`) when enabled or fall back to FIFO IRQ async
- * transfers without DMA or on multi-segment writes, while HPM sequence/extended-flag
- * APIs execute synchronous phase transfers and invoke the callback before returning.
+ * asynchronously via `dma_mgr` (`CONFIG_DMA_MGR=1`, see `hpm_dma.hpp`) when enabled or
+ * fall back to FIFO IRQ async transfers without DMA or when a multi-segment write exceeds
+ * the staging buffer. HPM sequence/extended-flag APIs execute synchronous phase transfers
+ * and invoke the callback before returning.
  *
  * 后台 DMA 完成并不直接代表事务成功，驱动会在 DMA 结束后继续确认 I2C `CMPL`
  * 和后置状态，再在硬件/DMA 清理完成后触发回调。
@@ -104,36 +105,35 @@ namespace LibXR
  * helper, leaving IRQ and DMA callbacks to report events only.
  *
  * 在途看门狗状态迁移（`STARTING -> RUNNING -> RETIRING`）：
- * `StartWriteAsync()` / `StartReadAsync()` / `StartMemReadAsync()` 在 `HPMI2CIrqGuard`
- * 内随传输下发同步设置 `watchdog_running_gen_`（若 `watchdog_armed_gen_ == 0U` 则占用
- * 独占令牌并调用 `async_timeout_cond_.Start()`），跳过 `0U` 与未退防/待消费代际；
- * PLIC 路由与 M-mode 中断源由 `EnsureAsyncI2cIrqRegistered()` 保持常开，单笔仅开关外设
- * `INTEN`。若在途超时，`OnTimeoutDone()` 在 `HPMI2CIrqGuard` 下写入
- * `watchdog_timeout_gen_`， 执行 `fence iorw, iorw` 后调用 `__plic_set_irq_pending()`
- * 挂起 `async_irq_`（若已被 新传输覆盖则按 `Timebase`
- * 剩余预算重挂）。`HandleAsyncInterrupt()` 作为唯一仲裁出口， 优先结算硬件
- * `ARBLOSE`/`CMPL`（`mem_addr_phase` 在进二阶段 RX DMA 前复核是否已到期）， 未结算且命中
- * `watchdog_timeout_gen_` 时进入 `CompleteAsyncTransferLocked(TIMEOUT)`：
- * `DisarmAsyncWatchdogLocked()`、清零 `async_dma_gen_`（隔离过期 DMA 快照）、关外设 IE、
- * 停 DMA、释放总线相位、调用 `RecoverControllerInIsr()` + `ResetAsyncState()`
- * 并仅回调一次。
+ * `StartAsyncTransfer()` 在 `HPMI2CIrqGuard` 内随传输下发同步设置
+ * `watchdog_running_gen_`（若 `watchdog_armed_gen_ == 0U` 则占用独占令牌并调用
+ * `async_timeout_cond_.Start()`），跳过 `0U` 与未退防/待消费代际；PLIC 路由与 M-mode
+ * 中断源由 `EnsureAsyncI2cIrqRegistered()` 保持常开，单笔仅开关外设 `INTEN`。若在途
+ * 超时，`OnTimeoutDone()` 在 `HPMI2CIrqGuard` 下写入 `watchdog_timeout_gen_`，执行
+ * `fence iorw, iorw` 后调用 `__plic_set_irq_pending()` 挂起 `async_irq_`（若已被新传输
+ * 覆盖则按 `Timebase` 剩余预算重挂）。`HandleAsyncInterrupt()` 作为唯一仲裁出口，优先
+ * 结算硬件 `ARBLOSE`/`CMPL`（`async_ctx_.write_phase` 在进二阶段 RX DMA 前复核是否已
+ * 到期），未结算且命中 `watchdog_timeout_gen_` 时进入
+ * `CompleteAsyncTransferLocked(TIMEOUT)`：`DisarmAsyncWatchdogLocked()`、清零
+ * `async_dma_gen_`（隔离过期 DMA 快照）、关外设 IE、停 DMA、释放总线相位、调用
+ * `RecoverControllerInIsr()` + `ResetAsyncState()` 并仅回调一次。
  *
  * Watchdog state-transition contract (`STARTING -> RUNNING -> RETIRING`):
- * `StartWriteAsync()`, `StartReadAsync()`, and `StartMemReadAsync()` arm
- * `watchdog_running_gen_` inside `HPMI2CIrqGuard` atomically when issuing the transfer
- * (claiming the exclusive `watchdog_armed_gen_` token and calling
- * `async_timeout_cond_.Start()` only when `watchdog_armed_gen_ == 0U`, while skipping
- * `0U` and still-referenced generations). `EnsureAsyncI2cIrqRegistered()` keeps the PLIC
- * route and M-mode source enabled across transactions while `EnableAsyncI2cIrq()` /
- * `DisableAsyncI2cIrq()` toggle only peripheral `INTEN`. On expiry, `OnTimeoutDone()`
- * latches `watchdog_timeout_gen_` under `HPMI2CIrqGuard`, executes `fence iorw, iorw`,
- * and software-pends `async_irq_` via PLIC (or re-arms using remaining `Timebase` budget
- * when a newer generation is active). `HandleAsyncInterrupt()` prioritizes hardware
- * `ARBLOSE`/`CMPL` (re-checking expiry in `mem_addr_phase` before starting phase-2 RX
- * DMA), and otherwise claims single retirement via `CompleteAsyncTransferLocked()`:
- * `DisarmAsyncWatchdogLocked()`, `async_dma_gen_ = 0U` (rejecting stale DMA snapshots),
- * peripheral IE disable, DMA stop, bus release, `RecoverControllerInIsr()`,
- * `ResetAsyncState()`, and one completion callback.
+ * `StartAsyncTransfer()` arms `watchdog_running_gen_` inside `HPMI2CIrqGuard` atomically
+ * when issuing the transfer (claiming the exclusive `watchdog_armed_gen_` token and
+ * calling `async_timeout_cond_.Start()` only when `watchdog_armed_gen_ == 0U`, while
+ * skipping `0U` and still-referenced generations). `EnsureAsyncI2cIrqRegistered()` keeps
+ * the PLIC route and M-mode source enabled across transactions while
+ * `EnableAsyncI2cIrq()` / `DisableAsyncI2cIrq()` toggle only peripheral `INTEN`. On
+ * expiry, `OnTimeoutDone()` latches `watchdog_timeout_gen_` under `HPMI2CIrqGuard`,
+ * executes `fence iorw, iorw`, and software-pends `async_irq_` via PLIC (or re-arms
+ * using remaining `Timebase` budget when a newer generation is active).
+ * `HandleAsyncInterrupt()` prioritizes hardware `ARBLOSE`/`CMPL` (re-checking expiry in
+ * `async_ctx_.write_phase` before starting phase-2 RX DMA), and otherwise claims single
+ * retirement via `CompleteAsyncTransferLocked()`: `DisarmAsyncWatchdogLocked()`,
+ * `async_dma_gen_ = 0U` (rejecting stale DMA snapshots), peripheral IE disable, DMA stop,
+ * bus release, `RecoverControllerInIsr()`, `ResetAsyncState()`, and one completion
+ * callback.
  *
  * 当 DMA 后台事务正在进行时，同步 Read / Write / MemRead / MemWrite、顺序
  * SequenceRead / SequenceWrite 以及扩展 flags 手动 phase 入口会返回 `BUSY`；
@@ -145,14 +145,14 @@ namespace LibXR
  * `status_i2c_bus_busy` before clearing FIFO, changing CTRL/INTEN, or issuing START,
  * and ConvertStatus() maps that status to the LibXR error code.
  *
- * 忙等路径统一经实现文件内部的 `WaitUntil()` 处理；工程可提供强定义
+ * 手动 phase 和控制器恢复中的本地忙等通过 `WaitUntil()` 处理；工程可提供强定义
  * `extern "C" void libxr_hpm_i2c_wait_relax_hook(void)`，在等待 `ADDRHIT`、`CMPL`
  * 或 FIFO 状态时插入调度让出、低功耗等待或板级短延时。默认实现仅执行一个 `nop`，
  * 不改变无 RTOS 裸机场景的时序假设。`WaitUntil()` 缓存首次读取的
  * `clock_get_core_clock_ticks_per_us()` 结果，并使用 unsigned elapsed ticks 比较以
  * 避免 deadline 加法回绕；HPM SDK `hpm_csr_get_core_cycle()` 返回 64-bit CYCLE 值，
  * 事务期间仍假设 core clock 不被动态改频。
- * Busy-wait paths are centralized through the implementation-local `WaitUntil()`.
+ * Local manual-phase and recovery waits use the implementation-local `WaitUntil()`.
  * A project may provide a strong
  * `extern "C" void libxr_hpm_i2c_wait_relax_hook(void)` definition to yield to a
  * scheduler, enter a low-power wait, or add a board-level short delay while waiting
@@ -433,7 +433,8 @@ class HPMI2C final : public I2C
 
   /**
    * @brief 全异步 I2C 读 / Asynchronous I2C read.
-   * @param slave_addr 7-bit 从设备地址，不包含 R/W 位 / 7-bit slave address without R/W.
+   * @param slave_addr 当前寻址模式下的 7-bit 或 10-bit 从设备地址，不包含 R/W 位 /
+   *        7-bit or 10-bit slave address in the current addressing mode, without R/W.
    * @param read_data 目标缓冲区；size_ 为 0 时直接成功回调 / Destination buffer.
    * @param callback 完成回调 / Completion callback.
    * @param in_isr 是否从 ISR 上下文发起 / Whether invoked from ISR context.
@@ -445,7 +446,8 @@ class HPMI2C final : public I2C
   /**
    * @brief 全异步两段 I2C 写（无中间 STOP） / Asynchronous two-segment I2C write without
    *        intermediate STOP.
-   * @param slave_addr 7-bit 从设备地址，不包含 R/W 位 / 7-bit slave address without R/W.
+   * @param slave_addr 当前寻址模式下的 7-bit 或 10-bit 从设备地址，不包含 R/W 位 /
+   *        7-bit or 10-bit slave address in the current addressing mode, without R/W.
    * @param prefix 前缀数据段（可为空） / Prefix buffer (may be empty).
    * @param write_data 载荷数据段（可为空） / Payload buffer (may be empty).
    * @param callback 完成回调 / Completion callback.
@@ -458,7 +460,8 @@ class HPMI2C final : public I2C
   /**
    * @brief 全异步写后 Repeated START 读 / Asynchronous write followed by repeated-START
    *        read.
-   * @param slave_addr 7-bit 从设备地址，不包含 R/W 位 / 7-bit slave address without R/W.
+   * @param slave_addr 当前寻址模式下的 7-bit 或 10-bit 从设备地址，不包含 R/W 位 /
+   *        7-bit or 10-bit slave address in the current addressing mode, without R/W.
    * @param write_data 写阶段数据 / Write-phase payload.
    * @param read_data 读阶段目标缓冲区 / Read-phase destination buffer.
    * @param callback 完成回调 / Completion callback.
@@ -518,11 +521,11 @@ class HPMI2C final : public I2C
     bool use_dma = false;
     std::atomic<hpm_stat_t> final_status{
         status_success};  ///< DMA/IRQ 共享最终状态 / Final status shared by DMA/IRQ.
-    std::atomic<bool> should_recover{
-        false};  ///< DMA/IRQ 共享恢复标志 / Recovery flag shared by DMA/IRQ.
-    std::atomic<bool> dma_done{
-        false};  ///< DMA 回调完成标志 / DMA callback completion flag.
-    std::atomic<bool> cmpl_done{false};  ///< I2C IRQ 完成标志 / I2C IRQ completion flag.
+    std::atomic<uint32_t> should_recover{
+        0U};  ///< DMA/IRQ 共享恢复标志 / Recovery flag shared by DMA/IRQ.
+    std::atomic<uint32_t> dma_done{
+        0U};  ///< DMA 回调完成标志 / DMA callback completion flag.
+    std::atomic<uint32_t> cmpl_done{0U};  ///< I2C IRQ 完成标志 / I2C IRQ completion flag.
   };
 
   /**

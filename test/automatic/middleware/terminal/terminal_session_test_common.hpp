@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -73,7 +74,8 @@ struct TerminalFixture
     {
       LibXR::Terminal<>::TaskFun(&terminal);
       if (input.GetReadPort().Size() == 0 &&
-          terminal.read_status_ == LibXR::ReadOperation::OperationPollingStatus::RUNNING)
+          terminal.read_state_.load(std::memory_order_acquire) ==
+              LibXR::Terminal<>::ReadState::RUNNING)
       {
         return;
       }
@@ -90,16 +92,15 @@ struct TerminalFixture
     }
 
     std::string text(output_size, '\0');
-    LibXR::ReadOperation read_op;
-    TEST_ASSERT(output.GetReadPort()(LibXR::RawData{text.data(), output_size}, read_op) ==
-                LibXR::ErrorCode::OK);
+    const LibXR::AsyncRequest read_req =
+        output.GetReadPort()(LibXR::RawData{text.data(), output_size});
+    TEST_ASSERT(read_req.SubmitResult() == LibXR::ErrorCode::OK);
     return text;
   }
 
   std::string SendRaw(const void* data, size_t size)
   {
-    LibXR::WriteOperation write_op;
-    TEST_ASSERT(input.GetWritePort()(LibXR::ConstRawData{data, size}, write_op) ==
+    TEST_ASSERT(input.GetWritePort()(LibXR::ConstRawData{data, size}) ==
                 LibXR::ErrorCode::OK);
     RunUntilIdle();
     return DrainOutput();

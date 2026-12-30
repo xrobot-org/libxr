@@ -463,9 +463,6 @@ class FakeUsb : public DeviceService, public DeviceCore
   /// 进入控制器中断，不带新事件 / Enter the controller interrupt without a new event
   void Fire() { OnControllerInterrupt(); }
 
-  void StartController(bool, bool) override {}
-  void StopController(bool) override {}
-
   std::vector<std::pair<uint8_t, AddressStage>> addresses;
   std::atomic<size_t> ready{0U};
   size_t resets = 0;
@@ -473,6 +470,24 @@ class FakeUsb : public DeviceService, public DeviceCore
   std::function<void(const char*)> on_log;
 
  protected:
+  void StartController(bool) override
+  {
+    for (FakeEp* ep : eps_)
+    {
+      ep->reset = false;
+    }
+  }
+  LibXR::USB::HaltResult HaltController(bool) override
+  {
+    ScopedNoAllocCount quiet;
+    ++resets;
+    for (FakeEp* ep : eps_)
+    {
+      ep->reset = true;
+    }
+    NotifyLog("controller-reset");
+    return LibXR::USB::HaltResult::QUIESCENT;
+  }
   void ServiceHardware(bool in_isr) override
   {
     std::vector<std::function<void(bool)>> batch;
@@ -518,17 +533,6 @@ class FakeUsb : public DeviceService, public DeviceCore
   {
     ready.fetch_add(1U, std::memory_order_relaxed);
     NotifyLog("ready");
-  }
-
-  void ResetController(bool) override
-  {
-    ScopedNoAllocCount quiet;
-    ++resets;
-    for (FakeEp* ep : eps_)
-    {
-      ep->reset = true;
-    }
-    NotifyLog("controller-reset");
   }
 
  private:
