@@ -41,10 +41,9 @@ class ESP32DAC : public DAC
     }
 
     ready_ = true;
-    dac_ll_power_on(ToChannel(channel_id_));
-    dac_ll_rtc_sync_by_adc(false);
     (void)gpio_config_as_analog(
         static_cast<gpio_num_t>(dac_periph_signal.dac_channel_io_num[channel_id_]));
+    dac_ll_rtc_sync_by_adc(false);
     (void)Write(init_voltage);
 #else
     (void)init_voltage;
@@ -76,7 +75,9 @@ class ESP32DAC : public DAC
       code = MAX_CODE;
     }
 
-    dac_ll_update_output_value(ToChannel(channel_id_), static_cast<uint8_t>(code));
+    const dac_channel_t chan = ToChannel(channel_id_);
+    dac_ll_power_on(chan);
+    dac_ll_update_output_value(chan, static_cast<uint8_t>(code));
     return ErrorCode::OK;
 #else
     (void)voltage;
