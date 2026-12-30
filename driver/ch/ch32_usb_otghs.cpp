@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstring>
 
+#include "ch32_interrupt_guard.h"
 #include "ch32_usb_dev.hpp"
 #include "ch32_usb_rcc.hpp"
 #include "timebase.hpp"
@@ -41,7 +42,7 @@ RawData At(const std::initializer_list<RawData>& list, size_t index)
 }  // namespace
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" __attribute__((interrupt("WCH-Interrupt-fast"))) void USBHS_IRQHandler(void)
+extern "C" LIBXR_CH32_WCH_FAST_ISR void USBHS_IRQHandler(void)
 {
   CH32USBOtgHS* usb = CH32USBOtgHS::self_;
   if (usb == nullptr)

@@ -1,6 +1,7 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-type-cstyle-cast,performance-no-int-to-ptr)
 #include <cstring>
 
+#include "ch32_interrupt_guard.h"
 #include "ch32_usb_dev.hpp"
 #include "ch32_usb_rcc.hpp"
 #include "timebase.hpp"
@@ -71,7 +72,7 @@ void AddEp(USB::EndpointPool& pool, CH32USBOtgFS& self, Ep* ep)
 }  // namespace
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" __attribute__((interrupt("WCH-Interrupt-fast"))) void USBFS_IRQHandler(void)
+extern "C" LIBXR_CH32_WCH_FAST_ISR void USBFS_IRQHandler(void)
 {
   CH32USBOtgFS* usb = CH32USBOtgFS::self_;
   if (usb == nullptr)

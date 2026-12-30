@@ -1274,7 +1274,7 @@ void CH32I2C::ErrorIRQHandler()
 extern "C"
 {
 #if defined(I2C1)
-  void I2C1_EV_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+  void I2C1_EV_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
   void I2C1_EV_IRQHandler(void)
   {
     auto* p = LibXR::CH32I2C::map_[ch32_i2c_get_id(I2C1)];
@@ -1284,7 +1284,7 @@ extern "C"
     }
   }
 
-  void I2C1_ER_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+  void I2C1_ER_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
   void I2C1_ER_IRQHandler(void)
   {
     auto* p = LibXR::CH32I2C::map_[ch32_i2c_get_id(I2C1)];
@@ -1296,7 +1296,7 @@ extern "C"
 #endif
 
 #if defined(I2C2)
-  void I2C2_EV_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+  void I2C2_EV_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
   void I2C2_EV_IRQHandler(void)
   {
     auto* p = LibXR::CH32I2C::map_[ch32_i2c_get_id(I2C2)];
@@ -1306,7 +1306,7 @@ extern "C"
     }
   }
 
-  void I2C2_ER_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+  void I2C2_ER_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
   void I2C2_ER_IRQHandler(void)
   {
     auto* p = LibXR::CH32I2C::map_[ch32_i2c_get_id(I2C2)];
