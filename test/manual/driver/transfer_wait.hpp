@@ -1,12 +1,7 @@
 /**
  * @file transfer_wait.hpp
- * @brief 驱动测试共用的操作完成等待 / Operation completion waits shared by driver tests.
- *
- * 复用 MakeSync
- * 阻塞等待、回调通知和无通知提交（NONE），检查错误、超时及观测到的回调次数。 Reuse
- * MakeSync blocking waits, callback notifications and unnotified (NONE) submissions;
- * check errors, timeouts and observed callback counts. This helper does not submit
- * transfers by itself.
+ * @brief 驱动测试共用的操作完成等待与缓冲区辅助 / Shared completion waits and buffer
+ * helpers.
  */
 #pragma once
 
@@ -29,11 +24,63 @@ enum class TransferMode : uint8_t
   NONE = 2U       ///< 无通知提交，仅检查接纳 / Unnotified submission; admission only.
 };
 
-/** @brief 判断 ErrorCode 提交是否成功 / Check whether an ErrorCode submit succeeded. */
 inline bool IsTransferOk(ErrorCode ec) { return ec == ErrorCode::OK; }
-
-/** @brief 判断 AsyncRequest 提交是否成功 / Check whether an AsyncRequest was admitted. */
 inline bool IsTransferOk(const AsyncRequest& req) { return req.Ok(); }
+
+inline void CheckDisjointBuffers(const void* a, size_t a_size, const void* b,
+                                 size_t b_size)
+{
+  TEST_ASSERT(a != nullptr && b != nullptr && a_size > 0U && b_size > 0U);
+  const auto ab = reinterpret_cast<uintptr_t>(a), bb = reinterpret_cast<uintptr_t>(b);
+  TEST_ASSERT(ab >= bb ? ab - bb >= b_size : bb - ab >= a_size);
+}
+
+template <typename Pred>
+inline void PollUntilFrom(uint32_t start, uint32_t timeout_ms, Pred&& pred)
+{
+  for (; !pred(); Thread::Sleep(1)) TEST_ASSERT(Thread::GetTime() - start < timeout_ms);
+}
+
+template <typename Pred>
+inline void PollUntil(uint32_t timeout_ms, Pred&& pred)
+{
+  PollUntilFrom(Thread::GetTime(), timeout_ms, std::forward<Pred>(pred));
+}
+
+template <typename T>
+inline void WaitForAtomicEqFrom(uint32_t start, uint32_t timeout_ms,
+                                const std::atomic<T>& val, T expected,
+                                const std::atomic<uint32_t>* err = nullptr)
+{
+  PollUntilFrom(start, timeout_ms,
+                [&]()
+                {
+                  const T c = val.load(std::memory_order_acquire);
+                  TEST_ASSERT((!err || err->load(std::memory_order_relaxed) == 0U) &&
+                              c <= expected);
+                  return c == expected;
+                });
+}
+
+template <typename T>
+inline void WaitForAtomicEq(uint32_t timeout_ms, const std::atomic<T>& val, T expected,
+                            const std::atomic<uint32_t>* err = nullptr)
+{
+  WaitForAtomicEqFrom(Thread::GetTime(), timeout_ms, val, expected, err);
+}
+
+template <typename Gen>
+inline void FillPatternPair(void* tx, void* rx, size_t len, Gen&& gen)
+{
+  auto* s = static_cast<uint8_t*>(tx);
+  auto* r = static_cast<uint8_t*>(rx);
+  for (size_t i = 0; i < len; ++i)
+  {
+    const uint8_t v = gen(i);
+    s[i] = v;
+    r[i] = static_cast<uint8_t>(~v);
+  }
+}
 
 /** @brief 一组可复用的测试完成通知 / Reusable completion notifications for tests. */
 class TransferTestCompletion
@@ -44,11 +91,7 @@ class TransferTestCompletion
             [](bool, TransferTestCompletion* self, ErrorCode result)
             {
               if (result != ErrorCode::OK)
-              {
                 self->failed_.store(1U, std::memory_order_relaxed);
-              }
-              // 最后一次访问上下文才发布完成；ISR 中不打印或断言。
-              // Publish on the last context access; no logging or assertions in ISR.
               self->calls_.fetch_add(1U, std::memory_order_release);
             },
             this)),
@@ -65,17 +108,13 @@ class TransferTestCompletion
     Wait();
   }
 
-  // 分开提交和等待，允许先挂接收再发送；同一实例须完成后才能再次提交。
-  // Split submission from waiting to arm RX before TX; finish before reusing an instance.
   template <typename SubmitBlock, typename SubmitCallback>
   void Start(TransferMode mode, SubmitBlock&& submit_block, SubmitCallback&& submit_cb)
   {
     mode_ = mode;
     Check();
     if (mode_ == TransferMode::BLOCK)
-    {
       TEST_ASSERT(IsTransferOk(submit_block()));
-    }
     else if (mode_ == TransferMode::CALLBACK)
     {
       ++expected_calls_;
@@ -83,50 +122,29 @@ class TransferTestCompletion
     }
     else
     {
-      TEST_ASSERT(mode_ == TransferMode::NONE);
-      TEST_ASSERT(IsTransferOk(submit_cb(empty_callback_)));
+      TEST_ASSERT(mode_ == TransferMode::NONE &&
+                  IsTransferOk(submit_cb(empty_callback_)));
     }
     started_ = Thread::GetTime();
   }
 
   void Wait()
   {
-    for (;;)
-    {
-      bool done = (mode_ == TransferMode::BLOCK || mode_ == TransferMode::NONE);
-      if (mode_ == TransferMode::CALLBACK)
-      {
-        const uint32_t calls = calls_.load(std::memory_order_acquire);
-        TEST_ASSERT(calls <= expected_calls_);
-        done = (calls == expected_calls_);
-      }
-      TEST_ASSERT(failed_.load(std::memory_order_relaxed) == 0U);
-      // 同步完成或无通知提交直接继续；不要求必须观察到挂起状态。
-      // Continue immediately for inline completion or unnotified NONE submission.
-      if (done)
-      {
-        break;
-      }
-      TEST_ASSERT(Thread::GetTime() - started_ < timeout_ms_);
-      Thread::Sleep(1);
-    }
+    if (mode_ == TransferMode::CALLBACK)
+      WaitForAtomicEqFrom(started_, timeout_ms_, calls_, expected_calls_, &failed_);
     Check();
   }
 
   void Check() const
   {
-    TEST_ASSERT(calls_.load(std::memory_order_acquire) == expected_calls_);
-    TEST_ASSERT(failed_.load(std::memory_order_relaxed) == 0U);
+    TEST_ASSERT(calls_.load(std::memory_order_acquire) == expected_calls_ &&
+                failed_.load(std::memory_order_relaxed) == 0U);
   }
 
  private:
-  std::atomic<uint32_t> calls_{0U};
-  std::atomic<uint32_t> failed_{0U};
-  Callback<ErrorCode> callback_{};
-  Callback<ErrorCode> empty_callback_{};
-  uint32_t timeout_ms_ = 0U;
-  uint32_t expected_calls_ = 0U;
-  uint32_t started_ = 0U;
+  std::atomic<uint32_t> calls_{0U}, failed_{0U};
+  Callback<ErrorCode> callback_{}, empty_callback_{};
+  uint32_t timeout_ms_ = 0U, expected_calls_ = 0U, started_ = 0U;
   TransferMode mode_ = TransferMode::BLOCK;
 };
 }  // namespace LibXR::Test::Detail

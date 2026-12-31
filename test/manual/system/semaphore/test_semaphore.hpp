@@ -1,10 +1,6 @@
 /**
  * @file test_semaphore.hpp
  * @brief 实际系统的信号量测试 / Semaphore tests on the target system.
- *
- * 检查计数、空等待超时、线程上下文的回调接口及跨任务通知。
- * Check counts, empty-wait timeout, thread-context callback posting and cross-task
- * notification.
  */
 #pragma once
 
@@ -21,117 +17,72 @@ namespace LibXR::Test
 {
 /**
  * @brief 检查信号量计数与任务间通知 / Check counting and task-to-task notification.
- * @param tick_ms 调度 tick 的毫秒数，向上取整 / Scheduler tick duration rounded up to
- * milliseconds.
- * @param stack_depth 辅助线程栈大小（字节，按平台指定，如 Cortex-M 2048、
- *        ESP32/Linux 4096）/ Helper thread stack size in bytes (choose per target).
+ * @param tick_ms 调度 tick 毫秒数 / Scheduler tick duration (ms).
+ * @param stack_depth 辅助线程栈大小（字节）/ Helper thread stack size in bytes.
  * @param priority 辅助线程优先级 / Helper thread priority.
- * @param timeout_ms 每次协作等待的上限 / Deadline for each cooperating wait.
+ * @param timeout_ms 等待上限 / Deadline in milliseconds.
  * @param iterations 通知批次数 / Number of notification batches.
  */
 inline void TestSemaphore(uint32_t tick_ms, size_t stack_depth,
                           Thread::Priority priority = Thread::Priority::MEDIUM,
                           uint32_t timeout_ms = 1000, uint32_t iterations = 1000)
 {
-  TEST_ASSERT(stack_depth > 0U);
-  TEST_ASSERT(iterations > 0);
-  TEST_ASSERT(tick_ms > 0 && tick_ms <= timeout_ms / 16U);
+  TEST_ASSERT(stack_depth > 0U && iterations > 0 && tick_ms > 0 &&
+              tick_ms <= timeout_ms / 16U);
   Semaphore count(0);
-  TEST_ASSERT(count.Value() == 0);
-  TEST_ASSERT(count.Wait(0) == ErrorCode::TIMEOUT);
-  count.Post();
-  count.Post();
-  TEST_ASSERT(count.Value() == 2);
-  TEST_ASSERT(count.Wait(0) == ErrorCode::OK);
-  TEST_ASSERT(count.Wait(0) == ErrorCode::OK);
-  TEST_ASSERT(count.Wait(0) == ErrorCode::TIMEOUT);
+  TEST_ASSERT(count.Value() == 0 && count.Wait(0) == ErrorCode::TIMEOUT);
   count.PostFromCallback(false);
   TEST_ASSERT(count.Wait(0) == ErrorCode::OK);
 
-  const uint32_t wait_ms = tick_ms * 4U;
-  const uint32_t start = Thread::GetTime();
+  const uint32_t wait_ms = tick_ms * 4U, start = Thread::GetTime();
   TEST_ASSERT(count.Wait(wait_ms) == ErrorCode::TIMEOUT);
   const uint32_t elapsed = Thread::GetTime() - start;
-  TEST_ASSERT(elapsed < timeout_ms);
-  TEST_ASSERT(elapsed + tick_ms + 1U >= wait_ms);
+  TEST_ASSERT(elapsed < timeout_ms && elapsed + tick_ms + 1U >= wait_ms);
 
   struct Context
   {
-    Semaphore release;
-    Semaphore notified;
-    Semaphore batch_ready;
+    Semaphore release{0}, notified{0}, batch_ready{0};
     std::atomic<uint32_t> done{0};
-    uint32_t timeout_ms;
-    uint32_t iterations;
-  } context{{0}, {0}, {0}, 0, timeout_ms, iterations};
+    uint32_t timeout_ms, iterations;
+  } ctx{{0}, {0}, {0}, 0, timeout_ms, iterations};
 
   Thread worker;
-  worker.Create<Context*>(
-      &context,
-      [](Context* self)
+  auto fn = [](Context* s)
+  {
+    for (uint32_t r = 0; r < s->iterations; ++r)
+    {
+      TEST_ASSERT(s->release.Wait(s->timeout_ms) == ErrorCode::OK);
+      for (uint32_t i = 0, batch = 1U + r % 8U; i < batch; ++i)
       {
-        const uint32_t total_rounds = self->iterations;
-        const uint32_t deadline_ms = self->timeout_ms;
-        for (uint32_t round = 0; round < total_rounds; ++round)
-        {
-          TEST_ASSERT(self->release.Wait(deadline_ms) == ErrorCode::OK);
-          const uint32_t batch = 1U + round % 8U;
-          for (uint32_t item = 0; item < batch; ++item)
-          {
-            if (item % 2U == 0)
-            {
-              self->notified.Post();
-            }
-            else
-            {
-              self->notified.PostFromCallback(false);
-            }
-            Thread::Yield();
-          }
-          self->batch_ready.Post();
-        }
-        // 所有信号量 Post 均已返回，以单条 release 原子写结束对栈上下文的最后访问。
-        // All Semaphore::Post calls have returned; publish completion with one final
-        // atomic store so caller teardown cannot race with Post() epilogues.
-        self->done.store(1U, std::memory_order_release);
+        (i % 2U == 0) ? s->notified.Post() : s->notified.PostFromCallback(false);
+        Thread::Yield();
+      }
+      s->batch_ready.Post();
+    }
+    s->done.store(1U, std::memory_order_release);
 #if !defined(LIBXR_SYSTEM_POSIX_HOST)
-        for (;;)
-        {
-          Thread::Sleep(UINT32_MAX);
-        }
+    for (;;) Thread::Sleep(UINT32_MAX);
 #endif
-      },
-      "xr_test_sem", stack_depth, priority);
+  };
+  worker.Create<Context*>(&ctx, fn, "xr_test_sem", stack_depth, priority);
 
-  for (uint32_t round = 0; round < iterations; ++round)
+  for (uint32_t r = 0; r < iterations; ++r)
   {
-    const uint32_t batch = 1U + round % 8U;
-    TEST_ASSERT(context.notified.Wait(0) == ErrorCode::TIMEOUT);
-    context.release.Post();
-    // 偶数轮先等整批入队；奇数轮直接接收，让发送与等待交错。
-    // Buffer a whole batch on even rounds; consume during publication on odd rounds.
-    if (round % 2U == 0)
-    {
-      TEST_ASSERT(context.batch_ready.Wait(timeout_ms) == ErrorCode::OK);
-      TEST_ASSERT(context.notified.Value() == batch);
-    }
-    for (uint32_t item = 0; item < batch; ++item)
-    {
-      TEST_ASSERT(context.notified.Wait(timeout_ms) == ErrorCode::OK);
-    }
-    if (round % 2U != 0)
-    {
-      TEST_ASSERT(context.batch_ready.Wait(timeout_ms) == ErrorCode::OK);
-    }
-    TEST_ASSERT(context.notified.Wait(0) == ErrorCode::TIMEOUT);
+    const uint32_t batch = 1U + r % 8U;
+    TEST_ASSERT(ctx.notified.Wait(0) == ErrorCode::TIMEOUT);
+    ctx.release.Post();
+    if (r % 2U == 0)
+      TEST_ASSERT(ctx.batch_ready.Wait(timeout_ms) == ErrorCode::OK &&
+                  ctx.notified.Value() == batch);
+    for (uint32_t i = 0; i < batch; ++i)
+      TEST_ASSERT(ctx.notified.Wait(timeout_ms) == ErrorCode::OK);
+    TEST_ASSERT((r % 2U == 0 || ctx.batch_ready.Wait(timeout_ms) == ErrorCode::OK) &&
+                ctx.notified.Wait(0) == ErrorCode::TIMEOUT);
   }
-  const uint32_t done_start = Thread::GetTime();
-  while (context.done.load(std::memory_order_acquire) == 0U)
-  {
-    TEST_ASSERT(Thread::GetTime() - done_start < timeout_ms);
-    Thread::Sleep(1);
-  }
-  TEST_ASSERT(context.batch_ready.Wait(0) == ErrorCode::TIMEOUT);
+  for (const uint32_t t0 = Thread::GetTime();
+       ctx.done.load(std::memory_order_acquire) == 0U; Thread::Sleep(1))
+    TEST_ASSERT(Thread::GetTime() - t0 < timeout_ms);
+  TEST_ASSERT(ctx.batch_ready.Wait(0) == ErrorCode::TIMEOUT);
 }
 }  // namespace LibXR::Test
 #endif
