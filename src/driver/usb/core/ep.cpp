@@ -369,7 +369,13 @@ void Endpoint::ApplyDeferred(bool in_isr)
 
 void Endpoint::Deliver(bool in_isr, ErrorCode result, size_t actual, const Slot& slot)
 {
-  on_complete_.Run(in_isr, Completion{result, actual, slot});
+  Deliver(on_complete_, in_isr, result, actual, slot);
+}
+
+void Endpoint::Deliver(const Callback<const Completion&>& callback, bool in_isr,
+                       ErrorCode result, size_t actual, const Slot& slot)
+{
+  callback.Run(in_isr, Completion{result, actual, slot});
 }
 
 uint16_t Endpoint::PacketSizeWith(const Config& cfg, Speed speed,

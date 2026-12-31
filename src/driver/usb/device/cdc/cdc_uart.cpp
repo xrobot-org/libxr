@@ -22,6 +22,7 @@ CDCUart::CDCUart(Endpoint::EPNumber data_in_ep_num, Endpoint::EPNumber data_out_
       read_port_cdc_(rx_buffer_size, *this),
       write_port_cdc_(tx_queue_size, tx_buffer_size)
 {
+  ASSERT(tx_buffer_size == 0U || tx_queue_size > 0U);
   write_port_cdc_ = WriteFun;  // NOLINT
 }
 
@@ -83,6 +84,11 @@ void CDCUart::UnbindEndpoints(EndpointPool& pool, bool in_isr)
     rx_head_ = static_cast<uint8_t>((rx_head_ + 1U) % Endpoint::MAX_SLOTS);
   }
   rx_offset_ = 0U;
+  auto queue = write_port_cdc_.GetWriteQueue(in_isr);
+  if (queue.IsPartiallyConsumed())
+  {
+    queue.FailFront(ErrorCode::FAILED);
+  }
 }
 
 void CDCUart::OnService(bool in_isr)

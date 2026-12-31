@@ -568,11 +568,10 @@ class LinuxSharedTopic : public Topic
    private:
     void AttachOwnedTopic(LinuxSharedTopic* owned, LinuxSharedSubscriberMode mode)
     {
-      owned_topic_ = owned;
-      if (Attach(*owned_topic_, mode) != ErrorCode::OK)
+      std::unique_ptr<LinuxSharedTopic> owned_guard(owned);
+      if (Attach(*owned_guard, mode) == ErrorCode::OK)
       {
-        delete owned_topic_;
-        owned_topic_ = nullptr;
+        owned_topic_ = owned_guard.release();
       }
     }
 
@@ -641,6 +640,37 @@ class LinuxSharedTopic : public Topic
       }
 
       std::shared_ptr<MappingState> mapping = topic.mapping_;
+
+      struct SlotAttachGuard
+      {
+        LinuxSharedTopic& topic;
+        SubscriberControl& control;
+        uint64_t attaching_val = 0;
+        uint32_t index = 0;
+        uint32_t gen = 0;
+        bool active = true;
+        bool balanced_registered = false;
+
+        ~SlotAttachGuard()
+        {
+          if (!active)
+          {
+            return;
+          }
+          if (balanced_registered)
+          {
+            topic.UnregisterBalancedSubscriber(index);
+          }
+          control.mode.store(
+              static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
+              std::memory_order_release);
+          uint64_t expected_attaching = attaching_val;
+          (void)control.lifecycle.compare_exchange_strong(
+              expected_attaching, PackLifecycle(SUB_FREE, false, gen, 0U, 0U),
+              std::memory_order_acq_rel, std::memory_order_relaxed);
+        }
+      };
+
       for (int pass = 0; pass < 2; ++pass)
       {
         for (uint32_t i = 0; i < mapping->subscriber_capacity; ++i)
@@ -662,6 +692,14 @@ class LinuxSharedTopic : public Topic
             continue;
           }
 
+          SlotAttachGuard slot_guard{topic, control, attaching, i, next_gen, true, false};
+
+          std::shared_ptr<BorrowGroup> borrow_group = std::make_shared<BorrowGroup>();
+          borrow_group->owner_fork_epoch = CurrentForkEpoch();
+          borrow_group->owner_identity = self_identity;
+          borrow_group->slot_positions.assign(mapping->slot_count, INVALID_INDEX);
+          borrow_group->active_slots.reserve(mapping->slot_count);
+
           control.owner_starttime.store(self_identity.starttime,
                                         std::memory_order_release);
           control.queue_head.store(0, std::memory_order_release);
@@ -676,24 +714,13 @@ class LinuxSharedTopic : public Topic
             const ErrorCode join_ans = topic.RegisterBalancedSubscriber(i);
             if (join_ans != ErrorCode::OK)
             {
-              control.mode.store(
-                  static_cast<uint32_t>(LinuxSharedSubscriberMode::BROADCAST_FULL),
-                  std::memory_order_release);
-              uint64_t expected_attaching = attaching;
-              (void)control.lifecycle.compare_exchange_strong(
-                  expected_attaching, PackLifecycle(SUB_FREE, false, next_gen, 0U, 0U),
-                  std::memory_order_acq_rel, std::memory_order_relaxed);
               return join_ans;
             }
+            slot_guard.balanced_registered = true;
           }
 
-          std::shared_ptr<BorrowGroup> borrow_group = std::make_shared<BorrowGroup>();
           borrow_group->subscriber_index = i;
           borrow_group->subscriber_gen = next_gen;
-          borrow_group->owner_fork_epoch = CurrentForkEpoch();
-          borrow_group->owner_identity = self_identity;
-          borrow_group->slot_positions.assign(mapping->slot_count, INVALID_INDEX);
-          borrow_group->active_slots.reserve(mapping->slot_count);
 
           uint64_t expected_attaching = attaching;
           const uint64_t active_val =
@@ -705,6 +732,7 @@ class LinuxSharedTopic : public Topic
             continue;
           }
 
+          slot_guard.active = false;
           borrow_group_ = std::move(borrow_group);
           topic_ = &topic;
           subscriber_index_ = i;
@@ -1909,6 +1937,11 @@ class LinuxSharedTopic : public Topic
     {
       return false;
     }
+    if (fd_st.st_nlink == 0)
+    {
+      errno = ENOENT;
+      return false;
+    }
 
     const int verify_fd = shm_open(shm_name_.c_str(), O_RDONLY, 0600);
     if (verify_fd < 0)
@@ -1920,7 +1953,9 @@ class LinuxSharedTopic : public Topic
     const bool matches = (fstat(verify_fd, &cur_st) == 0) &&
                          (fd_st.st_dev == cur_st.st_dev) &&
                          (fd_st.st_ino == cur_st.st_ino);
+    const int saved_errno = errno;
     close(verify_fd);
+    errno = saved_errno;
     return matches;
   }
 
@@ -1973,12 +2008,73 @@ class LinuxSharedTopic : public Topic
     return ErrorCode::OK;
   }
 
+  struct MmapGuard
+  {
+    void* addr = MAP_FAILED;
+    size_t size = 0;
+
+    ~MmapGuard()
+    {
+      if (addr != MAP_FAILED && addr != nullptr)
+      {
+        munmap(addr, size);
+      }
+    }
+
+    void* Release()
+    {
+      void* out = addr;
+      addr = MAP_FAILED;
+      size = 0;
+      return out;
+    }
+  };
+
+  struct FdRollbackGuard
+  {
+    int& fd;
+    const std::string& shm_name;
+    const LinuxSharedTopic* self = nullptr;
+    bool locked = false;
+    bool unlink_on_abort = false;
+    bool created_exclusively = false;
+
+    ~FdRollbackGuard()
+    {
+      if (fd >= 0)
+      {
+        if (unlink_on_abort && self != nullptr)
+        {
+          errno = 0;
+          const bool matches = self->VerifyFdMatchesShmName(fd);
+          const int verify_err = errno;
+          if (matches || (created_exclusively && locked &&
+                          (verify_err == EMFILE || verify_err == ENFILE)))
+          {
+            (void)shm_unlink(shm_name.c_str());
+          }
+        }
+        if (locked)
+        {
+          (void)UnlockFd(fd);
+        }
+        close(fd);
+        fd = -1;
+      }
+    }
+  };
+
   ErrorCode InitializeLayout(size_t bytes)
   {
     if (!Detail::RegisterLinuxShmForkEpochHook())
     {
       return ErrorCode::INIT_ERR;
     }
+
+    std::shared_ptr<MappingState> state = std::make_shared<MappingState>();
+    std::vector<uint32_t> publish_targets(config_.subscriber_num, INVALID_INDEX);
+    std::vector<uint64_t> occupied_words(ComputeHeldWordCount(config_.slot_num), 0ULL);
+
     if (posix_fallocate(fd_, 0, static_cast<off_t>(bytes)) != 0)
     {
       return ErrorCode::INIT_ERR;
@@ -1997,8 +2093,8 @@ class LinuxSharedTopic : public Topic
       return ErrorCode::INIT_ERR;
     }
 
-    std::shared_ptr<MappingState> state = std::make_shared<MappingState>();
-    state->mapping = raw_map;
+    MmapGuard map_guard{raw_map, map_bytes};
+    state->mapping = map_guard.Release();
     state->mapping_size = map_bytes;
     state->slot_count = config_.slot_num;
     state->subscriber_capacity = config_.subscriber_num;
@@ -2065,8 +2161,8 @@ class LinuxSharedTopic : public Topic
       state->descriptors[i] = Descriptor{};
     }
 
-    publish_targets_.assign(state->subscriber_capacity, INVALID_INDEX);
-    occupied_words_.assign(state->held_word_count, 0ULL);
+    publish_targets_ = std::move(publish_targets);
+    occupied_words_ = std::move(occupied_words);
     free_probe_cursor_ = 0U;
     rr_cursor_ = 0U;
 
@@ -2141,6 +2237,7 @@ class LinuxSharedTopic : public Topic
         }
       }
 
+      std::shared_ptr<MappingState> state = std::make_shared<MappingState>();
       const size_t map_bytes = static_cast<size_t>(st.st_size);
       void* raw_map =
           mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
@@ -2149,8 +2246,8 @@ class LinuxSharedTopic : public Topic
         return ErrorCode::INIT_ERR;
       }
 
-      std::shared_ptr<MappingState> state = std::make_shared<MappingState>();
-      state->mapping = raw_map;
+      MmapGuard map_guard{raw_map, map_bytes};
+      state->mapping = map_guard.Release();
       state->mapping_size = map_bytes;
 
       uint8_t* base = static_cast<uint8_t*>(raw_map);
@@ -2387,16 +2484,18 @@ class LinuxSharedTopic : public Topic
       const uint64_t deadline_ms = NowWallMonotonicMs() + INIT_WAIT_TIMEOUT_MS;
       for (int attempt = 0; attempt < 8; ++attempt)
       {
+        FdRollbackGuard fd_guard{fd_, shm_name_, this, false, false};
         fd_ = shm_open(shm_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
         if (fd_ >= 0)
         {
           if (!TryLockFdBounded(fd_, deadline_ms))
           {
-            close(fd_);
-            fd_ = -1;
             open_status_ = ErrorCode::BUSY;
             return;
           }
+          fd_guard.locked = true;
+          fd_guard.unlink_on_abort = true;
+          fd_guard.created_exclusively = true;
         }
         else
         {
@@ -2421,26 +2520,32 @@ class LinuxSharedTopic : public Topic
             }
             continue;
           }
+          fd_guard.locked = true;
+          fd_guard.unlink_on_abort = true;
+          fd_guard.created_exclusively = true;
         }
 
+        errno = 0;
         if (!VerifyFdMatchesShmName(fd_))
         {
-          (void)UnlockFd(fd_);
-          close(fd_);
-          fd_ = -1;
-          continue;
+          const int verify_err = errno;
+          if (!(fd_guard.created_exclusively && fd_guard.locked &&
+                (verify_err == EMFILE || verify_err == ENFILE)))
+          {
+            fd_guard.unlink_on_abort = false;
+            continue;
+          }
         }
 
         open_status_ = InitializeLayout(required_bytes);
-        if (open_status_ != ErrorCode::OK && VerifyFdMatchesShmName(fd_))
+        if (open_status_ == ErrorCode::OK)
         {
-          (void)shm_unlink(shm_name_.c_str());
+          fd_guard.unlink_on_abort = false;
         }
-        (void)UnlockFd(fd_);
         break;
       }
 
-      if (fd_ < 0 && open_status_ == ErrorCode::STATE_ERR)
+      if (open_status_ == ErrorCode::STATE_ERR)
       {
         open_status_ = ErrorCode::BUSY;
       }
@@ -2454,13 +2559,8 @@ class LinuxSharedTopic : public Topic
         return;
       }
 
+      FdRollbackGuard fd_guard{fd_, shm_name_, this, false, false};
       open_status_ = AttachLayout();
-    }
-
-    if (fd_ >= 0)
-    {
-      close(fd_);
-      fd_ = -1;
     }
 
     open_ok_ = (open_status_ == ErrorCode::OK);

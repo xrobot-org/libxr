@@ -512,12 +512,12 @@ class Endpoint
    *       stop failed: the device gets STOP_FAILED_EVENT and the device service ends
    *       the stop after the controller reset (see DeviceService::CloseAllEndpoints).
    * @note 回调里可以重新 Configure 本端点并 SetOnComplete；之后交付的排队请求的
-   *       ABORTED 仍属于旧的绑定，进入调用时设置的回调。所有回调都在本函数返回前进行，
-   *       不会进入之后的绑定。
+   *       ABORTED 仍属于旧的绑定，进入调用 Close 时设置的回调。所有回调都在本函数返回前
+   *       进行，不会进入之后的绑定。
    *       A callback may Configure this endpoint again and SetOnComplete; the ABORTED
    *       of queued requests delivered after that still belongs to the old binding and
-   *       goes to the callback set at that time. Every callback runs before this
-   *       returns and never reaches a later binding.
+   *       goes to the callback set when Close was called. Every callback runs before
+   *       this returns and never reaches a later binding.
    */
   void Close(bool in_isr);
 
@@ -1091,6 +1091,11 @@ class Endpoint
   /// 调用完成回调；没有借出的槽时 slot 为 Slot{} / Run the completion callback; slot
   /// is Slot{} when no slot is lent
   void Deliver(bool in_isr, ErrorCode result, size_t actual, const Slot& slot);
+  /// 用指定回调副本交付完成 / Deliver a completion through a saved callback copy
+  static void Deliver(const Callback<const Completion&>& callback, bool in_isr,
+                      ErrorCode result, size_t actual, const Slot& slot);
+  /// 读取当前绑定的完成回调 / Read the currently bound completion callback
+  [[nodiscard]] Callback<const Completion&> OnComplete() const { return on_complete_; }
 
   /**
    * @brief 某个配置在某个速度下会得到的包长 / Packet size a configuration gets at a speed

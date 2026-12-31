@@ -201,6 +201,17 @@ class WritePort
     }
 
     /**
+     * @brief 检查当前队头是否已被部分消费且仍有剩余 / Check whether the front request
+     *        is partially consumed with remaining bytes
+     * @return 原队头已有字节出队且当前仍有剩余时返回 true，否则返回 false。
+     *         True when part of the front request was consumed and bytes remain.
+     */
+    [[nodiscard]] bool IsPartiallyConsumed() const
+    {
+      return !Empty() && (partial_ || popped_size_ != 0U);
+    }
+
+    /**
      * @brief 丢弃剩余数据并结束队头 / Discard the remainder and fail the front.
      * @param reason 请求的完成错误，不可为 OK / Completion error, which must not be OK.
      */
@@ -216,8 +227,8 @@ class WritePort
       action_used_ = true;
     }
 
-    WriteQueue(WritePort& port, bool in_isr, size_t front_size)
-        : port_(port), in_isr_(in_isr), front_size_(front_size)
+    WriteQueue(WritePort& port, bool in_isr, size_t front_size, bool partial)
+        : port_(port), in_isr_(in_isr), front_size_(front_size), partial_(partial)
     {
     }
 
@@ -227,6 +238,8 @@ class WritePort
     /// 本次接收或丢弃的字节数 / Bytes accepted or discarded in this scope.
     size_t popped_size_ = 0U;
     ErrorCode settlement_result_ = ErrorCode::OK;  ///< 本次结束结果 / Settlement result.
+    /// 进入作用域前当前队头是否已被部分消费 / Whether the front was already partial.
+    const bool partial_;
     /// 是否已调用出队方法，包括零进展 / Whether an action was used, even if zero.
     bool action_used_ = false;
   };

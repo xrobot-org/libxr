@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 #include "async_request.hpp"
 #include "bus.hpp"
 #include "gpio.hpp"
@@ -13,6 +15,25 @@ class SPIDevice;
 
 namespace Detail
 {
+inline bool IsValidSpiBufferOverlap(RawData read_data, ConstRawData write_data) noexcept
+{
+  if (read_data.addr_ == nullptr || write_data.addr_ == nullptr ||
+      read_data.size_ == 0U || write_data.size_ == 0U ||
+      read_data.addr_ == write_data.addr_)
+  {
+    return true;
+  }
+  const uintptr_t rx_begin = reinterpret_cast<uintptr_t>(read_data.addr_);
+  const uintptr_t tx_begin = reinterpret_cast<uintptr_t>(write_data.addr_);
+  const uintptr_t rx_end = (read_data.size_ > UINTPTR_MAX - rx_begin)
+                               ? UINTPTR_MAX
+                               : (rx_begin + read_data.size_);
+  const uintptr_t tx_end = (write_data.size_ > UINTPTR_MAX - tx_begin)
+                               ? UINTPTR_MAX
+                               : (tx_begin + write_data.size_);
+  return (rx_end <= tx_begin) || (tx_end <= rx_begin);
+}
+
 AsyncRequest SpiReadAndWriteImpl(BusNode* node, RawData rx, ConstRawData tx,
                                  Callback<ErrorCode> cb, BusLock* lock, bool in_isr);
 AsyncRequest SpiTransferImpl(BusNode* node, bool second, size_t size,
@@ -72,6 +93,7 @@ struct SpiReadAndWriteOp
   AsyncRequest operator()(RawData rx, ConstRawData tx, Callback<ErrorCode> cb = {},
                           BusLock* lock = nullptr, bool in_isr = false) const
   {
+    DEV_ASSERT_FROM_CALLBACK(IsValidSpiBufferOverlap(rx, tx), in_isr);
     return SpiReadAndWriteImpl(node_, rx, tx, cb, lock, in_isr);
   }
 
@@ -200,12 +222,32 @@ class SPI : public Bus
   /**
    * @brief 原始物理传输 / Raw physical transfer.
    * @pre 调用者独占且无其它物理事务；借用 buffer 到回调，不自动控制 CS。
+   *      `read_data` 与 `write_data` 禁止部分重叠；允许同址原地传输
+   *      （`read_data.addr_ == write_data.addr_`）。
    *      Caller owns an idle bus. Borrow buffers through completion; no automatic CS.
+   *      Partial overlap between `read_data` and `write_data` is forbidden; exact
+   *      same-address in-place transfer (`read_data.addr_ == write_data.addr_`) is
+   *      supported.
    * @return 非 OK 不接纳且无回调；OK 恰好一次回调，可先于返回。
    *         Non-OK rejects without callback; OK completes exactly once, possibly inline.
    */
   virtual ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data,
                                  Callback callback, bool in_isr = false) = 0;
+
+  /**
+   * @brief 检查 SPI RX/TX 缓冲区是否满足非部分重叠契约 / Check SPI RX/TX overlap
+   *        contract.
+   * @param read_data RX 缓冲区 / RX buffer.
+   * @param write_data TX 缓冲区 / TX buffer.
+   * @return 不相交、任一为空或 `read_data.addr_ == write_data.addr_` 返回 true；
+   *         存在部分重叠返回 false。
+   *         Returns true when disjoint, empty, or identical base address; false on
+   *         partial overlap.
+   */
+  static bool HasValidBufferOverlap(RawData read_data, ConstRawData write_data) noexcept
+  {
+    return Detail::IsValidSpiBufferOverlap(read_data, write_data);
+  }
   /** @brief 原始只读传输 / Raw read-only SPI transfer. */
   virtual ErrorCode Read(RawData data, Callback callback, bool in_isr = false)
   {
@@ -394,8 +436,11 @@ class SPI : public Bus
 
   /**
    * @brief 使用显式共享槽传输 / Transfer using an explicit shared slot.
-   * @pre 已持有 Bus；保持权限和数据直到回调，调用方负责 CS。
-   *      Hold bus ownership and storage through callback; caller manages CS.
+   * @pre 已持有 Bus；保持权限和数据直到回调，调用方负责 CS。当前选中的内部 RX 与
+   *      TX 槽在 `[0, size)` 区间内禁止部分重叠（允许不相交或同址）。
+   *      Hold bus ownership and storage through callback; caller manages CS. Active
+   *      internal RX and TX buffers over `[0, size)` must not partially overlap
+   *      (disjoint or exact same-address allowed).
    */
   virtual ErrorCode Transfer(bool second, size_t size, Callback callback,
                              bool in_isr = false) = 0;
@@ -453,19 +498,24 @@ class SPI : public Bus
 /**
  * @brief 共享 SPI 的设备句柄 / Device handle on a shared SPI bus.
  * @note 设备层直接借用事务中由调用方提供的缓冲区（`Transfer()` 使用总线共享槽），并
- *       在事务结束前保持借用；若传入空回调，返回 `Ok()` 仅代表已接纳请求，调用方须确保
- *       TX 缓冲（如静态只读存储）不被修改、RX 缓冲可写且在物理传输结束前保持存活（不同于
- *       内部队列拷贝型通道如 `WritePort`）。可通过 `MakeSync(dev.Read, timeout)` 等
- *       适配为同步调用，超时仅限排队期，开始后须等实际终结；跨设备配置切换须持 `BusLock`
- *       手动调 `GetBus().SetConfig()` 并恢复。
+ *       在事务结束前保持借用；全双工 `ReadAndWrite` 禁止 RX 与 TX 缓冲存在部分重叠，
+ *       仅允许不相交或 `rx.addr_ == tx.addr_` 同址原地传输。若传入空回调，返回
+ *       `Ok()` 仅代表已接纳请求，调用方须确保 TX 缓冲（如静态只读存储）不被修改、
+ *       RX 缓冲可写且在物理传输结束前保持存活（不同于内部队列拷贝型通道如
+ *       `WritePort`）。可通过 `MakeSync(dev.Read, timeout)` 等适配为同步调用，超时
+ *       仅限排队期，开始后须等实际终结；跨设备配置切换须持 `BusLock` 手动调
+ *       `GetBus().SetConfig()` 并恢复。
  *       Caller-provided buffers passed to transfers are borrowed directly zero-copy
- *       through completion (`Transfer()` uses the shared bus slots). With an empty
- *       callback, `Ok()` only means admitted; callers must keep TX buffers (e.g., static
- *       read-only storage) unmodified and RX buffers writable and alive through physical
- *       end (unlike queue-copying channels such as `WritePort`). Operations can be
- *       adapted via `MakeSync` (e.g., `MakeSync(dev.Read, timeout)`); timeouts bound
- *       pending admission only. Heterogeneous per-device `Configuration` changes must
- *       be performed and restored manually under `BusLock`.
+ *       through completion (`Transfer()` uses the shared bus slots). Full-duplex
+ *       `ReadAndWrite` forbids partial overlap between RX and TX buffers, allowing
+ *       disjoint ranges or exact same-address in-place transfer
+ *       (`rx.addr_ == tx.addr_`). With an empty callback, `Ok()` only means admitted;
+ *       callers must keep TX buffers (e.g., static read-only storage) unmodified and
+ *       RX buffers writable and alive through physical end (unlike queue-copying channels
+ *       such as `WritePort`). Operations can be adapted via `MakeSync` (e.g.,
+ *       `MakeSync(dev.Read, timeout)`); timeouts bound pending admission only.
+ *       Heterogeneous per-device `Configuration` changes must be performed and
+ *       restored manually under `BusLock`.
  */
 class SPIDevice : public BusDevice
 {

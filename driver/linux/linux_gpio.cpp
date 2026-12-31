@@ -217,6 +217,32 @@ bool IsKnownGPIOEvent(uint32_t event_id)
   return false;
 }
 
+#if XR_LINUX_GPIO_HAS_V2
+void DrainEventsV2(int fd)
+{
+  if (fd < 0)
+  {
+    return;
+  }
+
+  constexpr size_t MAX_DRAIN_BATCHES = 4U;
+  std::array<gpio_v2_line_event, 64> events = {};
+  for (size_t batch = 0U; batch < MAX_DRAIN_BATCHES; ++batch)
+  {
+    ssize_t bytes = 0;
+    do
+    {
+      bytes = read(fd, events.data(), sizeof(events));
+    } while ((bytes < 0) && (errno == EINTR));
+
+    if (bytes < static_cast<ssize_t>(sizeof(events)))
+    {
+      return;
+    }
+  }
+}
+#endif
+
 }  // namespace
 
 namespace LibXR
@@ -492,6 +518,11 @@ ErrorCode LinuxGPIO::SetConfig(Configuration config)
   const ErrorCode ec = ApplyRequestConfig(request_config);
   if (ec != ErrorCode::OK)
   {
+    if (request_fd_ < 0)
+    {
+      interrupt_enabled_ = false;
+      ++event_generation_;
+    }
     return ec;
   }
 
@@ -794,13 +825,45 @@ ErrorCode LinuxGPIO::OpenRequestV2(Configuration config)
 ErrorCode LinuxGPIO::ReconfigureRequestV2(Configuration config)
 {
 #if XR_LINUX_GPIO_HAS_V2
-  gpio_v2_line_config line_config = {};
-  line_config.flags = BuildLineFlagsV2(config);
-
-  if (ops_.ioctl_fn(ops_.ctx, request_fd_, GPIO_V2_LINE_SET_CONFIG_IOCTL, &line_config) <
-      0)
+  auto apply_v2_flags = [&](uint64_t flags) -> bool
   {
-    XR_LOG_ERROR("Failed to reconfigure GPIO line (v2): %s", std::strerror(errno));
+    gpio_v2_line_config line_config = {};
+    line_config.flags = flags;
+    return ops_.ioctl_fn(ops_.ctx, request_fd_, GPIO_V2_LINE_SET_CONFIG_IOCTL,
+                         &line_config) >= 0;
+  };
+
+  const bool switching_edge = IsInterruptDirection(current_config_.direction) &&
+                              IsInterruptDirection(config.direction) &&
+                              (config.direction != current_config_.direction);
+  bool ok = true;
+  if (switching_edge)
+  {
+    const Configuration detached_config{Direction::INPUT, config.pull};
+    ok = apply_v2_flags(BuildLineFlagsV2(detached_config));
+    if (ok)
+    {
+      DrainEventsV2(request_fd_);
+      ok = apply_v2_flags(BuildLineFlagsV2(config));
+    }
+  }
+  else
+  {
+    ok = apply_v2_flags(BuildLineFlagsV2(config));
+  }
+
+  if (!ok)
+  {
+    const int err = errno;
+    XR_LOG_ERROR("Failed to reconfigure GPIO line (v2): %s", std::strerror(err));
+    const Configuration restore_config =
+        ResolveRequestConfig(current_config_, interrupt_enabled_);
+    if (!apply_v2_flags(BuildLineFlagsV2(restore_config)))
+    {
+      XR_LOG_WARN("Failed to restore GPIO line config (v2): %s", std::strerror(errno));
+      CloseRequestLocked();
+    }
+    errno = err;
     return ErrorCode::FAILED;
   }
 
@@ -1056,11 +1119,7 @@ bool LinuxGPIO::NeedsRequestReopen(Configuration config) const
 
   if (abi_version_ == AbiVersion::V2)
   {
-    if (old_interrupt != new_interrupt)
-    {
-      return true;
-    }
-    return new_interrupt && (config.direction != current_config_.direction);
+    return old_interrupt != new_interrupt;
   }
 
   return new_interrupt || old_interrupt;

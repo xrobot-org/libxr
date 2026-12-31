@@ -303,6 +303,51 @@ void test_rw_write_port_inline_callback_submits_followup()
               ctx.first_calls == 1U && ctx.second_calls == 1U &&
               admission.Size() == sizeof(tx) + 1U);
 }
+
+void test_rw_write_port_is_partially_consumed()
+{
+  using namespace LibXR;
+
+  WritePort w(2, 16);
+  w = PendingWriteFun;
+
+  {
+    auto queue = w.GetWriteQueue(false);
+    TEST_ASSERT(queue.Empty());
+    TEST_ASSERT(!queue.IsPartiallyConsumed());
+  }
+
+  const uint8_t first[6] = {1, 2, 3, 4, 5, 6};
+  const uint8_t second[4] = {7, 8, 9, 10};
+  TEST_ASSERT(w(ConstRawData{first, sizeof(first)}) == ErrorCode::OK);
+  TEST_ASSERT(w(ConstRawData{second, sizeof(second)}) == ErrorCode::OK);
+
+  {
+    auto queue = w.GetWriteQueue(false);
+    TEST_ASSERT(!queue.Empty());
+    TEST_ASSERT(!queue.IsPartiallyConsumed());
+    const size_t taken = queue.PopWithWriter(
+        4U, [](const uint8_t*, size_t a, const uint8_t*, size_t b) { return a + b; });
+    TEST_ASSERT(taken == 4U);
+    TEST_ASSERT(queue.IsPartiallyConsumed());
+  }
+
+  {
+    auto queue = w.GetWriteQueue(false);
+    TEST_ASSERT(!queue.Empty());
+    TEST_ASSERT(queue.IsPartiallyConsumed());
+    queue.FailFront(ErrorCode::FAILED);
+  }
+
+  {
+    auto queue = w.GetWriteQueue(false);
+    TEST_ASSERT(!queue.Empty());
+    TEST_ASSERT(!queue.IsPartiallyConsumed());
+    uint8_t sink[4] = {};
+    queue.PopAll(sink);
+    TEST_ASSERT(!queue.IsPartiallyConsumed());
+  }
+}
 }  // namespace
 
 void test_write_port()
@@ -353,4 +398,5 @@ void test_write_port()
   test_rw_write_port_sync_ordered_fifo_detach_retirement();
   test_rw_write_port_detached_retirement_race();
   test_rw_write_port_inline_callback_submits_followup();
+  test_rw_write_port_is_partially_consumed();
 }

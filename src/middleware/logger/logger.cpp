@@ -88,6 +88,46 @@ void OnLogMessage([[maybe_unused]] bool in_isr, Topic tp,
 
 void Logger::Init()
 {
+#if defined(__cpp_exceptions)
+  for (;;)
+  {
+    uint32_t expected = init_state.load(std::memory_order_acquire);
+    if (expected == INIT_READY)
+    {
+      return;
+    }
+
+    if (expected == INIT_UNINIT &&
+        init_state.compare_exchange_strong(expected, INIT_IN_PROGRESS,
+                                           std::memory_order_acq_rel,
+                                           std::memory_order_acquire))
+    {
+      try
+      {
+        log_topic = Topic::CreateTopic<LogData>("/xr/log", nullptr, true);
+
+        static bool cb_created = false;
+        static LibXR::Topic::Callback log_cb;
+        if (!cb_created)
+        {
+          log_cb = LibXR::Topic::Callback::Create(OnLogMessage, log_topic);
+          cb_created = true;
+        }
+        log_topic.RegisterCallback(log_cb);
+
+        init_state.store(INIT_READY, std::memory_order_release);
+        return;
+      }
+      catch (...)
+      {
+        init_state.store(INIT_UNINIT, std::memory_order_release);
+        throw;
+      }
+    }
+
+    Thread::Sleep(1);
+  }
+#else
   if (init_state.load(std::memory_order_acquire) == INIT_READY)
   {
     return;
@@ -111,6 +151,7 @@ void Logger::Init()
   {
     Thread::Sleep(1);
   }
+#endif
 }
 
 void Logger::PublishToTopic(LogData& data)

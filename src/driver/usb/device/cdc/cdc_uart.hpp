@@ -40,16 +40,19 @@ class CDCUartReadPort : public ReadPort
  * 发送：写端口里的数据由 owner 拷进借来的 IN 槽并提交，一个槽可以装多次写入；提交时写
  * 端口已空，就要求结尾零长度包（Submit 的 zlp），否则后面还有数据，不需要。接收：每个
  * OUT 请求一个包；收到的槽留在本类，数据搬进读端口后交回并重新挂接收；读端口满时不交回，
- * 主机因此被 NAK。复位或换配置时写端口里还没取走的数据留到下一次绑定后发送；已提交但没
- * 发完的槽随端点关闭丢弃。
+ * 主机因此被 NAK。复位或换配置时，已提交但没发完的槽随端点关闭丢弃；写端口队头若已被
+ * 部分取走，则以失败结束该请求并丢弃剩余尾部，后续尚未取走的完整写入保留到下一次绑定后
+ * 发送。
  * Transmit: the owner copies write-port data into a borrowed IN slot and submits it; one
  * slot may carry several writes. When the write port is empty at the submit, the closing
  * zero-length packet is requested (Submit's zlp); otherwise more data follows and none is
  * needed. Receive: one packet per OUT request; a received slot stays with this class
  * until its bytes are in the read port, then it is handed back and armed again; while
  * the read port is full it is kept, so the host is NAKed. Across a reset or a
- * configuration change, data still in the write port is sent after the next bind; a
- * submitted slot not yet sent is dropped when the endpoint closes.
+ * configuration change, a submitted slot not yet sent is dropped when the endpoint
+ * closes; if the front write request was already partially consumed, it fails and its
+ * remaining tail is discarded, while subsequent untouched writes in the write port are
+ * kept for the next bind.
  *
  * @note 应用在任何上下文 Read、Write；收发的推进只在 owner 中（OnService、端点完成、
  *       BindEndpoints）。
@@ -68,8 +71,10 @@ class CDCUart : public CDCBase, public LibXR::UART
    * @param data_out_ep_num 数据 OUT 端点号 / Data OUT endpoint number
    * @param comm_ep_num 通知端点号 / Notification endpoint number
    * @param rx_buffer_size 接收队列字节数 / Receive queue bytes
-   * @param tx_buffer_size 发送队列字节数 / Transmit queue bytes
-   * @param tx_queue_size 发送请求个数 / Transmit request count
+   * @param tx_buffer_size 发送队列字节数；0 表示禁用发送 / Transmit queue bytes; 0
+   *        disables transmit
+   * @param tx_queue_size 发送请求个数；`tx_buffer_size > 0` 时须大于 0 / Transmit
+   *        request count; must be greater than 0 when `tx_buffer_size > 0`
    * @param control_interface_string 通信接口字符串 / Communication interface string
    * @param data_interface_string 数据接口字符串 / Data interface string
    */
@@ -96,7 +101,8 @@ class CDCUart : public CDCBase, public LibXR::UART
   /// receives and send what the write port holds
   [[nodiscard]] ErrorCode BindEndpoints(EndpointPool& pool, uint8_t first_interface,
                                         bool in_isr) override;
-  /// 解绑，再交回留在本类的接收槽 / Unbind, then hand back the receive slots kept here
+  /// 解绑，交回留在本类的接收槽，并结束已被部分消费的写队头 / Unbind, return kept
+  /// receive slots, and fail any partially consumed write front
   void UnbindEndpoints(EndpointPool& pool, bool in_isr) override;
   /// 应用 SetConfig，发通知，推进发送和接收 / Apply SetConfig, notify, advance both
   /// directions

@@ -72,7 +72,19 @@ LibXR::Mutex* STDIO::EnsureWriteMutex()
         mutex_ref.compare_exchange_strong(mutex, creating, std::memory_order_acq_rel,
                                           std::memory_order_acquire))
     {
+#if defined(__cpp_exceptions)
+      try
+      {
+        mutex = new LibXR::Mutex();
+      }
+      catch (...)
+      {
+        mutex_ref.store(nullptr, std::memory_order_release);
+        throw;
+      }
+#else
       mutex = new LibXR::Mutex();
+#endif
       mutex_ref.store(mutex, std::memory_order_release);
       return mutex;
     }

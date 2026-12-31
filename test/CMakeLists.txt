@@ -278,6 +278,22 @@ target_compile_features(test_ekf PRIVATE cxx_std_20)
 add_test(NAME test_ekf COMMAND test_ekf)
 set_tests_properties(test_ekf PROPERTIES TIMEOUT 10)
 
+# 独立异常安全 OOM 回滚回归测试（独占覆写全局 operator new，不与其它测试目标冲突）。
+# Standalone OOM rollback regression (owns global operator new without conflicting with
+# other test targets).
+add_executable(test_oom_rollback core/test_oom_rollback.cpp)
+target_include_directories(
+  test_oom_rollback PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+                            "${CMAKE_CURRENT_SOURCE_DIR}/support"
+)
+target_compile_features(test_oom_rollback PRIVATE cxx_std_20)
+target_link_libraries(test_oom_rollback PRIVATE xr Threads::Threads)
+if(LIBXR_SHARED_BUILD)
+  set_target_properties(test_oom_rollback PROPERTIES ENABLE_EXPORTS ON)
+endif()
+add_test(NAME test_oom_rollback COMMAND test_oom_rollback)
+set_tests_properties(test_oom_rollback PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+
 # LinuxCANFD 自动化测试：需要 CAP_NET_ADMIN，不可用时退出 77 跳过。
 # Automated LinuxCANFD test: exits 77 when CAP_NET_ADMIN/vcan is unavailable.
 if(_xr_driver STREQUAL "linux")

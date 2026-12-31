@@ -38,9 +38,9 @@ Everyday development uses the Debug configuration above. CI also runs two Releas
 | Release | ON | 优化代码并保留开发断言 / Optimized build keeping developer assertions |
 | Release | OFF | 关闭开发断言的发布配置 / Optimized build with developer assertions off |
 
-`test_assert_0_0` 至 `test_assert_1_1` 分别验证 `ASSERT` 与 `DEV_ASSERT` 宏的四种开关组合；`test_assert_disabled` 与 `test_print_config_matrix` 在编译期检查关闭断言或裁剪打印选项后的公共头文件；`test_none_semaphore`、`test_dfu_runtime_aba`、`test_ekf`、`test_linux_can` 与 `test_power_hooks` 验证各自独立的链接或运行环境；`xrobot_freshness`、`keep_out_of_lto` 与 `config_options` 执行位于 `tools/cmake/` 的 CMake 脚本检查。测试源码中的 `TEST_ASSERT` 在测试构建中保持启用。
+`test_assert_0_0` 至 `test_assert_1_1` 分别验证 `ASSERT` 与 `DEV_ASSERT` 宏的四种开关组合；`test_assert_disabled` 与 `test_print_config_matrix` 在编译期检查关闭断言或裁剪打印选项后的公共头文件；`test_none_semaphore`、`test_dfu_runtime_aba`、`test_ekf`、`test_oom_rollback`、`test_linux_can` 与 `test_power_hooks` 验证各自独立的链接或运行环境；`xrobot_freshness`、`keep_out_of_lto` 与 `config_options` 执行位于 `tools/cmake/` 的 CMake 脚本检查。测试源码中的 `TEST_ASSERT` 在测试构建中保持启用。
 
-Targets `test_assert_0_0` through `test_assert_1_1` verify all four macro combinations of `ASSERT` and `DEV_ASSERT`. Compile-only targets `test_assert_disabled` and `test_print_config_matrix` verify public headers with assertions or print options disabled. Targets `test_none_semaphore`, `test_dfu_runtime_aba`, `test_ekf`, `test_linux_can`, and `test_power_hooks` cover standalone link or runtime environments. CTests `xrobot_freshness`, `keep_out_of_lto`, and `config_options` execute the CMake script checks under `tools/cmake/`. `TEST_ASSERT` remains active in all test builds.
+Targets `test_assert_0_0` through `test_assert_1_1` verify all four macro combinations of `ASSERT` and `DEV_ASSERT`. Compile-only targets `test_assert_disabled` and `test_print_config_matrix` verify public headers with assertions or print options disabled. Targets `test_none_semaphore`, `test_dfu_runtime_aba`, `test_ekf`, `test_oom_rollback`, `test_linux_can`, and `test_power_hooks` cover standalone link or runtime environments. CTests `xrobot_freshness`, `keep_out_of_lto`, and `config_options` execute the CMake script checks under `tools/cmake/`. `TEST_ASSERT` remains active in all test builds.
 
 ## 目录结构 / Directory Layout
 
@@ -50,7 +50,7 @@ Targets `test_assert_0_0` through `test_assert_1_1` verify all four macro combin
 
 | 目录 / Directory | 内容 / Contents | 对应目标 / Target |
 | --- | --- | --- |
-| `core/` | 核心基础、打印与异步读写接口 / Core primitives, print, and RW | `xr_test_core` |
+| `core/` | 核心基础、打印与异步读写接口 / Core primitives, print, and RW | `xr_test_core`, `test_oom_rollback` |
 | `structure/` | 容器、无锁队列与对象池 / Containers, lock-free queues, and pools | `xr_test_core` |
 | `system/` | 线程、互斥量、信号量与定时器 / Thread, mutex, semaphore, and timer | `xr_test_core`, `test_none_semaphore` |
 | `utils/` | 数学、CRC、变换与滤波器 / Math, CRC, transforms, and filters | `xr_test_core`, `test_ekf` |

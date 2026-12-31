@@ -362,6 +362,7 @@ ErrorCode MSPM0SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
   {
     return ErrorCode::ARG_ERR;
   }
+  DEV_ASSERT_FROM_CALLBACK(HasValidBufferOverlap(read_data, write_data), in_isr);
   const size_t need = max(read_data.size_, write_data.size_);
   if (need > UINT16_MAX)
   {
@@ -373,9 +374,10 @@ ErrorCode MSPM0SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
     return ErrorCode::OK;
   }
   const bool read_only = write_data.size_ == 0U && read_data.size_ != 0U;
+  const bool use_dma = dma_enabled_ && (need > dma_enable_min_size_);
   RawData rx = {};
   RawData tx = {};
-  if (dma_enabled_)
+  if (use_dma)
   {
     rx = GetRxBuffer();
     tx = GetTxBuffer();
@@ -383,6 +385,9 @@ ErrorCode MSPM0SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
     {
       return ErrorCode::SIZE_ERR;
     }
+    DEV_ASSERT_FROM_CALLBACK(
+        HasValidBufferOverlap({rx.addr_, need}, {tx.addr_, read_only ? 0U : need}),
+        in_isr);
   }
   {
     PrimaskGuard guard;
@@ -401,7 +406,7 @@ ErrorCode MSPM0SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
   }
 
   transfer_second_ = false;
-  if (dma_enabled_)
+  if (use_dma)
   {
     auto* tx_bytes = read_only ? nullptr : static_cast<uint8_t*>(tx.addr_);
     if (!read_only)
@@ -415,37 +420,26 @@ ErrorCode MSPM0SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
         Memory::FastSet(tx_bytes + write_data.size_, 0, need - write_data.size_);
       }
     }
-    if (need > dma_enable_min_size_)
-    {
-      PrimaskGuard guard;
-      completion_ = callback;
-      read_buff_ = read_data;
-      DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
-      NVIC_ClearPendingIRQ(res_.irqn);
-
-      if (read_only)
-      {
-        dma_mode_ = DmaMode::RX_ONLY;
-        const uint32_t first =
-            min(static_cast<uint32_t>(need), RX_ONLY_REPEAT_TX_MAX_FRAMES);
-        rx_only_offset_ = first;
-        rx_only_remaining_ = need - first;
-        StartDmaRxOnly(0U, first);
-      }
-      else
-      {
-        dma_mode_ = DmaMode::DUPLEX;
-        StartDmaDuplex(static_cast<uint32_t>(need));
-      }
-      return ErrorCode::OK;
-    }
+    PrimaskGuard guard;
     completion_ = callback;
     read_buff_ = read_data;
-    const auto result =
-        PollingTransfer(static_cast<uint8_t*>(rx.addr_), static_cast<uint32_t>(need),
-                        tx_bytes, read_only ? 0U : static_cast<uint32_t>(need),
-                        static_cast<uint32_t>(need), in_isr);
-    FinishTransfer(in_isr, result);
+    DL_SPI_clearInterruptStatus(res_.instance, MSPM0_SPI_DMA_INTERRUPT_MASK);
+    NVIC_ClearPendingIRQ(res_.irqn);
+
+    if (read_only)
+    {
+      dma_mode_ = DmaMode::RX_ONLY;
+      const uint32_t first =
+          min(static_cast<uint32_t>(need), RX_ONLY_REPEAT_TX_MAX_FRAMES);
+      rx_only_offset_ = first;
+      rx_only_remaining_ = need - first;
+      StartDmaRxOnly(0U, first);
+    }
+    else
+    {
+      dma_mode_ = DmaMode::DUPLEX;
+      StartDmaDuplex(static_cast<uint32_t>(need));
+    }
     return ErrorCode::OK;
   }
 
@@ -458,11 +452,11 @@ ErrorCode MSPM0SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
         static_cast<uint32_t>(write_data.size_), static_cast<uint32_t>(need), callback);
     return ErrorCode::OK;
   }
+  completion_ = callback;
   const auto result = PollingTransfer(
       static_cast<uint8_t*>(read_data.addr_), static_cast<uint32_t>(read_data.size_),
       static_cast<const uint8_t*>(write_data.addr_),
       static_cast<uint32_t>(write_data.size_), static_cast<uint32_t>(need), in_isr);
-  completion_ = callback;
   FinishTransfer(in_isr, result);
   return ErrorCode::OK;
 }
@@ -475,6 +469,8 @@ ErrorCode MSPM0SPI::Transfer(bool second, size_t size, Callback callback, bool i
   {
     return ErrorCode::SIZE_ERR;
   }
+  DEV_ASSERT_FROM_CALLBACK(HasValidBufferOverlap({rx.addr_, size}, {tx.addr_, size}),
+                           in_isr);
   if (size == 0U)
   {
     callback.Run(in_isr, ErrorCode::OK);

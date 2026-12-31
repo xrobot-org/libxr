@@ -15,9 +15,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include "linux_gpio.hpp"
 #include "test_assert.hpp"
@@ -55,8 +57,12 @@ struct MockChip
   bool force_v1 = false;
   bool fail_get_line = false;
   bool fail_set_config = false;
+  size_t fail_set_config_count = 0U;
+  uint64_t fail_set_config_mask = 0U;
   bool line_value = false;
   uint64_t last_v2_flags = 0U;
+  std::vector<uint64_t> v2_set_config_flags;
+  std::function<void(uint64_t)> on_v2_set_config;
   uint32_t last_v1_handle_flags = 0U;
   uint32_t last_v1_event_flags = 0U;
   std::atomic<int> open_chip_fds{0};
@@ -88,11 +94,11 @@ struct MockChip
   }
   void PushEvents(size_t count, uint32_t event_id)
   {
-    TEST_ASSERT(count > 0U && count <= 4U);
+    TEST_ASSERT(count > 0U);
 #if XR_TEST_GPIO_HAS_V2
     if (!force_v1)
     {
-      std::array<gpio_v2_line_event, 4> ev{};
+      std::vector<gpio_v2_line_event> ev(count);
       for (size_t i = 0U; i < count; ++i)
       {
         ev[i].id = event_id;
@@ -101,7 +107,7 @@ struct MockChip
       return;
     }
 #endif
-    std::array<gpioevent_data, 4> ev{};
+    std::vector<gpioevent_data> ev(count);
     for (size_t i = 0U; i < count; ++i)
     {
       ev[i].id = event_id;
@@ -110,10 +116,21 @@ struct MockChip
   }
   void PushRawLocked(const void* data, size_t len)
   {
-    std::lock_guard<std::mutex> lock(mutex);
-    auto it = request_write_fds.find(active_request_read_fd);
-    TEST_ASSERT(it != request_write_fds.end() &&
-                ::write(it->second, data, len) == static_cast<ssize_t>(len));
+    int write_fd = -1;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      auto it = request_write_fds.find(active_request_read_fd);
+      TEST_ASSERT(it != request_write_fds.end());
+      write_fd = it->second;
+    }
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    size_t sent = 0U;
+    while (sent < len)
+    {
+      const ssize_t n = ::write(write_fd, ptr + sent, len - sent);
+      TEST_ASSERT(n > 0);
+      sent += static_cast<size_t>(n);
+    }
   }
   int CreateRequestPipe()
   {
@@ -191,13 +208,27 @@ struct MockChip
         static_cast<gpio_v2_line_request*>(arg)->fd = CreateRequestPipe();
         return 0;
       case GPIO_V2_LINE_SET_CONFIG_IOCTL:
+      {
         v2_set_config_calls.fetch_add(1U, std::memory_order_relaxed);
-        if (fail_set_config)
+        const uint64_t req_flags = static_cast<gpio_v2_line_config*>(arg)->flags;
+        const bool match_mask =
+            (fail_set_config_mask != 0U) && ((req_flags & fail_set_config_mask) != 0U);
+        if (fail_set_config || match_mask || (fail_set_config_count > 0U))
         {
+          if (fail_set_config_count > 0U)
+          {
+            --fail_set_config_count;
+          }
           return fail(EIO);
         }
-        last_v2_flags = static_cast<gpio_v2_line_config*>(arg)->flags;
+        last_v2_flags = req_flags;
+        v2_set_config_flags.push_back(req_flags);
+        if (on_v2_set_config)
+        {
+          on_v2_set_config(req_flags);
+        }
         return 0;
+      }
       case GPIO_V2_LINE_GET_VALUES_IOCTL:
         static_cast<gpio_v2_line_values*>(arg)->bits = line_value ? 1ULL : 0ULL;
         return 0;
@@ -473,26 +504,53 @@ void TestReconfigIsolatesStaleEventsAndRecoversErrors()
               (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) != 0U &&
               (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) == 0U);
 
-  chip.fail_set_config = true;
+  chip.fail_set_config_count = 1U;
   TEST_ASSERT(set_cfg(GPIO::Direction::RISING_INTERRUPT, GPIO::Pull::UP) ==
-              ErrorCode::FAILED);
-  chip.fail_set_config = false;
+                  ErrorCode::FAILED &&
+              chip.open_request_fds.load() == 1 &&
+              (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) != 0U &&
+              (chip.last_v2_flags & GPIO_V2_LINE_FLAG_BIAS_PULL_UP) == 0U);
   TEST_ASSERT(set_cfg(GPIO::Direction::RISING_INTERRUPT, GPIO::Pull::UP) ==
                   ErrorCode::OK &&
-              chip.v2_set_config_calls.load() == 2U &&
+              chip.v2_set_config_calls.load() == 3U &&
               (chip.last_v2_flags & GPIO_V2_LINE_FLAG_BIAS_PULL_UP) != 0U);
 
+  // 2. 触发事件并切换边沿方向：复用现有 request fd、先切回 INPUT 清空旧事件，再启用
+  //    新边沿（且不吞掉新边沿安装时到达的事件）。
+  // 2. Trigger edge-direction switch via v2 set-config: reuse request fd, detach edge
+  //    and drain stale events first, then arm the new edge without draining post-arm
+  //    events.
   chip.PushEvents(1U, GPIO_V2_LINE_EVENT_RISING_EDGE);
   WaitUntil([&] { return st.reconfig_done.load(std::memory_order_acquire) == 1U; });
-  TEST_ASSERT(chip.v2_get_line_calls.load() == 3U &&
+  TEST_ASSERT(chip.v2_get_line_calls.load() == 2U &&
+              chip.v2_set_config_calls.load() == 5U &&
+              chip.open_request_fds.load() == 1 &&
               (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) != 0U &&
               (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) == 0U);
   push_and_wait(GPIO_V2_LINE_EVENT_FALLING_EDGE, 2U);
 
-  expect_reopen_recover(GPIO::Direction::RISING_INTERRUPT, GPIO_V2_LINE_FLAG_EDGE_RISING);
-  TEST_ASSERT((chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) == 0U);
-  push_and_wait(GPIO_V2_LINE_EVENT_RISING_EDGE, 3U);
+  // 3. v2 切换边沿重配置失败但恢复旧配置成功：保留旧 request fd 与旧边沿监听，
+  //    旧边沿事件仍可触发，随后重试切换成功。
+  // 3. Failed v2 edge-switch where restoring current_config_ succeeds preserves
+  //    request fd and old edge until a subsequent switch succeeds.
+  chip.fail_set_config_count = 1U;
+  TEST_ASSERT(set_cfg(GPIO::Direction::RISING_INTERRUPT) == ErrorCode::FAILED &&
+              chip.open_request_fds.load() == 1 &&
+              (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) != 0U &&
+              (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) == 0U);
+  push_and_wait(GPIO_V2_LINE_EVENT_FALLING_EDGE, 3U);
 
+  TEST_ASSERT(set_cfg(GPIO::Direction::RISING_INTERRUPT) == ErrorCode::OK &&
+              chip.open_request_fds.load() == 1 && chip.v2_get_line_calls.load() == 2U &&
+              chip.v2_set_config_calls.load() == 9U &&
+              (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) != 0U &&
+              (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) == 0U);
+  push_and_wait(GPIO_V2_LINE_EVENT_RISING_EDGE, 4U);
+
+  // 4a. DisableInterrupt() 在重开失败时仍须清零逻辑使能态，防止后续 SetConfig
+  //     意外恢复中断。
+  // 4a. DisableInterrupt() clears logical IRQ enable even when reopen fails, preventing
+  //     subsequent SetConfig() from accidentally re-enabling interrupts.
   chip.fail_get_line = true;
   TEST_ASSERT(gpio.DisableInterrupt() == ErrorCode::FAILED &&
               chip.open_request_fds.load() == 0);
@@ -502,12 +560,16 @@ void TestReconfigIsolatesStaleEventsAndRecoversErrors()
               (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) == 0U &&
               gpio.EnableInterrupt() == ErrorCode::OK &&
               (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) != 0U);
-  push_and_wait(GPIO_V2_LINE_EVENT_RISING_EDGE, 4U);
+  push_and_wait(GPIO_V2_LINE_EVENT_RISING_EDGE, 5U);
 
+  // 4b. SetConfig 在需要重开且失败留下 fd == -1 时，须同步清零逻辑使能态，后续切回
+  //     中断方向不会误启用旧中断，且换绑回调 + EnableInterrupt() 可正常生效。
+  // 4b. When a reopen-requiring SetConfig fails leaving fd == -1, logical IRQ enable is
+  //     cleared so rebinding callback + SetConfig + EnableInterrupt() works cleanly.
   chip.fail_get_line = true;
-  TEST_ASSERT(set_cfg(GPIO::Direction::FALL_INTERRUPT) == ErrorCode::FAILED &&
+  TEST_ASSERT(set_cfg(GPIO::Direction::INPUT) == ErrorCode::FAILED &&
               chip.open_request_fds.load() == 0 &&
-              gpio.DisableInterrupt() == ErrorCode::OK);
+              gpio.DisableInterrupt() == ErrorCode::STATE_ERR);
   static std::atomic<size_t> cb2_calls{0U};
   cb2_calls.store(0U);
   static auto cb2 = GPIO::Callback::Create(
@@ -521,8 +583,118 @@ void TestReconfigIsolatesStaleEventsAndRecoversErrors()
               (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) != 0U);
   chip.PushEvents(1U, GPIO_V2_LINE_EVENT_FALLING_EDGE);
   WaitUntil([&] { return cb2_calls.load(std::memory_order_acquire) == 1U; });
-  TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 4U);
+  TEST_ASSERT(st.calls.load(std::memory_order_acquire) == 5U);
   expect_reopen_recover(GPIO::Direction::INPUT, GPIO_V2_LINE_FLAG_INPUT);
+#endif
+}
+
+void TestV2EdgeSwitchDrainAndRestoreFailure()
+{
+#if XR_TEST_GPIO_HAS_V2
+  // 1. SET_CONFIG 在第二步安装新边沿失败但恢复 current_config_ 成功时，保留使能与旧边沿。
+  {
+    MockChip chip;
+    TestableLinuxGPIO gpio(chip);
+    static std::atomic<size_t> calls{0U};
+    calls.store(0U);
+    static auto cb =
+        GPIO::Callback::Create([](bool, std::atomic<size_t>* c)
+                               { c->fetch_add(1U, std::memory_order_release); }, &calls);
+    gpio.RegisterCallback(cb);
+    TEST_ASSERT(gpio.SetConfig({GPIO::Direction::RISING_INTERRUPT, GPIO::Pull::NONE}) ==
+                    ErrorCode::OK &&
+                gpio.EnableInterrupt() == ErrorCode::OK);
+
+    chip.fail_set_config_mask = GPIO_V2_LINE_FLAG_EDGE_FALLING;
+    TEST_ASSERT(gpio.SetConfig({GPIO::Direction::FALL_INTERRUPT, GPIO::Pull::NONE}) ==
+                    ErrorCode::FAILED &&
+                chip.open_request_fds.load() == 1 &&
+                (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_RISING) != 0U &&
+                (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) == 0U);
+    chip.fail_set_config_mask = 0U;
+    chip.PushEvents(1U, GPIO_V2_LINE_EVENT_RISING_EDGE);
+    WaitUntil([&] { return calls.load(std::memory_order_acquire) == 1U; });
+
+    // 2. SET_CONFIG 与恢复 current_config_ 均失败时，关闭 request_fd_、清除使能态，
+    //    随后 SetConfig + EnableInterrupt() 可重新建立中断。
+    chip.fail_set_config = true;
+    TEST_ASSERT(gpio.SetConfig({GPIO::Direction::FALL_INTERRUPT, GPIO::Pull::NONE}) ==
+                    ErrorCode::FAILED &&
+                chip.open_request_fds.load() == 0 &&
+                gpio.EnableInterrupt() == ErrorCode::STATE_ERR &&
+                gpio.DisableInterrupt() == ErrorCode::STATE_ERR);
+    chip.fail_set_config = false;
+    TEST_ASSERT(gpio.SetConfig({GPIO::Direction::FALL_INTERRUPT, GPIO::Pull::NONE}) ==
+                    ErrorCode::OK &&
+                chip.open_request_fds.load() == 1 &&
+                (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) == 0U);
+    chip.PushEvents(1U, GPIO_V2_LINE_EVENT_FALLING_EDGE);
+    LibXR::Thread::Sleep(15);
+    TEST_ASSERT(calls.load(std::memory_order_acquire) == 1U);
+    TEST_ASSERT(gpio.EnableInterrupt() == ErrorCode::OK &&
+                (chip.last_v2_flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) != 0U);
+    chip.PushEvents(1U, GPIO_V2_LINE_EVENT_FALLING_EDGE);
+    WaitUntil([&] { return calls.load(std::memory_order_acquire) == 2U; });
+  }
+
+  // 3. 切换 RISING -> FALLING：先清边沿并排空旧队列（受 4x64=256 上界限制），再安装
+  //    FALLING 且不吞掉安装时刻及之后到达的新事件。
+  {
+    MockChip chip;
+    TestableLinuxGPIO gpio(chip);
+    struct DrainState
+    {
+      TestableLinuxGPIO* gpio = nullptr;
+      MockChip* chip = nullptr;
+      std::atomic<size_t> calls{0U};
+      std::atomic<uint32_t> switched{0U};
+    };
+    static DrainState st;
+    st.gpio = &gpio;
+    st.chip = &chip;
+    st.calls.store(0U);
+    st.switched.store(0U);
+
+    static auto cb = GPIO::Callback::Create(
+        [](bool, DrainState* s)
+        {
+          if (s->calls.fetch_add(1U, std::memory_order_acq_rel) == 0U)
+          {
+            // 写入 >256 个旧事件（260 * 48B < 64KB pipe 缓冲），并在启用 FALLING 时注入
+            // 1 个新事件以验证既触发 256 上界又不吞新事件。
+            s->chip->PushEvents(260U, GPIO_V2_LINE_EVENT_RISING_EDGE);
+            s->chip->v2_set_config_flags.clear();
+            s->chip->on_v2_set_config = [c = s->chip](uint64_t flags)
+            {
+              if ((flags & GPIO_V2_LINE_FLAG_EDGE_FALLING) != 0U)
+              {
+                c->on_v2_set_config = nullptr;
+                c->PushEvents(1U, GPIO_V2_LINE_EVENT_FALLING_EDGE);
+              }
+            };
+            TEST_ASSERT(s->gpio->SetConfig({GPIO::Direction::FALL_INTERRUPT,
+                                            GPIO::Pull::NONE}) == ErrorCode::OK);
+            s->switched.store(1U, std::memory_order_release);
+          }
+        },
+        &st);
+
+    gpio.RegisterCallback(cb);
+    TEST_ASSERT(gpio.SetConfig({GPIO::Direction::RISING_INTERRUPT, GPIO::Pull::NONE}) ==
+                    ErrorCode::OK &&
+                gpio.EnableInterrupt() == ErrorCode::OK);
+    chip.PushEvents(1U, GPIO_V2_LINE_EVENT_RISING_EDGE);
+    WaitUntil([&] { return st.switched.load(std::memory_order_acquire) == 1U; });
+    TEST_ASSERT(chip.v2_set_config_flags.size() == 2U);
+    TEST_ASSERT((chip.v2_set_config_flags[0] & GPIO_V2_LINE_FLAG_INPUT) != 0U &&
+                (chip.v2_set_config_flags[0] &
+                 (GPIO_V2_LINE_FLAG_EDGE_RISING | GPIO_V2_LINE_FLAG_EDGE_FALLING)) == 0U);
+    TEST_ASSERT((chip.v2_set_config_flags[1] & GPIO_V2_LINE_FLAG_EDGE_FALLING) != 0U &&
+                (chip.v2_set_config_flags[1] & GPIO_V2_LINE_FLAG_EDGE_RISING) == 0U);
+    // 260 旧事件被排空 256 个后剩 4 个 + 启用 FALLING 时注入的 1 个新事件 = 5 个，
+    // 加上初始触发回调的 1 个，共 6 次回调。
+    WaitUntil([&] { return st.calls.load(std::memory_order_acquire) == 6U; });
+  }
 #endif
 }
 
@@ -562,5 +734,6 @@ void test_linux_gpio()
   RunDisableQuiescenceCase(false);
   RunDisableQuiescenceCase(true);
   TestReconfigIsolatesStaleEventsAndRecoversErrors();
+  TestV2EdgeSwitchDrainAndRestoreFailure();
   TestV1FallbackLifecycle();
 }
