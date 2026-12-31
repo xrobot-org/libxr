@@ -10,7 +10,7 @@ namespace LibXR::USB
 namespace
 {
 
-/// EP_TYPE 编码：CONTROL=01、BULK=00、INT=11 / non-ISO EP_TYPE encoding
+// EP_TYPE 编码：CONTROL=01、BULK=00、INT=11 / non-ISO EP_TYPE encoding
 constexpr uint32_t TypeBits(Endpoint::Type type)
 {
   switch (type)
@@ -25,24 +25,21 @@ constexpr uint32_t TypeBits(Endpoint::Type type)
   }
 }
 
-/// 换掉 EPnR 写入值里的类型字段 / Replace the type field of an EPnR value to be written
+// 换掉 EPnR 写入值里的类型字段 / Replace the type field of an EPnR value to be written
 constexpr uint32_t WithType(uint32_t value, Endpoint::Type type)
 {
   return (value & ~FSDEV_EP_TYPE) | TypeBits(type);
 }
 
-/// EP0 上有未处理的 SETUP：CTR_RX 与 SETUP 同时置位 / EP0 has an unhandled SETUP:
-/// CTR_RX and SETUP both set
+// EP0 上有未处理的 SETUP：CTR_RX 与 SETUP 同时置位
+// EP0 has an unhandled SETUP: CTR_RX and SETUP both set
 bool SetupPending(uint32_t epr)
 {
   return (epr & (FSDEV_EP_CTR_RX | FSDEV_EP_SETUP)) == (FSDEV_EP_CTR_RX | FSDEV_EP_SETUP);
 }
 
-/**
- * @brief COUNT_RX 的块编码 / Block encoding of COUNT_RX
- * @note 不超过 62 字节按 2 字节块，否则按 32 字节块（BL_SIZE = 1）。
- *       2-byte blocks up to 62 bytes, 32-byte blocks above (BL_SIZE = 1).
- */
+// COUNT_RX 块编码：<= 62 B 按 2 B 块，否则按 32 B 块（BL_SIZE = 1）
+// COUNT_RX block encoding: 2-byte blocks up to 62 B, 32-byte blocks above (BL_SIZE = 1)
 uint16_t EncodeRxSize(uint16_t mps)
 {
   if (mps == 0U)
@@ -56,8 +53,8 @@ uint16_t EncodeRxSize(uint16_t mps)
   return static_cast<uint16_t>(0x8000U | ((((mps + 31U) / 32U) - 1U) << 10U));
 }
 
-/// 等时：缓冲 b 在 BTABLE 里的计数字段（0 发送位置，1 接收位置）/ Isochronous: the count
-/// field of buffer b in the BTABLE (0 the transmit location, 1 the receive location)
+// 等时：缓冲 b 在 BTABLE 里的计数字段（0 发送位置，1 接收位置）
+// Isochronous: count field of buffer b in BTABLE (0 transmit, 1 receive)
 constexpr unsigned IsoCountField(uint8_t buffer) { return buffer == 0U ? 1U : 3U; }
 
 FSDevEndpointCore* CreateSingleEndpoint(FSDevDevice& device, Endpoint::EPNumber number,
@@ -1431,23 +1428,13 @@ void FSDevDevice::ServiceHardware(bool in_isr)
   if ((istr & FSDEV_ISTR_WKUP) != 0U)
   {
     ResumeRegs();
-    // 手册的恢复步骤（RM0365 p.1024，表 176）：清 FSUSP 之后看 FNR 的 RXDP、RXDM。恢复
-    // 信号是 "01"，复位是 "00"；RXDP 为 1（空闲电平 "10" 或不允许的 "11"）是线上的噪声，
-    // 回到挂起。STM32F302 实测：主机还有批量请求在途时挂起端口，35-62% 的挂起之后
-    // 60 us 来一次线路为 "10" 的唤醒，真正的恢复在约 124 ms 之后。
-    // 中断来得比恢复信号（至少 20 ms）还晚时，读到的已是恢复之后的空闲电平，这之后总线
-    // 上的每个包都会再触发一次唤醒：一次挂起里第 MAX_NOISE_WAKEUPS + 1 次这样的唤醒按
-    // 真的恢复处理，设备不会停在挂起里。
-    // The manual's resume procedure (RM0365 p.1024, table 176): after clearing FSUSP,
-    // look at RXDP and RXDM of FNR. Resume signalling is "01" and a reset "00"; RXDP at
-    // 1 (the idle level "10" or the illegal "11") is noise on the line and goes back to
-    // suspend. Measured on an STM32F302: when a port is suspended with bulk requests in
-    // flight, 35-62 % of the suspends are followed 60 us later by a wake-up with the
-    // line at "10", and the real resume comes about 124 ms later.
-    // If the interrupt comes later than the resume signalling lasts (at least 20 ms),
-    // what is read is already the idle level after it, and every packet on the bus then
-    // raises another wake-up: the (MAX_NOISE_WAKEUPS + 1)-th such wake-up of one suspend
-    // is handled as a real resume, so the device cannot stay in suspend.
+    // 手册恢复步骤（RM0365 p.1024 表 176）：清 FSUSP 后看 FNR.RXDP；RXDP=1（空闲 "10" 或
+    // 非法 "11"）判为噪声并回到挂起。若中断晚于恢复信号（>= 20 ms），读到已是恢复后的空闲
+    // 电平，因此第 MAX_NOISE_WAKEUPS + 1 次按真恢复处理，避免设备死在挂起态。
+    // Resume procedure (RM0365 p.1024, table 176): after clearing FSUSP, RXDP=1 (idle
+    // "10" or illegal "11") is noise and re-suspends. If the IRQ arrives after resume
+    // signalling (>= 20 ms), the line is already idle, so the (MAX_NOISE_WAKEUPS + 1)-th
+    // wake-up is treated as a real resume so the device does not stay suspended.
     if (suspended_ && noise_wakeups_ < MAX_NOISE_WAKEUPS &&
         (ReadRegister(FSDEV_REG_FNR) & FSDEV_FNR_RXDP) != 0U)
     {

@@ -61,15 +61,16 @@ class STM32I2C : public I2C
    * @param buff 内部暂存缓冲区（用于 DMA 与两段写拼包；带 D-Cache 且启用 DMA 时须按缓存行
    *             地址与长度对齐） / Internal staging buffer (used for DMA and two-part
    * writes; cache-line aligned address and size multiple on D-Cache MCUs with DMA)
-   * @note 构造前需启用对应 I2C 事件/全局 NVIC 中断（以及所配置 DMA 通道/流中断，且 DMA
-   *       中断与对应 I2C 事件/错误中断须配置相同的 NVIC 抢占优先级）、注册
-   *       `DriverAsyncCondition` 节拍源，并链接 `driver/st` 的
-   *       `HAL_I2C_EV/ER_IRQHandler` `--wrap` 选项。
-   *       Requires the I2C event/combined NVIC IRQ enabled (plus any configured DMA
-   *       stream/channel IRQ sharing the same NVIC preemption priority as the I2C
-   *       event/error IRQs so DMA, EV, and ER cannot preempt each other), a
-   *       registered `DriverAsyncCondition` tick source, and `driver/st` linker wraps
-   *       on `HAL_I2C_EV/ER_IRQHandler`.
+   * @note 构造前需启用对应 I2C 中断（独立 `EV`/`ER` 向量的 STM32 须同时使能并接入
+   *       `HAL_I2C_EV_IRQHandler` 与 `HAL_I2C_ER_IRQHandler`；合并向量则在共享中断中
+   *       接入两者）、所配置 DMA 通道/流中断（DMA 须与 I2C `EV`/`ER` 同抢占优先级）、
+   *       注册 `DriverAsyncCondition` 节拍源，并链接 `driver/st` 的
+   *       `HAL_I2C_EV/ER_IRQHandler` `--wrap` 选项。/
+   *       Requires I2C IRQs enabled and wired to HAL (both `EV` and `ER` on split-vector
+   *       parts via `HAL_I2C_EV_IRQHandler` / `HAL_I2C_ER_IRQHandler`, or both in the
+   *       shared IRQ on combined-vector parts), configured DMA IRQs sharing the same
+   *       preemption priority as `EV`/`ER`, a `DriverAsyncCondition` tick source, and
+   *       `driver/st` `--wrap` on `HAL_I2C_EV/ER_IRQHandler`.
    */
   STM32I2C(I2C_HandleTypeDef* hi2c, RawData buff);
 

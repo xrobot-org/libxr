@@ -38,7 +38,11 @@ inline void ConfigureTimebaseWrapRange(uint64_t max_valid_us,
   TimebaseMaxValidMsStorage() = max_valid_ms;
 }
 
-// Reconstruct a 64-bit SleepUntil deadline from a 32-bit MillisecondTimestamp.
+// 从 32 位 MillisecondTimestamp 重建 64 位 SleepUntil 截止时间；`previous_ms`
+// （`last_waskup_time`）须为过去唤醒时间戳，未来时间戳超出 32 位回绕契约。
+// Reconstruct a 64-bit SleepUntil deadline from a 32-bit MillisecondTimestamp;
+// `previous_ms` (`last_waskup_time`) must be a past wakeup timestamp (future timestamps
+// are outside the 32-bit wrap-around contract).
 constexpr uint64_t ResolveSleepUntilDeadline(uint64_t now_ms, uint32_t previous_ms,
                                              uint32_t interval_ms) noexcept
 {
@@ -52,75 +56,45 @@ constexpr uint64_t ResolveSleepUntilDeadline(uint64_t now_ms, uint32_t previous_
 
 }  // namespace Detail
 
-/**
- * @brief 微秒时间戳 / Microsecond timestamp
- */
+/// @brief 微秒时间戳 / Microsecond timestamp
 class MicrosecondTimestamp
 {
  public:
-  /**
-   * @brief 创建零值微秒时间戳 / Construct a zero microsecond timestamp
-   */
+  /// @brief 默认构造为零 / Default-construct to zero
   MicrosecondTimestamp() = default;
 
-  /**
-   * @brief 从微秒计数构造时间戳 / Construct a timestamp from microsecond ticks
-   * @param microsecond 微秒计数值 / Microsecond tick count
-   */
+  /// @brief 从微秒计数构造 / Construct from microsecond ticks
   MicrosecondTimestamp(uint64_t microsecond) : microsecond_(microsecond) {}
 
-  /**
-   * @brief 转换为微秒计数值 / Convert to the raw microsecond tick count
-   * @return 微秒计数值 / Raw microsecond tick count
-   */
+  /// @brief 转换为微秒计数 / Convert to raw microsecond ticks
   operator uint64_t() const { return microsecond_; }
 
-  /**
-   * @brief 微秒时长 / Duration in microseconds
-   */
+  /// @brief 微秒时长 / Duration in microseconds
   class Duration
   {
    public:
-    /**
-     * @brief 从微秒差值构造时长 / Construct a duration from a microsecond delta
-     * @param diff 微秒差值 / Microsecond delta
-     */
+    /// @brief 从微秒差值构造 / Construct from microsecond delta
     Duration(uint64_t diff) : diff_(diff) {}
 
-    /**
-     * @brief 转换为微秒差值 / Convert to the raw microsecond delta
-     * @return 微秒差值 / Raw microsecond delta
-     */
+    /// @brief 转换为微秒差值 / Convert to raw microsecond delta
     operator uint64_t() const { return diff_; }
 
-    /**
-     * @brief 转换为秒 / Convert the duration to seconds
-     * @return 秒 / Seconds
-     */
+    /// @brief 转换为秒 / Convert to seconds
     [[nodiscard]] double ToSecond() const
     {
       return static_cast<double>(diff_) / 1000000.0;
     }
 
-    /**
-     * @brief 转换为单精度秒 / Convert the duration to seconds in single precision
-     * @return 单精度秒 / Seconds in single precision
-     */
+    /// @brief 转换为单精度秒 / Convert to seconds (float)
     [[nodiscard]] float ToSecondf() const
     {
       return static_cast<float>(diff_) / 1000000.0f;
     }
 
-    /**
-     * @brief 转换为微秒 / Convert the duration to microseconds
-     * @return 微秒 / Microseconds
-     */
+    /// @brief 转换为微秒 / Convert to microseconds
     [[nodiscard]] uint64_t ToMicrosecond() const { return diff_; }
 
-    /**
-     * @brief 转换为毫秒 / Convert the duration to milliseconds
-     * @return 毫秒 / Milliseconds
-     */
+    /// @brief 转换为毫秒 / Convert to milliseconds
     [[nodiscard]] uint32_t ToMillisecond() const { return diff_ / 1000u; }
 
    private:
@@ -128,15 +102,8 @@ class MicrosecondTimestamp
   };
 
   /**
-   * @brief 计算时间差，支持时间基准回绕 / Compute elapsed time with timebase wraparound
-   * @param old_timestamp 旧时间戳 / Older timestamp
-   * @return 当前时间戳相对旧时间戳的时长 / Elapsed duration from the older timestamp
-   *
-   * @note 若当前时间戳小于旧时间戳，则按一次时间基准回绕处理，回绕上界由
-   *       当前已配置的微秒时间基准有效上界指定。
-   *       / If the current timestamp is smaller than the older one, the function
-   *       treats it as one wraparound event whose upper bound is defined by the
-   *       currently configured microsecond timebase limit.
+   * @brief 计算时间差（按已配置的微秒时间基准上界处理单次回绕） / Compute elapsed
+   *        duration (handles single wraparound per configured microsecond limit)
    */
   [[nodiscard]] Duration operator-(const MicrosecondTimestamp& old_timestamp) const
   {
@@ -157,80 +124,46 @@ class MicrosecondTimestamp
     return Duration(elapsed);
   }
 
-  /**
-   * @brief 复制赋值 / Copy-assign from another timestamp
-   * @param other 源时间戳 / Source timestamp
-   * @return 当前对象引用 / Reference to this object
-   */
+  /// @brief 拷贝赋值 / Copy assignment
   MicrosecondTimestamp& operator=(const MicrosecondTimestamp& other) = default;
 
  private:
   uint64_t microsecond_ = 0;
 };
 
-/**
- * @brief 毫秒时间戳 / Millisecond timestamp
- */
+/// @brief 毫秒时间戳 / Millisecond timestamp
 class MillisecondTimestamp
 {
  public:
-  /**
-   * @brief 创建零值毫秒时间戳 / Construct a zero millisecond timestamp
-   */
+  /// @brief 默认构造为零 / Default-construct to zero
   MillisecondTimestamp() = default;
 
-  /**
-   * @brief 从毫秒计数构造时间戳 / Construct a timestamp from millisecond ticks
-   * @param millisecond 毫秒计数值 / Millisecond tick count
-   */
+  /// @brief 从毫秒计数构造 / Construct from millisecond ticks
   MillisecondTimestamp(uint32_t millisecond) : millisecond_(millisecond) {}
 
-  /**
-   * @brief 转换为毫秒计数值 / Convert to the raw millisecond tick count
-   * @return 毫秒计数值 / Raw millisecond tick count
-   */
+  /// @brief 转换为毫秒计数 / Convert to raw millisecond ticks
   operator uint32_t() const { return millisecond_; }
 
-  /**
-   * @brief 毫秒时长 / Duration in milliseconds
-   */
+  /// @brief 毫秒时长 / Duration in milliseconds
   class Duration
   {
    public:
-    /**
-     * @brief 从毫秒差值构造时长 / Construct a duration from a millisecond delta
-     * @param diff 毫秒差值 / Millisecond delta
-     */
+    /// @brief 从毫秒差值构造 / Construct from millisecond delta
     Duration(uint32_t diff) : diff_(diff) {}
 
-    /**
-     * @brief 转换为毫秒差值 / Convert to the raw millisecond delta
-     * @return 毫秒差值 / Raw millisecond delta
-     */
+    /// @brief 转换为毫秒差值 / Convert to raw millisecond delta
     operator uint32_t() const { return diff_; }
 
-    /**
-     * @brief 转换为秒 / Convert the duration to seconds
-     * @return 秒 / Seconds
-     */
+    /// @brief 转换为秒 / Convert to seconds
     [[nodiscard]] double ToSecond() const { return static_cast<double>(diff_) / 1000.0; }
 
-    /**
-     * @brief 转换为单精度秒 / Convert the duration to seconds in single precision
-     * @return 单精度秒 / Seconds in single precision
-     */
+    /// @brief 转换为单精度秒 / Convert to seconds (float)
     [[nodiscard]] float ToSecondf() const { return static_cast<float>(diff_) / 1000.0f; }
 
-    /**
-     * @brief 转换为毫秒 / Convert the duration to milliseconds
-     * @return 毫秒 / Milliseconds
-     */
+    /// @brief 转换为毫秒 / Convert to milliseconds
     [[nodiscard]] uint32_t ToMillisecond() const { return diff_; }
 
-    /**
-     * @brief 转换为微秒 / Convert the duration to microseconds
-     * @return 微秒 / Microseconds
-     */
+    /// @brief 转换为微秒 / Convert to microseconds
     [[nodiscard]] uint64_t ToMicrosecond() const
     {
       return static_cast<uint64_t>(diff_) * 1000u;
@@ -241,15 +174,8 @@ class MillisecondTimestamp
   };
 
   /**
-   * @brief 计算时间差，支持时间基准回绕 / Compute elapsed time with timebase wraparound
-   * @param old_timestamp 旧时间戳 / Older timestamp
-   * @return 当前时间戳相对旧时间戳的时长 / Elapsed duration from the older timestamp
-   *
-   * @note 若当前时间戳小于旧时间戳，则按一次时间基准回绕处理，回绕上界由
-   *       当前已配置的毫秒时间基准有效上界指定。
-   *       / If the current timestamp is smaller than the older one, the function
-   *       treats it as one wraparound event whose upper bound is defined by the
-   *       currently configured millisecond timebase limit.
+   * @brief 计算时间差（按已配置的毫秒时间基准上界处理单次回绕） / Compute elapsed
+   *        duration (handles single wraparound per configured millisecond limit)
    */
   [[nodiscard]] Duration operator-(const MillisecondTimestamp& old_timestamp) const
   {

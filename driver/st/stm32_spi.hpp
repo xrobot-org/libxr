@@ -65,10 +65,16 @@ class STM32SPI : public SPI
    *                    长度为整数倍） / TX DMA buffer (cache-line aligned address and
    *                    size multiple when TX DMA is enabled on D-Cache MCUs).
    * @param dma_enable_min_size 触发 DMA/IT 的最小字节阈值（低速 SCK 下如需始终异步，
-   *                            设为 0；轮询超时还要求 SysTick 优先级高于调用方 ISR）/
+   *                            设为 0；轮询超时还要求 SysTick 优先级高于调用方 ISR）。
+   *                            未绑定 DMA 且长度超过该阈值（默认 `> 3 B`）时将进入 HAL
+   *                            `_IT` 中断传输，须使能 SPI NVIC 中断并接入
+   *                            `HAL_SPI_IRQHandler` /
    *                            Min transfer bytes for DMA/IT (set to 0 on low-SCK buses
    *                            for always-async; polling timeouts also require SysTick to
-   *                            preempt caller ISRs).
+   *                            preempt caller ISRs). Non-DMA transfers above this
+   *                            threshold (`> 3 B` default) enter HAL `_IT` mode and
+   *                            require the SPI NVIC IRQ enabled with
+   *                            `HAL_SPI_IRQHandler` wired.
    */
   STM32SPI(SPI_HandleTypeDef* spi_handle, RawData dma_buff_rx, RawData dma_buff_tx,
            uint32_t dma_enable_min_size = 3);

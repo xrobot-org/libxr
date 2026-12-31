@@ -17,32 +17,16 @@ namespace LibXR
 
 /**
  * @class LinuxGPIO
- * @brief 基于 Linux GPIO character device uAPI 的 Linux GPIO 实现
- *        Linux GPIO implementation based on the Linux GPIO character-device uAPI
- *
- * @note 优先使用 GPIO chardev v2；旧内核仅在需要时回退到 v1。
- * @note Prefer GPIO chardev v2; fall back to v1 only on older kernels.
- * @note 当前运行级验证聚焦在 chardev v2；v1 fallback 目前仅作为兼容路径保留。
- * @note Runtime validation currently focuses on chardev v2; the v1 fallback is kept as a
- *       compatibility path.
- * @note 必须在 `EnableInterrupt()` 前通过 `RegisterCallback()` 注册回调，并在禁用期间
- *       更新回调；外部线程调用 `SetConfig()`，或在需要变更中断使能状态、存在在途回调
- *       时调用 `EnableInterrupt()` / `DisableInterrupt()`，均会在提交或返回前等待当前
- *       轮询与在途外部回调结束（若状态已符合目标且无在途回调，后两者直接返回；在回调
- *       内部重入调用则不自等待），因此调用者不可在持有回调所需锁的同时调用这三者；回
- *       调内自禁用后可再次调用 `EnableInterrupt()` 重新使能并刷新回调快照。
- *       `~LinuxGPIO()` 会等待中断工作线程退出，且禁止在回调内部销毁 `LinuxGPIO` 实例。
- *       `RegisterCallback()` must be called before `EnableInterrupt()` and updated only
- *       while interrupts are disabled; `SetConfig()`, as well as external
- *       `EnableInterrupt()` and `DisableInterrupt()` calls that either change the enabled
- *       state or observe an in-flight callback dispatch, wait for active polling and any
- *       in-flight external callback to pause/finish before committing or returning
- *       (fast-path no-ops with no in-flight dispatch return immediately, and re-entrant
- *       calls from inside the callback never wait on themselves), so callers must not
- *       hold locks needed by the callback across those calls; re-enabling after a
- *       self-disable refreshes the active callback snapshot. `~LinuxGPIO()` joins the
- *       interrupt worker thread, and `~LinuxGPIO()` must not be invoked from inside the
- *       interrupt callback.
+ * @brief 基于 Linux GPIO character-device uAPI 的 GPIO 实现 /
+ *        Linux GPIO implementation using GPIO character-device uAPI (v2 preferred, v1
+ *        fallback).
+ * @note 须在 `EnableInterrupt()` 前注册回调并仅在禁用期间更新；外部 `SetConfig()`、
+ *       `EnableInterrupt()`/`DisableInterrupt()` 会等待轮询与在途回调暂停，勿在持有
+ *       回调锁时调用；`~LinuxGPIO()` 会 join 中断线程，勿在回调内析构。
+ *       Register callback before `EnableInterrupt()` and update only while disabled.
+ *       External `SetConfig`/`EnableInterrupt`/`DisableInterrupt` wait for active
+ *       polling/callbacks to pause; do not hold callback locks across them. Never
+ *       destroy inside the interrupt callback.
  */
 class LinuxGPIO : public GPIO
 {

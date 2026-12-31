@@ -8,24 +8,14 @@
 
 namespace LibXR::Print
 {
-/**
- * @brief 作为 printf 格式源的结构化字符串字面量包装 / Structural literal wrapper used as
- * the NTTP source for printf formats
- */
+/// @brief 作为 printf 格式源的结构化字符串字面量包装 / Structural literal NTTP
+/// wrapper for printf formats
 template <size_t N>
 struct Text
 {
-  /**
-   * @brief 含结尾零字节的字面量字节序列 / Literal bytes including the terminating zero
-   * byte
-   */
-  char data[N]{};
+  char data[N]{};  ///< 含结尾 `\0` 的字面量字节 / Literal bytes including trailing `\0`
 
-  /**
-   * @brief 将字符串字面量复制到结构化 NTTP 对象中 / Copy the string literal into the
-   * structural NTTP object
-   * @param text 原始字符串字面量 / Source string literal
-   */
+  /// @brief 从字符串字面量构造 / Construct from string literal
   constexpr Text(const char (&text)[N])
   {
     for (size_t i = 0; i < N; ++i)
@@ -34,19 +24,9 @@ struct Text
     }
   }
 
-  /**
-   * @brief 返回不含结尾零字节的格式串长度 / Return the format length without the
-   * terminating zero byte
-   * @return 不含结尾零字节的字面量长度 / Returns the literal size without the trailing
-   * zero byte
-   */
+  /// @brief 返回不含结尾 `\0` 的长度 / Return length excluding trailing `\0`
   [[nodiscard]] constexpr size_t Size() const { return N - 1; }
-  /**
-   * @brief 返回含结尾零字节的字面量指针 / Return the literal bytes including the
-   * terminating zero byte
-   * @return 指向含结尾零字节的字面量字节序列 / Returns a pointer to the literal bytes
-   * including the trailing zero byte
-   */
+  /// @brief 返回含结尾 `\0` 的字面量指针 / Return pointer to literal bytes
   [[nodiscard]] constexpr const char* Data() const { return data; }
 };
 
@@ -111,42 +91,22 @@ class Printf
 
   };
 
-  /**
-   * @brief 单个 printf 格式串的编译期后端前端适配器（前置声明）
-   *        / Compile-time frontend adapter for one printf format string
-   * @tparam Source printf 风格格式串字面量 / Printf-style format literal
-   */
   template <Text Source>
   class Compiler;
 
-  /**
-   * @brief 编译期校验并降级后的 printf 格式对象（前置声明）
-   *        / Compile-time validated and lowered printf format object
-   * @tparam Source printf 风格格式串字面量 / Printf-style format literal
-   */
   template <Text Source>
   struct Compiled;
 
-  /**
-   * @brief 在编译期解析并校验 printf 格式串 / Parse and validate a printf format at
-   * compile time
-   * @tparam Source printf 风格格式串字面量 / Printf-style format literal
-   * @return 编译后的 printf 格式对象 / Returns the compiled printf format object
-   */
+  /// @brief 编译期解析并校验 printf 格式串 / Parse and validate printf format at
+  /// compile time
   template <Text Source>
   [[nodiscard]] static consteval Compiled<Source> Build()
   {
     return {};
   }
 
-  /**
-   * @brief 判断 `Args...` 是否与启用的转换项精确匹配 / Return whether `Args...` exactly
-   * match the enabled conversions
-   * @tparam Source printf 风格格式串字面量 / Printf-style format literal
-   * @tparam Args 待检查的 C++ 实参类型列表 / C++ argument types to test
-   * @return 完全匹配返回 `true`，否则返回 `false` / Returns `true` when the enabled
-   * conversions match `Args...` exactly, otherwise `false`
-   */
+  /// @brief 判断 `Args...` 是否与启用的转换项匹配 / Check whether `Args...` match
+  /// enabled conversions
   template <Text Source, typename... Args>
   [[nodiscard]] static consteval bool Matches()
   {

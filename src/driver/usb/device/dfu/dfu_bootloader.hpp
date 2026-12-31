@@ -458,16 +458,13 @@ class DFUClass : public DfuInterfaceClassBase
 
   /**
    * @brief DFU 类请求的 SETUP 阶段 / SETUP stage of a DFU class request
-   * @return 形状不对（见 CheckClassRequest）时 NOT_SUPPORT 或 ARG_ERR，不改状态。
-   *         DNBUSY、MANIFEST 中只有 GETSTATUS 合法，其余请求 STALL 并进入 DFU_ERROR；
-   *         GETSTATUS 不因时间原因被
-   * STALL，已完成就前进，仍忙就继续报当前状态与剩余等待。 协议上不允许的请求进入
-   * DFU_ERROR 并返回 ARG_ERR（核心 STALL）。 NOT_SUPPORT or ARG_ERR for a wrong shape
-   * (see CheckClassRequest), without a state change. In DNBUSY and MANIFEST only
-   * GETSTATUS is valid and any other request stalls and enters DFU_ERROR; GETSTATUS is
-   * never stalled for timing, advances when the work is done, and otherwise repeats the
-   * busy state with the remaining timeout. A request the protocol does not allow enters
-   * DFU_ERROR and returns ARG_ERR (the core stalls).
+   * @return 形状不对（见 CheckClassRequest）：NOT_SUPPORT 或 ARG_ERR，不改状态。
+   *         DNBUSY、MANIFEST 中只有 GETSTATUS 合法，其余请求进入 DFU_ERROR 并 STALL；
+   *         GETSTATUS 不因时间 STALL：完成则前进，仍忙则重复报忙与剩余等待。
+   *         NOT_SUPPORT or ARG_ERR for a wrong shape (see CheckClassRequest), state
+   *         unchanged. In DNBUSY and MANIFEST only GETSTATUS is valid; any other request
+   *         enters DFU_ERROR and stalls. GETSTATUS is never stalled for timing: it
+   *         advances when the work is done, otherwise repeats busy with the time left.
    * @note in_data 指向 status_response_、state_response_ 或 transfer_buffer_，它们只在
    *       下一个同类请求时改写。
    *       in_data points to status_response_, state_response_ or transfer_buffer_, which
@@ -486,14 +483,8 @@ class DFUClass : public DfuInterfaceClassBase
     if ((state_ == DFUState::DFU_DNBUSY || state_ == DFUState::DFU_MANIFEST) &&
         request != DFURequest::GETSTATUS)
     {
-      // DFU 1.1 A.2.5：设备忙时只有 GETSTATUS 有意义，其余请求 STALL。GETSTATUS 从不
-      // 因时间原因被 STALL：bwPollTimeout 只是主机至少要等多久，设备忙时靠 NAK 控制
-      // 流量；步骤是否完成由后端的忙状态决定（见 HandleGetStatus）。
-      // DFU 1.1 A.2.5: while the device is busy only GETSTATUS makes sense, other
-      // requests are stalled. GETSTATUS is never stalled for timing: bwPollTimeout is
-      // only the minimum host wait, and NAK is the flow control while memory is being
-      // updated. Whether the step is done is decided by the backend's busy state (see
-      // HandleGetStatus).
+      // DFU 1.1 A.2.5：忙时只有 GETSTATUS 合法，其余 STALL。
+      // DFU 1.1 A.2.5: while busy only GETSTATUS is valid; others stall.
       return ProtocolStall(DFUStatusCode::ERR_STALLEDPKT);
     }
     switch (request)
@@ -671,11 +662,8 @@ class DFUClass : public DfuInterfaceClassBase
     // after blocks were taken (DNLOAD-IDLE).
     if (state_ != DFUState::DFU_DNLOAD_IDLE)
     {
-      // DFU 1.1 A.2.3：dfuIDLE 里只有 wLength > 0 的 DNLOAD 是合法转移；零长度 DNLOAD
-      // 没有可结束的下载，控制管道 STALL，进入 dfuERROR（errSTALLEDPKT）。
-      // DFU 1.1 A.2.3: in dfuIDLE only a DNLOAD with wLength > 0 is a valid transition;
-      // a zero-length DNLOAD has no download to end, so the control pipe is stalled and
-      // the device enters dfuERROR (errSTALLEDPKT).
+      // DFU 1.1 A.2.3：dfuIDLE 里零长度 DNLOAD 非法，STALL 并进入 dfuERROR。
+      // DFU 1.1 A.2.3: a zero-length DNLOAD in dfuIDLE is invalid; stall, dfuERROR.
       return ProtocolStall(DFUStatusCode::ERR_STALLEDPKT);
     }
     state_ = DFUState::DFU_MANIFEST_SYNC;

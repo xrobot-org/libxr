@@ -147,88 +147,38 @@ class DatabaseRawSequential : public Database
   }
 
  private:
-  /**
-   * @brief 存储块类型 / Storage block type.
-   */
+  /// @brief 存储块类型 / Storage block type
   enum class BlockType : uint8_t
   {
-    MAIN = 0,   ///< 主块 / Main block.
-    BACKUP = 1  ///< 备份块 / Backup block.
+    MAIN = 0,   ///< 主块 / Main block
+    BACKUP = 1  ///< 备份块 / Backup block
   };
 
   LIBXR_PACKED_BEGIN
-  /**
-   * @brief 键信息结构，存储键的元数据
-   *        Structure containing key metadata.
-   */
+  /// @brief 键头元数据（1 位后继标志、7 位键名长度、24 位数据长度） / Key header
+  /// metadata (1-bit next flag, 7-bit name len, 24-bit payload size)
   struct KeyInfo
   {
-    uint32_t raw_data;  ///< 1 位后继键标志、7 位键名长度、24 位数据长度
-                        ///< 1-bit next-key flag, 7-bit name length, 24-bit payload size.
+    uint32_t raw_data;  ///< 压缩元数据字段 / Packed metadata word
 
-    /**
-     * @brief 构造一个擦除态键头 / Construct one erased-state key header.
-     */
     KeyInfo();
-
-    /**
-     * @brief 构造一个指定元数据的键头
-     *        Construct one key header with explicit metadata.
-     * @param next_key 是否还有后继键 / Whether another key follows this one.
-     * @param name_length 键名长度 / Key name length.
-     * @param data_size 数据字节数 / Payload size in bytes.
-     */
     KeyInfo(bool next_key, uint8_t name_length, uint32_t data_size);
-
-    /**
-     * @brief 设置是否存在后继键 / Set whether another key follows.
-     * @param value 是否存在后继键 / Whether another key follows.
-     */
     void SetNextKeyExist(bool value);
-
-    /**
-     * @brief 获取是否存在后继键 / Get whether another key follows.
-     * @return 若存在后继键则返回 `true`
-     *         Returns `true` when another key follows.
-     */
     bool GetNextKeyExist() const;
-
-    /**
-     * @brief 设置键名长度 / Set the key name length.
-     * @param len 键名长度 / Key name length.
-     */
     void SetNameLength(uint8_t len);
-
-    /**
-     * @brief 获取键名长度 / Get the key name length.
-     * @return 键名长度 / Key name length.
-     */
     uint8_t GetNameLength() const;
-
-    /**
-     * @brief 设置数据字节数 / Set the payload size in bytes.
-     * @param size 数据字节数 / Payload size in bytes.
-     */
     void SetDataSize(uint32_t size);
-
-    /**
-     * @brief 获取数据字节数 / Get the payload size in bytes.
-     * @return 数据字节数 / Payload size in bytes.
-     */
     uint32_t GetDataSize() const;
   };
 
   static_assert(sizeof(KeyInfo) == 4, "KeyInfo size must be 4 bytes");
   LIBXR_PACKED_END
 
-  /**
-   * @brief Flash 存储的块信息结构
-   *        Structure representing a Flash storage block.
-   */
+  /// @brief Flash 块头结构 / Flash block header
   struct FlashInfo
   {
-    uint32_t header;  ///< Flash 块头标识 / Flash block header identifier.
-    KeyInfo key;      ///< 该块的键信息 / Key metadata in this block.
+    uint32_t header;  ///< 块头魔数 / Block header magic
+    KeyInfo key;      ///< 哨兵键头 / Sentinel key header
   };
 
   ErrorCode AddKey(const char* name, const void* data, size_t size);

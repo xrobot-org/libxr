@@ -20,46 +20,19 @@ namespace LibXR
 class Timebase
 {
  public:
-  /**
-   * @brief 默认构造函数。
-   *        Default constructor.
-   */
   Timebase() = default;
 
-  /**
-   * @brief 禁止拷贝构造。
-   *        Copy construction is disabled.
-   */
   Timebase(const Timebase&) = delete;
 
-  /**
-   * @brief 禁止拷贝赋值。
-   *        Copy assignment is disabled.
-   */
   Timebase& operator=(const Timebase&) = delete;
 
-  /**
-   * @brief 获取当前时间的微秒级时间戳。
-   *        Gets the current timestamp in microseconds.
-   *
-   * @return 返回当前的时间戳（单位：微秒）。
-   *         Returns the current timestamp (in microseconds).
-   */
+  /// 当前微秒时间戳 / Current timestamp in microseconds.
   static MicrosecondTimestamp GetMicroseconds();
 
-  /**
-   * @brief 获取当前时间的毫秒级时间戳。
-   *        Gets the current timestamp in milliseconds.
-   *
-   * @return 返回当前的时间戳（单位：毫秒）。
-   *         Returns the current timestamp (in milliseconds).
-   */
+  /// 当前毫秒时间戳 / Current timestamp in milliseconds.
   static MillisecondTimestamp GetMilliseconds();
 
-  /**
-   * @brief 检查时间基是否已经初始化。
-   *        Check whether the active timebase backend is initialized.
-   */
+  /// 时间基是否已初始化 / Whether the timebase backend is initialized.
   [[nodiscard]] static bool IsReady() noexcept { return ready_; }
 
   /**
@@ -84,25 +57,20 @@ class Timebase
    * @brief 忙等 loops 次循环，用于比 1 us 更短的延时
    *        Busy-wait for loops iterations, for delays shorter than 1 us
    *
-   * 每次循环的耗时由平台和编译结果决定，使用者在自己的平台上标定。平台的时基类可以
-   * 定义同名的静态函数替换它；使用者把时基类作为类型参数、调用
-   * `TimebaseType::BusyLoop()` 时才会用到替换后的版本。
-   * The time per iteration depends on the platform and the generated code; users
-   * calibrate it on their platform. The timebase class of a platform may define a static
-   * function of the same name to replace it; a user reaches the replacement by taking
-   * the timebase class as a type parameter and calling `TimebaseType::BusyLoop()`.
+   * 每次循环耗时由平台和编译结果决定，需自行标定；平台时基类可定义同名静态函数替换，
+   * 通过 `TimebaseType::BusyLoop()` 调用。
+   * Time per iteration depends on platform and codegen; calibrate it. A platform
+   * timebase class may replace it with a same-name static function, reached via
+   * `TimebaseType::BusyLoop()`.
    *
    * @param loops 循环次数，必须 >= 1 / Iteration count, must be >= 1.
    */
   LIBXR_ALWAYS_INLINE static void BusyLoop(uint32_t loops)
   {
     DEV_ASSERT(loops >= 1u);
-    // 计数器放在寄存器里；atomic_signal_fence 只约束编译器、不产生指令，使空循环不会被
-    // 优化掉。volatile 计数器会在每次迭代读写栈并带内存屏障，每次迭代更慢。
-    // The counter lives in a register; atomic_signal_fence constrains only the compiler
-    // and emits no instruction, so the empty loop is not optimised away. A volatile
-    // counter would read and write the stack with a memory barrier on every iteration,
-    // which makes each iteration slower.
+    // atomic_signal_fence 只约束编译器、不产生指令，防止空循环被优化掉。
+    // atomic_signal_fence constrains only the compiler and emits no instruction, so the
+    // empty loop is not optimised away.
     while (loops--)
     {
       std::atomic_signal_fence(std::memory_order_seq_cst);

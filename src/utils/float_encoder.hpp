@@ -22,10 +22,7 @@ class FloatEncoder
  public:
   static_assert(Bits > 0 && Bits < 32, "Bits must be between 1 and 31");
 
-  /**
-   * @brief 获取最大可编码的整数值。
-   *        Returns the maximum encodable unsigned integer.
-   */
+  /// @brief 最大可编码无符号整数 / Maximum encodable unsigned integer
   static constexpr uint32_t MaxInt() { return (1u << Bits) - 1; }
 
   /**

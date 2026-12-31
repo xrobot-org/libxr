@@ -16,39 +16,32 @@
  * @brief PMA 型全速设备控制器（FSDEV）的后端，由多个平台共用 / Backend of the PMA-based
  *        full-speed device controller (FSDEV), shared by several platforms
  *
- * 硬件每个端点每个方向只有一个 PMA 包缓冲，CPU 在槽与 PMA 之间逐包拷贝；硬件从不读写
- * 槽内存。寄存器只在设备服务的 owner 中访问（ServiceHardware 和端点的后端函数），例外
- * 只有 Dispatch 里、owner 之外的几步：EP0 的快速确认，状态 OUT 的晚放行，以及等状态包
- * 期间把其他端点的完成先记下（见 FSDevDevice::EnableEp0FastAck、EnableEp0LateStatus）。
- * 本后端不进临界区，也不关全部中断。非等时端点（FSDevEndpoint，继承
- * SingleEndpoint）硬件每次只挂一个请求；等时端点（FSDevIsoEndpoint，继承
- * PipelinedEndpoint，由 FSDevIso 标签启用）用同号两个方向的 PMA 做双缓冲，见
- * FSDevEndpointCore 与 FSDevIsoEndpoint 的类说明。
- * The hardware has one PMA packet buffer per endpoint and direction, and the CPU copies
- * packet by packet between the slot and the PMA; the hardware never touches slot
- * memory. Registers are accessed only in the device service's owner (ServiceHardware
- * and the endpoints' backend functions). The only exceptions are steps of Dispatch
- * outside the owner: the fast acknowledgement of EP0, the late release of the status
- * OUT, and latching the other endpoints' completions while the status packet is awaited
- * (see FSDevDevice::EnableEp0FastAck and EnableEp0LateStatus). This backend takes no
- * critical section and never disables all interrupts. By default (FSDevEndpoint, deriving
- * from SingleEndpoint) endpoints hold one request on the hardware at a time; with the
- * FSDevIso opt-in tag (FSDevIsoEndpoint, deriving from PipelinedEndpoint), an isochronous
- * endpoint uses the PMA of both directions of its number as a double buffer, see the
- * class notes of FSDevEndpointCore and FSDevIsoEndpoint.
+ * 每个端点每个方向一个 PMA 包缓冲，CPU 在槽与 PMA 之间逐包拷贝。寄存器只在设备服务的
+ * owner 中访问（ServiceHardware 与端点后端函数），例外仅 Dispatch 在 owner 之外的几步：
+ * EP0 快速确认、状态 OUT 晚放行、等状态包期间锁存其他端点的完成（见
+ * FSDevDevice::EnableEp0FastAck、EnableEp0LateStatus）。不进临界区，不关全部中断。
+ * 非等时端点（FSDevEndpoint）每次硬件只挂一个请求；等时端点（FSDevIsoEndpoint，由
+ * FSDevIso 启用）用同号两方向的 PMA 做双缓冲。
+ * One PMA packet buffer per endpoint and direction; the CPU copies packets between slot
+ * and PMA. Registers are accessed only in the service owner (ServiceHardware and the
+ * endpoint backend functions), except a few Dispatch steps outside it: EP0 fast ack,
+ * late release of the status OUT, and latching other endpoints' completions while the
+ * status packet is awaited (see FSDevDevice::EnableEp0FastAck, EnableEp0LateStatus).
+ * No critical section, never disables all interrupts. Non-isochronous endpoints
+ * (FSDevEndpoint) hold one hardware request at a time; isochronous endpoints
+ * (FSDevIsoEndpoint, opt in via FSDevIso) double-buffer in the PMA of both directions.
  *
- * 平台的设备类派生 FSDevDevice：构造时给出寄存器块和 PMA 的地址，打开时钟后在构造末尾调用
- * DetachAtConstruction（带拔出保持与最短断开计时）或 InitController（直接时钟常开基线初始
- * 化；两者均会发布本实例以接入 Dispatch）；实现 Connect、MaskInterrupt、UnmaskInterrupt，
- * 可选 PendInterrupt；在控制器中断里调用 Dispatch。寄存器布局不同的变体（32 位寄存器的
- * DRD）覆盖对应的虚函数。
- * The platform's device class derives from FSDevDevice: it gives the addresses of the
- * register block and the PMA at construction and finishes construction after enabling the
- * clocks by calling DetachAtConstruction (detached hold with minimum detach timer) or
- * InitController (clock-on baseline initialization; both publish the active instance for
- * Dispatch); it implements Connect, MaskInterrupt, UnmaskInterrupt and optionally
- * PendInterrupt, and calls Dispatch from the controller interrupt. A variant with another
- * register layout (DRD with 32-bit registers) overrides the corresponding virtuals.
+ * 平台设备类派生 FSDevDevice：构造时给出寄存器块与 PMA 地址，开时钟后在构造末尾调用
+ * DetachAtConstruction（带拔出保持与最短断开计时）或 InitController（时钟常开基线初始
+ * 化），二者都会发布本实例供 Dispatch 使用；实现 Connect、MaskInterrupt、
+ * UnmaskInterrupt，可选 PendInterrupt；在控制器中断里调用 Dispatch。寄存器布局不同的
+ * 变体（32 位寄存器的 DRD）覆盖对应虚函数。
+ * A platform derives FSDevDevice, passes the register and PMA addresses, and after
+ * enabling clocks ends construction with DetachAtConstruction (detach hold plus minimum
+ * detach timer) or InitController (clock-on baseline); both publish the instance for
+ * Dispatch. It implements Connect, MaskInterrupt, UnmaskInterrupt, optionally
+ * PendInterrupt, and calls Dispatch from the controller interrupt. Variants with another
+ * register layout (DRD, 32-bit registers) override the matching virtuals.
  */
 
 namespace LibXR::USB
@@ -343,21 +336,22 @@ class FSDevEndpoint final : public SingleEndpoint
  * @class FSDevIsoEndpoint
  * @brief 支持等时双缓冲的 FSDEV 端点（PipelinedEndpoint）/ Isochronous-capable
  *        FSDEV endpoint (PipelinedEndpoint)
- * @note 等时端点（RM0008 p.634–635，CH32 RM p.325）。EP_TYPE 为 10，硬件固定双缓冲：
- *       缓冲 0 在 BTABLE 的发送位置（ADDRn_TX/COUNTn_TX），缓冲 1 在接收位置
- *       （ADDRn_RX/COUNTn_RX）；OUT 的两个 COUNT 都用接收的块编码（p.650 写在
- *       COUNTn_RX 下的“等时 IN 端点有两个 USB_COUNTn_TX”按笔误读作 OUT）。本方向的
- *       DTOG 指出硬件下一次事务用哪一块，每个事务结束硬件翻转 DTOG 并置本方向 CTR，
- *       STAT 不变。缓冲 0 用本端点自己的 PMA，缓冲 1 借用同号另一方向的 PMA，两份
- *       大小必须相同；所以等时端点占用整个 EPnR，同号另一方向不能配置。
- *       STAT 只用 00（禁用）和 11（有效）。配置时两块都清空、DTOG 指向缓冲 0、STAT
- *       置 11，此后一直有效：IN 在没有请求的那块上发零长度包，从不重发旧数据；OUT
- *       收到包而没有请求时丢弃。每个请求一个包，硬件上最多两个请求（一块缓冲一个），
- *       按提交顺序进缓冲。
- *       Isochronous endpoints (RM0008 p.634-635, CH32 RM p.325). EP_TYPE is 10 and the
- *       hardware always double-buffers: buffer 0 at ADDRn_TX/COUNTn_TX, buffer 1 at
- *       ADDRn_RX/COUNTn_RX; both COUNTs of OUT use the receive block encoding. DTOG picks
- *       the next buffer and toggles per transaction while STAT stays 11 (or 00 disabled).
+ * @note 等时端点（RM0008 p.634–635，CH32 RM p.325）：EP_TYPE=10，硬件固定双缓冲，
+ *       缓冲 0 在 ADDRn_TX/COUNTn_TX，缓冲 1 在 ADDRn_RX/COUNTn_RX；OUT 的两个 COUNT 都用
+ *       接收块编码（p.650 COUNTn_RX 下的“等时 IN 端点有两个 USB_COUNTn_TX”按笔误读作
+ *       OUT）。DTOG 指出下一事务用哪块，每个事务后硬件翻转 DTOG 并置 CTR，STAT 不变。
+ *       缓冲 0 用本端点的 PMA，缓冲 1 借同号另一方向的 PMA（两份大小必须相同），因此
+ *       同号另一方向不能配置。STAT 只用 00/11：配置时清空两块、DTOG 指向缓冲 0、STAT 置
+ *       11；IN 在无请求的缓冲上发零长度包，OUT 无请求时丢包。每请求一包，硬件上最多
+ *       两个请求，按提交顺序进缓冲。
+ *       Isochronous endpoints (RM0008 p.634-635, CH32 RM p.325): EP_TYPE=10, hardware
+ *       double-buffers; buffer 0 at ADDRn_TX/COUNTn_TX, buffer 1 at ADDRn_RX/COUNTn_RX,
+ *       both OUT COUNTs use the receive block encoding. DTOG picks the next buffer and
+ *       toggles per transaction; STAT stays 11 (or 00). Buffer 0 uses this endpoint's
+ *       PMA, buffer 1 borrows the other direction's (same size), so that direction
+ *       cannot be configured. IN sends a zero-length packet from an empty buffer; OUT
+ *       drops packets without a request. One packet per request, at most two in flight,
+ *       in submission order.
  */
 class FSDevIsoEndpoint final : public PipelinedEndpoint
 {
@@ -555,19 +549,16 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
 
   /**
    * @brief 中断入口 / Interrupt entry
-   * @note 调用者：平台的控制器中断函数。PublishInstance() 之前什么也不做（共享 CAN
-   *       向量时 CAN 中断也会进来）。
-   *       Caller: the platform's controller interrupt handler. Does nothing before
-   *       PublishInstance() (with a vector shared with CAN, CAN interrupts come here).
-   * @note 硬件保持（hw_held_，时钟关闭）期间绝不访问 USB 寄存器：
-   *       - 独立中断线先屏蔽（防 F103 关钟中断风暴），再 seq_cst fence，最后检查并服务
-   *         待处理的软件事件（mask-then-check）；
-   *       - 共享中断线不屏蔽 NVIC（不饿死同线 CAN/UCPD），若有待处理软件事件则仅运行
-   *         软件事件。
-   *       While hw_held_ (clock gated), never touches USB registers:
-   *       - Dedicated lines mask first (preventing F103 clock-off IRQ storm), seq_cst
-   *         fence, then check and serve pending software work;
-   *       - Shared lines never mask NVIC and serve pending software work only.
+   * @note 调用者：平台的控制器中断函数；PublishInstance() 之前什么也不做（与 CAN
+   *       共用向量时 CAN 中断也会进来）。hw_held_（时钟关闭）期间绝不访问 USB
+   *       寄存器：独立中断线先屏蔽（防 F103 关钟中断风暴），再 seq_cst fence，
+   *       最后检查并服务待处理软件事件；共享中断线不屏蔽 NVIC，仅运行待处理软件事件。
+   *       Caller: the platform's controller interrupt handler; does nothing before
+   *       PublishInstance() (a CAN interrupt may arrive on a shared vector). While
+   *       hw_held_ (clock gated) never touches USB registers: a dedicated line is
+   *       masked first (F103 clock-off IRQ storm), then seq_cst fence, then pending
+   *       software work is served; a shared line is never NVIC-masked and serves
+   *       software work only.
    */
   static void Dispatch();
 
@@ -601,7 +592,7 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
       ConstRawData uid = {nullptr, 0}, size_t pma_limit = 0, uint8_t slot_count = 0);
 
   /**
-   * @brief 把控制器置为“已复位、中断源关、未接上拉”，并在尚未发布实例时发布 Dispatch 入口
+   * @brief 把控制器置为“已复位、中断源关、未接上拉”，并在未发布时发布 Dispatch 入口
    *        Bring the controller to "reset, interrupt sources off, pull-up off" and
    *        publish the Dispatch entry if not yet published
    * @note 供不走 DetachAtConstruction 的派生类在开钟后完成构造收尾。内部保持态切换由
@@ -614,170 +605,120 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
 
   /**
    * @brief 打开 EP0 的快速确认 / Enable the fast acknowledgement of EP0
-   * @note 本控制器在 EP0 的 CTR_RX 没清之前不收新的 SETUP；主机把控制传输排着队发时，
-   *       下一个 SETUP 在状态包之后几十微秒就到，等 owner 来清就晚了（STM32F302 实测：
-   *       空闲时进中断到清除 23~40 µs，紧跟控制读之后的传输失败 0.02%~0.7%）。打开后，
-   *       Dispatch 在把事件交给 owner 之前先看 EP0：收到的是普通包（不是 SETUP）就把它
-   *       拷进一块影子缓冲、清 CTR_RX；owner 那一轮先处理影子里的包，顺序不变。
-   *       This controller takes no new SETUP while CTR_RX of EP0 is set; a host that
-   *       queues control transfers sends the next SETUP some tens of microseconds after
-   *       the status packet, too early for the owner to have cleared it (measured on an
-   *       STM32F302: 23 to 40 us from interrupt entry to the clear when idle, 0.02 to
-   *       0.7 % of the transfers following a control read failing). When enabled,
-   *       Dispatch looks at EP0 before handing the events to the owner: an ordinary
-   *       packet (no SETUP) is copied to a shadow buffer and CTR_RX cleared; the owner
-   *       handles the packet in the shadow first in its pass, so the order is unchanged.
-   * @note 只有 owner 总在控制器中断里运行的平台（PendInterrupt 返回 true）可以打开：
-   *       那时快速确认和 owner 在同一个中断里先后执行，不会同时碰 EP0R。平台构造时
-   *       调用。owner 正在跑一轮时来的包仍要等这一轮结束，快速确认缩短不了那一段。
-   *       Only a platform whose owner always runs in the controller interrupt
-   *       (PendInterrupt returns true) may enable it: the fast acknowledgement and the
-   *       owner then run one after the other in the same interrupt and never touch EP0R
-   *       at the same time. Called at the platform's construction. A packet arriving
-   *       while an owner pass is running still waits for the end of that pass; the fast
-   *       acknowledgement cannot shorten that part.
+   * @note 控制器在 EP0 的 CTR_RX 未清前不收新 SETUP，而主机连发控制传输时下一个
+   *       SETUP 在状态包后几十微秒就到，等 owner 清除会晚。打开后 Dispatch 在交给 owner
+   *       之前先看 EP0：普通包（非 SETUP）拷进影子缓冲并清 CTR_RX，owner 那一轮先处理
+   *       影子里的包，顺序不变。
+   *       The controller takes no new SETUP while EP0 CTR_RX is set, but back-to-back
+   *       control transfers send the next SETUP tens of microseconds after the status
+   *       packet. When enabled, Dispatch looks at EP0 before the owner: an ordinary
+   *       (non-SETUP) packet is copied to a shadow buffer and CTR_RX cleared; the owner
+   *       handles the shadowed packet first in its pass, so the order is unchanged.
+   * @note 仅 owner 总在控制器中断里运行的平台（PendInterrupt 返回 true）可打开，使快速
+   *       确认与 owner 不会同时碰 EP0R；平台构造时调用。owner 正在运行时到达的包仍要
+   *       等该轮结束。
+   *       Only for platforms whose owner always runs in the controller interrupt
+   *       (PendInterrupt returns true), so the fast ack and the owner never touch EP0R
+   *       concurrently; call at platform construction. A packet arriving during an
+   *       owner pass still waits for that pass to end.
    */
   void EnableEp0FastAck() { ep0_fast_ack_ = true; }
 
   /**
    * @brief 打开状态 OUT 的晚放行 / Enable the late release of the status OUT
-   * @note 控制读里设备核心在第一包数据之前就请求接收状态包。打开后，这个请求照常受理，
-   *       但 STAT_RX 留在 NAK；等 EP0 IN 上没有包在途（最后一包数据已完成，owner 也已
-   *       处理完），Dispatch 在 owner 那一轮之后才写 VALID。这是手册规定的顺序（RM0008
-   *       p.631、RM0365 p.1019）：放行最后一个数据阶段时相反方向保持 NAK，控制操作完成
-   *       后再改成 VALID。状态包因此不会在 owner 处理“数据发完”的那一轮中间被收下，
-   *       它的 CTR_RX 不会留到那一轮结束而挡住主机的下一个 SETUP。
-   *       In a control read the device core requests the status packet before the first
-   *       data packet. When enabled, the request is accepted as usual but STAT_RX stays
-   *       NAK; once no packet is in flight on EP0 IN (the last data packet completed and
-   *       the owner handled it), Dispatch writes VALID after the owner's pass. This is
-   *       the order the manual prescribes (RM0008 p.631, RM0365 p.1019): while the last
-   *       data stage is enabled the opposite direction stays NAK, and it becomes VALID
-   *       when the control operation has completed. The status packet is therefore never
-   *       taken in the middle of the pass that handles the sent data, and its CTR_RX
-   *       does not stay until the end of that pass, blocking the host's next SETUP.
-   * @note 放行之后到状态包被收下之前，Dispatch 不让 owner 开始新的一轮：其他端点的完成
-   *       只清 CTR、记下，帧起始只清标志、计数；状态包（或 SETUP、总线复位、挂起、唤醒）
-   *       一到，owner 才进来，先处理记下的完成。硬件在每个包之后已把那个端点置 NAK，数据
-   *       留在 PMA 里（RM0008 p.630），所以晚处理不丢包。这样状态包到达时控制器中断里
-   *       没有长的一轮在跑，它的 CTR_RX 由下一次中断入口清掉。主机迟迟不发状态包时，数到
-   *       STATUS_WINDOW_SOFS 个帧起始就恢复正常处理。这段时间里其他上下文发给 owner 的
-   *       请求也一并推迟。
-   *       Between the release and the taking of the status packet Dispatch keeps the
-   *       owner from starting a pass: completions of other endpoints only have their CTR
-   *       cleared and are latched, a start of frame only has its flag cleared and is
-   *       counted; when the status packet (or a SETUP, a bus reset, a suspend, a wake-up)
-   *       arrives the owner comes in and handles the latched completions first. The
-   *       hardware has set such an endpoint to NAK after its packet and the data stay in
-   *       the PMA (RM0008 p.630), so handling them later loses nothing. No long pass is
-   *       then running in the controller interrupt when the status packet arrives, and
-   *       the next interrupt entry clears its CTR_RX. If the host does not send the
-   *       status packet, normal handling resumes after STATUS_WINDOW_SOFS starts of
-   *       frame. Requests other contexts make to the owner are postponed for the same
-   *       time.
-   * @note 数据阶段还没结束时主机提前发来的状态包得到 NAK。最后一包数据的 ACK 在总线上
-   *       丢失时，设备看不到“数据发完”，状态包一直得到 NAK，到主机放弃后的下一个 SETUP
-   *       为止。
-   *       A status packet the host sends before the data stage ended is answered NAK.
-   *       When the ACK of the last data packet is lost on the bus, the device never sees
-   *       the data as sent and the status packet is answered NAK until the next SETUP
-   *       after the host gave up.
-   * @note 平台条件与 EnableEp0FastAck 相同：owner 总在控制器中断里运行，放行和 owner 在
-   *       同一个中断里先后执行。平台构造时调用。
-   *       The platform condition is that of EnableEp0FastAck: the owner always runs in
-   *       the controller interrupt, so the release and the owner run one after the other
-   *       in the same interrupt. Called at the platform's construction.
+   * @note 控制读里设备核心在首包数据前就请求接收状态包。打开后该请求照常受理但
+   *       STAT_RX 留在 NAK，待 EP0 IN 无包在途（末包数据已完成且 owner 处理完），
+   *       Dispatch 在 owner 那一轮之后写 VALID（顺序见 RM0008 p.631、RM0365 p.1019），
+   *       避免状态包在 owner 处理“数据发完”期间被收下、其 CTR_RX 挡住下一个 SETUP。
+   *       In a control read the status request is accepted early but STAT_RX stays
+   *       NAK until no packet is in flight on EP0 IN (last data packet completed and
+   *       handled); Dispatch then writes VALID after the owner's pass (RM0008 p.631,
+   *       p.1019), so the status packet is never taken mid-pass and its CTR_RX cannot
+   *       block the next SETUP.
+   * @note 放行后到状态包被收下前，Dispatch 不让 owner 开始新一轮：其他端点的完成只清 CTR
+   *       并记下，帧起始只清标志并计数；状态包（或 SETUP、总线复位、挂起、唤醒）到达时
+   *       owner 才进来并先处理记下的完成。硬件在每包后已将该端点置 NAK、数据留在 PMA
+   *       （RM0008 p.630），晚处理不丢包。数到 STATUS_WINDOW_SOFS 个帧起始仍无状态包则
+   *       恢复正常处理。期间其他上下文发给 owner 的请求一并推迟。
+   *       From release until the status packet is taken, completions of other endpoints
+   *       are only CTR-cleared and latched, and SOF is only flag-cleared and counted; the
+   *       owner enters on the status packet (or SETUP, bus reset, suspend, wake-up) and
+   *       handles the latched completions first. Data stay in the PMA with the endpoint
+   *       NAKed (RM0008 p.630), so nothing is lost. After STATUS_WINDOW_SOFS SOFs without
+   *       a status packet normal handling resumes. Requests to the owner from other
+   *       contexts are postponed meanwhile.
+   * @note 数据阶段未结束时提前到的状态包得到 NAK；末包数据的 ACK 在总线上丢失时状态包
+   *       持续得到 NAK，直到主机放弃后的下一个 SETUP。
+   *       A status packet sent before the data stage ended is NAKed; if the ACK of the
+   *       last data packet is lost, it stays NAKed until the next SETUP.
+   * @note 平台条件同 EnableEp0FastAck；平台构造时调用。
+   *       Same platform condition as EnableEp0FastAck; call at platform construction.
    */
   void EnableEp0LateStatus() { ep0_late_status_ = true; }
 
   /**
    * @brief 声明 EP0 的 OUT 包可能早于它的请求被收下 / Declare that an OUT packet of EP0
    *        may be taken before its request
-   * @note 有的控制器在控制端点上不按 STAT_RX 回 NAK：SETUP 之后、接收请求启动之前主机
-   *       发来的数据包或状态包也被 ACK，并锁存 CTR_RX。打开后，EP0 OUT 的请求启动时已
-   *       锁存的普通包算作它的第一包：不清掉，由 CTR 处理收下。请求一直没有启动时，这个
-   *       包在下一次中断里被丢弃（主机已收到 ACK）。要求同时打开 EnableEp0FastAck。平台
-   *       构造时调用。
-   *       Some controllers do not answer NAK from STAT_RX on a control endpoint: a data
-   *       or status packet the host sends after the SETUP and before the receive request
-   *       starts is ACKed too and latches CTR_RX. When enabled, an ordinary packet
-   *       latched when a request of EP0 OUT starts counts as its first packet: it is not
-   *       cleared and the CTR handling takes it. If no request starts, the packet is
-   *       dropped in the next interrupt (the host has seen the ACK). Requires
-   *       EnableEp0FastAck as well. Called at the platform's construction.
+   * @note 有的控制器在控制端点上不按 STAT_RX 回 NAK：SETUP 后、接收请求启动前主机发来
+   *       的数据包或状态包也被 ACK 并锁存 CTR_RX。打开后，EP0 OUT 请求启动时已锁存的
+   *       普通包算作其第一包，由 CTR 处理收下；请求始终未启动则下次中断丢弃。要求同时
+   *       打开 EnableEp0FastAck；平台构造时调用。
+   *       Some controllers ACK and latch CTR_RX for a packet sent after the SETUP and
+   *       before the receive request starts. When enabled, an ordinary packet latched
+   *       when an EP0 OUT request starts counts as its first packet and the CTR handling
+   *       takes it; if no request starts it is dropped at the next interrupt. Requires
+   *       EnableEp0FastAck; call at platform construction.
    */
   void EnableEp0EarlyOut() { ep0_early_out_ = true; }
 
   /**
-   * @brief 控制写期间把 EP0 的类型写成 BULK，并在中断入口先读走 SETUP / Type EP0 BULK
-   *        during a control write, and read the SETUP first thing at the interrupt entry
-   * @note 有的控制器（CH32V203 实测）在 EP0 为 CONTROL 类型时收下并 ACK 主机的每个 OUT
-   *       数据包：STAT_RX 是 NAK 也收，上一包的 CTR_RX 还没清也收（上一包被覆盖），还没
-   *       读走的 SETUP 也被覆盖。类型为 BULK 时它按 STAT_RX 回 NAK，但也不理会 SETUP
-   *       （TinyUSB #3648、#3712）。打开后：
-   *       - 中断入口第一件事（CaptureSetup）：未处理的 SETUP 读进影子，清 CTR_RX；是有
-   *         数据阶段的控制写时，同一次写把类型写成 BULK。读完再看 COUNT：不是 8 说明一个
-   *         数据包覆盖了 SETUP、或在读与清之间到达，这个 SETUP 不交付，传输以超时结束，
-   *         类型写回 CONTROL。
-   *       - 控制写的数据包按 BULK 装填（VALID 与 BULK 同一次写），每包的 CTR_RX 也在写
-   *         BULK 的同一次写里清：整个数据阶段控制器都按 STAT_RX 回 NAK。
-   *       - 其余装填（数据 IN、状态 IN、状态 OUT）和 STALL 在同一次写里把类型写回
-   *         CONTROL；控制写之外清 EP0 的 CTR_RX（例如控制读的状态包）也写回 CONTROL。
-   *         所以等 SETUP 的时候类型总是 CONTROL，只有控制写的数据阶段里主机的 SETUP 得不
-   *         到应答（主机中途放弃控制写才会这样，由随后的总线复位恢复）。
-   *       早到的状态包（控制读之后在类型仍为 CONTROL 时被收下）由快速确认或
-   *       EnableEp0EarlyOut 接住。平台构造时调用；要求同时打开 EnableEp0FastAck。
-   *       Some controllers (measured on a CH32V203) take and ACK every OUT data packet of
-   *       the host while EP0 is typed CONTROL: with STAT_RX at NAK, with the previous
-   *       packet's CTR_RX not yet cleared (that packet is overwritten), and over a SETUP
-   *       not yet read. Typed BULK they answer NAK by STAT_RX, but ignore a SETUP too
-   *       (TinyUSB #3648, #3712). When enabled:
-   *       - First thing at the interrupt entry (CaptureSetup): an unhandled SETUP is read
-   *         into a shadow and CTR_RX is cleared; for a control write with a data stage
-   *         the same write types EP0 BULK. COUNT is checked afterwards: other than 8
-   *         means a data packet overwrote the SETUP or came between the read and the
-   *         clear; that SETUP is not handed over, the transfer ends with a timeout and
-   *         EP0 is typed CONTROL again.
-   *       - Data packets of a control write are armed typed BULK (VALID and BULK in one
-   *         write), and each one's CTR_RX is cleared in a write that types it BULK: the
-   *         controller answers NAK by STAT_RX for the whole data stage.
-   *       - Every other arm (data IN, status IN, status OUT) and a STALL type EP0
-   *         CONTROL again in the same write; clearing EP0's CTR_RX outside a control
-   *         write (the status packet of a control read, say) does too. So the type is
-   *         CONTROL whenever a SETUP is awaited; only during the data stage of a
-   *         control write does a SETUP of the host go unanswered (which happens only
-   *         when the host abandons the control write, and the bus reset that follows
-   *         recovers it).
-   *       An early status packet (taken after a control read while EP0 is still typed
-   *       CONTROL) is caught by the fast acknowledgement or EnableEp0EarlyOut. Called at
-   *       the platform's construction; requires EnableEp0FastAck as well.
+   * @brief 控制写期间把 EP0 设为 BULK，并在中断入口先读走 SETUP / Type EP0 BULK
+   *        during a control write, and read the SETUP first at the interrupt entry
+   * @note 有的控制器（CH32V203）EP0 为 CONTROL 时不按 STAT_RX 回 NAK，会覆盖上一包
+   *       或未读走的 SETUP；为 BULK 时按 STAT_RX 回 NAK 但不理会 SETUP（TinyUSB #3648、
+   *       #3712）。打开后：
+   *       - 中断入口先（CaptureSetup）把未处理 SETUP 读进影子并清 CTR_RX；有数据阶段
+   *         的控制写则同一次写把类型设为 BULK。读后 COUNT 非 8 说明 SETUP 被数据包
+   *         覆盖，该 SETUP 不交付，传输超时结束，类型写回 CONTROL。
+   *       - 控制写的数据包按 BULK 装填并在写 BULK 的同一次写里清 CTR_RX。
+   *       - 其余装填、STALL 与控制写外清 EP0 CTR_RX 都同次写回 CONTROL；故等 SETUP
+   *         时总是 CONTROL，仅控制写数据阶段中主机的 SETUP 得不到应答（主机中途放弃
+   *         时发生，由随后的总线复位恢复）。
+   *       控制读后早到的状态包由快速确认或 EnableEp0EarlyOut 接住。要求同时打开
+   *       EnableEp0FastAck；平台构造时调用。
+   *       Some controllers (CH32V203) do not NAK by STAT_RX while EP0 is typed
+   *       CONTROL and overwrite the previous packet or an unread SETUP; typed BULK
+   *       they NAK but ignore a SETUP (TinyUSB #3648, #3712). When enabled:
+   *       - The interrupt entry (CaptureSetup) first reads an unhandled SETUP into a
+   *         shadow and clears CTR_RX; for a control write with a data stage the same
+   *         write types EP0 BULK. A COUNT other than 8 afterwards means a data packet
+   *         overwrote the SETUP: it is not delivered, the transfer times out and EP0 is
+   *         typed CONTROL again.
+   *       - Control-write data packets are armed typed BULK, and their CTR_RX is cleared
+   *         in the same BULK write.
+   *       - Every other arm, STALL, and clearing EP0 CTR_RX outside a control write type
+   *         CONTROL again in the same write; so a SETUP is awaited as CONTROL, and only
+   *         during a control write's data stage does a host SETUP go unanswered (host
+   *         abandoned it; the following bus reset recovers).
+   *       An early status packet after a control read is caught by the fast ack or
+   *       EnableEp0EarlyOut. Requires EnableEp0FastAck; call at platform construction.
    */
   void EnableEp0BulkGate() { ep0_bulk_gate_ = true; }
 
   /**
    * @brief 打开 COUNT_RX 锁存 / Enable the COUNT_RX latch
-   * @note 有的控制器（CH32V203 实测）在 OUT 包等着被读（CTR_RX 置位）时，只要其间有
-   *       一个 IN 事务被 ACK，之后被 NAK 的下一个 OUT 数据包就把 COUNTn_RX 写成 0x3FE
-   *       （收到 0 字节减去 CRC）；PMA 里那个包的数据不变，长度丢了。打开后，中断处理
-   *       一个端点时，先于它的 IN 完成把它的 COUNTn_RX 读下来，取包时用这个值。CTR_RX
-   *       被清（任何写 0 的 EPnR 写）或总线复位时作废。剩下的窗口是 CTR_RX 置位到中断
-   *       处理这个端点之间（例如中断正忙在别的端点的回调里）。扫描全部 OUT 端点能再缩小
-   *       窗口，但每次多读寄存器都拉长中断，EP0 的控制写失败随之上升（CH32V203 实测，见
-   *       CH32USBDeviceFS 类说明），所以不做。
-   *       平台构造时调用。
-   *       Some controllers (measured on a CH32V203): while an OUT packet waits to be read
-   *       (CTR_RX set), once an IN transaction has been ACKed meanwhile, the next NAKed
-   *       OUT data packet writes COUNTn_RX 0x3FE (0 bytes taken, minus the CRC); the
-   *       packet's data in the PMA stay, its length is lost. When enabled, COUNTn_RX is
-   *       read when the interrupt handles an endpoint, before its IN completion, and
-   *       taking the packet uses that value. It is void once CTR_RX is cleared (any EPnR
-   *       write with it 0) or on a bus reset. The window left is from CTR_RX being set to
-   *       the interrupt handling that endpoint (say, while it is busy in another
-   *       endpoint's callbacks). Sweeping all OUT endpoints narrows it further, but every
-   *       extra register read lengthens the interrupt and failed control writes on EP0 go
-   *       up (measured on a CH32V203, see the CH32USBDeviceFS class notes), so it is not
-   *       done.
-   *       Called at the platform's construction.
+   * @note 有的控制器（CH32V203）在 OUT 包待读（CTR_RX 置位）期间若有 IN 事务被 ACK，
+   *       之后被 NAK 的 OUT 数据包会把 COUNTn_RX 写成 0x3FE；PMA 数据不变，长度丢失。
+   *       打开后，中断处理端点时先于 IN 完成读下 COUNTn_RX，取包时用该值；CTR_RX 被清
+   *       （任何写 0 的 EPnR 写）或总线复位时作废。剩余窗口是 CTR_RX 置位到中断处理
+   *       该端点之间。平台构造时调用。
+   *       Some controllers (CH32V203) write COUNTn_RX 0x3FE for a NAKed OUT packet if
+   *       an IN transaction was ACKed while an earlier OUT packet awaited reading; the
+   *       stay but the length is lost. When enabled, COUNTn_RX is read when the interrupt
+   *       handles the endpoint, before its IN completion, and taking the packet uses it.
+   *       Void once CTR_RX is cleared (any EPnR write with it 0) or on bus reset. The
+   *       remaining window is from CTR_RX set to the interrupt handling the endpoint.
+   *       Call at platform construction.
    */
   void EnableRxCountLatch() { rx_count_latch_ = true; }
 
@@ -785,14 +726,14 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
    * @brief 另在中断入口（EP0 的入口处理之后）和 CTR 循环每一轮扫一遍全部非等时 OUT 端点
    *        的计数 / Also sweep the counts of all non-isochronous OUT endpoints at the
    *        interrupt entry (after the EP0 entry steps) and in every pass of the CTR loop
-   * @note 要求 EnableRxCountLatch，且平台条件与 EnableEp0FastAck 相同（owner 总在控制器
-   *       中断里运行，否则与 owner 清 CTR_RX 并发）。缩小 COUNT_RX
-   * 被盖的窗口，但拉长中断； CH32V203 在 HSI 48 MHz 下 EP0
-   * 控制写的失败随之上升（CH32USBDeviceFS 类说明）。 默认不开，由应用按主频选择。
-   *       Requires EnableRxCountLatch and the same platform condition as EnableEp0FastAck
-   *       (the owner always runs in the controller interrupt). Narrows the window in
-   * which COUNT_RX is overwritten but lengthens the interrupt; on a CH32V203 at HSI 48
-   * MHz failed control writes on EP0 go up with it (CH32USBDeviceFS class notes). Off by
+   * @note 要求 EnableRxCountLatch，平台条件同 EnableEp0FastAck（owner 总在控制器中断里
+   *       运行，否则与 owner 清 CTR_RX 并发）。缩小 COUNT_RX 被覆盖的窗口但拉长中断；
+   *       CH32V203 在 HSI 48 MHz 下 EP0 控制写失败会上升（见 CH32USBDeviceFS 类说明）。
+   *       默认关闭，由应用按主频选择。
+   *       Requires EnableRxCountLatch and the platform condition of EnableEp0FastAck
+   *       (the owner always runs in the controller interrupt). Narrows the COUNT_RX
+   *       overwrite window but lengthens the interrupt; failed EP0 control writes rise
+   *       on a CH32V203 at HSI 48 MHz (see CH32USBDeviceFS class notes). Off by
    *       default; the application chooses by its clock.
    */
   void EnableRxCountSweep() { rx_count_sweep_ = rx_count_latch_; }
@@ -867,17 +808,16 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
   /**
    * @brief 断开期间平台把 D+ 拉低 / The platform holds D+ low while detached
    * @note 调用者：HaltController（经 HaltAndHold），在 Connect(false) 和
-   *       ResetControllerBaseline()
-   * 之后，控制器中断源已关（独立中断线亦已预先屏蔽）。返回 true
-   * 表示平台动了控制器（例如关了它的时钟），StartController 在 ReleaseDetached
-   *       之后会重新运行
-   * ResetControllerBaseline()，其间控制器的寄存器不可访问。默认什么也 不做。 Caller:
-   * HaltController (via HaltAndHold), after Connect(false) and ResetControllerBaseline(),
-   * with the controller's interrupt sources off (and a dedicated IRQ line already
-   * masked). Returns true when the platform touched the controller (for example switched
-   * its clock off): StartController runs ResetControllerBaseline() again after
-   * ReleaseDetached, and the controller's registers are not to be accessed in between.
-   * Does nothing by default.
+   *       ResetControllerBaseline() 之后，控制器中断源已关（独立中断线已预先屏蔽）。
+   *       返回 true 表示平台动了控制器（如关时钟）：StartController 在 ReleaseDetached
+   *       之后会重新运行 ResetControllerBaseline()，其间不可访问控制器寄存器。
+   *       默认什么也不做。
+   *       Caller: HaltController (via HaltAndHold), after Connect(false) and
+   *       ResetControllerBaseline(), interrupt sources off (a dedicated IRQ line
+   *       already masked). Returns true when the platform touched the controller (e.g.
+   *       gated its clock): StartController then reruns ResetControllerBaseline() after
+   *       ReleaseDetached, and registers must not be accessed in between.
+   *       Default: nothing.
    */
   virtual bool HoldDetached() { return false; }
   /**

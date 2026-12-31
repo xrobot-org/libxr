@@ -2,6 +2,7 @@
 
 namespace LibXR::Print
 {
+/// @cond
 Writer::CodeReader::CodeReader(const uint8_t* codes) : pos_(codes), base_(codes) {}
 
 FormatOp Writer::CodeReader::ReadOp() { return static_cast<FormatOp>(*pos_++); }
@@ -36,6 +37,7 @@ std::string_view Writer::CodeReader::ReadTextRef()
 }
 
 Writer::ArgumentReader::ArgumentReader(const uint8_t* data) : pos_(data) {}
+/// @endcond
 
 bool Writer::AppendBufferChar(char* buffer, size_t capacity, size_t& size, char ch)
 {

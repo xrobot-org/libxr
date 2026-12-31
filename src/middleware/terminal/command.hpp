@@ -1,23 +1,10 @@
-/**
- * @brief  `Terminal` 的命令解析片段
- *         Command-parsing fragment of `Terminal`
- *
- * @note 这一组函数只负责把当前输入行解释成命令：参数切分、路径解析、内建命令执行、
- *       可执行文件查找以及自动补全。
- *       This group is responsible only for interpreting the current input
- *       line as a command: argument tokenization, path resolution, built-in
- *       command execution, executable lookup, and auto-completion.
- */
+/// `Terminal` 的命令解析片段 / Command-parsing fragment of `Terminal`
 
 /**
- * @brief  解析输入行，将其拆分为参数数组
- *         Parses the input line and splits it into argument array
- *
- * @note 该过程先清零 `arg_number_`，原地把空格改成 `\0`，并把各参数起始位置填进
- *       `arg_tab_`；参数超过 `MAX_ARG_NUMBER`（含命令名）时清空计数并拒绝整条命令。
- *       Resets `arg_number_`, overwrites spaces in-place with `\0`, and stores each
- *       argument start pointer into `arg_tab_`; clears the count and rejects the
- *       entire command when arguments exceed `MAX_ARG_NUMBER` (including command name).
+ * @brief 将输入行拆分为参数数组 / Split input line into argument array
+ * @note 原地覆写空格为 `\0` 并写入 `arg_tab_`；超过 `MAX_ARG_NUMBER`（含命令名）时清零并
+ *       拒绝整条命令。Overwrites spaces with `\0` into `arg_tab_`; clears count and
+ *       rejects the command when arguments exceed `MAX_ARG_NUMBER`.
  */
 void GetArgs()
 {
@@ -43,16 +30,9 @@ void GetArgs()
 }
 
 /**
- * @brief  将路径字符串解析为目录对象
- *         Converts a path string into a directory object
- * @param  path 目录路径字符串 / The directory path string
- * @return RamFS::Dir* 解析出的目录指针，若找不到则返回 nullptr
- *         Pointer to the resolved directory, or nullptr if not found
- *
- * @note 解析过程中会暂时把路径中的 `/` 改写成 `\0` 再恢复，所以调用方必须传入可写
- *       缓冲区，而不是字符串常量。
- *       The resolver temporarily rewrites `/` to `\0` and restores it later,
- *       so callers must provide a writable buffer rather than a string literal.
+ * @brief 将路径字符串解析为目录对象 / Resolve path string to directory object
+ * @param path 目录路径（需可写缓冲区） / Directory path (writable buffer required)
+ * @return 目录指针，找不到返回 `nullptr` / Directory pointer, or `nullptr` if not found
  */
 RamFS::Dir* Path2Dir(char* path)
 {
@@ -102,15 +82,9 @@ RamFS::Dir* Path2Dir(char* path)
 }
 
 /**
- * @brief  将路径字符串解析为文件对象
- *         Converts a path string into a file object
- * @param  path 文件路径字符串 / The file path string
- * @return RamFS::File* 解析出的文件指针，若找不到则返回 nullptr
- *         Pointer to the resolved file, or nullptr if not found
- *
- * @note 这个解析同样会临时切开路径字符串，因此也要求 `path` 可写。
- *       This resolver also temporarily splits the path string and therefore
- *       requires `path` to be writable.
+ * @brief 将路径字符串解析为文件对象 / Resolve path string to file object
+ * @param path 文件路径（需可写缓冲区） / File path (writable buffer required)
+ * @return 文件指针，找不到返回 `nullptr` / File pointer, or `nullptr` if not found
  */
 RamFS::File* Path2File(char* path)
 {
@@ -145,15 +119,10 @@ RamFS::File* Path2File(char* path)
 }
 
 /**
- * @brief  解析并执行输入的命令
- *         Parses and executes the entered command
- * @pre    调用方须持有 `write_mutex_` / Caller must hold `write_mutex_`.
- *
- * @note 当前实现只内建了 `cd` 和 `ls`；其它命令都按“把第一个参数当 RamFS 可执行文件
- *       路径”来处理。
- *       The current implementation provides only the built-in `cd` and `ls`;
- *       every other command is handled by treating the first argument as the
- *       path of an executable RamFS file.
+ * @brief 解析并执行输入命令 / Parse and execute entered command
+ * @pre 调用方须持有 `write_mutex_` / Caller must hold `write_mutex_`.
+ * @note 仅内建 `cd`/`ls`，其余按 RamFS 文件执行 / Only `cd`/`ls` built-in; others run
+ *       RamFS file.
  */
 void ExecuteCommand()
 {
@@ -236,12 +205,8 @@ void ExecuteCommand()
 }
 
 /**
- * @brief  实现命令自动补全，匹配目录或文件名
- *         Implements command auto-completion by matching directories or file names
- *
- * @note 当前自动补全只处理“第一参数且光标在该参数尾部”这一种情况，不会解析后续参数。
- *       The current auto-completion handles only the first argument when the
- *       cursor is at that argument's tail; it does not parse later arguments.
+ * @brief 命令自动补全 / Auto-complete command
+ * @note 仅补全位于尾部的第一参数 / Completes only the first argument at cursor tail
  */
 void AutoComplete()
 {

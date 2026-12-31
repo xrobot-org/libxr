@@ -25,42 +25,16 @@ enum class SwdIoDriveMode : uint8_t
  *        Timing parameters of SwdGeneralGPIO, in CPU cycles, independent of the CPU
  *        clock.
  *
- * 带延时的路径上，一个 SWCLK 周期耗时 a + b·N 个 CPU 周期，N 是每个半周期的延时循环
- * 次数（一个周期有两个半周期，所以 b 是两次延时循环的耗时）；无延时路径每个 SWCLK
- * 周期耗时 c 个 CPU 周期。
- * On the delayed path one SWCLK period costs a + b·N CPU cycles, where N is the
- * delay-loop count per half period (a period has two half periods, so b is the cost
- * of two delay iterations); the path without delay costs c CPU cycles per period.
- *
- * 延时循环是所用时基类的 BusyLoop()，b 由它决定，所以一组参数只对标定时用的那个时基类
- * 有效。
- * The delay loop is the BusyLoop() of the timebase class in use and determines b, so a
- * set of parameters is valid only for the timebase class it was calibrated with.
- *
- * 标定：固定几个 N，分别测出读数据相、写数据相和请求字节每个 SWCLK 周期的 CPU
- * 周期数，按 a + b·N 对各路径一起拟合，得到 a 和 b 的典型值；c 是 N = 0 时各路径每周期
- * 周期数的典型值。SetClockHz 只在无延时路径不超速时用它，否则在 N >= 1 中取周期数最接近
- * 请求周期的档位，所以实际时钟与请求值相差不超过半档（b / 2），可能略快也可能略慢。
- * Calibration: fix a few N and measure the CPU cycles per SWCLK period of the read data
- * phase, the write data phase and the request byte; fit a + b·N over all paths together
- * for the typical a and b, and take c as the typical cycles per period of the paths at
- * N = 0. SetClockHz takes the path without delay only when it does not overshoot;
- * otherwise it picks, among N >= 1, the step whose cycles per period are closest to the
- * requested period, so the clock is within half a step (b / 2) of the request, slightly
- * faster or slightly slower.
- *
- * 默认值是保守值（每次延时循环和每个周期 1 个 CPU 周期，截距 0）：未标定的平台上
- * 实际时钟通常明显慢于请求值。
- * The defaults are conservative (one CPU cycle per delay iteration and per period,
- * zero intercept): on an uncalibrated platform the clock is usually much slower than
- * requested.
- *
- * 参数以周期数给出，可以带小数，例如 `SwdGpioTiming{9.0f, 16.9f, 11.4f}`。构造函数只在
- * 编译期求值，把它们换算成整数保存，运行时只有整数运算，不引入浮点库。
- * The parameters are given in cycles and may have a fraction, for example
- * `SwdGpioTiming{9.0f, 16.9f, 11.4f}`. The constructor is evaluated at compile time only
- * and stores them as integers, so the run time is integer-only and pulls in no
- * floating-point helpers.
+ * 带延时路径每个 SWCLK 周期耗时 a + b·N 个 CPU 周期（N 为每半周期延时循环次数），
+ * 无延时路径为 c 个。b 由所用时基类的 BusyLoop() 决定，参数只对标定时的时基类有效。
+ * 默认值保守（b = 2, a = 0, c = 1），未标定平台实际时钟通常明显慢于请求值。
+ * 构造函数仅编译期求值，参数可带小数，如 `SwdGpioTiming{9.0f, 16.9f, 11.4f}`。
+ * A delayed SWCLK period costs a + b·N CPU cycles (N = delay-loop count per half
+ * period); the undelayed path costs c. b depends on the timebase BusyLoop(), so a
+ * parameter set is valid only for the timebase it was calibrated with. Defaults are
+ * conservative (b = 2, a = 0, c = 1): an uncalibrated platform runs well below the
+ * requested clock. The constructor is consteval; fractions are allowed, e.g.
+ * `SwdGpioTiming{9.0f, 16.9f, 11.4f}`.
  */
 class SwdGpioTiming
 {
@@ -88,14 +62,10 @@ class SwdGpioTiming
   /**
    * @brief 每个半周期的延时循环次数 / Delay-loop count per half period.
    *
-   * f >= f_cpu / c 时返回 0：无延时路径不会快于请求值。否则在 N >= 1（每周期 a + b·N）
-   * 中取每周期周期数最接近 f_cpu / f 的一档，两档一样近时取较慢的一档。无延时路径与
-   * N = 1 之间的间隔可能大于一档，所以只在它不超速时才用它。
-   * Returns 0 when f >= f_cpu / c: the path without delay is then never faster than
-   * requested. Otherwise, among N >= 1 (a + b·N per period), the one whose cycles per
-   * period are closest to f_cpu / f wins, and of two equally close ones the slower. The
-   * gap between the path without delay and N = 1 can be wider than a step, so that path
-   * is used only when it does not overshoot.
+   * f >= f_cpu / c 时返回 0（无延时路径不超速）；否则取 N >= 1 中最接近请求周期的
+   * 一档，同样近时取较慢者。
+   * Returns 0 when f >= f_cpu / c (undelayed path does not overshoot); otherwise the
+   * N >= 1 step closest to the requested period, the slower one on a tie.
    *
    * @param cpu_hz CPU 主频（Hz），0 时返回 0 / CPU clock (Hz); 0 returns 0.
    * @param hz 请求的 SWCLK 频率（Hz） / Requested SWCLK frequency (Hz).
@@ -191,17 +161,10 @@ class SwdGpioTiming
  *
  * @note 推荐外围电路：SWCLK/SWDIO 均串联 33Ω 限流电阻，SWDIO 端接 10k 上拉电阻。
  *       Recommended circuit: 33Ω series resistors on SWCLK/SWDIO, 10k pull-up on SWDIO.
- * @note 裸线（没有串联电阻）上默认的 GPIO 驱动强度会产生振铃，
- *       引起 SWD 错误；驱动强度由 BSP 设置，本类不改。
- *       快速 bit-bang 时还要注意：有些芯片上 SWDIO 改成输出后
- *       要等若干个 CPU 周期才生效（外设寄存器经较慢的总线写入），
- *       GpioType 的 SetConfig 需要把这段时间算进去。
- *       On bare wires (no series resistors) the default GPIO drive strength
- *       rings and causes SWD errors; the drive strength is set by the BSP and
- *       not changed here. For fast bit-banging also note that on some chips
- *       SWDIO takes a number of CPU cycles to become an output after the change
- *       (the peripheral register is written over a slower bus), and the
- *       GpioType's SetConfig has to account for it.
+ * @note 驱动强度由 BSP 设置，本类不改；部分芯片 SWDIO 切为输出需若干 CPU 周期才生效，
+ *       GpioType::SetConfig 需计入。
+ *       Drive strength is set by the BSP, not here; on some chips SWDIO needs several
+ *       CPU cycles to become an output, which GpioType::SetConfig must account for.
  */
 template <typename SwclkGpioType, typename SwdioGpioType,
           SwdIoDriveMode IO_DRIVE_MODE = SwdIoDriveMode::PUSH_PULL,
@@ -322,9 +285,7 @@ class SwdGeneralGPIO final : public Swd
   ErrorCode Transfer(const SwdProtocol::Request& req,
                      SwdProtocol::Response& resp) override
   {
-    // 每个入口只选一次路径，位级代码里不再判断延时次数是否为 0。
-    // Each entry point picks the path once; the bit-level code no longer checks whether
-    // the delay count is zero.
+    // 每个入口只选一次路径 / Each entry point picks the path once.
     return Delayed() ? TransferImpl<true>(req, resp) : TransferImpl<false>(req, resp);
   }
 
@@ -478,11 +439,9 @@ class SwdGeneralGPIO final : public Swd
   /// 0 only for the path without delay.
   bool Delayed() const { return half_period_loops_ != 0u; }
 
-  // 位级辅助函数以 DELAYED 区分有无延时，同一份源码生成两条路径。它们强制内联：按体积
-  // 优化时编译器可能不内联，每一位就变成一次函数调用。
-  // The bit-level helpers take DELAYED, so one source yields both paths. They are forced
-  // inline: when optimising for size a compiler may keep them out of line, and every bit
-  // then becomes a call.
+  // 位级辅助函数以 DELAYED 区分两条路径，强制内联以免 -Os 下每位变成函数调用。
+  // Bit-level helpers take DELAYED for both paths; forced inline so -Os does not turn
+  // every bit into a call.
   /// 带延时的路径上忙等半个 SWCLK 周期，无延时路径上为空
   /// Busy-waits for half an SWCLK period on the delayed path; empty on the other.
   template <bool DELAYED>
@@ -514,12 +473,9 @@ class SwdGeneralGPIO final : public Swd
     GenOneClk<DELAYED>();
   }
 
-  // 按字节收发的函数都展开成 8 位，不留逐位循环：循环的跳转目标落在哪里随代码布局变化，
-  // 取指需要等待的平台上每一位的耗时会跟着变，同一份源码换个位置就快慢不同。
-  // The byte functions are unrolled into 8 bits with no per-bit loop: where a loop's
-  // branch target lands moves with the code layout, and on platforms whose instruction
-  // fetch has wait states the time per bit moves with it, so the same source would run at
-  // different speeds depending on where it is placed.
+  // 字节收发展开成 8 位、无逐位循环：避免取指有等待周期的平台上耗时随代码布局变化。
+  // Byte functions are unrolled to 8 bits with no loop, so per-bit time does not vary
+  // with code layout on platforms with instruction-fetch wait states.
   /// 输出一个字节，LSB 在先 / Sends one byte, LSB first.
   template <bool DELAYED>
   inline void WriteByteLSB(uint8_t b)
@@ -596,9 +552,8 @@ class SwdGeneralGPIO final : public Swd
   void IdleClocksImpl(uint32_t cycles)
   {
     // CMSIS-DAP 空闲周期插入 / CMSIS-DAP idle cycles insertion.
-    // 空闲周期里 SWDIO 驱动为低：高电平会被目标当成起始位，下一个请求就对不齐。
-    // SWDIO is driven low during the idle cycles: a high level is taken by the target as
-    // a start bit and the next request would be misaligned.
+    // 空闲时 SWDIO 驱动为低，高电平会被目标当成起始位。
+    // SWDIO is driven low while idle; a high level would be taken as a start bit.
     (void)SetSwdioDriveMode();
     swdio_.Write(false);
 
@@ -625,10 +580,6 @@ class SwdGeneralGPIO final : public Swd
       const bool bit = (((data_lsb_first[i / 8u] >> (i & 7u)) & 0x01u) != 0u);
       swdio_.Write(bit);
 
-      // 匹配 DAP_Transfer 请求路径：每个 bit 只产生一个完整低-高时钟周期，
-      // 不在每 bit 末尾额外插入无定时低脉冲。
-      // Match the DAP_Transfer request path: one bit owns one complete
-      // low-high clock cycle. Do not add an un-timed low pulse after every bit.
       GenOneClk<DELAYED>();
     }
     swclk_.Write(false);
@@ -741,11 +692,9 @@ class SwdGeneralGPIO final : public Swd
       const bool parity_bit = (Parity32(data) & 0x1u) != 0u;
       WriteBit<DELAYED>(parity_bit);
 
-      // 写数据相之后 SWDIO 保持低电平再补几个时钟，让目标完成（可能是 posted 的）写入，
-      // 否则同一批次里紧随 AP 写的下一个请求会在错误的相位采到 ACK。
-      // After a write data phase SWDIO stays low for a few more clocks so the target can
-      // complete a (possibly posted) write; otherwise the request that follows an AP
-      // write in the same batch samples its ACK at the wrong phase.
+      // 写数据相后 SWDIO 保持低并补时钟，让目标完成 posted 写入，否则后续 ACK 相位错。
+      // Extra clocks with SWDIO low let the target finish a posted write; otherwise
+      // the next request samples its ACK at the wrong phase.
       swdio_.Write(false);
       for (uint32_t k = 0; k < WRITE_TRAILING_IDLE_CLOCKS; ++k)
       {

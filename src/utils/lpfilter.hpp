@@ -82,9 +82,7 @@ class LPFilter
     param_ = param;
   }
 
-  /**
-   * @brief 返回当前参数。Returns the current parameters.
-   */
+  /// @brief 返回当前参数 / Return current parameters
   const Param& GetParam() const { return param_; }
 
   /**
@@ -125,10 +123,8 @@ class LPFilter
     return dt / (param_.time_constant + dt);
   }
 
-  /**
-   * @brief 重置滤波器状态，下一次更新重新吸收样本。
-   *        Resets the filter state so that the next update absorbs its sample.
-   */
+  /// @brief 重置滤波器状态，下一次更新重新吸收样本 / Reset state so next Update absorbs
+  /// sample
   void Reset()
   {
     ZeroState(state_);
@@ -164,15 +160,11 @@ class LPFilter
     return state_;
   }
 
-  /**
-   * @brief 返回当前状态（首次 Update 前或 Reset 后为零值）。
-   *        Returns the current state (zero before the first Update or after Reset).
-   */
+  /// @brief 返回当前状态（首次 Update 前或 Reset 后为零） / Return current state (0
+  /// before first Update or after Reset)
   const T& State() const { return state_; }
 
-  /**
-   * @brief 返回是否已吸收过首样本。Returns whether the first sample has been absorbed.
-   */
+  /// @brief 返回是否已吸收过首样本 / Return whether first sample has been absorbed
   bool IsInitialized() const { return initialized_; }
 
  private:

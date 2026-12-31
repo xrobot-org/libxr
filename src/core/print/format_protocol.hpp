@@ -91,66 +91,37 @@
 
 namespace LibXR::Print::Config
 {
-/**
- * @brief 启用有符号与无符号十进制整数转换 / Enables signed and unsigned decimal integer
- * conversions.
- */
+/// @brief 启用有符号/无符号十进制整数转换 / Enable signed/unsigned decimal integers
 inline constexpr bool ENABLE_INTEGER = LIBXR_PRINT_ENABLE_INTEGER;
-/**
- * @brief 启用字符与字符串转换 / Enables character and string conversions.
- */
+/// @brief 启用字符与字符串转换 / Enable character and string conversions
 inline constexpr bool ENABLE_TEXT = LIBXR_PRINT_ENABLE_TEXT;
-/**
- * @brief 启用指针转换 / Enables pointer conversions.
- */
+/// @brief 启用指针转换 / Enable pointer conversions
 inline constexpr bool ENABLE_POINTER = LIBXR_PRINT_ENABLE_POINTER;
-/**
- * @brief 所有浮点转换的总开关 / Master switch for all floating-point conversions.
- */
+/// @brief 浮点转换总开关 / Master switch for floating-point conversions
 inline constexpr bool ENABLE_FLOAT = LIBXR_PRINT_ENABLE_FLOAT;
 
-/**
- * @brief 在整数功能开启时启用二进制、八进制和十六进制转换 / Enables binary, octal, and
- * hexadecimal integer conversions when integers are enabled.
- */
+/// @brief 整数启用时启用 2/8/16 进制转换 / Enable base 2/8/16 integers when enabled
 inline constexpr bool ENABLE_INTEGER_BASE8_16 =
     ENABLE_INTEGER && LIBXR_PRINT_INTEGER_ENABLE_BASE8_16;
-/**
- * @brief 在整数功能开启时启用 64 位整数格式化族 / Enables 64-bit integer formatting
- * families when integers are enabled.
- */
+/// @brief 整数启用时启用 64 位整数 / Enable 64-bit integer families when enabled
 inline constexpr bool ENABLE_INTEGER_64BIT =
     ENABLE_INTEGER && LIBXR_PRINT_INTEGER_ENABLE_64BIT;
 
-/**
- * @brief 在浮点功能开启时启用 %f / %F / Enables %f / %F when floating-point support is
- * enabled.
- */
+/// @brief 浮点启用时启用 %f / %F / Enable %f / %F when float is enabled
 inline constexpr bool ENABLE_FLOAT_FIXED = ENABLE_FLOAT && LIBXR_PRINT_FLOAT_ENABLE_FIXED;
 /**
- * @brief 在浮点功能开启时启用基于 double 的默认浮点格式化 / Enables double-backed default
- * float formatting when floating-point support is enabled.
- * @note 关闭时仍接受 double 输入，但会按 F32 降精度格式化 / When disabled, double input
- * remains accepted but is formatted at reduced F32 precision
+ * @brief 启用基于 double 的浮点格式化（关闭时仍接受 double 但按 F32 降精度输出） /
+ *        Enable double-backed float formatting (when off, double formats as F32)
  */
 inline constexpr bool ENABLE_FLOAT_DOUBLE =
     ENABLE_FLOAT && LIBXR_PRINT_FLOAT_ENABLE_DOUBLE;
-/**
- * @brief 在浮点功能开启时启用 %e / %E / Enables %e / %E when floating-point support is
- * enabled.
- */
+/// @brief 浮点启用时启用 %e / %E / Enable %e / %E when float is enabled
 inline constexpr bool ENABLE_FLOAT_SCIENTIFIC =
     ENABLE_FLOAT && LIBXR_PRINT_FLOAT_ENABLE_SCIENTIFIC;
-/**
- * @brief 在浮点功能开启时启用 %g / %G / Enables %g / %G when floating-point support is
- * enabled.
- */
+/// @brief 浮点启用时启用 %g / %G / Enable %g / %G when float is enabled
 inline constexpr bool ENABLE_FLOAT_GENERAL =
     ENABLE_FLOAT && LIBXR_PRINT_FLOAT_ENABLE_GENERAL;
-/**
- * @brief 在浮点功能开启时启用 L 长度修饰 / Enables the L floating-point length modifier
- * when floating-point support is enabled.
- */
+/// @brief 启用 L 长度修饰 / Enable L floating-point length modifier
 inline constexpr bool ENABLE_FLOAT_LONG_DOUBLE =
     ENABLE_FLOAT_DOUBLE && LIBXR_PRINT_FLOAT_ENABLE_LONG_DOUBLE;
 static_assert(LIBXR_PRINT_FLOAT_MAX_PRECISION <=
@@ -159,36 +130,20 @@ static_assert(LIBXR_PRINT_FLOAT_MAX_PRECISION <=
               "and stay below the unspecified-precision sentinel");
 static_assert(LIBXR_PRINT_FLOAT_MAX_INTEGER_DIGITS > 0,
               "LibXR::Print: LIBXR_PRINT_FLOAT_MAX_INTEGER_DIGITS must be positive");
-/**
- * @brief 前端接受的浮点显式精度上限 / Maximum explicit float precision accepted by the
- * frontend.
- */
+/// @brief 前端接受的浮点显式精度上限 / Max explicit float precision
 inline constexpr uint8_t MAX_FLOAT_PRECISION =
     static_cast<uint8_t>(LIBXR_PRINT_FLOAT_MAX_PRECISION);
-/**
- * @brief 定点浮点格式接受的整数位数上限 / Maximum integer-digit count accepted by fixed
- * float formatting.
- */
+/// @brief 定点浮点整数位数上限 / Max integer digits for fixed float formatting
 inline constexpr size_t MAX_FLOAT_INTEGER_DIGITS =
     static_cast<size_t>(LIBXR_PRINT_FLOAT_MAX_INTEGER_DIGITS);
 
-/**
- * @brief 启用常量字段宽度解析 / Enables constant field width parsing.
- */
+/// @brief 启用常量字段宽度解析 / Enable constant field width parsing
 inline constexpr bool ENABLE_WIDTH = LIBXR_PRINT_ENABLE_WIDTH;
-/**
- * @brief 启用常量精度解析 / Enables constant precision parsing.
- */
+/// @brief 启用常量精度解析 / Enable constant precision parsing
 inline constexpr bool ENABLE_PRECISION = LIBXR_PRINT_ENABLE_PRECISION;
-/**
- * @brief 启用备用格式语法，例如用于整数前缀和浮点保留小数点的 # / Enables alternate-form
- * syntax such as # for integer prefixes and float decimal-point retention.
- */
+/// @brief 启用备用格式语法 (#) / Enable alternate-form syntax (#)
 inline constexpr bool ENABLE_ALTERNATE = LIBXR_PRINT_ENABLE_ALTERNATE;
-/**
- * @brief 启用源级显式参数索引，例如 printf 的 n$ 和 format 的 {1} / Enables source-level
- * explicit argument indexing such as printf n$ and format {1}.
- */
+/// @brief 启用显式参数索引（n$ / {1}） / Enable explicit argument indexing (n$ / {1})
 inline constexpr bool ENABLE_EXPLICIT_ARGUMENT_INDEXING =
     LIBXR_PRINT_ENABLE_EXPLICIT_ARGUMENT_INDEXING;
 
@@ -471,49 +426,27 @@ enum class FormatProfile : uint32_t
 
 };
 
-/**
- * @brief 合并两组 profile 位 / Combine two profile bit sets
- * @param left 左侧 profile 位集合 / Left profile bit set
- * @param right 右侧 profile 位集合 / Right profile bit set
- * @return 合并后的 profile 位集合 / Returns the merged profile bit set
- */
+/// @brief 合并两组 profile 位 / Combine two profile bit sets
 [[nodiscard]] constexpr FormatProfile operator|(FormatProfile left, FormatProfile right)
 {
   return static_cast<FormatProfile>(static_cast<uint32_t>(left) |
                                     static_cast<uint32_t>(right));
 }
 
-/**
- * @brief 将一组 profile 位累加到另一组 / Accumulate one profile bit set into another
- * @param left 累加目标 / Accumulation target
- * @param right 待并入的 profile 位 / Profile bits to merge in
- * @return 并入 `right` 后的 `left` / Returns `left` after merging `right`
- */
+/// @brief 累加 profile 位 / Accumulate profile bits
 constexpr FormatProfile& operator|=(FormatProfile& left, FormatProfile right)
 {
   left = left | right;
   return left;
 }
 
-/**
- * @brief 判断某个 profile 位是否存在 / Test whether one profile bit is present
- * @param profile 待检查的 profile 位集合 / Profile bit set to inspect
- * @param bit 待测试的单个 profile 位 / Single profile bit to test
- * @return `profile` 中存在 `bit` 时返回 `true`，否则返回 `false` / Returns `true` when
- * `bit` is present in `profile`, otherwise `false`
- */
+/// @brief 检查 profile 位是否置位 / Test whether profile bit is set
 [[nodiscard]] constexpr bool HasProfile(FormatProfile profile, FormatProfile bit)
 {
   return (static_cast<uint32_t>(profile) & static_cast<uint32_t>(bit)) != 0;
 }
 
-/**
- * @brief 返回一个通用字段语义类型对应的精确 profile 位 / Return the precise profile bit
- * for one generic-field semantic type
- * @param type 通用字段携带的语义类型 / Semantic type carried by the generic field
- * @return 对应的精确 profile 位；非通用值类型返回 `None` / The precise profile bit, or
- * `None` for non-value semantic types
- */
+/// @brief 返回通用字段语义类型对应的 profile 位 / Map generic FormatType to profile bit
 [[nodiscard]] constexpr FormatProfile GenericProfileFor(FormatType type)
 {
   auto value = static_cast<uint8_t>(type);
@@ -595,16 +528,7 @@ struct FormatField
   uint8_t precision = 0xFF;  ///< 已解析精度，或未指定 / parsed precision, or unspecified
 };
 
-/**
- * @brief 返回一个运行期已打包参数会占多少字节 / Returns how many bytes one packed
- * runtime argument occupies.
- *
- * 这里回答的是“一个参数打包后有多大”，不是“某条操作码记录有多长”。
- * This answers "how big is one packed argument", not "how long is one opcode".
- * @param pack 待检查的打包存储类型 / Packed storage kind to inspect.
- * @return 返回该存储类型下单个已打包参数的字节数。
- *         Returns the byte size of one packed argument in this storage kind.
- */
+/// @brief 返回运行期已打包参数占用的字节数 / Return byte size of one packed argument
 [[nodiscard]] constexpr size_t FormatArgumentBytes(FormatPackKind pack)
 {
   switch (pack)

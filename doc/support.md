@@ -32,8 +32,8 @@
 
 ## STM32 Support
 
-| `Peripheral` | STM32F0/F1/F4/G0/G4/H7 | STM32L0/L1/L4 |
-| ------------ | ---------------------- | ------------- |
+| `Peripheral` | STM32F0/F1/F3/F4/G0/G4/H5/H7 | STM32L0/L1/L4 |
+| ------------ | ---------------------------- | ------------- |
 | POWER | ✅ | ⚙️ |
 | GPIO | ✅ | ⚙️ |
 | FLASH | ✅ | ⚙️ |
@@ -118,13 +118,13 @@
 | ADC | ❌ |
 | DAC | ❌ |
 | PWM | ✅ |
-| USB-DEVICE | ❌ |
+| USB-DEVICE | ✅ |
 | WDG | ❌ |
 
 ## MSPM0 Support
 
-| `Peripheral` | MSPM0G3507 |
-| ------------ | ---------- |
+| `Peripheral` | MSPM0G3507/MSPM0G3519 |
+| ------------ | --------------------- |
 | POWER | ❌ |
 | GPIO | ✅ |
 | FLASH | ❌ |

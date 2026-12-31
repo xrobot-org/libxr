@@ -70,15 +70,11 @@ inline constexpr size_t CACHE_LINE_SIZE = HW_CACHE_LINE_SIZE;
 /// \brief 平台自然对齐大小 / Native platform alignment size
 inline constexpr size_t ALIGN_SIZE = sizeof(void*);
 
-/**
- * @brief 指向非静态数据成员的成员指针 / Pointer to a non-static data member
- */
+/// @brief 指向非静态数据成员的成员指针 / Pointer to non-static data member
 template <typename OwnerType, typename MemberType>
 concept MemberObjectPointer = std::is_member_object_pointer_v<MemberType OwnerType::*>;
 
-/**
- * @brief 具有公共类型且可比较大小的类型对 / Type pair with a common type and ordering
- */
+/// @brief 具有公共类型且可比较大小的类型对 / Type pair with common type and ordering
 template <typename LeftType, typename RightType>
 concept CommonOrdered = std::common_with<LeftType, RightType> &&
                         requires(const LeftType& left, const RightType& right) {
@@ -86,13 +82,7 @@ concept CommonOrdered = std::common_with<LeftType, RightType> &&
                           { left > right } -> std::convertible_to<bool>;
                         };
 
-/**
- * @brief 计算成员在宿主对象中的偏移量
- *        Computes the offset of a member within the owning object
- * @param member 指向成员的成员指针，如 `&Type::member` / Member pointer such as
- * `&Type::member`
- * @return 成员偏移量 / Member offset
- */
+/// @brief 计算成员在宿主对象中的字节偏移量 / Compute member byte offset within owner
 template <typename OwnerType, typename MemberType>
   requires MemberObjectPointer<OwnerType, MemberType>
 [[nodiscard]] inline size_t OffsetOf(MemberType OwnerType::* member) noexcept
@@ -101,14 +91,7 @@ template <typename OwnerType, typename MemberType>
       &(reinterpret_cast<const volatile OwnerType*>(0)->*member));
 }
 
-/**
- * @brief 通过成员指针恢复其所属对象指针
- *        Recover the owning object pointer from a member pointer
- * @param ptr 指向成员的指针 / Pointer to the member
- * @param member 指向成员的成员指针，如 `&Type::member` / Member pointer such as
- * `&Type::member`
- * @return 所属对象指针 / Pointer to the owning object
- */
+/// @brief 通过成员指针恢复所属对象指针 / Recover owning object pointer from member
 template <typename OwnerType, typename MemberType>
   requires MemberObjectPointer<OwnerType, MemberType>
 [[nodiscard]] inline OwnerType* ContainerOf(MemberType* ptr,
@@ -118,14 +101,7 @@ template <typename OwnerType, typename MemberType>
                                       OffsetOf(member));
 }
 
-/**
- * @brief 通过常量成员指针恢复其所属常量对象指针
- *        Recover the owning const object pointer from a const member pointer
- * @param ptr 指向常量成员的指针 / Pointer to the const member
- * @param member 指向成员的成员指针，如 `&Type::member` / Member pointer such as
- * `&Type::member`
- * @return 所属常量对象指针 / Pointer to the owning const object
- */
+/// @brief 通过常量成员指针恢复所属常量对象指针 / Recover owning const object pointer
 template <typename OwnerType, typename MemberType>
   requires MemberObjectPointer<OwnerType, MemberType>
 [[nodiscard]] inline const OwnerType* ContainerOf(const MemberType* ptr,
@@ -135,10 +111,7 @@ template <typename OwnerType, typename MemberType>
                                             OffsetOf(member));
 }
 
-/**
- * @enum ErrorCode
- * @brief 定义错误码枚举 / Defines an enumeration for error codes
- */
+/// @brief 通用错误码 / Common error codes
 enum class ErrorCode : int8_t
 {
   PENDING = 1,         ///< 等待中 / Pending
@@ -369,14 +342,7 @@ extern "C" void libxr_fatal_error_and_print(const char* file, uint32_t line, boo
 
 namespace LibXR
 {
-/**
- * @brief 计算两个数的最大值 / Computes the maximum of two numbers
- * @tparam LeftType 第一个数的类型 / Type of the first number
- * @tparam RightType 第二个数的类型 / Type of the second number
- * @param a 第一个数 / First number
- * @param b 第二个数 / Second number
- * @return 两数中的较大值 / The larger of the two numbers
- */
+/// @brief 返回两数中的较大值 / Return the larger of two values
 template <typename LeftType, typename RightType>
   requires CommonOrdered<LeftType, RightType>
 constexpr auto max(LeftType a, RightType b) -> std::common_type_t<LeftType, RightType>
@@ -384,14 +350,7 @@ constexpr auto max(LeftType a, RightType b) -> std::common_type_t<LeftType, Righ
   return (a > b) ? a : b;
 }
 
-/**
- * @brief 计算两个数的最小值 / Computes the minimum of two numbers
- * @tparam LeftType 第一个数的类型 / Type of the first number
- * @tparam RightType 第二个数的类型 / Type of the second number
- * @param a 第一个数 / First number
- * @param b 第二个数 / Second number
- * @return 两数中的较小值 / The smaller of the two numbers
- */
+/// @brief 返回两数中的较小值 / Return the smaller of two values
 template <typename LeftType, typename RightType>
   requires CommonOrdered<LeftType, RightType>
 constexpr auto min(LeftType a, RightType b) -> std::common_type_t<LeftType, RightType>

@@ -1,24 +1,11 @@
 #pragma once
 
-/**
- * @brief brace 前端里处理 bool、整数、字符、字符串与指针参数字段的辅助函数 /
- * Brace-frontend helpers for fields that point to bool, integer, character, string, and
- * pointer arguments
- */
+/// brace 前端 bool/整数/字符/字符串/指针字段辅助 / Brace-frontend non-float field helpers
 namespace ArgumentResolution
 {
 
-/**
- * @brief 针对整数类参数解析一个已解析的 brace 字段 / Resolve one parsed brace field for
- * an integer-like argument
- * @param parsed 已解析的 brace 字段 / Parsed brace field
- * @param signed_decimal 选中的参数是否按有符号十进制族处理 / Whether the selected
- * argument should be treated as a signed decimal family
- * @param uses_64bit_storage 选中的参数是否需要 64 位打包存储 / Whether the selected
- * argument requires 64-bit packed storage
- * @return 返回解析后的共享字段；不匹配时返回首个类型错误 / Returns the resolved shared
- * field, or the first type-mismatch error
- */
+/// 针对整数类参数解析 brace 字段 / Resolve parsed brace field for an integer-like
+/// argument
 [[nodiscard]] consteval ResolvedField ResolveIntegerField(const ParsedField& parsed,
                                                           bool signed_decimal,
                                                           bool uses_64bit_storage)
@@ -111,13 +98,7 @@ namespace ArgumentResolution
   }
 }
 
-/**
- * @brief 针对 bool 参数解析一个已解析的 brace 字段 / Resolve one parsed brace field for a
- * bool argument
- * @param parsed 已解析的 brace 字段 / Parsed brace field
- * @return 返回解析后的共享字段；不匹配时返回首个类型错误 / Returns the resolved shared
- * field, or the first type-mismatch error
- */
+/// 针对 bool 参数解析 brace 字段 / Resolve parsed brace field for a bool argument
 [[nodiscard]] consteval ResolvedField ResolveBoolField(const ParsedField& parsed)
 {
   if (parsed.presentation == 0)
@@ -127,13 +108,7 @@ namespace ArgumentResolution
   return ResolveIntegerField(parsed, false, false);
 }
 
-/**
- * @brief 针对字符参数解析一个已解析的 brace 字段 / Resolve one parsed brace field for a
- * character argument
- * @param parsed 已解析的 brace 字段 / Parsed brace field
- * @return 返回解析后的共享字段；不匹配时返回首个类型错误 / Returns the resolved shared
- * field, or the first type-mismatch error
- */
+/// 针对字符参数解析 brace 字段 / Resolve parsed brace field for a character argument
 [[nodiscard]] consteval ResolvedField ResolveCharacterField(const ParsedField& parsed)
 {
   if (parsed.presentation != 0 && parsed.presentation != 'c')
@@ -160,13 +135,8 @@ namespace ArgumentResolution
       .field = MakeField(adjusted, FormatType::CHARACTER, FormatPackKind::CHARACTER)};
 }
 
-/**
- * @brief 针对字符串类参数解析一个已解析的 brace 字段 / Resolve one parsed brace field for
- * a string-like argument
- * @param parsed 已解析的 brace 字段 / Parsed brace field
- * @return 返回解析后的共享字段；不匹配时返回首个类型错误 / Returns the resolved shared
- * field, or the first type-mismatch error
- */
+/// 针对字符串类参数解析 brace 字段 / Resolve parsed brace field for a string-like
+/// argument
 [[nodiscard]] consteval ResolvedField ResolveStringField(const ParsedField& parsed)
 {
   if (parsed.presentation != 0 && parsed.presentation != 's')
@@ -192,13 +162,7 @@ namespace ArgumentResolution
       .field = MakeField(adjusted, FormatType::STRING, FormatPackKind::STRING_VIEW)};
 }
 
-/**
- * @brief 针对指针类参数解析一个已解析的 brace 字段 / Resolve one parsed brace field for a
- * pointer-like argument
- * @param parsed 已解析的 brace 字段 / Parsed brace field
- * @return 返回解析后的共享字段；不匹配时返回首个类型错误 / Returns the resolved shared
- * field, or the first type-mismatch error
- */
+/// 针对指针类参数解析 brace 字段 / Resolve parsed brace field for a pointer-like argument
 [[nodiscard]] consteval ResolvedField ResolvePointerField(const ParsedField& parsed)
 {
   if (parsed.presentation != 0 && parsed.presentation != 'p')

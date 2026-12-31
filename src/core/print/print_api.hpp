@@ -34,18 +34,8 @@ namespace LibXR::Print
  * SNPrintf() 保持同样的契约 / SNPrintf() keeps the same contract.
  */
 
-/**
- * @brief 将编译后的格式写入输出端 / Write one compiled format into a sink
- * @tparam Sink 输出端类型，需满足 `OutputSink` / Sink type satisfying `OutputSink`
- * @tparam Format 编译格式类型，需满足 `CompiledFormat` / Compiled format type satisfying
- * `CompiledFormat`
- * @tparam Args 调用点实参类型列表 / Call-site argument types
- * @param sink 输出端 / Destination sink
- * @param format 编译后的格式对象 / Compiled format object
- * @param args 参与本次格式化的调用点实参 / Call-site arguments used for this formatting
- * pass
- * @return 仅返回 sink 写入状态 / Returns only the sink write status
- */
+/// @brief 将编译后的格式写入输出端（只返回 sink 写入状态） / Write compiled
+/// format to sink (returns sink status only)
 template <typename Sink, typename Format, typename... Args>
   requires OutputSink<Sink> && CompiledFormat<std::remove_cvref_t<Format>>
 [[nodiscard]] inline ErrorCode Write(Sink& sink, const Format& format, Args&&... args)
@@ -55,35 +45,14 @@ template <typename Sink, typename Format, typename... Args>
       sink, format, std::forward<Args>(args)...);
 }
 
-/**
- * @brief 面向用户的便捷包装：将一份编译格式写入一个输出端 / Public convenience wrapper
- * that writes one compiled format into one sink
- * @tparam Sink 输出端类型，需满足 `OutputSink` / Sink type satisfying `OutputSink`
- * @tparam Format 编译格式类型 / Compiled format type
- * @tparam Args 调用点实参类型列表 / Call-site argument types
- * @param sink 输出端 / Destination sink
- * @param format 编译后的格式对象 / Compiled format object
- * @param args 参与本次格式化的调用点实参 / Call-site arguments used for this formatting
- * pass
- * @return 仅返回 sink 写入状态 / Returns only the sink write status
- */
+/// @brief 将编译格式写入输出端 / Write compiled format to sink
 template <OutputSink Sink, typename Format, typename... Args>
 [[nodiscard]] inline ErrorCode FormatTo(Sink& sink, const Format& format, Args&&... args)
 {
   return Write(sink, format, std::forward<Args>(args)...);
 }
 
-/**
- * @brief 将一条 brace 风格字面量直接写入一个输出端 / Write one brace-style literal
- * directly into one sink
- * @tparam Source brace 风格格式串字面量 / Brace-style format literal
- * @tparam Sink 输出端类型，需满足 `OutputSink` / Sink type satisfying `OutputSink`
- * @tparam Args 调用点实参类型列表 / Call-site argument types
- * @param sink 输出端 / Destination sink
- * @param args 参与本次格式化的调用点实参 / Call-site arguments used for this formatting
- * pass
- * @return 仅返回 sink 写入状态 / Returns only the sink write status
- */
+/// @brief 将编译期 brace 字面量写入输出端 / Write compile-time brace literal to sink
 template <Text Source, OutputSink Sink, typename... Args>
 [[nodiscard]] inline ErrorCode FormatTo(Sink& sink, Args&&... args)
 {
@@ -91,17 +60,7 @@ template <Text Source, OutputSink Sink, typename... Args>
   return FormatTo(sink, FORMAT, std::forward<Args>(args)...);
 }
 
-/**
- * @brief 将一条 printf 风格字面量直接写入一个输出端 / Write one printf-style literal
- * directly into one sink
- * @tparam Source printf 风格格式串字面量 / Printf-style format literal
- * @tparam Sink 输出端类型，需满足 `OutputSink` / Sink type satisfying `OutputSink`
- * @tparam Args 调用点实参类型列表 / Call-site argument types
- * @param sink 输出端 / Destination sink
- * @param args 参与本次格式化的调用点实参 / Call-site arguments used for this formatting
- * pass
- * @return 仅返回 sink 写入状态 / Returns only the sink write status
- */
+/// @brief 将编译期 printf 字面量写入输出端 / Write compile-time printf literal to sink
 template <Text Source, OutputSink Sink, typename... Args>
 [[nodiscard]] inline ErrorCode PrintfTo(Sink& sink, Args&&... args)
 {
@@ -110,37 +69,14 @@ template <Text Source, OutputSink Sink, typename... Args>
 }
 
 /**
- * @brief 将一份编译格式写入一个有界 char 缓冲区；当容量非零时结果始终带结尾零字节 /
- * Format one compiled format into one bounded char buffer and keep the result
- * NUL-terminated when capacity is nonzero
- * @param buffer 目标缓冲区；当 `capacity == 0` 时允许为空 / Destination buffer; may be
- * null when `capacity == 0`
- * @param capacity 目标缓冲区总容量（字节） / Total destination capacity in bytes
- * @param format 编译后的格式对象 / Compiled format object
- * @param args 参与本次格式化的调用点实参 / Call-site arguments used for this formatting
- * pass
- *
- * 返回值采用 snprintf 语义：它表示未截断时本应产生的完整字符数，
- * 不含结尾零字节。截断不算错误；真正保留到 buffer 里的长度可由
- * capacity 推导。
- * The returned size follows snprintf semantics: it is the full character count
- * that would have been produced without truncation, excluding the trailing zero
- * byte. Truncation is not an error; the retained payload length can be derived
- * from capacity.
- *
- * 当 capacity 非零时，目标缓冲区始终保持 NUL 结尾。
- * When capacity is nonzero, the destination buffer is always kept
- * NUL-terminated.
- *
- * @note `buffer` 真正最多保留 `capacity - 1` 个可见字符；最后一个字节保留给结尾零 / The
- * buffer retains at most `capacity - 1` visible characters; the last byte is reserved for
- * the trailing zero
- * @note 当 `capacity == 0` 时不会写入结尾零，返回值仍然表示完整未截断长度 / When
- * `capacity == 0`, no trailing zero is written and the return value still reports the
- * full untruncated size
- * @return 成功时返回完整格式化长度（不含结尾零字节）；运行期错误或长度超出 `int`
- * 可表示范围时返回 `-1` / Returns the full formatted size excluding the trailing zero
- * byte on success, or `-1` on runtime error or `int` overflow
+ * @brief 将编译格式格式化到有界 char 缓冲区（snprintf 语义） / Format compiled
+ *        format into bounded char buffer (snprintf semantics)
+ * @return 完整字符数（不含结尾 `\0`，截断也返回完整长度）；出错或 `int` 溢出返回 `-1` /
+ *         Full length excluding `\0` even on truncation, or `-1` on error/`int` overflow
+ * @note `capacity > 0` 时始终写入结尾 `\0`（最多保留 `capacity - 1` 个字符）；
+ *       `capacity == 0` 时 `buffer` 可为空且不写入任何字节。
+ *       Always NUL-terminates when `capacity > 0`; `buffer` may be null when
+ *       `capacity == 0`.
  */
 [[nodiscard]] inline int FormatIntoBuffer(char* buffer, size_t capacity,
                                           const auto& format, auto&&... args)
@@ -199,20 +135,8 @@ template <Text Source, OutputSink Sink, typename... Args>
   return static_cast<int>(sink.total_size);
 }
 
-/**
- * @brief 将一条 brace 风格字面量直接写入一个有界 char 缓冲区 / Format one brace-style
- * literal directly into one bounded char buffer
- * @tparam Source brace 风格格式串字面量 / Brace-style format literal
- * @tparam Args 调用点实参类型列表 / Call-site argument types
- * @param buffer 目标缓冲区；当 `capacity == 0` 时允许为空 / Destination buffer; may be
- * null when `capacity == 0`
- * @param capacity 目标缓冲区总容量（字节） / Total destination capacity in bytes
- * @param args 参与本次格式化的调用点实参 / Call-site arguments used for this formatting
- * pass
- * @return 返回完整格式化长度，不含结尾零字节；运行期错误（包括尺寸溢出）返回 `-1` /
- * Returns the full formatted size excluding the trailing zero byte, or `-1` on runtime
- * error including size overflow
- */
+/// @brief 将编译期 brace 字面量格式化到有界缓冲区（snprintf 语义） / Format
+/// compile-time brace literal into bounded buffer (snprintf semantics)
 template <Text Source, typename... Args>
 [[nodiscard]] inline int FormatIntoBuffer(char* buffer, size_t capacity, Args&&... args)
 {
@@ -220,20 +144,8 @@ template <Text Source, typename... Args>
   return FormatIntoBuffer(buffer, capacity, FORMAT, std::forward<Args>(args)...);
 }
 
-/**
- * @brief 将一条 printf 风格字面量直接写入一个有界 char 缓冲区 / Format one printf-style
- * literal directly into one bounded char buffer
- * @tparam Source printf 风格格式串字面量 / Printf-style format literal
- * @tparam Args 调用点实参类型列表 / Call-site argument types
- * @param buffer 目标缓冲区；当 `capacity == 0` 时允许为空 / Destination buffer; may be
- * null when `capacity == 0`
- * @param capacity 目标缓冲区总容量（字节） / Total destination capacity in bytes
- * @param args 参与本次格式化的调用点实参 / Call-site arguments used for this formatting
- * pass
- * @return 返回完整格式化长度，不含结尾零字节；运行期错误（包括尺寸溢出）返回 `-1` /
- * Returns the full formatted size excluding the trailing zero byte, or `-1` on runtime
- * error including size overflow
- */
+/// @brief 将编译期 printf 字面量格式化到有界缓冲区（snprintf 语义） / Format
+/// compile-time printf literal into bounded buffer (snprintf semantics)
 template <Text Source, typename... Args>
 [[nodiscard]] inline int PrintfIntoBuffer(char* buffer, size_t capacity, Args&&... args)
 {
@@ -241,26 +153,8 @@ template <Text Source, typename... Args>
   return FormatIntoBuffer(buffer, capacity, FORMAT, std::forward<Args>(args)...);
 }
 
-/**
- * @brief 基于编译格式路径实现的 snprintf 风格包装 / snprintf-style wrapper built on top
- * of the compiled-format path
- * @tparam Args 调用点实参类型列表 / Call-site argument types
- * @param buffer 目标缓冲区；当 `capacity == 0` 时允许为空 / Destination buffer; may be
- * null when `capacity == 0`
- * @param capacity 目标缓冲区总容量（字节） / Total destination capacity in bytes
- * @param format 编译后的格式对象 / Compiled format object
- * @param args 参与本次格式化的调用点实参 / Call-site arguments used for this formatting
- * pass
- *
- * 返回完整格式化长度（不含结尾零字节）；运行期错误（包括尺寸溢出）返回 -1。
- * Returns the full formatted size excluding the trailing zero byte, or -1 on
- * runtime error (including size overflow).
- * 截断不算错误，返回值仍然是完整长度。
- * Truncation is not an error and still returns the full size.
- *
- * @return 成功时返回完整格式化长度；运行期错误或长度超出 `int` 可表示范围时返回 `-1` /
- * Returns the full formatted size on success, or `-1` on runtime error or `int` overflow
- */
+/// @brief 基于编译格式的 snprintf 包装（返回完整长度或 `-1`） / snprintf wrapper over
+/// compiled format (full length or `-1`)
 [[nodiscard]] inline int SNPrintf(char* buffer, size_t capacity, const auto& format,
                                   auto&&... args)
 {
@@ -268,20 +162,8 @@ template <Text Source, typename... Args>
                           std::forward<decltype(args)>(args)...);
 }
 
-/**
- * @brief 面向一条 printf 风格字面量的 snprintf 风格包装 / snprintf-style wrapper for one
- * printf-style literal
- * @tparam Source printf 风格格式串字面量 / Printf-style format literal
- * @tparam Args 调用点实参类型列表 / Call-site argument types
- * @param buffer 目标缓冲区；当 `capacity == 0` 时允许为空 / Destination buffer; may be
- * null when `capacity == 0`
- * @param capacity 目标缓冲区总容量（字节） / Total destination capacity in bytes
- * @param args 参与本次格式化的调用点实参 / Call-site arguments used for this formatting
- * pass
- * @return 返回完整格式化长度，不含结尾零字节；运行期错误（包括尺寸溢出）返回 `-1` /
- * Returns the full formatted size excluding the trailing zero byte, or `-1` on runtime
- * error including size overflow
- */
+/// @brief 基于编译期 printf 字面量的 snprintf 包装 / snprintf wrapper for compile-time
+/// printf literal
 template <Text Source, typename... Args>
 [[nodiscard]] inline int SNPrintf(char* buffer, size_t capacity, Args&&... args)
 {

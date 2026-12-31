@@ -12,167 +12,86 @@ namespace LibXR
 {
 
 /**
- * @brief 无锁头插链表实现，用于存储和管理侵入式数据节点。
- *        Lock-free prepend-only linked list for storing and managing intrusive nodes.
- *
- * 提供无锁头插、只读查找、唯一键查找或插入，以及遍历节点的功能。
- * Provides lock-free head insertion, read-only lookup, unique-key lookup-or-insert,
- * and node traversal.
+ * @brief 无锁头插侵入式链表 / Lock-free prepend-only intrusive linked list
  */
 class LockFreeList
 {
  public:
-  /**
-   * @brief 链表基础节点，所有侵入式节点均继承自该类。
-   *        Base node for the linked list, serving as the parent for all list nodes.
-   */
+  /// @brief 侵入式链表基础节点 / Intrusive list base node
   class BaseNode
   {
    public:
-    /**
-     * @brief 默认构造未入链的基础节点。
-     *        Default-constructs an unlinked base node.
-     */
+    /// @brief 默认构造未入链节点 / Default-construct unlinked node
     constexpr BaseNode() noexcept = default;
 
-    /**
-     * @brief 用初始后继指针构造基础节点（供链表哨兵头常量初始化使用）。
-     *        Constructs a base node with an initial successor pointer (used by sentinel
-     *        head constant initialization).
-     * @param next 初始后继节点指针 / Initial successor node pointer.
-     */
+    /// @brief 用初始后继构造节点（哨兵头常量初始化用） / Construct with initial
+    /// successor (for sentinel head)
     explicit constexpr BaseNode(BaseNode* next) noexcept : next_(next) {}
 
-    /**
-     * @brief 析构函数，断言节点不会在仍挂接于链表时被销毁。
-     *        Destructor ensuring the node does not remain linked in a list.
-     */
+    /// @brief 析构时断言节点未挂接在链表中 / Assert node is unlinked on destruction
     ~BaseNode();
 
-    std::atomic<BaseNode*> next_{
-        nullptr};  ///< 指向下一个节点的原子指针 / Atomic pointer to the next node.
+    std::atomic<BaseNode*> next_{nullptr};  ///< 原子后继指针 / Atomic next pointer
   };
 
   /**
-   * @brief 数据节点模板，继承自 `BaseNode`，用于存储具体数据类型。
-   *        Template data node that inherits from `BaseNode` to store specific data types.
-   *
-   * @tparam Data 存储的数据类型。
-   *             The type of data stored.
+   * @brief 侵入式数据节点模板 / Intrusive data node template
+   * @tparam Data 存储数据类型 / Stored data type
    */
   template <typename Data>
   class Node : public BaseNode
   {
    public:
-    /**
-     * @brief 默认构造数据节点。
-     *        Default constructor for a data node.
-     */
+    /// @brief 默认构造数据节点 / Default-construct data node
     Node() : BaseNode() {}
 
-    /**
-     * @brief 使用数据值构造 `Node` 节点。
-     *        Constructs a `Node` with the given data value.
-     *
-     * @param data 要存储的数据。
-     *             The data to be stored.
-     */
+    /// @brief 按值构造数据节点 / Construct node from value
     explicit Node(const Data& data) : BaseNode(), data_(data) {}
 
-    /**
-     * @brief 通过参数列表构造节点 / Constructor initializing a node using arguments list.
-     * @tparam Args 参数类型 / Types of arguments for data initialization.
-     * @param args 数据构造参数 / Arguments used for constructing the data.
-     */
+    /// @brief 原位转发参数构造数据节点 / Construct node in-place from arguments
     template <typename... Args>
     explicit Node(Args&&... args) : BaseNode(), data_{std::forward<Args>(args)...}
     {
     }
 
-    /**
-     * @brief 赋值运算符重载，允许直接对节点赋值。
-     *        Overloaded assignment operator for assigning values to the node.
-     *
-     * @param data 赋值的数据。
-     *             The data to be assigned.
-     * @return 返回修改后的 `Node` 对象引用。
-     *         Returns a reference to the modified `Node` object.
-     */
+    /// @brief 赋值数据 / Assign stored data
     Node& operator=(const Data& data)
     {
       data_ = data;
       return *this;
     }
 
-    /**
-     * @brief 成员访问操作符，返回数据指针 / Member access operator returning data
-     * pointer
-     * @return 数据指针 / Pointer to stored data
-     */
+    /// @brief 成员访问 / Member access
     Data* operator->() noexcept { return &data_; }
 
-    /**
-     * @brief 常量成员访问操作符，返回常量数据指针 / Const member access operator
-     * returning const data pointer
-     * @return 常量数据指针 / Const pointer to stored data
-     */
+    /// @brief 只读成员访问 / Const member access
     const Data* operator->() const noexcept { return &data_; }
 
-    /**
-     * @brief 解引用操作符，返回数据引用 / Dereference operator returning data reference
-     * @return 数据引用 / Reference to stored data
-     */
+    /// @brief 解引用 / Dereference
     Data& operator*() noexcept { return data_; }
 
-    /**
-     * @brief 类型转换操作符，隐式转换为数据引用 / Conversion operator to data reference
-     * @return 数据引用 / Reference to stored data
-     */
+    /// @brief 隐式转换为数据引用 / Implicit conversion to data reference
     operator Data&() noexcept { return data_; }
 
-    Data data_;  ///< 存储的数据 / The stored data.
+    Data data_;  ///< 存储的数据 / Stored data
   };
 
-  /**
-   * @brief 常量初始化默认构造函数，将哨兵头节点后继指向自身。
-   *        Constexpr default constructor linking the sentinel head node to itself.
-   */
+  /// @brief 常量初始化空链表（哨兵指向自身） / Constexpr empty list (sentinel
+  /// self-linked)
   constexpr LockFreeList() noexcept : head_(&head_) {}
 
-  /**
-   * @brief 析构函数，解除所有已挂接节点的链接。
-   *        Destructor unlinking all attached nodes.
-   */
+  /// @brief 析构并解除所有挂接节点链接 / Destroy and unlink all attached nodes
   ~LockFreeList();
 
-  /**
-   * @brief 向链表头部无锁添加一个节点。
-   *        Prepends a node to the linked list without locks.
-   *
-   * @param data 要添加的 `BaseNode` 节点。
-   *             The `BaseNode` node to be added.
-   */
+  /// @brief 无锁头插节点 / Lock-free prepend node
   void Add(BaseNode& data);
 
-  /**
-   * @brief 获取链表中的节点数量。
-   *        Gets the number of nodes in the linked list.
-   *
-   * @return 返回链表中节点的数量。
-   *         Returns the number of nodes in the list.
-   */
+  /// @brief 获取节点数量 / Get node count
   uint32_t Size() const noexcept;
 
   /**
-   * @brief 遍历链表中的每个 `BaseNode`，并应用回调函数。
-   *        Iterates over each `BaseNode` in the list and applies a callback function.
-   *
-   * @tparam Func 回调函数类型：`ErrorCode(BaseNode&)`。
-   *              Callback function type: `ErrorCode(BaseNode&)`.
-   * @param func 需要应用于每个基础节点的回调函数。
-   *             The callback function applied to each base node.
-   * @return 返回 `ErrorCode`，任一节点返回非 `OK` 时立即终止并返回该码。
-   *         Returns `ErrorCode`, stopping early when `func` returns non-`OK`.
+   * @brief 遍历每个 `BaseNode`；`func` 返回非 `OK` 时提前终止 / Traverse each
+   *        `BaseNode`; stops early on non-`OK`
    */
   template <typename Func>
   ErrorCode ForeachNode(Func func) const
@@ -250,20 +169,8 @@ class LockFreeList
   }
 
   /**
-   * @brief 在以 `nullptr` 结尾的单向原子头插链中按谓词只读查找节点。
-   *        Read-only predicate lookup in a null-terminated intrusive atomic prepend-only
-   *        chain.
-   *
-   * @tparam NodeType 实际链节点类型（须从 `LinkNode` 派生并含 `next_`）。
-   *                  Concrete node type in the chain (derived from `LinkNode` with
-   *                  `next_`).
-   * @tparam LinkNode 链头原子指针指向的节点基类类型。
-   *                  Base link-node type pointed to by `head`.
-   * @tparam Pred 谓词类型：`bool(const NodeType&)`。
-   *              Predicate type: `bool(const NodeType&)`.
-   * @param head 链头原子指针 / Atomic head pointer.
-   * @param pred 匹配谓词 / Matching predicate.
-   * @return 命中返回节点指针，未命中返回 `nullptr` / Matching node pointer, or `nullptr`.
+   * @brief 按谓词只读查找（`nullptr` 结尾链） / Read-only predicate lookup
+   *        (null-terminated chain)
    */
   template <typename NodeType, typename LinkNode, typename Pred>
   static NodeType* FindFromHead(const std::atomic<LinkNode*>& head, Pred&& pred)
@@ -356,23 +263,8 @@ class LockFreeList
   }
 
   /**
-   * @brief 在以 `nullptr` 结尾的单向原子头插链中无锁查找或插入唯一键节点。
-   *        Lock-free unique-key lookup or insertion in a null-terminated intrusive atomic
-   *        prepend-only chain.
-   *
-   * @tparam NodeType 实际链节点类型（须从 `LinkNode` 派生并含 `next_`）。
-   *                  Concrete node type in the chain (derived from `LinkNode` with
-   *                  `next_`).
-   * @tparam LinkNode 链头原子指针指向的节点基类类型。
-   *                  Base link-node type pointed to by `head`.
-   * @tparam Pred 谓词类型：`bool(const NodeType&)`。
-   *              Predicate type: `bool(const NodeType&)`.
-   * @tparam Factory 候选节点创建器：`NodeType*()`。
-   *                 Candidate node factory: `NodeType*()`.
-   * @param head 链头原子指针 / Atomic head pointer.
-   * @param pred 键匹配谓词 / Key-matching predicate.
-   * @param make_node 初次扫描未命中时构造候选节点 / Factory called once on initial miss.
-   * @return 已存在或新发布的唯一胜出节点 / Existing or newly published winning node.
+   * @brief 无锁查找或头插唯一键节点（`nullptr` 结尾链，契约同上） / Lock-free lookup
+   *        or prepend for unique key (null-terminated, same contract)
    */
   template <typename NodeType, typename LinkNode, typename Pred, typename Factory>
   static NodeType* FindOrAddFromHead(std::atomic<LinkNode*>& head, Pred&& pred,

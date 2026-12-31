@@ -141,56 +141,26 @@ typename std::enable_if<HasFlashBank<T>::value>::type SetBanks(T& init, uint32_t
 
 /**
  * @brief STM32 闪存驱动实现 / STM32 flash driver implementation
- * @pre 擦写调用及相关缓存控制由调用方串行化；等待期间 HAL tick 必须能推进。
- *      The caller serializes erase/program calls and related cache control; the HAL
- *      tick must advance during waits.
- * @note 擦写期间暂时关闭相关缓存；进入擦写流程后，成功或失败返回均恢复缓存开关并锁定
- * Flash。
- * Related caches are temporarily disabled during erase/program operations. Once the
- * operation starts, success and failure returns restore the original cache enable state
- * and lock Flash.
- * @note 扇区表须从 Flash 起始地址开始，按地址用若干段列出整片 Flash 的扇区或页；一段可以
- * 跨 bank。擦除时按地址判断所在 bank，H5、H7 和使用 Page 字段的系列按 bank 内序号擦除，
- * F2/F4/F7 按跨 bank 的扇区号擦除。不支持 bank 交换（SWAP_BANK、BFB2 等选项字节）。
- * The sector table must list the sectors or pages of the whole Flash in address order as
- * runs, starting at the Flash base; a run may cross a bank boundary. Erase takes the bank
- * from the address; H5, H7 and the families with a Page field erase by the number within
- * the bank, F2/F4/F7 by the sector number across both banks. Bank swap (SWAP_BANK, BFB2
- * and similar option bytes) is not supported.
- * @note H7 和 H7R/S 上编程或擦除被掉电打断后，被打断的 Flash 字 ECC 校验不过。`Read` 按
- * Flash 字读取，读每个字时屏蔽全部中断并忽略总线错误，读完检查双位错误标志（H7 的
- * DBECCERR，H7R/S 的 DBECCERRF）；出错的字在缓冲区里填 0，
- * `Read` 仍返回 `ErrorCode::OK`。读到的 0 既不是擦除态也不是完整数据，调用方按写了一半的
- * 内容处理；真实损坏造成的双位错误读起来相同，不作区分。`Write` 编程前的比较同样读取，
- * 目标字读不出来时不编程，返回 `ErrorCode::CHECK_ERR`，擦除后才能再写。其他系列的 `Read`
- * 是基类的直接拷贝。
- * On H7 and H7R/S a flash word whose program or erase was cut by a power loss fails its
- * ECC check. `Read` reads flash word by flash word, masks all interrupts and ignores the
- * bus error for each word, and tests the double error flag afterwards (DBECCERR on H7,
- * DBECCERRF on H7R/S); a failing word is filled with 0 in the buffer and `Read` still
- * returns `ErrorCode::OK`. The zeros are neither erased flash nor
- * complete data, so the caller handles them as half-written contents; a double error
- * caused by real damage reads the same and is not told apart. The comparison before
- * programming in `Write` reads the same way and returns `ErrorCode::CHECK_ERR` without
- * programming when the target word cannot be read; the word can be written again after
- * an erase. On other families `Read` is the plain copy of the base class.
- * @note H7 和 H7R/S 上 ECC 标志（单位错误已纠正、双位错误）置位后一直保持，每次读完一个
- * Flash 字后清除。同时，擦写前若状态寄存器仍留有先前读访问或调试访问触发的粘滞错误标志
- * （如 H7 的 RDPERR、RDSERR、SNECCERR、DBECCERR），HAL 的状态检查会直接判失败；驱动在
- * 解锁后、每次底层擦除或编程调用前清除残留粘滞错误标志，擦写过程中新产生的错误仍正常检出。
- * On H7 and H7R/S, ECC flags (single error corrected, double error) stay set once
- * raised and are cleared after each flash word read. In addition, if prior reads or
- * debug accesses leave sticky error flags in the status register (such as RDPERR, RDSERR,
- * SNECCERR, and DBECCERR on H7), HAL's pre-operation status check fails immediately; the
- * driver clears pre-existing sticky error flags before each HAL erase or program call
- * after unlocking, while errors raised during the operation are still detected.
- * @note G0、G4、L4、L5、WB、WL、U0、U5、WBA、H5、U3 读到这样的单元时产生 NMI，读到的是
- * 写了一半的内容；`NMI_Handler` 需要调用 `libxr_stm32_flash_ecc_nmi()`
- * （stm32_flash_nmi.h），否则停在 CubeMX 生成的死循环里。
- * On G0, G4, L4, L5, WB, WL, U0, U5, WBA, H5 and U3 reading such a unit raises an NMI and
- * delivers the half-written contents; `NMI_Handler` has to call
- * `libxr_stm32_flash_ecc_nmi()` (stm32_flash_nmi.h), otherwise it stays in the endless
- * loop CubeMX generates.
+ * @pre 擦写与缓存控制由调用方串行化；等待期间 HAL tick 必须能推进。/
+ *      Caller serializes erase/program and cache control; HAL tick must advance.
+ * @note 擦写期间临时关闭并随后恢复相关缓存与 Flash 锁。扇区表须从 Flash 起始地址
+ *       按地址顺序覆盖整片 Flash；不支持 bank 交换（SWAP_BANK/BFB2）。/
+ *       Temporarily disables/restores caches around erase/program. Sector table must
+ *       start at Flash base in address order; bank swap is unsupported.
+ * @note H7 与 H7R/S 上硬件上报双位 ECC 错误时，`Read` 按字屏蔽中断并忽略总线错误，
+ *       出错字填 0 并返回 `OK`；`Write` 前比较若读错则返回 `CHECK_ERR`；解锁后擦写前
+ *       先清除残留粘滞错误标志（据 ST AN4894，擦写中断不保证必然触发 ECC，仅读出无错
+ *       不能证明事务原子性）。/
+ *       On H7/H7R/S, when hardware reports double-bit ECC errors, `Read` reads per
+ *       flash word with IRQs masked and bus faults ignored, zero-filling failing words
+ *       and returning `OK`; `Write` returns `CHECK_ERR` on unreadable targets; sticky
+ *       error flags are cleared before HAL erase/program (per ST AN4894, interrupted
+ *       erase/write is not guaranteed to trigger ECC, so a clean read alone does not
+ *       prove transaction atomicity).
+ * @note G0/G4/L4/L5/WB/WL/U0/U3/U5/WBA/H5 读到硬件上报的双位 ECC 错误单元会触发 NMI，
+ *       须在 `NMI_Handler` 中调用 `libxr_stm32_flash_ecc_nmi()`（stm32_flash_nmi.h）。/
+ *       On NMI-based ECC families, hardware-reported double-bit ECC errors raise NMI;
+ *       call `libxr_stm32_flash_ecc_nmi()` from `NMI_Handler`.
  */
 class STM32Flash : public Flash
 {

@@ -2,11 +2,7 @@
 
 namespace SourceSyntax
 {
-/**
- * @brief 单条 brace 风格格式字面量的仅源串分析数据 / Source-only analysis data for one
- * brace-style format literal
- * @tparam FieldCount 最终解析出的字段数量 / Final parsed field count
- */
+/// brace 格式字面量的仅源串分析数据 / Source-only analysis data for one brace literal
 template <size_t FieldCount>
 struct SourceAnalysis
 {
@@ -18,12 +14,7 @@ struct SourceAnalysis
   Error error = Error::NONE;  ///< 首个仅源串解析错误 / first source-only parse error
 };
 
-/**
- * @brief 仅源串分析阶段使用的保守临时累加器 / Conservative temporary accumulator used
- * during source-only analysis
- * @tparam MaxFieldCount 已解析字段数量的保守上界 / Conservative upper bound for parsed
- * field count
- */
+/// 仅源串分析阶段的临时累加器 / Temporary accumulator during source-only analysis
 template <size_t MaxFieldCount>
 struct SourceAnalysisScratch
 {
@@ -34,19 +25,11 @@ struct SourceAnalysisScratch
       0;  ///< 调用点至少需要的参数个数 / minimum call-site argument count
   Error error = Error::NONE;  ///< 首个解析错误 / first parse error
 
-  /**
-   * @brief 访问字面文本片段（仅统计分析阶段为空操作） / Visit a literal text span
-   *        (no-op during source analysis)
-   * @return 始终返回 `Error::NONE` / Always returns `Error::NONE`
-   */
+  /// 访问字面文本片段（分析阶段为空操作） / Visit literal text span (no-op during
+  /// analysis)
   [[nodiscard]] consteval Error Text(size_t, size_t) const { return Error::NONE; }
 
-  /**
-   * @brief 记录一个已解析字段的参数引用顺序 / Record the argument reference order of a
-   *        parsed field
-   * @param field 已解析的格式字段 / Parsed format field
-   * @return 始终返回 `Error::NONE` / Always returns `Error::NONE`
-   */
+  /// 记录已解析字段的参数引用顺序 / Record argument reference order of a parsed field
   [[nodiscard]] consteval Error Field(const ParsedField& field)
   {
     order[field_count++] = field.arg_index;
@@ -61,15 +44,7 @@ struct SourceAnalysisScratch
 
 #include "format_frontend_parser.hpp"
 
-/**
- * @brief 遍历一个 brace 源字符串，并发射字面文本片段与已解析字段 / Walk one brace source
- * string and emit literal-text spans plus parsed fields
- * @param source 当前待解析的 brace 源字符串 / Brace source string to walk
- * @param visitor 接收文本片段与已解析字段的 visitor / Visitor receiving text spans and
- * parsed fields
- * @return 首个源级解析错误；成功时返回 `Error::NONE` / Returns the first source-level
- * parse error, or `Error::NONE` on success
- */
+/// 遍历 brace 源串并发射文本片段与已解析字段 / Walk brace source and emit spans/fields
 [[nodiscard]] consteval Error WalkSource(std::string_view source, auto& visitor)
 {
   if (HasEmbeddedNul(source))
@@ -153,15 +128,7 @@ struct SourceAnalysisScratch
   return visitor.Text(text_begin, source.size() - text_begin);
 }
 
-/**
- * @brief 对一个 brace 字面量执行仅源串分析，并返回按顺序整理的参数索引摘要 / Run
- * source-only analysis for one brace literal and return the ordered argument-index
- * summary
- * @tparam Source brace 风格格式串字面量 / Brace-style format literal
- * @return 源串分析结果，包含字段顺序、所需参数个数与首个源级错误 / Returns the source
- * analysis result, including field order, required argument count, and the first
- * source-level error
- */
+/// 对 brace 字面量执行仅源串分析 / Run source-only analysis for one brace literal
 template <Text Source>
 [[nodiscard]] consteval auto Analyze()
 {

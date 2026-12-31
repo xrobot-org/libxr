@@ -318,15 +318,13 @@ class DeviceClass : public BosCapabilityProvider
   /**
    * @brief 贡献设备级特性（如 WinUSB MS OS 2.0）；默认无 / Contribute device-level
    *        features (such as WinUSB MS OS 2.0); none by default
-   * @note DeviceComposition 构造期间按顺序调用本函数，绝不在本函数执行期间同步重入。
-   *       每个 DeviceClass 贡献的特性绑定本类的起始接口号 `first_interface`（即每类
-   *       至多贡献一个 WinUSB 功能子集）。覆写实现须保持幂等且 `payload` 指针在构造
-   *       完成前有效。
-   *       Called sequentially during DeviceComposition construction, never synchronously
-   *       re-entered while active. Emissions bind to the class's base `first_interface`
-   *       (at most one WinUSB function subset per class). Overrides must be
-   *       deterministic, and payload pointers must remain valid until DeviceComposition
-   *       construction completes.
+   * @note DeviceComposition 构造期间按顺序调用，不会重入。特性绑定本类起始接口号
+   *       `first_interface`（每类至多一个 WinUSB 功能子集）；覆写须保持确定性，
+   *       `payload` 在构造完成前有效。
+   *       Called sequentially during DeviceComposition construction, never re-entered.
+   *       Emissions bind to the class's `first_interface` (at most one WinUSB function
+   *       subset per class); overrides must be deterministic and `payload` must stay
+   *       valid until construction completes.
    */
   virtual void CollectDeviceFeatures(const DeviceFeatureCollector& collector) const
   {
@@ -444,13 +442,11 @@ class DeviceClass : public BosCapabilityProvider
    *        class's endpoints
    * @param in_isr owner 是否在中断中 / Whether the owner is in an ISR
    * @param ep_addr 端点地址 / Endpoint address
-   * @note 端点已 ClearStall 回到 IDLE；被 STALL 中止的接收需要类重新挂。在 ABORTED 的
-   *       完成回调里重挂即可：STALLED 期间挂的接收排队到 ClearStall 后启动，这样的类
-   *       不需要本函数。
-   *       The endpoint has been cleared back to IDLE; a receive the halt aborted must
-   *       be armed again by the class. Arming it again in the ABORTED completion is
-   *       enough: a receive armed while STALLED waits until ClearStall, and a class doing
-   *       so needs no override here.
+   * @note 端点已 ClearStall 回到 IDLE；被 STALL 中止的接收需类重新挂。在 ABORTED 完成
+   *       回调里重挂的类（STALLED 期间挂的接收排队到 ClearStall 后启动）无需覆写。
+   *       The endpoint is cleared back to IDLE; a receive aborted by the halt must be
+   *       re-armed by the class. A class re-arming in the ABORTED completion (a receive
+   *       armed while STALLED starts after ClearStall) needs no override.
    */
   virtual void OnHaltCleared(bool in_isr, uint8_t ep_addr)
   {
@@ -465,14 +461,11 @@ class DeviceClass : public BosCapabilityProvider
    *        0xffff when the backend does not know it
    * @param microframe 微帧 0-7；0xff 表示后端只报告整帧 / Microframe 0-7; 0xff when
    *        the backend reports whole frames only
-   * @note 只调用当前配置中的类。帧间隔等推算由类自己做，核心不存帧号。
-   *       Called only for the classes of the current configuration. The class derives
-   *       intervals itself; the core keeps no frame number.
-   * @note 总线在运行时每个后端都报告帧起始，但不保证每个（微）帧恰好一次：靠读帧号
-   *       上报的后端在两次调用之间可能已经过了几个（微）帧，只报最新的一个。
-   *       Every backend reports starts of frame while the bus runs, but not exactly once
-   *       per (micro)frame: a backend that reports by reading the frame number may have
-   *       let several (micro)frames pass between two calls and reports the latest only.
+   * @note 只调用当前配置中的类；核心不存帧号。不保证每个（微）帧恰好一次：靠读帧号
+   *       上报的后端可能跳过若干（微）帧，只报最新的。
+   *       Called only for classes of the current configuration; the core keeps no frame
+   *       number. Not guaranteed once per (micro)frame: a backend reporting by reading
+   *       the frame number may skip some and reports the latest only.
    */
   virtual void OnStartOfFrame(bool in_isr, uint16_t frame, uint8_t microframe)
   {

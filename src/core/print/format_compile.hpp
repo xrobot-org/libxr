@@ -85,47 +85,19 @@ class FormatCompiler
   template <size_t BlobBytes, size_t ArgCount>
   using Result = ResultData<BlobBytes, ArgCount>;
 
-  /**
-   * @brief 超过该长度后，字面文本会从内嵌模式切换为 TextRef / Maximum inline literal size
-   * before the backend spills to TextRef.
-   */
   static constexpr size_t INLINE_TEXT_LIMIT = 2 * sizeof(size_t) - 1;
 
-  // 基于原始源串给单遍构建器预留的保守上界：
-  // - 普通文本最坏可膨胀为每字节 3 个码流字节（TextInline）
-  // - 值记录最坏约为每字节 2 个码流字节（如 %x -> 4 字节）
-  // - 因此 3 * SourceSize() + 1 足以覆盖临时记录流与最终结束标记。
-  // Conservative single-pass SCRATCH bounds derived from the original source:
-  // - literal text can cost up to 3 code bytes per source byte (TextInline)
-  // - value records cost at most 2 code bytes per source byte (%x -> 4 bytes)
-  // - therefore 3 * SourceSize() + 1 safely covers the temporary record stream
-  //   plus the final End marker.
+  // Conservative single-pass scratch bounds: literal text <= 3B/char, records <= 2B/char.
   static constexpr size_t MAX_CODE_BYTES = 3 * Frontend::SourceSize() + 1;
   static constexpr size_t MAX_TEXT_POOL_BYTES = Frontend::SourceSize();
   static constexpr size_t MAX_ARG_COUNT = Frontend::SourceSize();
   static constexpr uint8_t UNSPECIFIED_PRECISION = std::numeric_limits<uint8_t>::max();
 
-  /**
-   * @brief 向临时或最终字节缓冲区追加一个原始字节 / Append one raw byte into a SCRATCH or
-   * final byte buffer
-   * @param data 目标字节缓冲区 / Target byte buffer
-   * @param out 当前写位置；会前进一个字节 / Current write position; advanced by one byte
-   * @param value 待追加的字节值 / Byte value to append
-   */
   static consteval void EmitByte(auto& data, size_t& out, uint8_t value)
   {
     data[out++] = value;
   }
 
-  /**
-   * @brief 向临时或最终字节缓冲区追加一个按本机字节序编码的 POD 值 / Append one
-   * native-endian POD value into a SCRATCH or final byte buffer
-   * @tparam T 待编码的 POD 类型 / POD type to encode
-   * @param data 目标字节缓冲区 / Target byte buffer
-   * @param out 当前写位置；会前进 `sizeof(T)` / Current write position; advanced by
-   * `sizeof(T)`
-   * @param value 待追加的 POD 值 / POD value to append
-   */
   template <typename T>
   static consteval void EmitNative(auto& data, size_t& out, T value)
   {
@@ -136,15 +108,6 @@ class FormatCompiler
     }
   }
 
-  /**
-   * @brief 从临时字节缓冲区读取一个按本机字节序编码的 POD 值 / Read one native-endian POD
-   * value from a SCRATCH byte buffer
-   * @tparam T 待读取的 POD 类型 / POD type to decode
-   * @param data 源字节缓冲区 / Source byte buffer
-   * @param pos 当前读取位置；会前进 `sizeof(T)` / Current read position; advanced by
-   * `sizeof(T)`
-   * @return 返回解码后的 POD 值 / Returns the decoded POD value
-   */
   template <typename T>
   [[nodiscard]] static consteval T ReadNative(const auto& data, size_t& pos)
   {
@@ -156,12 +119,6 @@ class FormatCompiler
     return std::bit_cast<T>(bytes);
   }
 
-  /**
-   * @brief 构造只携带编译错误的最小失败结果 / Builds the minimal failed result carrying
-   * only the compile error.
-   * @param error 编译期失败类别 / Compile-time failure category.
-   * @return 返回最小失败结果对象 / Returns a minimal failed result object.
-   */
   [[nodiscard]] static consteval auto Failed(Error error)
   {
     Result<1, 0> result{};
@@ -169,13 +126,6 @@ class FormatCompiler
     return result;
   }
 
-  /**
-   * @brief 指出某个操作码族需要打开哪一个 writer-profile 位 / Says which writer-profile
-   * bit one opcode family needs.
-   * @param op 待分类的操作码 / Opcode to classify
-   * @return 对应的窄路径 profile 位；无需窄路径时返回 `None` / Required narrow-path
-   * profile bit, or `None` when no narrow path is needed
-   */
   [[nodiscard]] static consteval FormatProfile ProfileForOp(FormatOp op)
   {
     switch (op)
