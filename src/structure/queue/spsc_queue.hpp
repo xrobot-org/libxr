@@ -8,19 +8,9 @@
 namespace LibXR
 {
 /**
- * @class SPSCQueue
- * @brief 单生产者单消费者无锁队列 / Single-producer single-consumer lock-free queue.
- *
- * 模板壳只把 `Data` 映射为固定大小的字节 payload 并复用 `SPSCQueueBase`，
- * 不在队列内部管理 `Data` 对象生命周期。调用方必须保证 payload 可以按该
- * 项目的队列契约进行字节搬运。
- *
- * This template wrapper maps `Data` to a fixed-size byte payload and reuses
- * `SPSCQueueBase`. It does not manage `Data` object lifetime inside the queue.
- * The caller must ensure that the payload is valid for this project's
- * byte-moving queue contract.
- *
- * @tparam Data 队列存储的数据类型 / Queue element type.
+ * @brief 单生产者单消费者无锁队列（按字节搬运 `Data`，不管理对象构造/析构） /
+ *        SPSC lock-free queue (byte-moves `Data`, does not manage object lifetime)
+ * @tparam Data 队列元素类型 / Queue element type
  */
 template <typename Data>
 class SPSCQueue final : public SPSCQueueBase
@@ -29,68 +19,33 @@ class SPSCQueue final : public SPSCQueueBase
   static_assert(alignof(Data) <= alignof(std::max_align_t),
                 "SPSCQueue does not support over-aligned payload types");
 
-  using ValueType = Data;  ///< 队列元素类型 / Queue element type.
+  using ValueType = Data;  ///< 队列元素类型 / Queue element type
 
-  /**
-   * @brief 构造一个 SPSC 队列 / Construct one SPSC queue.
-   * @param length 队列容量 / Queue capacity.
-   *
-   * @note 包含动态内存分配 / Contains dynamic memory allocation.
-   */
+  /// @brief 构造 SPSC 队列（含构造期动态分配） / Construct SPSC queue (allocates at
+  /// construction)
   explicit SPSCQueue(size_t length)
       : SPSCQueue(length, std::bool_constant<(alignof(Data) > sizeof(void*))>{})
   {
     static_assert(alignof(SPSCQueue) == alignof(SPSCQueueBase));
   }
 
-  /**
-   * @brief 析构一个 SPSC 队列 / Destroy one SPSC queue.
-   */
+  /// @brief 析构 SPSC 队列 / Destroy SPSC queue
   ~SPSCQueue() = default;
 
-  /**
-   * @brief 推入一个强类型元素 / Push one typed element.
-   * @param item 待入队元素 / Element to enqueue.
-   * @return 成功返回 `ErrorCode::OK`；队列满返回 `ErrorCode::FULL`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::FULL` when the
-   *         queue is full
-   */
+  /// @brief 入队一个元素，返回 `OK`/`FULL` / Push one item, returns `OK`/`FULL`
   ErrorCode Push(const Data& item) { return SPSCQueueBase::PushBytes(&item); }
 
-  /**
-   * @brief 弹出一个强类型元素 / Pop one typed element.
-   * @param item 用于接收出队元素的引用 / Reference receiving the dequeued element.
-   * @return 成功返回 `ErrorCode::OK`；队列空返回 `ErrorCode::EMPTY`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::EMPTY` when the
-   *         queue is empty
-   */
+  /// @brief 出队一个元素，返回 `OK`/`EMPTY` / Pop one item, returns `OK`/`EMPTY`
   ErrorCode Pop(Data& item) { return SPSCQueueBase::PopBytes(&item); }
 
-  /**
-   * @brief 丢弃一个队头元素 / Discard one front element.
-   * @return 成功返回 `ErrorCode::OK`；队列空返回 `ErrorCode::EMPTY`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::EMPTY` when the
-   *         queue is empty
-   */
+  /// @brief 丢弃队头元素，返回 `OK`/`EMPTY` / Discard front item, returns `OK`/`EMPTY`
   ErrorCode Pop() { return SPSCQueueBase::PopBytes(nullptr); }
 
-  /**
-   * @brief 查看一个队头 payload 但不出队 / Peek one front payload without dequeuing it.
-   * @param item 用于接收 payload / Receives the peeked payload.
-   * @return 成功返回 `ErrorCode::OK`；队列空返回 `ErrorCode::EMPTY`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::EMPTY` when
-   *         the queue is empty
-   */
+  /// @brief 查看队头元素但不出队，返回 `OK`/`EMPTY` / Peek front item, returns
+  /// `OK`/`EMPTY`
   ErrorCode Peek(Data& item) { return SPSCQueueBase::PeekBytes(&item); }
 
-  /**
-   * @brief 批量推入多个 payload / Push multiple payloads into the queue.
-   * @param data payload 数组指针 / Pointer to the payload array.
-   * @param size payload 个数 / Number of payloads.
-   * @return 成功返回 `ErrorCode::OK`；队列满返回 `ErrorCode::FULL`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::FULL` when
-   *         the queue is full
-   */
+  /// @brief 批量入队多个元素，返回 `OK`/`FULL` / Batch-push items, returns `OK`/`FULL`
   ErrorCode PushBatch(const Data* data, size_t size)
   {
     return SPSCQueueBase::PushBatchBytes(data, size);
@@ -155,36 +110,21 @@ class SPSCQueue final : public SPSCQueueBase
         });
   }
 
-  /**
-   * @brief 批量弹出多个 payload / Pop multiple payloads from the queue.
-   * @param data 用于接收 payload 的数组 / Array receiving dequeued payloads.
-   * @param size payload 个数 / Number of payloads.
-   * @return 成功返回 `ErrorCode::OK`；队列空返回 `ErrorCode::EMPTY`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::EMPTY` when
-   *         the queue does not contain enough payloads
-   */
+  /// @brief 批量出队多个元素，返回 `OK`/`EMPTY` / Batch-pop items, returns `OK`/`EMPTY`
   ErrorCode PopBatch(Data* data, size_t size)
   {
     return SPSCQueueBase::PopBatchBytes(data, size);
   }
 
-  /**
-   * @brief 批量查看多个 payload 但不出队 / Peek multiple payloads without dequeuing them.
-   * @param data 用于接收 payload 的数组 / Array receiving peeked payloads.
-   * @param size payload 个数 / Number of payloads.
-   * @return 成功返回 `ErrorCode::OK`；队列空返回 `ErrorCode::EMPTY`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::EMPTY` when
-   *         the queue does not contain enough payloads
-   */
+  /// @brief 批量查看多个元素但不出队，返回 `OK`/`EMPTY` / Batch-peek items without
+  /// popping, returns `OK`/`EMPTY`
   ErrorCode PeekBatch(Data* data, size_t size)
   {
     return SPSCQueueBase::PeekBatchBytes(data, size);
   }
 
-  /**
-   * @brief 从 consumer 侧丢弃当前可见的全部 payload / Discard currently available
-   *        payloads from the consumer side
-   */
+  /// @brief 从 consumer 侧丢弃当前可见全部元素 / Discard available items from consumer
+  /// side
   void Reset() { SPSCQueueBase::Reset(); }
 
  private:

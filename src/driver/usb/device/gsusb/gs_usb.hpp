@@ -37,49 +37,47 @@ namespace LibXR::USB
  * from the host, 20, 24, 76 or 80 bytes to the host; a frame may span several packets
  * and ends with a short packet.
  *
- * 发往主机：每个通道一个接收队列和一个错误帧队列（生产者是 CAN 回调），一个回显队列
+ * 发往主机：每通道一个接收队列和一个错误帧队列（生产者是 CAN 回调），一个回显队列
  * （生产者是 OUT 完成）。生产者只入队并 RequestService；owner 借 IN 槽、选帧、打包、
- * 提交。回显与接收帧在两者都有待发时轮流发送，只有一类时直接发送，接收帧在通道间轮流。
- * 接收队列满时丢帧并按通道计数，溢出标志随该通道下一帧上报。
+ * 提交。回显与接收帧都有待发时轮流发送，接收帧在通道间轮流。接收队列满时丢帧并按通道
+ * 计数，溢出标志随该通道下一帧上报。
  * To the host: per channel one receive queue and one error-frame queue (filled by the
- * CAN callbacks), and one echo queue (filled by the OUT completion). Producers only
- * enqueue and call RequestService; the owner borrows an IN slot, picks a frame, packs
- * and submits it. Echoes and received frames alternate while both are pending and go out
- * directly when only one kind is, with received frames drained round-robin over the
- * channels. A full receive queue drops the frame and counts it per channel, and the
- * overflow flag rides on that channel's next frame.
+ * CAN callbacks), plus one echo queue (filled by the OUT completion). Producers only
+ * enqueue and call RequestService; the owner borrows an IN slot, picks, packs and
+ * submits a frame. Echoes and received frames alternate while both are pending, and
+ * received frames go round-robin over the channels. A full receive queue drops the
+ * frame and counts it per channel; the overflow flag rides on that channel's next
+ * frame.
  *
- * 会话边界与发送暂存：通道复位（MODE RESET）或启动（MODE START）时丢弃该通道上一次
- * 会话留下的接收帧、错误帧、回显、被回显队列压住的回显以及暂存的主机帧；没有启动的
- * 通道的帧不再交给 IN 端点；最后一个启动通道复位时 Flush 共享 IN 端点。CAN 发送队列
- * 满（AddMessage 返回 FULL）时将主机帧暂存进该通道自己的暂存队列，不回 echo、不占用
- * OUT 槽，后续由服务与 SOF 按顺序重试，驱动接受后再回 echo；若暂存队列满，则按原策略
- * 丢弃并照常回 echo。
- * Session boundaries and transmit staging: a channel reset (MODE RESET) or start
- * (MODE START) drops that channel's queued receive frames, error frames, echoes, any
- * echo held by echo-queue back-pressure and staged host frames; frames of an unstarted
- * channel are never handed to IN, and resetting the last started channel flushes the
- * shared IN endpoint. When a CAN transmit queue is full (AddMessage returns FULL), the
- * host frame is staged in that channel's own staging queue without holding the OUT slot
- * or sending an echo yet; service and SOF retry in order and emit the echo once the
- * driver accepts the frame (if the staging queue overflows, the excess frame is dropped
- * and echoed immediately).
+ * 会话边界：通道复位（MODE RESET）或启动（MODE START）时丢弃该通道上一次会话的接收帧、
+ * 错误帧、回显、被压住的回显和暂存的主机帧；未启动通道的帧不交给 IN 端点；最后一个
+ * 启动通道复位时 Flush 共享 IN 端点。发送暂存：CAN 发送队列满（AddMessage 返回 FULL）
+ * 时主机帧进该通道的暂存队列，不占 OUT 槽、暂不回 echo，由服务与 SOF 按序重试，驱动
+ * 接受后再回 echo；暂存队列满则丢弃并照常回 echo。
+ * Session boundaries: a channel reset (MODE RESET) or start (MODE START) drops that
+ * channel's queued receive frames, error frames, echoes, held-back echo and staged host
+ * frames; frames of an unstarted channel never reach IN; resetting the last started
+ * channel flushes the shared IN endpoint. Transmit staging: when the CAN transmit queue
+ * is full (AddMessage returns FULL) the host frame goes to the channel's staging queue
+ * without holding the OUT slot or echoing yet; service and SOF retry in order and the
+ * echo follows once the driver accepts it; a full staging queue drops the frame and
+ * echoes at once.
  *
- * 来自主机：任何时刻只有一个 OUT 接收在途，长度为 MaxTransferSize()（多个包），主机的
- * 短包结束请求，所以一次完成恰好是一帧。帧先交给 CAN，再把回显入队；回显队列满时留着
- * 这个槽（主机被 NAK），owner 腾出空间后补推回显、交回槽、再挂接收。
- * From the host: exactly one OUT receive is armed at any time, MaxTransferSize() long
- * (several packets); the host's short packet ends the request, so one completion is
- * exactly one frame. The frame goes to CAN first and its echo is queued next; with the
- * echo queue full the slot is kept (the host is NAKed), and once the owner frees space
- * it pushes the echo, hands the slot back and arms the receive again.
+ * 来自主机：任何时刻至多有一个 OUT 接收在途，长度为 MaxTransferSize()，主机的短包
+ * 结束请求，所以一次完成恰好是一帧。帧先交给 CAN，再入队回显；回显队列满时留住这个槽
+ * （主机被 NAK），owner 腾出空间后补推回显、交回槽、再挂接收。
+ * From the host: at most one OUT receive is armed at any time, MaxTransferSize() long;
+ * the host's short packet ends the request, so one completion is one frame. The frame
+ * goes to CAN first and its echo is queued next; with the echo queue full the slot is
+ * kept (the host is NAKed) until the owner frees space, pushes the echo, hands the slot
+ * back and re-arms the receive.
  *
  * @note 除注明"任何上下文"的函数外，本类的函数都只在设备的 owner 中运行。端点指针非空
- *       当且仅当已绑定；它们只由 owner 写和读。CAN 回调在 CAN 驱动的上下文运行，只读
- *       原子的通道开关、写本通道的队列和丢帧计数。
+ *       当且仅当已绑定，只由 owner 读写。CAN 回调在 CAN 驱动的上下文运行，只读原子的
+ *       通道开关、写本通道的队列和丢帧计数。
  *       Except for the functions marked "any context", everything here runs in the
  *       device's owner. The endpoint pointers are non-null exactly while bound; only the
- *       owner writes and reads them. The CAN callbacks run in the CAN driver's context
+ *       owner reads and writes them. The CAN callbacks run in the CAN driver's context
  *       and only read the atomic channel switches and write their channel's queues and
  *       drop count.
  */
@@ -1225,16 +1223,14 @@ class GsUsbClass : public DeviceClass
         return;
       }
       const size_t size = Pack(item, slot.data);
-      // 主机按设备的能力申请接收缓冲：带时间戳的最大帧（Linux gs_usb 的 hf_size_rx）。
-      // 比它短的帧靠短包结束传输，长度正好是包长整数倍时要结尾零长度包；等于缓冲大小的
-      // 帧已经装满缓冲，不要。包长为 32、64、512 时帧长 20、24、76 都不是整数倍，线上
-      // 没有零长度包。
-      // The host sizes its receive buffer from the device's capabilities: the largest
-      // frame with a timestamp (hf_size_rx of the Linux gs_usb driver). A shorter frame
-      // ends its transfer by a short packet and needs the closing zero-length packet when
-      // it is a whole number of packets; a frame of the buffer's size fills the buffer
-      // and needs none. With packets of 32, 64 or 512 bytes the frame lengths 20, 24 and
-      // 76 are no multiples, so no zero-length packet goes onto the wire.
+      // 主机按设备能力申请接收缓冲：带时间戳的最大帧（Linux gs_usb 的 hf_size_rx）。
+      // 短于缓冲的帧以短包结束，整数倍包长时才要结尾零长度包；等于缓冲大小的帧不要。
+      // 帧长 20、24、76 不是包长 32、64、512 的整数倍，线上没有零长度包。
+      // The host sizes its receive buffer to the largest frame with a timestamp
+      // (hf_size_rx of Linux gs_usb). A shorter frame ends by a short packet and needs a
+      // closing zero-length packet only when a whole number of packets; a buffer-sized
+      // frame needs none. Lengths 20, 24, 76 are no multiples of 32, 64 or 512, so no
+      // zero-length packet goes onto the wire.
       const bool zlp = size < HostBufferSize(fd_supported_);
       const ErrorCode result = data_in_->Submit(slot, size, zlp, in_isr);
       // ABORTED：端点在借出之后被关闭，槽已空闲，这一帧随绑定丢弃。

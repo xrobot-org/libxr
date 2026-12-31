@@ -24,15 +24,16 @@ class ESP32I2C : public I2C
 {
  public:
   static constexpr int PIN_NO_CHANGE =
-      -1;  ///< 保持引脚不重新映射标记 / Sentinel keeping a pin unchanged.
+      -1;  ///< 兼容保留常量（构造函数不接受此值）/ Compatibility-retained constant (not
+           ///< accepted by constructor).
 
   /**
    * @brief 构造 ESP32I2C 主机驱动实例 / Construct an ESP32I2C master driver instance.
    * @param port_num I2C 端口号 / I2C port number.
-   * @param scl_pin SCL 引脚号（或 `PIN_NO_CHANGE`） / SCL pin number (or
-   * `PIN_NO_CHANGE`).
-   * @param sda_pin SDA 引脚号（或 `PIN_NO_CHANGE`） / SDA pin number (or
-   * `PIN_NO_CHANGE`).
+   * @param scl_pin 有效 SCL 输出 GPIO 编号（不支持 `PIN_NO_CHANGE`） /
+   *                Valid SCL output GPIO number (`PIN_NO_CHANGE` unsupported).
+   * @param sda_pin 有效 SDA 输出 GPIO 编号（不支持 `PIN_NO_CHANGE`） /
+   *                Valid SDA output GPIO number (`PIN_NO_CHANGE` unsupported).
    * @param clock_speed 通信时钟速率（Hz） / Bus clock frequency in Hz.
    * @param enable_internal_pullup 是否启用片上弱上拉 / Enable internal pull-ups.
    * @param timeout_ms 保留兼容构造参数（中断驱动路径使用硬件 I2C 总线超时） /

@@ -132,14 +132,14 @@ class EndpointPool
    * @return 包长；0 表示该号和方向没有登记端点，或该端点在该速度下不能这样配置。
    *         The packet size; 0 when no endpoint is registered for that number and
    *         direction, or that endpoint cannot be configured so at that speed.
-   * @note 只读：不分配、不配置端点，与端点是否已分配、已配置无关，结果等于之后以同一
-   *       cfg 在同一速度下 Configure 选出的包长。调用者：设备类写描述符的函数（经组合
-   *       层），在 owner 中或在初始化时；不与 Put、SetEndpoint0 并发。
+   * @note 只读：不分配、不配置端点，与端点是否已分配、已配置无关，正值仅报告候选
+   *       包长，完整配置是否合法仍由 Configure() 决定。调用者：设备类写描述符的函数
+   *       （经组合层），在 owner 中或在初始化时；不与 Put、SetEndpoint0 并发。
    *       Read-only: allocates and configures nothing and does not depend on whether
-   *       the endpoint is allocated or configured; the result equals the size a later
-   *       Configure with the same cfg at the same speed chooses. Caller: a device
-   *       class's descriptor writer (through the composition), in the owner or at init;
-   *       never concurrent with Put or SetEndpoint0.
+   *       the endpoint is allocated or configured. A positive value only reports the
+   *       candidate packet size; full configuration validity is decided by Configure().
+   *       Caller: a device class's descriptor writer (through the composition), in the
+   *       owner or at init; never concurrent with Put or SetEndpoint0.
    */
   uint16_t PacketSizeFor(Endpoint::EPNumber ep_num, const Endpoint::Config& cfg,
                          Speed speed) const;
@@ -154,11 +154,10 @@ class EndpointPool
    * @return 包数；0 的条件同 PacketSizeFor，另加 cfg.max_packets_per_interval 为 0。
    *         The count; 0 under the conditions of PacketSizeFor, and when
    *         cfg.max_packets_per_interval is 0.
-   * @note 只读，调用条件同 PacketSizeFor；结果等于之后以同一 cfg 在同一速度下
-   *       Configure 选出、PacketsPerInterval() 读回的包数。
-   *       Read-only, called as PacketSizeFor; the result equals the count a later
-   *       Configure with the same cfg at the same speed chooses and PacketsPerInterval()
-   *       reads back.
+   * @note 只读，调用条件同 PacketSizeFor；仅当以同一 cfg 在同一速度下调用 Configure()
+   *       成功后，PacketsPerInterval() 读回的已配置包数才与该结果一致。
+   *       Read-only, called as PacketSizeFor; only after Configure() succeeds with the
+   *       same cfg at the same speed does PacketsPerInterval() reflect this count.
    */
   uint8_t PacketsPerIntervalFor(Endpoint::EPNumber ep_num, const Endpoint::Config& cfg,
                                 Speed speed) const;

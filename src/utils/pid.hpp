@@ -14,41 +14,27 @@ constexpr DefaultScalar PID_SIGMA =
     1e-6f;  ///< PID 浮点除零保护阈值 / Epsilon threshold guarding PID division.
 
 /**
- * @brief 通用 PID 控制器类。
- *        Generic PID controller.
- *
- * 支持周期角度处理、积分限幅与输出限幅，适用于基础控制应用。
- * Supports cyclic inputs, integral/output saturation. No derivative filtering.
- *
- * @tparam Scalar 控制器标量类型，默认为 DefaultScalar。
- *                Scalar type for internal calculations.
+ * @brief 通用 PID 控制器（支持周期误差、积分抗饱和与输出限幅） / Generic PID
+ *        controller (cyclic wrap, anti-windup, output limit)
+ * @tparam Scalar 标量类型 / Scalar type
  */
 template <typename Scalar = DefaultScalar>
 class PID
 {
  public:
-  /**
-   * @brief PID 参数结构体。
-   *        Structure holding PID parameters.
-   */
+  /// @brief PID 参数 / PID parameters
   struct Param
   {
     Scalar k = 1.0;          ///< 全局比例因子 / Global gain
     Scalar p = 0.0;          ///< 比例项 / Proportional gain
     Scalar i = 0.0;          ///< 积分项 / Integral gain
     Scalar d = 0.0;          ///< 微分项 / Derivative gain
-    Scalar i_limit = 0.0;    ///< 积分限幅 / Integral limit
+    Scalar i_limit = 0.0;    ///< 积分限幅（0 禁用积分） / Integral limit (0 disables I)
     Scalar out_limit = 0.0;  ///< 输出限幅 / Output limit
     bool cycle = false;      ///< 是否处理周期误差 / Whether input is cyclic
   };
 
-  /**
-   * @brief 构造 PID 控制器。
-   *        Construct a PID controller.
-   *
-   * @tparam P 用于构造 Param 的参数类型 / Type used to construct Param
-   * @param p PID 参数 / PID parameters
-   */
+  /// @brief 构造 PID 控制器并重置状态 / Construct PID controller and reset state
   template <typename P>
   PID(P&& p) : param_(std::forward<P>(p))
   {
@@ -56,20 +42,8 @@ class PID
   }
 
   /**
-   * @brief 使用反馈值计算 PID 输出。
-   *        Compute output from feedback only.
-   *
-   *        Define:
-   *        err    = (cycle ? CycleValue(sp) - fb : sp - fb)
-   *        e_k    = k * err
-   *        fb_d_k = k * (fb - last_fb) / dt
-   *
-   *        out = p * e_k + i * ∫(e_k)dt - d * fb_d_k + feed_forward
-   *
-   * @param sp 期望值 / Setpoint
-   * @param fb 反馈值 / Feedback
-   * @param dt 控制周期（秒） / Time step in seconds
-   * @return 控制器输出 / Controller output
+   * @brief 使用反馈值计算 PID 输出 / Compute output from setpoint and feedback
+   *        out = p * k * err + i * ∫(k * err)dt - d * k * (fb - last_fb) / dt + ff
    */
   Scalar Calculate(Scalar sp, Scalar fb, Scalar dt)
   {
@@ -78,11 +52,9 @@ class PID
       return last_out_;
     }
 
-    // Compute error
     const Scalar err = param_.cycle ? (CycleValue<Scalar>(sp) - fb) : (sp - fb);
     const Scalar e_k = err * param_.k;
 
-    // Derivative from feedback change (scaled by k)
     Scalar fb_dot = (fb - last_fb_) / dt;
     if (!std::isfinite(fb_dot))
     {
@@ -95,25 +67,19 @@ class PID
       fb_d_k = Scalar(0);
     }
 
-    // Compute PD
     const Scalar output_pd = (e_k * param_.p) - (fb_d_k * param_.d);
 
-    // -------------------------------
-    // Integrator update: anti-windup + allow unwind
-    // Rule: i_limit == 0 disables I (force i_ = 0)
-    // -------------------------------
+    // Anti-windup: i_limit == 0 disables I; when saturated, only allow I to unwind
     if (param_.i > PID_SIGMA && param_.i_limit > PID_SIGMA)
     {
       Scalar i_candidate = i_ + e_k * dt;
 
       if (std::isfinite(i_candidate))
       {
-        // Clamp integrator state
         i_candidate = std::clamp(i_candidate, -param_.i_limit, param_.i_limit);
 
         bool accept = true;
 
-        // Output-limit-aware gating (windup prevention + unwind)
         if (param_.out_limit > PID_SIGMA)
         {
           const Scalar out_before = output_pd + (i_ * param_.i) + feed_forward_;
@@ -126,11 +92,6 @@ class PID
 
             if (after_sat)
             {
-              // If saturated (or would be), only allow integral update if it reduces
-              // saturation magnitude
-              // - If not saturated before but would saturate after: reject (prevent
-              // windup)
-              // - If already saturated: allow only if |out_after| < |out_before| (unwind)
               accept = before_sat && (std::abs(out_after) < std::abs(out_before));
             }
           }
@@ -148,43 +109,27 @@ class PID
     }
     else
     {
-      // Disable I
       i_ = Scalar(0);
     }
 
     const Scalar i_out = i_ * param_.i;
 
-    // Apply output limits
     Scalar output = output_pd + i_out + feed_forward_;
     if (std::isfinite(output) && param_.out_limit > PID_SIGMA)
     {
       output = std::clamp(output, -param_.out_limit, param_.out_limit);
     }
 
-    // Store states
     last_err_ = err;
-    last_fb_ = fb;  // store raw feedback
+    last_fb_ = fb;
     last_out_ = output;
-    last_der_ = fb_d_k;  // store scaled derivative: k * d(fb)/dt
+    last_der_ = fb_d_k;
     return output;
   }
 
   /**
-   * @brief 使用外部导数计算 PID 输出。
-   *        Compute output using external feedback derivative.
-   *
-   *        Define:
-   *        err    = (cycle ? CycleValue(sp) - fb : sp - fb)
-   *        e_k    = k * err
-   *        fb_d_k = k * fb_dot
-   *
-   *        out = p * e_k + i * ∫(e_k)dt - d * fb_d_k + feed_forward
-   *
-   * @param sp 期望值 / Setpoint
-   * @param fb 反馈值 / Feedback
-   * @param fb_dot 反馈导数 / Feedback rate (d(fb)/dt)
-   * @param dt 控制周期 / Delta time
-   * @return 控制器输出 / Controller output
+   * @brief 使用外部导数计算 PID 输出 / Compute output using external feedback derivative
+   *        out = p * k * err + i * ∫(k * err)dt - d * k * fb_dot + ff
    */
   Scalar Calculate(Scalar sp, Scalar fb, Scalar fb_dot, Scalar dt)
   {
@@ -194,31 +139,24 @@ class PID
       return last_out_;
     }
 
-    // Compute error
     const Scalar err = param_.cycle ? (CycleValue<Scalar>(sp) - fb) : (sp - fb);
     const Scalar e_k = err * param_.k;
 
-    // Use externally provided derivative (scaled by k)
     Scalar fb_d_k = fb_dot * param_.k;
     if (!std::isfinite(fb_d_k))
     {
       fb_d_k = Scalar(0);
     }
 
-    // Compute PD
     const Scalar output_pd = (e_k * param_.p) - (fb_d_k * param_.d);
 
-    // -------------------------------
-    // Integrator update: anti-windup + allow unwind
-    // Rule: i_limit == 0 disables I (force i_ = 0)
-    // -------------------------------
+    // Anti-windup: i_limit == 0 disables I; when saturated, only allow I to unwind
     if (param_.i > PID_SIGMA && param_.i_limit > PID_SIGMA)
     {
       Scalar i_candidate = i_ + e_k * dt;
 
       if (std::isfinite(i_candidate))
       {
-        // Clamp integrator state
         i_candidate = std::clamp(i_candidate, -param_.i_limit, param_.i_limit);
 
         bool accept = true;
@@ -252,24 +190,21 @@ class PID
     }
     else
     {
-      // Disable I
       i_ = Scalar(0);
     }
 
     const Scalar i_out = i_ * param_.i;
 
-    // Apply output limits
     Scalar output = output_pd + i_out + feed_forward_;
     if (std::isfinite(output) && param_.out_limit > PID_SIGMA)
     {
       output = std::clamp(output, -param_.out_limit, param_.out_limit);
     }
 
-    // Store states
     last_err_ = err;
-    last_fb_ = fb;  // store raw feedback
+    last_fb_ = fb;
     last_out_ = output;
-    last_der_ = fb_d_k;  // store scaled derivative: k * d(fb)/dt
+    last_der_ = fb_d_k;
     return output;
   }
 
@@ -307,10 +242,7 @@ class PID
   /// 获取上一次导数（k * d(fb)/dt 或 k * fb_dot） / Get last derivative (scaled by k)
   Scalar LastDerivative() const { return last_der_; }
 
-  /**
-   * @brief 重置控制器状态。
-   *        Reset all internal states.
-   */
+  /// @brief 重置内部状态 / Reset internal states
   void Reset()
   {
     i_ = 0;
@@ -320,32 +252,16 @@ class PID
     last_der_ = 0;
   }
 
-  /**
-   * @brief 设置累计误差 / Set integral error
-   *
-   * @param err 累计误差 / Integral error
-   */
+  /// @brief 设置积分累计值 / Set integral state
   void SetIntegralError(Scalar err) { i_ = err; }
 
-  /**
-   * @brief 获取累计误差 / Get integral error
-   *
-   * @return 累计误差 / Integral error
-   */
+  /// @brief 获取积分累计值 / Get integral state
   Scalar GetIntegralError() const { return i_; }
 
-  /**
-   * @brief 设置前馈项 / Set feedforward
-   *
-   * @param feed_forward 前馈项 / Feedforward
-   */
+  /// @brief 设置前馈项 / Set feedforward
   void SetFeedForward(Scalar feed_forward) { feed_forward_ = feed_forward; }
 
-  /**
-   * @brief 获取前馈项 / Get feedforward
-   *
-   * @return 前馈项 / Feedforward
-   */
+  /// @brief 获取前馈项 / Get feedforward
   Scalar GetFeedForward() const { return feed_forward_; }
 
  private:

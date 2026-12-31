@@ -37,12 +37,8 @@ bool DirectionFits(Endpoint::Direction avail, Endpoint::Direction direction)
          (avail == Endpoint::Direction::BOTH || avail == direction);
 }
 
-/**
- * @brief 类型在速度下的最大包长 / Largest packet of a type at a speed
- * @note 0 表示该速度下不能使用该类型（USB 2.0 5.5.3、5.6.3、5.7.3、5.8.3）。
- *       0 when the type cannot be used at that speed (USB 2.0 5.5.3, 5.6.3, 5.7.3,
- *       5.8.3).
- */
+// 0 表示该速度下不能使用该类型（USB 2.0 5.5.3、5.6.3、5.7.3、5.8.3）
+// 0 when the type cannot be used at that speed (USB 2.0 5.5.3, 5.6.3, 5.7.3, 5.8.3)
 size_t SpeedLimit(Endpoint::Type type, Speed speed)
 {
   const bool low = speed == Speed::LOW;
@@ -89,16 +85,10 @@ size_t LargestLegal(Endpoint::Type type, Speed speed, size_t room)
   return packet;
 }
 
-/**
- * @brief 某个速度下一个服务区间最多几个包 / Most packets in one service interval at a
- *        speed
- * @note 只有高速的等时和中断端点可以多于一个（USB 2.0 5.9）。这里不按类型区分：高速的
- *       批量和控制端点包长是 512 和 64，达不到 SmallestPacketFor 对两个包要求的 513。
- *       Only high-speed isochronous and interrupt endpoints may have more than one (USB
- *       2.0 5.9). The type is not looked at here: high-speed bulk and control endpoints
- *       have packets of 512 and 64 bytes, below the 513 SmallestPacketFor asks for two
- *       packets.
- */
+// 只有高速的等时和中断端点可以多于一个（USB 2.0 5.9）；不按类型区分是因高速
+// 批量/控制包长 512/64 达不到 513 的两包下限
+// Only high-speed isoc/intr may exceed 1 (USB 2.0 5.9); bulk/ctrl packets (512/64)
+// are already below the 513-byte minimum for two packets.
 size_t IntervalLimit(Speed speed) { return speed == Speed::HIGH ? 3U : 1U; }
 
 /// 一个服务区间 packets 个包时允许的最小包长（USB 2.0 表 9-14）/ Smallest packet size

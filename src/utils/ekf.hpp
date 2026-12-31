@@ -1,12 +1,6 @@
 /**
  * @file ekf.hpp
- * @brief 固定尺寸扩展卡尔曼滤波器 / Fixed-size Extended Kalman Filter.
- *
- * 提供无动态内存分配、支持非线性状态转移/观测模型、自定义残差与状态流形更新策略，
- * 以及基于白化新息（NIS）的可选马氏距离门控的纯头文件 EKF 实现。
- * Provides a header-only, allocation-free EKF supporting nonlinear process and
- * observation models, custom residual and state manifold update policies, and optional
- * whitened-innovation (NIS) gating.
+ * @brief 固定尺寸扩展卡尔曼滤波器 / Fixed-size Extended Kalman Filter
  */
 
 #pragma once
@@ -31,23 +25,13 @@ using DefaultScalar = LIBXR_DEFAULT_SCALAR;
 namespace Detail
 {
 
-/**
- * @brief 将 Eigen::MatrixBase 派生对象绑定为基类引用（仅用于编译期推导与概念约束）。
- *        Bind an Eigen::MatrixBase-derived expression as a base reference (for
- *        compile-time deduction and concept constraints only).
- *
- * @tparam Derived Eigen 表达式派生类型 / Eigen derived expression type.
- * @param expr 待识别的 Eigen 表达式 / Expression to inspect.
- * @return 基类常引用 / Const reference to Eigen::MatrixBase<Derived>.
- */
+/// @brief 将 Eigen 表达式绑定为基类引用（仅用于概念约束） / Bind Eigen expression to
+/// base reference (for concept constraints only)
 template <typename Derived>
 const Eigen::MatrixBase<Derived>& AsMatrixBase(const Eigen::MatrixBase<Derived>& expr);
 
-/**
- * @brief 约束表达式为与目标向量同标量、同固定维度的 Eigen 矩阵/向量表达式。
- *        Constrains an expression to an Eigen matrix expression matching the target
- *        vector scalar and fixed dimensions.
- */
+/// @brief 约束为与 TargetVec 同标量、同固定维度的 Eigen 表达式 / Eigen expression
+/// matching TargetVec scalar and fixed dimensions
 template <typename Expr, typename TargetVec>
 concept FixedVectorExpression =
     std::is_class_v<std::remove_cvref_t<Expr>> &&
@@ -65,11 +49,8 @@ concept FixedVectorExpression =
           TargetVec::ColsAtCompileTime);
     } && std::constructible_from<TargetVec, Expr>;
 
-/**
- * @brief 约束可调用对象支持直接函数调用语法且返回兼容固定维度向量表达式。
- *        Constrains a callable to direct call syntax returning a compatible fixed-size
- *        vector expression.
- */
+/// @brief 约束为返回兼容固定维度向量的直接可调用对象 / Direct callable returning a
+/// compatible fixed-size vector expression
 template <typename Fn, typename TargetVec, typename... Args>
 concept DirectVectorCallable =
     std::invocable<Fn&, Args...> && requires(Fn& fn, Args... args) {
@@ -78,24 +59,10 @@ concept DirectVectorCallable =
 
 }  // namespace Detail
 
-/**
- * @brief 默认欧氏状态加法策略。
- *        Default Euclidean state addition policy.
- *
- * 直接返回 `state + delta`，适用于纯欧氏向量状态空间。
- * Returns `state + delta` directly, suitable for Euclidean vector state spaces.
- */
+/// @brief 默认欧氏状态加法策略 / Default Euclidean state addition policy
 struct DefaultStateAdd
 {
-  /**
-   * @brief 将状态增量叠加到先验状态。
-   *        Add a state increment to a prior state vector.
-   *
-   * @tparam StateVector 状态向量类型 / State vector type.
-   * @param state 先验状态向量 / Prior state vector.
-   * @param delta 状态修正增量 / State correction increment.
-   * @return 叠加后的候选状态 / Candidate updated state.
-   */
+  /// @brief 将状态增量叠加到先验状态 / Add increment to prior state
   template <typename StateVector>
   static StateVector Add(const StateVector& state, const StateVector& delta)
   {
@@ -128,42 +95,25 @@ template <int StateDim, typename Scalar = DefaultScalar,
 class EKF
 {
  public:
-  /// @brief 状态向量类型 / State vector type.
-  using StateVector = Eigen::Matrix<Scalar, StateDim, 1>;
-  /// @brief 状态协方差矩阵类型 / State covariance matrix type.
-  using StateCovariance = Eigen::Matrix<Scalar, StateDim, StateDim>;
-  /// @brief 状态转移雅可比矩阵类型 / State transition Jacobian matrix type.
-  using TransitionMatrix = Eigen::Matrix<Scalar, StateDim, StateDim>;
+  using StateVector = Eigen::Matrix<Scalar, StateDim, 1>;  ///< 状态向量 / State vector
+  using StateCovariance =
+      Eigen::Matrix<Scalar, StateDim, StateDim>;  ///< 状态协方差 / State covariance
+  using TransitionMatrix =
+      Eigen::Matrix<Scalar, StateDim, StateDim>;  ///< 转移雅可比 / Transition Jacobian
 
-  /**
-   * @brief 观测向量类型别名。
-   *        Measurement vector type alias.
-   * @tparam MeasDim 观测维度 / Measurement dimension.
-   */
+  /// @brief 观测向量类型 / Measurement vector type
   template <int MeasDim>
   using MeasVector = Eigen::Matrix<Scalar, MeasDim, 1>;
 
-  /**
-   * @brief 观测雅可比矩阵类型别名。
-   *        Observation Jacobian matrix type alias.
-   * @tparam MeasDim 观测维度 / Measurement dimension.
-   */
+  /// @brief 观测雅可比类型 / Observation Jacobian type
   template <int MeasDim>
   using ObservationMatrix = Eigen::Matrix<Scalar, MeasDim, StateDim>;
 
-  /**
-   * @brief 观测噪声与新息协方差矩阵类型别名。
-   *        Measurement noise and innovation covariance matrix type alias.
-   * @tparam MeasDim 观测维度 / Measurement dimension.
-   */
+  /// @brief 观测与新息协方差类型 / Measurement and innovation covariance type
   template <int MeasDim>
   using MeasCovariance = Eigen::Matrix<Scalar, MeasDim, MeasDim>;
 
-  /**
-   * @brief 卡尔曼增益矩阵类型别名。
-   *        Kalman gain matrix type alias.
-   * @tparam MeasDim 观测维度 / Measurement dimension.
-   */
+  /// @brief 卡尔曼增益矩阵类型 / Kalman gain matrix type
   template <int MeasDim>
   using KalmanGain = Eigen::Matrix<Scalar, StateDim, MeasDim>;
 
@@ -176,23 +126,18 @@ class EKF
         { StateOps::Add(state, delta) } -> Detail::FixedVectorExpression<StateVector>;
       }, "StateOps::Add(state, delta) must return a compatible fixed-size state vector");
 
-  /**
-   * @brief 滤波器操作返回状态码。
-   *        Status codes returned by filter operations.
-   */
+  /// @brief 滤波器操作状态码 / Filter operation status codes
   enum class [[nodiscard]] Status : uint8_t
   {
-    OK = 0,  ///< 操作成功且已提交更新 / Operation succeeded and committed.
-    NON_FINITE_INPUT =
-        1,  ///< 输入或内部状态包含非有限值 / Input or state contains NaN/Inf.
-    INVALID_GATE_THRESHOLD = 2,  ///< 门控阈值非有限或为负 / Gate threshold is NaN, Inf,
-                                 ///< or negative.
+    OK = 0,                ///< 成功并已提交更新 / Succeeded and committed
+    NON_FINITE_INPUT = 1,  ///< 输入或内部状态含非有限值 / Input or state contains NaN/Inf
+    INVALID_GATE_THRESHOLD = 2,  ///< 门控阈值非有限或为负 / Gate threshold invalid (<0 or
+                                 ///< non-finite)
     INVALID_INNOVATION_COVARIANCE =
-        3,  ///< 新息协方差 S 的 LLT 分解失败 / Innovation covariance S failed LLT.
-    REJECTED_BY_GATE =
-        4,  ///< 归一化新息平方超限被门控拒绝 / Measurement rejected by NIS gate.
-    NON_FINITE_RESULT = 5,  ///< 中间计算或候选结果出现非有限值 / Intermediate or
-                            ///< candidate result is non-finite.
+        3,                 ///< 新息协方差 LLT 分解失败 / Innovation covariance LLT failed
+    REJECTED_BY_GATE = 4,  ///< 被 NIS 门控拒绝 / Rejected by NIS gate
+    NON_FINITE_RESULT =
+        5,  ///< 中间或候选结果非有限 / Intermediate or candidate result non-finite
   };
 
   /**
@@ -292,33 +237,13 @@ class EKF
     return Status::OK;
   }
 
-  /**
-   * @brief 获取当前状态向量的只读引用。
-   *        Get a read-only reference to the current state vector.
-   * @return 当前状态向量只读引用 / Const reference to current state vector.
-   */
+  /// @brief 获取当前状态只读引用 / Get const reference to current state
   [[nodiscard]] const StateVector& GetState() const { return x_; }
 
-  /**
-   * @brief 获取当前状态协方差矩阵的只读引用。
-   *        Get a read-only reference to the current covariance matrix.
-   * @return 当前状态协方差矩阵只读引用 / Const reference to current covariance matrix.
-   */
+  /// @brief 获取当前协方差只读引用 / Get const reference to current covariance
   [[nodiscard]] const StateCovariance& GetCovariance() const { return P_; }
 
-  /**
-   * @brief 线性状态预测步骤。
-   *        Linear state prediction step.
-   *
-   * 计算 `x_k = F * x` 与 `P_k = F * P * F^T + Q` 并对称化后原子提交。
-   * Computes `x_k = F * x` and symmetrized `P_k = F * P * F^T + Q`, committing
-   * atomically.
-   *
-   * @param F 状态转移矩阵 / State transition matrix.
-   * @param Q 过程噪声协方差矩阵（有限、对称半正定）/ Process noise covariance
-   *          (finite, symmetric PSD).
-   * @return 操作状态码 / Operation status code.
-   */
+  /// @brief 线性状态预测 / Linear state prediction
   Status Predict(const TransitionMatrix& F, const StateCovariance& Q)
   {
     return Predict(F, Q, [&F](const StateVector& state) { return F * state; });
@@ -375,19 +300,7 @@ class EKF
     return Status::OK;
   }
 
-  /**
-   * @brief 线性观测模型与欧氏残差的观测更新。
-   *        Measurement update with linear observation model and Euclidean residual.
-   *
-   * @tparam MeasDim 观测维度（由参数自动推导，必须大于 0）/ Measurement dimension
-   *                 (deduced, must be positive).
-   * @param z 观测向量 / Measurement vector.
-   * @param H 观测矩阵 / Observation matrix.
-   * @param R 观测噪声协方差矩阵（有限、对称半正定）/ Measurement noise covariance
-   *          (finite, symmetric PSD).
-   * @param options 可选门控与诊断输出配置 / Optional gating and diagnostics options.
-   * @return 操作状态码 / Operation status code.
-   */
+  /// @brief 线性观测与欧氏残差更新 / Linear observation update with Euclidean residual
   template <int MeasDim>
   Status Update(const MeasVector<MeasDim>& z, const ObservationMatrix<MeasDim>& H,
                 const MeasCovariance<MeasDim>& R,
@@ -399,23 +312,8 @@ class EKF
         { return meas - pred; }, options);
   }
 
-  /**
-   * @brief 非线性观测模型与默认欧氏残差的观测更新。
-   *        Measurement update with nonlinear observation model and Euclidean residual.
-   *
-   * @tparam MeasDim 观测维度（由参数自动推导，必须大于 0）/ Measurement dimension
-   *                 (deduced, must be positive).
-   * @tparam ObservationFn 可调用对象类型，映射 `const StateVector&` 至观测向量 /
-   *                       Callable mapping `const StateVector&` to `MeasVector<MeasDim>`.
-   * @param z 观测向量 / Measurement vector.
-   * @param H `h` 在当前先验状态处的观测雅可比矩阵 / Observation Jacobian of `h` at
-   *          prior state.
-   * @param R 观测噪声协方差矩阵（有限、对称半正定）/ Measurement noise covariance
-   *          (finite, symmetric PSD).
-   * @param h 非线性观测函数 / Nonlinear observation callable.
-   * @param options 可选门控与诊断输出配置 / Optional gating and diagnostics options.
-   * @return 操作状态码 / Operation status code.
-   */
+  /// @brief 非线性观测与欧氏残差更新 / Nonlinear observation update with Euclidean
+  /// residual
   template <int MeasDim, typename ObservationFn>
     requires Detail::DirectVectorCallable<ObservationFn, MeasVector<MeasDim>,
                                           const StateVector&>
@@ -429,26 +327,7 @@ class EKF
         { return meas - pred; }, options);
   }
 
-  /**
-   * @brief 线性观测模型配合自定义残差函数的观测更新。
-   *        Measurement update with linear observation model and custom residual callable.
-   *
-   * 适用于角度周期观测等需要自定义残差回绕的线性观测场景。
-   * Suitable for linear observations requiring custom residual wrapping (e.g., periodic
-   * angle measurements).
-   *
-   * @tparam MeasDim 观测维度（由参数自动推导，必须大于 0）/ Measurement dimension
-   *                 (deduced, must be positive).
-   * @tparam ResidualFn 自定义残差可调用对象类型 / Custom residual callable type.
-   * @param z 观测向量 / Measurement vector.
-   * @param H 观测矩阵 / Observation matrix.
-   * @param R 观测噪声协方差矩阵（有限、对称半正定）/ Measurement noise covariance
-   *          (finite, symmetric PSD).
-   * @param z_subtract 自定义新息计算函数 `z_subtract(z, z_pred)` / Custom residual
-   *                   callable `z_subtract(z, z_pred)`.
-   * @param options 可选门控与诊断输出配置 / Optional gating and diagnostics options.
-   * @return 操作状态码 / Operation status code.
-   */
+  /// @brief 线性观测与自定义残差更新 / Linear observation update with custom residual
   template <int MeasDim, typename ResidualFn>
     requires Detail::DirectVectorCallable<ResidualFn, MeasVector<MeasDim>,
                                           const MeasVector<MeasDim>&,

@@ -9,15 +9,7 @@ using namespace LibXR;
 namespace
 {
 #if defined(LIBXR_STM32_FLASH_ECC_BUS_ERROR)
-// 清除 ECC 错误标志：读到单位错误（已纠正）或双位错误的 Flash 字都会置位，直到软件清除。
-// HAL
-// 在编程和擦除前后把仍然置位的标志当作操作失败，所以每次读完后都清掉；擦写前的残留标志
-// 统一由 ClearErrorFlags() 清除，仅在未提供 HAL 清除宏时由本函数兜底。
-// Clear ECC error flags: reading a flash word with a single error (corrected) or a double
-// error sets a sticky flag until software clears it. The HAL treats a still-set flag
-// before or after program/erase as a failed operation, so ECC flags are cleared after
-// each read; pre-existing flags before erase or program are handled by ClearErrorFlags(),
-// with this helper only as a fallback when HAL clear macros are unavailable.
+// Clear sticky ECC flags (HAL treats pre-existing flags as operation errors).
 void ClearEccFlags()
 {
 #if defined(FLASH_ICR_DBECCERRF)
@@ -30,7 +22,6 @@ void ClearEccFlags()
 #endif
 }
 
-/** @brief 是否有双位 ECC 错误标志 / Whether a double ECC error flag is set */
 bool HasEccDoubleError()
 {
 #if defined(FLASH_ISR_DBECCERRF)
@@ -42,20 +33,8 @@ bool HasEccDoubleError()
 #endif
 }
 
-/**
- * @brief 读取落在同一个 Flash 字内的若干字节 / Read bytes that lie inside one flash word
- * @param dst 目标缓冲区 / Destination buffer
- * @param address Flash 地址 / Flash address
- * @param size 字节数 / Byte count
- * @return 该字读不出来（双位 ECC 错误）时返回 false，`dst` 的内容无意义
- *         Returns false when the word cannot be read (double ECC error); `dst` then
- *         holds no meaningful data
- * @note 执行优先级为 -1（FAULTMASK）且 CCR.BFHFNMIGN 置位时，读操作的总线错误不产生
- *       异常；这时读到的不是该字的内容，而是之前读操作留下的值，所以由 DBECCERR 判断。
- *       At execution priority -1 (FAULTMASK) with CCR.BFHFNMIGN set, a bus error on a
- *       load raises no exception; the load then delivers what earlier loads left behind,
- *       not the contents of the word, so DBECCERR decides.
- */
+// Read within one flash word under FAULTMASK + BFHFNMIGN; returns false on double ECC
+// error.
 bool ReadFlashWord(uint8_t* dst, uint32_t address, size_t size)
 {
   const uint32_t faultmask = __get_FAULTMASK();
@@ -75,8 +54,7 @@ bool ReadFlashWord(uint8_t* dst, uint32_t address, size_t size)
     SCB->CFSR = SCB_CFSR_BUSFAULTSR_Msk;
     SCB->SHCSR &= ~SCB_SHCSR_BUSFAULTPENDED_Msk;
 #if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
-    // 不让出错的这次读取留在数据缓存里。
-    // Keep the failed read out of the data cache.
+    // Keep failed read out of D-Cache.
     SCB_InvalidateDCache_by_Addr(
         reinterpret_cast<uint32_t*>(address & ~(STM32FlashMinWriteSize() - 1U)),
         static_cast<int32_t>(STM32FlashMinWriteSize()));
@@ -90,7 +68,7 @@ bool ReadFlashWord(uint8_t* dst, uint32_t address, size_t size)
 }
 #endif
 
-// 清除擦写前残留的粘滞错误标志 / Clear sticky error flags left before erase or program
+// Clear sticky error flags before erase or program.
 void ClearErrorFlags()
 {
 #if defined(FLASH_FLAG_ALL_ERRORS_BANK1) && defined(__HAL_FLASH_CLEAR_FLAG_BANK1)
@@ -102,19 +80,14 @@ void ClearErrorFlags()
 #elif defined(FLASH_FLAG_ALL_ERRORS) && defined(__HAL_FLASH_CLEAR_FLAG)
   __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
 #if defined(__HAL_FLASH_CLEAR_FLAG_NS)
-  // TrustZone 安全构建上，__HAL_FLASH_CLEAR_FLAG 仅清 SECCCR；若此前有非安全操作留下
-  // NSSR 标志，HAL 前置检查仍会读取上一次安全域的状态位
-  // On TrustZone secure builds, __HAL_FLASH_CLEAR_FLAG clears only SECCCR; clear NSSR
-  // too in case the previous operation left sticky non-secure status bits
+  // TrustZone secure builds: __HAL_FLASH_CLEAR_FLAG clears only SECCCR; clear NSSR too.
   __HAL_FLASH_CLEAR_FLAG_NS(FLASH_FLAG_ALL_ERRORS);
 #endif
 #elif defined(FLASH_SR_ERRORS)
-  // G0/U0 等系列将标志编码为寄存器编号与位号，不可按位或传入 __HAL_FLASH_CLEAR_FLAG
-  // G0/U0 encode flags with register ID plus bit position and cannot be OR'd
+  // G0/U0 encode flags with register ID + bit position and cannot be OR'd.
   WRITE_REG(FLASH->SR, FLASH_SR_ERRORS);
 #elif defined(__HAL_FLASH_CLEAR_FLAG)
-  // F1/F2/F3/F4 等老系列未定义 FLASH_FLAG_ALL_ERRORS，按状态寄存器位掩码合并清除
-  // Older families (F1/F2/F3/F4, etc.) lack FLASH_FLAG_ALL_ERRORS; combine SR bitmasks
+  // Older families (F1/F2/F3/F4) lack FLASH_FLAG_ALL_ERRORS.
   uint32_t flags = 0U;
 #if defined(FLASH_FLAG_OPERR)
   flags |= FLASH_FLAG_OPERR;
@@ -167,8 +140,6 @@ void ClearErrorFlags()
 #endif
 }
 
-/** @brief Flash 擦写期间的缓存状态与写锁管理 / Cache state and write lock for Flash
- * operations. */
 class FlashOperationGuard
 {
  public:
@@ -178,9 +149,8 @@ class FlashOperationGuard
     standalone_enabled_ = (ICACHE->CR & ICACHE_CR_EN) != 0U;
     if (standalone_enabled_)
     {
-      // 关闭独立 ICACHE 会自动失效；等硬件空闲，不消费共享的完成标志。
-      // Disabling standalone ICACHE invalidates it; wait for idle without consuming
-      // the shared completion flag.
+      // Disabling standalone ICACHE invalidates it; poll idle without consuming
+      // completion flag.
       CLEAR_BIT(ICACHE->CR, ICACHE_CR_EN);
       __DSB();
       __ISB();
@@ -189,8 +159,7 @@ class FlashOperationGuard
       {
         if (static_cast<uint32_t>(HAL_GetTick() - start) > 1U)
         {
-          // 抢占期间可能已完成，超时报错前重新确认。
-          // Completion may occur during preemption; recheck before failing.
+          // Recheck after preemption before failing.
           REQUIRE((ICACHE->CR & ICACHE_CR_EN) == 0U &&
                   (ICACHE->SR & ICACHE_SR_BUSYF) == 0U);
         }
@@ -210,10 +179,8 @@ class FlashOperationGuard
 
   ~FlashOperationGuard()
   {
-    // 双 Bank 型号上 HAL_FLASH_Unlock() 可能在解锁 Bank 1 后于 Bank 2 失败返回错误；
-    // 无条件加锁可确保已解锁的 Bank 仍被重新锁住。
-    // On dual-bank parts HAL_FLASH_Unlock() may unlock Bank 1 before failing on Bank 2;
-    // lock unconditionally so any partially unlocked bank is locked on exit.
+    // Lock unconditionally: dual-bank unlock may have unlocked Bank 1 before failing on
+    // Bank 2.
     HAL_FLASH_Lock();
 #if defined(__ICACHE_PRESENT) && (__ICACHE_PRESENT == 1U)
     if (i_cache_enabled_) SCB_EnableICache();
@@ -250,14 +217,12 @@ class FlashOperationGuard
 #endif
 };
 
-/** @brief 扇区表的结束地址 / End address of the sector table */
 uint32_t TableEnd(const FlashRegion* regions, size_t region_count)
 {
   const auto& last = regions[region_count - 1];
   return last.address + last.sector_size * last.sector_count;
 }
 
-/** @brief 从 address 开始的扇区的字节数 / Size of the sector starting at address */
 uint32_t SectorSizeAt(const FlashRegion* regions, size_t region_count, uint32_t address)
 {
   for (size_t i = 0; i < region_count; ++i)
@@ -274,7 +239,6 @@ uint32_t SectorSizeAt(const FlashRegion* regions, size_t region_count, uint32_t 
   return 0U;
 }
 
-/** @brief 倒数第二个扇区的地址 / Address of the second-to-last sector */
 uint32_t SecondToLastSector(const FlashRegion* regions, size_t region_count)
 {
   const auto& last = regions[region_count - 1];
@@ -321,13 +285,7 @@ ErrorCode STM32Flash::Erase(size_t offset, size_t size)
     return ErrorCode::FAILED;
   }
 
-  // 表按地址排列；index 是跨段的扇区序号，bank_entries 记录每个 bank 中已经走过的扇区
-  // 数，即下一个扇区在该 bank 内的序号。bank 2 的起点由表给出，小容量型号上它与 bank 1
-  // 之间可能有空洞（如 H743xG 在 0x08100000，G474xC 在 0x08040000）。
-  // The table is ordered by address; index is the sector number across runs, and
-  // bank_entries counts the sectors already passed in each bank, which is the next
-  // sector's number within that bank. The table gives where bank 2 starts, after a gap on
-  // smaller parts (H743xG at 0x08100000, G474xC at 0x08040000).
+  // Table is address-ordered; bank_entries tracks per-bank sector index.
   uint32_t bank_entries[2] = {0U, 0U};
   [[maybe_unused]] uint32_t index = 0U;
   for (size_t r = 0; r < region_count_; ++r)
@@ -353,9 +311,7 @@ ErrorCode STM32Flash::Erase(size_t offset, size_t size)
       FLASH_EraseInitTypeDef erase_init = {};
 
 #if defined(FLASH_TYPEERASE_PAGES) && defined(FLASH_PAGE_SIZE)  // STM32F1/G4... series
-      // 有 Page 字段的系列（G0、G4、L4、L5、U5 等）按 bank 内页号编号；其余系列用页地址。
-      // Families with a Page field (G0, G4, L4, L5, U5, ...) number pages within each
-      // bank; the others take the page address.
+      // Families with Page field number pages per bank; others use page address.
       erase_init.TypeErase = FLASH_TYPEERASE_PAGES;
       SetNbPages(erase_init, address, number_in_bank);
       erase_init.NbPages = 1;
@@ -363,12 +319,10 @@ ErrorCode STM32Flash::Erase(size_t offset, size_t size)
 #elif defined(FLASH_TYPEERASE_SECTORS)  // STM32F4/F7/H7... series
       erase_init.TypeErase = FLASH_TYPEERASE_SECTORS;
 #if defined(FLASH_SECTOR_SIZE)
-      // H5、H7 的扇区大小一致，按 bank 内扇区号编号。
-      // H5 and H7 have uniform sectors numbered within each bank.
+      // H5/H7 number sectors within each bank.
       erase_init.Sector = number_in_bank;
 #elif defined(FLASH_SECTOR_TOTAL)
-      // F2、F4、F7 的扇区号跨两个 bank 连续编号，等于跨段的扇区序号。
-      // F2, F4 and F7 number sectors across both banks, as the index across runs does.
+      // F2/F4/F7 number sectors continuously across both banks.
       erase_init.Sector = index;
 #else
 #error "No supported Flash sector numbering defined"

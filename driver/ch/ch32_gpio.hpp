@@ -63,7 +63,10 @@ class CH32GPIO final : public GPIO
   /**
    * @brief 构造 GPIO 对象 / Construct GPIO object
    * @param port GPIO 端口 / GPIO port.
-   * @param pin 引脚掩码 / GPIO pin mask.
+   * @param pin 引脚掩码（EXTI/IRQ 注册及引脚配置路径须为单引脚掩码，`PIN_0 | PIN_1`
+   *            无效） /
+   *            Pin bitmask (single-pin bitmask required for EXTI/IRQ registration and pin
+   *            configuration paths; `PIN_0 | PIN_1` is invalid).
    * @param direction 引脚方向 / Pin direction.
    * @param pull 上下拉配置 / Pull configuration.
    * @param irq 外部中断线 / EXTI interrupt line.
@@ -152,9 +155,10 @@ class CH32GPIO final : public GPIO
   void OnInterrupt();
 
   /**
-   * @brief 根据 EXTI 线路号检查并分发 GPIO 中断 / Check and dispatch GPIO interrupt by
-   *        EXTI line index.
-   * @param line EXTI 线路号（`0..15`） / EXTI line index (`0..15`).
+   * @brief 根据单线 EXTI 位掩码检查并分发 GPIO 中断 / Check and dispatch GPIO
+   *        interrupt by single-line EXTI bitmask.
+   * @param line 单线 EXTI 位掩码（如 `EXTI_Line1`，而非 `0..15` 索引） /
+   *             Single-line EXTI bitmask (e.g. `EXTI_Line1`, not a `0..15` index).
    */
   static void CheckInterrupt(uint32_t line);
 

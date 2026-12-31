@@ -26,61 +26,38 @@ class ESP32USBEndpoint;
 
 /**
  * @class ESP32USBController
- * @brief ESP32-S2/S3 USB OTG（DWC2，全速，内部 DMA）控制器：寄存器、FIFO 和全部端点 /
- *        ESP32-S2/S3 USB OTG (DWC2, full speed, internal DMA) controller: registers,
- *        FIFOs and every endpoint
- *
- * 设备核心在构造时就要用到 EP0，所以端点必须在它之前建好；本类作为设备的第一个基类，
- * 负责建端点、打开内部 PHY、清理 ROM 的 USB 栈、复位 core 和划分 FIFO。构造后总线保持
- * 软断开且控制器全局中断屏蔽（GLBLINTRMSK = 0），直到 Start；ESP32USBDevice 构造末尾即
- * 开启 CPU 中断线以建立完整唤醒路径。
- * The device core needs EP0 at construction, so the endpoints are built before it; this
- * class, the device's first base, builds the endpoints, opens the internal PHY, tears
- * down the ROM USB stack, resets the core and lays out the FIFOs. After construction
- * the bus stays soft-detached with controller global interrupts masked (GLBLINTRMSK = 0)
- * until Start; ESP32USBDevice enables the CPU interrupt line at the end of construction.
- *
- * @note FIFO 划分在构造时固定：EP0 的 TX FIFO 16 字，每个 IN 端点按 EPConfig 的
- *       in_fifo_bytes，GHWCFG3.DFIFODEPTH 里其余的全部给共享的 RX FIFO。之后不再改。
- *       The FIFO layout is fixed at construction: 16 words of TX FIFO for EP0, each IN
- *       endpoint gets in_fifo_bytes of its EPConfig, and the rest of
- *       GHWCFG3.DFIFODEPTH is the shared RX FIFO. It never changes afterwards.
- * @note 构造之后寄存器只在设备的 owner 中访问（ESP32USBDevice 的 Start、Stop 例外，
- *       见其说明）。
- *       After construction the registers are touched only in the device's owner (except
- *       Start and Stop of ESP32USBDevice, see there).
+ * @brief ESP32-S2/S3 USB OTG（DWC2，全速，内部 DMA）控制器 /
+ *        ESP32-S2/S3 USB OTG (DWC2, full-speed, internal DMA) controller.
+ * @note 构造时先于 DeviceCore 建端点、开 PHY、清 ROM 栈并划分 FIFO（EP0 TX 16 字，
+ *       IN 按 `in_fifo_bytes`，余下给共享 RX FIFO），之后不再改动。
+ *       Builds endpoints, enables PHY, resets core, and lays out FIFOs before
+ *       `DeviceCore` (EP0 TX 16 words, IN per `in_fifo_bytes`, remainder shared RX).
  */
 class ESP32USBController : public USB::EndpointPool
 {
  public:
-  /// 端点配置项；第一项属于 EP0 / Endpoint configuration entry; the first is EP0's
+  /// 端点配置项；第一项属于 EP0 / Endpoint config entry (first is EP0).
   struct EPConfig
   {
-    /// 本项生成哪些方向 / Which directions this entry creates
+    /// 方向提示 / Direction hint.
     enum class DirectionHint : int8_t
     {
-      BOTH_DIRECTIONS = -1,  ///< 内存平分给 OUT 和 IN / Memory split for OUT and IN
-      OUT_ONLY = 0,          ///< 只有 OUT / OUT only
-      IN_ONLY = 1            ///< 只有 IN / IN only
+      BOTH_DIRECTIONS = -1,  ///< 内存平分给 OUT/IN / Split for OUT and IN.
+      OUT_ONLY = 0,          ///< 仅 OUT / OUT only.
+      IN_ONLY = 1            ///< 仅 IN / IN only.
     };
 
-    /**
-     * @brief 端点内存 / Endpoint memory
-     * @note 内部 DMA 可达 RAM，起点和单槽长度按 4 字节对齐；两个方向时平分。
-     *       Internal DMA-capable RAM, start and per-slot length 4-byte aligned;
-     *       split in halves for two directions.
-     */
+    /// 内部 DMA 可达 RAM，起点和单槽长度须 4 字节对齐 / Internal DMA RAM, 4B aligned.
     RawData buffer;
-    /// 方向 / Directions
+    /// 方向提示 / Direction hint.
     DirectionHint direction_hint = DirectionHint::BOTH_DIRECTIONS;
-    /// IN 端点的 TX FIFO 字节数，4 的倍数且不小于 64；EP0 不用 / TX FIFO bytes of the
-    /// IN endpoint, a multiple of 4 and at least 64; unused for EP0
+    /// IN TX FIFO 字节数（4 的倍数且 >= 64；EP0 不用）/ IN TX FIFO bytes (4B aligned).
     size_t in_fifo_bytes = 64U;
 
     EPConfig() = delete;
-    /// 两个方向共用一块内存 / Both directions from one memory block
+    /// 双向共用内存构造 / Construct with shared memory for both directions.
     EPConfig(RawData buffer) : buffer(buffer) {}
-    /// 单方向 / One direction
+    /// 单方向构造 / Construct for a single direction.
     EPConfig(RawData buffer, bool is_in)
         : buffer(buffer),
           direction_hint(is_in ? DirectionHint::IN_ONLY : DirectionHint::OUT_ONLY)
@@ -90,155 +67,66 @@ class ESP32USBController : public USB::EndpointPool
 
  protected:
   /**
-   * @brief 建端点、初始化硬件 / Build the endpoints and initialize the hardware
-   * @param ep_cfgs 端点配置，第一项为 EP0，其余依次为 EP1、EP2… / Endpoint
-   *        configurations: EP0 first, then EP1, EP2 and so on
-   * @param packet_size EP0 包长 / EP0 packet size
-   * @note 调用者：ESP32USBDevice 的构造，在任务中、控制器中断分配之前。
-   *       Caller: the constructor of ESP32USBDevice, in a task, before the
-   *       controller interrupt is allocated.
+   * @brief 建端点并初始化硬件（任务上下文，中断分配前）/
+   *        Build endpoints and init hardware (task context, before IRQ alloc).
+   * @param ep_cfgs 端点配置（EP0 首位）/ Endpoint configs (EP0 first).
+   * @param packet_size EP0 包长 / EP0 packet size.
    */
   ESP32USBController(const std::initializer_list<EPConfig>& ep_cfgs, size_t packet_size);
 
-  /**
-   * @brief 复位 core 并重建寄存器基线 / Reset the core and rebuild the register
-   *        baseline
-   * @return true 成功；false 某个自清位在 CORE_RESET_BOUND_US 内没有清。
-   *         true on success; false when a self-clearing bit did not clear within
-   *         CORE_RESET_BOUND_US.
-   * @note 调用者：构造（任务）、HaltController（owner）。之后总线断开、全局中断
-   *       屏蔽、所有端点不使能、FIFO 按构造时的划分。
-   *       Callers: the constructor (task) and HaltController (owner). Afterwards the
-   *       bus is detached, the global interrupt masked, every endpoint disabled and
-   *       the FIFOs laid out as at construction.
-   */
+  /// 复位 core 并重建寄存器基线（超时返回 false）/ Reset core; false on timeout.
   bool ResetCore();
 
-  /// 清中断状态、打开中断、接上总线；调用者：StartController / Clear status,
-  /// enable interrupts and attach; caller: StartController
+  /// 清中断状态、使能中断并接上总线 / Clear status, enable IRQs, and attach.
   void Connect();
 
-  /**
-   * @brief 让 EP0 OUT 只接收 SETUP，OUT 数据保持 NAK / Make EP0 OUT receive SETUP
-   *        packets only, OUT data stays NAKed
-   * @note 仅 owner：OnControlReady、处理 SETUP 前，以及 EP0 OUT 被 core 关掉而没有
-   *       请求在途时。DMA 时 core 只在 EP0 OUT 使能时存 SETUP。保持 NAK：清掉 NAK 时，
-   *       控制写的数据包会在核心为它挂接收之前被收进 SETUP 缓冲（ESP32-S3 实测，主机
-   *       5 s 超时）。
-   *       Owner only: in OnControlReady, before a SETUP is handled, and when the core
-   *       disabled EP0 OUT with no request in flight. With DMA the core stores a SETUP
-   *       only while EP0 OUT is enabled. The NAK stays: with it cleared, the data packet
-   *       of a control write lands in the SETUP buffer before the core arms a receive
-   *       for it (measured on an ESP32-S3; the host times out after 5 s).
-   */
+  /// 让 EP0 OUT 只收 SETUP，OUT 数据保持 NAK（仅 owner）/
+  /// Arm EP0 OUT for SETUP only, keeping OUT data NAKed (owner only).
   void ArmSetup();
 
-  /**
-   * @brief 硬件已收到、还没有交给设备核心的 SETUP / A SETUP the hardware received and
-   *        that is not handed to the device core yet
-   * @note 仅 owner。STUP 要到主机的下一个令牌才置位（STM32H723 上同一个 IP 实测晚
-   *       0.7~1.1 ms），所以也看更早出现的 STPKTRX，以及事件处理清掉 STPKTRX 时记下的
-   *       setup_pending_。S3 上 STPKTRX 是否置位没有测过。
-   *       Owner only. STUP is set only at the host's next token (0.7 to 1.1 ms later,
-   *       measured on the same IP in an STM32H723), so the earlier STPKTRX counts too,
-   *       and so does setup_pending_, noted when the event handling clears STPKTRX.
-   *       Whether the S3 sets STPKTRX has not been measured.
-   */
+  /// 检查是否已锁存未交付的 SETUP（结合 STUP/STPKTRX/setup_pending_）/
+  /// Check if a SETUP is latched and not yet handed to DeviceCore.
   bool SetupLatched() const;
 
-  /// EP0 的 TX FIFO 字数 / TX FIFO words of EP0
-  static constexpr uint32_t EP0_FIFO_WORDS = 16U;
-  /// core 的 OUT 端点数（EP0..EP6）/ OUT endpoints of the core (EP0..EP6)
-  static constexpr uint8_t ENDPOINT_COUNT = 7U;
-  /// 有专用 TX FIFO 的 IN 端点号上限 / Highest IN endpoint number with a TX FIFO
-  static constexpr uint8_t MAX_IN_NUMBER = 4U;
-  /// SETUP 包长 / SETUP packet size
-  static constexpr size_t SETUP_SIZE = 8U;
-  /// EP0 的 DMA 缓冲大小 / Size of the EP0 DMA buffers
-  static constexpr size_t EP0_BUFFER_SIZE = 64U;
-  /// 自清位等待的上限（µs）/ Bound of a wait on a self-clearing bit (µs)
-  static constexpr int64_t CORE_RESET_BOUND_US = 20000;
+  static constexpr uint32_t EP0_FIFO_WORDS = 16U;        ///< EP0 TX FIFO 字数
+  static constexpr uint8_t ENDPOINT_COUNT = 7U;          ///< 端点数 / Endpoint count.
+  static constexpr uint8_t MAX_IN_NUMBER = 4U;           ///< 最大 IN 号 / Max IN EP.
+  static constexpr size_t SETUP_SIZE = 8U;               ///< SETUP 包长 / SETUP bytes.
+  static constexpr size_t EP0_BUFFER_SIZE = 64U;         ///< EP0 缓冲 / EP0 buf size.
+  static constexpr int64_t CORE_RESET_BOUND_US = 20000;  ///< 复位上限 (us)
 
-  /// IN 端点，下标为端点号，没有时为空；构造时写，之后只读 / IN endpoints by number,
-  /// null when absent; written at construction, read-only afterwards
-  ESP32USBEndpoint* in_[ENDPOINT_COUNT] = {};
-  /// OUT 端点，下标为端点号，没有时为空；构造时写，之后只读 / OUT endpoints by number,
-  /// null when absent; written at construction, read-only afterwards
-  ESP32USBEndpoint* out_[ENDPOINT_COUNT] = {};
+  ESP32USBEndpoint* in_[ENDPOINT_COUNT] = {};   ///< IN 端点表 / IN endpoints.
+  ESP32USBEndpoint* out_[ENDPOINT_COUNT] = {};  ///< OUT 端点表 / OUT endpoints.
 
-  /**
-   * @brief SETUP 的 DMA 缓冲 / DMA buffer for SETUP packets
-   * @note core 把每个 SETUP 写到 DOEPDMA0 并前移 8 字节；ArmSetup 把 DOEPDMA0 指回开头。
-   *       The core writes each SETUP at DOEPDMA0 and advances it by 8 bytes; ArmSetup
-   *       points DOEPDMA0 back at the start.
-   */
-  alignas(4) uint8_t setup_buffer_[EP0_BUFFER_SIZE] = {};
-  /**
-   * @brief EP0 OUT 数据和状态阶段的 DMA 缓冲 / DMA buffer of the EP0 OUT data and
-   *        status stages
-   * @note 硬件从不写 EP0 OUT 的槽：数据收进这里，完成时拷进槽。数据阶段挂着时到来的
-   *       SETUP 也写在这里的开头。
-   *       The hardware never writes the EP0 OUT slot: data lands here and is copied
-   *       into the slot on completion. A SETUP that arrives while a data stage is armed
-   *       is written at the start of this buffer too.
-   */
-  alignas(4) uint8_t ep0_out_buffer_[EP0_BUFFER_SIZE] = {};
+  alignas(4) uint8_t setup_buffer_[EP0_BUFFER_SIZE] = {};    ///< SETUP DMA 缓冲
+  alignas(4) uint8_t ep0_out_buffer_[EP0_BUFFER_SIZE] = {};  ///< EP0 OUT DMA 缓冲
 
  private:
   friend class ESP32USBEndpoint;
 
-  /// 按构造时的划分写 FIFO 尺寸寄存器 / Write the FIFO size registers from the layout
   void ProgramFifos();
 
-  /// 共享 RX FIFO 的字数；构造时写 / Words of the shared RX FIFO; set at construction
   uint32_t rx_fifo_words_ = 0U;
-  /// 各 IN 端点的 TX FIFO 字数，下标为端点号；构造时写 / TX FIFO words per IN endpoint
-  /// number; set at construction
   uint32_t tx_fifo_words_[MAX_IN_NUMBER + 1U] = {};
-  /// RX FIFO 扣除固定开销后一个 OUT 包能用的字节；构造时写 / Bytes one OUT packet can
-  /// use in the RX FIFO after its fixed overhead; set at construction
   size_t rx_packet_limit_ = 0U;
 
  protected:
-  /// @name 未结束的停止：仅 owner / Pending stops: owner only
+  /// @name 未决停止与状态（仅 owner）/ Pending stops & state (owner only)
   /// @{
-
-  /// STPKTRX 已见到并清掉、SETUP 还没有交付 / STPKTRX was seen and cleared and the
-  /// SETUP is not handed over yet
-  bool setup_pending_ = false;
-  /// 停止未结束的 IN 端点数；非 0 时 DIEPMSK.INEPNE 打开 / IN endpoints whose stop is
-  /// pending; DIEPMSK.INEPNE is enabled while non-zero
-  uint8_t in_stops_ = 0U;
-  /// 停止未结束的 OUT 端点数 / OUT endpoints whose stop is pending
-  /// @note 非 0 时全局 OUT NAK 保持、GOUTNAKEFF 中断打开。
-  ///       While non-zero the global OUT NAK is held and the GOUTNAKEFF interrupt
-  ///       enabled.
-  uint8_t out_stops_ = 0U;
-  /// HaltController() 重置 core 失败后的锁存故障（硬件复位前拒绝重连并保持停稳查询返回
-  /// PENDING）/ Latched when HaltController() ResetCore() fails; blocks reconnect and
-  /// keeps StopHardware() returning PENDING until hardware reset
-  bool halt_failed_ = false;
+  bool setup_pending_ = false;  ///< 已锁存待交付 SETUP / Pending SETUP.
+  uint8_t in_stops_ = 0U;       ///< 未决 IN 停止数 / Pending IN stops.
+  uint8_t out_stops_ = 0U;      ///< 未决 OUT 停止数 / Pending OUT stops.
+  bool halt_failed_ = false;    ///< ResetCore 失败锁存 / Latch when ResetCore fails.
   /// @}
 };
 
 /**
  * @class ESP32USBDevice
- * @brief ESP32-S2/S3 USB 设备 / ESP32-S2/S3 USB device
- *
- * 实现设备服务的三个入口：ServiceHardware、MaskInterrupt、UnmaskInterrupt。没有
- * PendInterrupt：USB 中断源是电平触发，软件不能挂起它，所以线程就地成为 owner，可在
- * 任一核上。屏蔽只把本中断源在中断矩阵上改接到不用的 6 号 CPU 中断，不关全部中断，
- * 也不取 IDF 的中断分配锁。端点停止不等总线，见 ESP32USBEndpoint。
- * Implements three entries of the device service: ServiceHardware, MaskInterrupt and
- * UnmaskInterrupt. There is no PendInterrupt: the USB source is level-triggered and
- * software cannot pend it, so a thread owns in place, on either core. Masking only
- * routes this source to the unused CPU interrupt 6 at the interrupt matrix; it never
- * disables all interrupts and does not take the IDF interrupt-allocation lock.
- * Endpoint stops never wait for the bus, see ESP32USBEndpoint.
- *
- * @note 构造必须在任务中进行（分配中断、打开 PHY）；中断分配在调用构造的那个核上。
- *       Construct in a task (it allocates the interrupt and opens the PHY); the
- *       interrupt is allocated on the core that runs the constructor.
+ * @brief ESP32-S2/S3 USB 设备 / ESP32-S2/S3 USB device.
+ * @note 必须在任务中构造（分配中断并打开 PHY）。无 `PendInterrupt`（电平触发），
+ *       屏蔽时将中断源改接到不用的 6 号 CPU 中断。
+ *       Construct in a task (allocates IRQ and opens PHY). No `PendInterrupt` (level
+ *       IRQ); masking routes the source to unused CPU interrupt 6.
  */
 class ESP32USBDevice : public ESP32USBController,
                        public USB::DeviceService,
@@ -246,22 +134,18 @@ class ESP32USBDevice : public ESP32USBController,
 {
  public:
   /**
-   * @brief 构造 / Construct
-   * @param ep_cfgs 端点配置，见 ESP32USBController / Endpoint configurations, see
-   *        ESP32USBController
-   * @param packet_size EP0 包长 / EP0 packet size
-   * @param vid 厂商 ID / Vendor ID
-   * @param pid 产品 ID / Product ID
-   * @param bcd bcdDevice
-   * @param lang_list 字符串语言包 / String language packs
-   * @param configs 每个配置的类列表 / Class list of each configuration
-   * @param uid 序列号字符串后缀，可为空（构造期间拷贝，无需调用方保活） / Serial-number
-   *            suffix, may be empty (copied during construction)
-   * @note 登记全部端点，分配并在构造末尾开启 CPU 中断线（此时 GINTMSK/GLBLINTRMSK 为 0 且
-   *       软断开生效）。
-   *       Registers every endpoint, allocates the CPU interrupt line, and enables it at
-   *       the end of construction (while GINTMSK/GLBLINTRMSK are 0 and soft-disconnect is
-   *       active).
+   * @brief 构造 ESP32 USB 设备 / Construct ESP32 USB device.
+   * @param ep_cfgs 端点配置 / Endpoint configurations.
+   * @param packet_size EP0 包长 / EP0 packet size.
+   * @param vid 厂商 ID / Vendor ID.
+   * @param pid 产品 ID / Product ID.
+   * @param bcd 设备版本号 / bcdDevice.
+   * @param lang_list 字符串语言包 / String language packs.
+   * @param configs 配置类列表 / Class lists per configuration.
+   * @param uid 序列号后缀（构造时拷贝）/ Serial suffix (copied on construction).
+   * @note 设备对象自身（内含 EP0 DMA 缓冲）与各端点缓冲区均须置于内部 DMA 可达 RAM。
+   *       Both the device object itself (embedding the EP0 DMA buffer) and all endpoint
+   *       buffers must reside in internal DMA-capable RAM.
    */
   ESP32USBDevice(
       const std::initializer_list<EPConfig> ep_cfgs,
@@ -272,283 +156,119 @@ class ESP32USBDevice : public ESP32USBController,
       ConstRawData uid = {nullptr, 0});
 
  protected:
-  /// @name 设备服务的入口 / Entries of the device service
+  /// @name 设备服务入口 / DeviceService overrides
   /// @{
-  /// 按固定顺序处理一次状态快照，见 cpp / Handle one status snapshot in a fixed order,
-  /// see the cpp
   void ServiceHardware(bool in_isr) override;
-  /// 把中断源改接到 6 号 CPU 中断 / Route the source to CPU interrupt 6
   void MaskInterrupt() override;
-  /// 把中断源接回分配时的 CPU 中断 / Route the source back to its allocated interrupt
   void UnmaskInterrupt() override;
   /// @}
 
-  /// @name 设备核心的后端钩子（owner）/ Backend hooks of the device core (owner)
+  /// @name 设备核心钩子 / DeviceCore hooks
   /// @{
-  /// 在 BEFORE_STATUS 写 DCFG.DEVADDR / DCFG.DEVADDR is written at BEFORE_STATUS
   void SetAddress(uint8_t address, AddressStage stage) override;
-  /// ArmSetup
   void OnControlReady() override;
-  /// 仅 owner：打开中断并接上总线 / Owner only: enable interrupts and attach
   void StartController(bool in_isr) override;
-  /// 仅 owner：断开、复位 core 并启动最短断开计时 / Owner only: detach, reset core,
-  /// arm the minimum detach timer
   USB::HaltResult HaltController(bool in_isr) override;
-  /// 仅 owner：最短断开时间已满足 / Owner only: minimum detach time elapsed
   bool CanAttach() const override { return detach_.Elapsed(); }
   /// @}
 
  private:
-  /// 最短断开时长（毫秒，节拍计数）/ Minimum detach time (ms, counted in ticks)
   static constexpr uint32_t RESET_DETACH_MS = 10U;
-  /**
-   * @brief 最短断开时间 / Minimum detach time
-   * @note HaltController 之后调用 detach_.Arm()。本后端没有 PendInterrupt，到期时
-   *       DetachTimer 调用 DeferAttach（xTimerPendFunctionCallFromISR）把 AttachInTask
-   *       交给 FreeRTOS 定时器服务任务；队列满时返回 false，重启 `min_ms = max_ms = 1`
-   *       的等待重试（按 `DriverAsyncCondition` 规则需经过两个 1 ms 节拍）且保持
-   *       Elapsed() == false；任务运行后调用 CompleteDeferred() 置 Elapsed() 并请求
-   *       LIFECYCLE_EVENT（消除重试 ABA）。
-   *       Called via detach_.Arm() after HaltController. Without PendInterrupt, expiry
-   *       hands AttachInTask to FreeRTOS's timer task via xTimerPendFunctionCallFromISR;
-   *       queue-full restarts a `min_ms = max_ms = 1` retry wait (every two 1 ms ticks
-   *       under `DriverAsyncCondition`) with Elapsed() staying false until
-   *       CompleteDeferred() runs in task context.
-   */
+  /// 到期后经 `xTimerPendFunctionCallFromISR` 在任务中置位 / Deferred via timer task.
   USB::DetachTimer detach_{*this, RESET_DETACH_MS, DeferAttach, this};
-  /// 节拍上下文：xTimerPendFunctionCallFromISR(AttachInTask) / Tick context:
-  /// xTimerPendFunctionCallFromISR(AttachInTask)
   static bool DeferAttach(void* arg);
-  /// 定时器服务任务：detach_.CompleteDeferred() / Timer service task:
-  /// detach_.CompleteDeferred()
   static void AttachInTask(void* arg, uint32_t unused);
-  /// 6 号 CPU 中断：接到它的中断源被屏蔽 / CPU interrupt 6: a source routed to it is
-  /// masked
   static constexpr uint32_t DISABLED_CPU_INTERRUPT = 6U;
 
-  /// 中断入口：OnControllerInterrupt / Interrupt entry: OnControllerInterrupt
   static void IsrEntry(void* arg);
-
-  /// 断开并复位 core；失败时锁存 halt_failed_ / Detach and reset core; latches
-  /// halt_failed_ on failure
   bool HaltHardware();
   void OnUsbReset(bool in_isr);
   void HandleInEndpoints(bool in_isr);
   void HandleOutEndpoints(bool in_isr);
   void HandleEp0Out(bool in_isr, uint32_t events);
   void HandleIsoIncomplete(bool in_isr);
-  /// 全局 OUT NAK 生效：结束各 OUT 端点未结束的停止 / The global OUT NAK took effect:
-  /// end the pending stops of the OUT endpoints
   void HandleGlobalOutNak(bool in_isr);
-  /**
-   * @brief 总线上没有包时结束所有未结束的停止 / End every pending stop while no packet
-   *        is on the bus
-   * @note 调用者：总线复位、挂起的处理，在向设备核心报告之前。NAK 生效只取决于芯片，
-   *       用有上限的寄存器握手完成；握手没有完成的报 TIMEOUT。
-   *       Callers: the bus reset and suspend handling, before the event is reported to
-   *       the device core. The NAK taking effect depends on the chip alone and is
-   *       completed with bounded register handshakes; a stop whose handshake does not
-   *       finish is reported as TIMEOUT.
-   */
   void FinishPendingStops(bool in_isr);
-  /// 每个 SOF 给未结束的停止计数，到上限再查一次，仍未停稳报 TIMEOUT / Count a SOF
-  /// for every pending stop; at the bound check once more and report TIMEOUT
   void CountStopTimeouts(bool in_isr);
-  /// 复位期间的假挂起：软断开 20 µs 再连接 / A suspend inside a bus reset: soft
-  /// detach for 20 µs, then attach
   void RecoverFalseSuspend();
 
-  intr_handle_t intr_handle_ = nullptr;  ///< 中断句柄；构造时写 / Handle, constructor
-  int intr_cpu_ = 0;  ///< 中断所在的核；构造时写 / Core of the interrupt, constructor
-  /// 分配到的 CPU 中断号；构造时写 / Allocated CPU interrupt number, constructor
+  intr_handle_t intr_handle_ = nullptr;
+  int intr_cpu_ = 0;
   uint32_t intr_number_ = 0U;
-  /**
-   * @brief 总线复位之后、ENUMDONE 之前 / Between a bus reset and its ENUMDONE
-   * @note 写：OnUsbReset 置位，ENUMDONE、假挂起恢复和 HaltController 清零；读：
-   *       USBSUSP 的处理。都在 owner 中。
-   *       Set by OnUsbReset, cleared by ENUMDONE, the false-suspend recovery and
-   *       HaltController; read when handling USBSUSP. All in the owner.
-   */
   bool reset_enum_pending_ = false;
 };
 
 /**
  * @class ESP32USBEndpoint
- * @brief ESP32-S2/S3 USB 端点，内部 DMA，停止不等总线 / ESP32-S2/S3 USB endpoint with
- *        internal DMA and a stop that never waits for the bus
- *
- * core 直接读写槽（EP0 OUT 例外，收进控制器的 EP0 缓冲再拷进槽）。停止按 RM0468
- * p.2806-2807（IN）和 p.2798-2799（OUT）的步骤（同一个 DWC2 IP，用在 S3 上属推断，
- * 步骤本身 S3 实测过）：NAK 是否生效要等线上的包，StopHardware 不等，没有生效就返回
- * PENDING，由 INEPNE、GOUTNAKEFF 中断或请求自己的完成结束；禁用和刷新 FIFO 是只取决于
- * 芯片的握手（S3 实测 EPDISD 最长 1.45 µs、TXFFLSH 最长 1.82 µs），读 HANDSHAKE_SPINS
- * 次寄存器为限。停止未结束满 STOP_TIMEOUT_SOFS 个帧起始报 TIMEOUT。
- * The core reads and writes the slot itself (except EP0 OUT, which lands in the
- * controller's EP0 buffer and is copied into the slot). A stop follows RM0468
- * p.2806-2807 (IN) and p.2798-2799 (OUT) (the same DWC2 IP; inferred for the S3, the
- * steps themselves measured on it): whether the NAK took effect depends on the packet on
- * the wire, which StopHardware does not wait for; without it PENDING is returned and
- * the INEPNE or GOUTNAKEFF interrupt, or the request's own completion, ends the stop.
- * Disabling and flushing the FIFO are handshakes that depend on the chip alone (EPDISD
- * at most 1.45 µs and TXFFLSH at most 1.82 µs measured on the S3), bounded by
- * HANDSHAKE_SPINS register reads. A stop still pending after STOP_TIMEOUT_SOFS starts
- * of frame is reported as TIMEOUT.
- *
- * @note 停止，对应 Endpoint::StopHardware 的规则。
- *       停稳的证据：硬件的停稳事件（IN 是 INEPNE，OUT 是全局 OUT NAK 生效）和请求自己的
- *       完成。协议上界用帧起始计数，见 STOP_TIMEOUT_SOFS。
- *       缺陷，停止的手段影响别的端点：全局 OUT NAK 期间所有 OUT 端点回 NAK，主机会
- *       重发；控制器丢掉这期间别的等时 OUT 端点的包。
- *       “停稳的事件会丢”在 S3 上没有见到，本后端没有重新请求。另外两类在实测中没有出现。
- *       Stops, against the rules of Endpoint::StopHardware.
- *       Evidence of quiescence: the hardware's quiescence events (INEPNE for IN, global
- *       OUT NAK effective for OUT) and the request's own completion. The protocol bound
- *       is counted in starts of frame, see STOP_TIMEOUT_SOFS.
- *       Flaw, the means of stopping affects other endpoints: during global OUT NAK every
- *       OUT endpoint answers NAK, which the host retries; the controller drops the
- *       packets of other isochronous OUT endpoints meanwhile.
- *       A lost quiescence event was not seen on the S3 and this backend makes no second
- *       request. The other two kinds did not show in the measurements.
+ * @brief ESP32-S2/S3 USB 端点（内部 DMA，停止不等总线）/
+ *        ESP32-S2/S3 USB endpoint (internal DMA, non-blocking stop).
+ * @note 停稳依赖 INEPNE（IN）或全局 OUT NAK（OUT，会暂时 NAK 全部 OUT 端点并丢等时 OUT
+ *       包），超时以 `STOP_TIMEOUT_SOFS` 计。EP0 OUT 经 `ep0_out_buffer_` 中转拷贝。
+ *       Quiescence uses INEPNE (IN) or global OUT NAK (OUT, temporarily NAKing all OUT
+ *       EPs and dropping iso OUT packets), bounded by `STOP_TIMEOUT_SOFS`. EP0 OUT
+ *       copies through `ep0_out_buffer_`.
  */
 class ESP32USBEndpoint : public USB::SingleEndpoint
 {
  public:
-  /// 与总线无关的寄存器握手最多读这么多次 / Register reads a bus-independent
-  /// handshake may take at most
-  static constexpr uint32_t HANDSHAKE_SPINS = 256U;
-  /// 未结束的停止经过这么多个 SOF 仍未停稳就报 TIMEOUT / SOFs after which a pending
-  /// stop that is still not quiescent is reported as TIMEOUT
-  static constexpr uint8_t STOP_TIMEOUT_SOFS = 16U;
+  static constexpr uint32_t HANDSHAKE_SPINS = 256U;  ///< 握手自旋上限 / Handshake spins.
+  static constexpr uint8_t STOP_TIMEOUT_SOFS = 16U;  ///< 停止超时 SOF 数 / Stop SOFs.
 
-  /**
-   * @brief 构造并登记到控制器 / Construct and enter into the controller
-   * @note 调用者：ESP32USBController 构造，每个端点一次。槽内存必须在内部 DMA 可达
-   *       RAM 中。
-   *       Caller: the ESP32USBController constructor, once per endpoint. The slot
-   *       memory must be in internal DMA-capable RAM.
-   */
+  /// 构造端点（槽内存须在内部 DMA 可达 RAM）/ Construct endpoint (DMA-capable RAM).
   ESP32USBEndpoint(ESP32USBController& controller, EPNumber number, Direction direction,
                    RawData buffer);
 
  protected:
   void ConfigureHardware(const Config& cfg) override;
-  /// 保持 USBACTEP，只置 NAK / Keeps USBACTEP and sets NAK only
   void CloseHardware(bool in_isr) override;
   ErrorCode StartHardware(const HwRequest& request, bool in_isr) override;
   StopOutcome StopHardware(bool in_isr) override;
   ErrorCode StallHardware(bool in_isr) override;
-  /// 批量/中断端点复位为 DATA0；EP0 的 STALL 由下一个 SETUP 清除 / Bulk and interrupt
-  /// endpoints restart at DATA0; the next SETUP clears an EP0 STALL
   ErrorCode ClearStallHardware(bool in_isr) override;
-  /**
-   * @brief 硬件上限，只看参数和构造时的 FIFO 划分 / Hardware limits from the
-   *        arguments and the FIFO layout fixed at construction
-   * @note 包必须整个放进 FIFO：IN 为本端点的 TX FIFO，OUT 为 rx_packet_limit_。批量和
-   *       中断一次最多 127 包、IN 65535 字节、OUT 65532 字节（PKTCNT 7 位、XFERSIZE
-   *       16 位、OUT 按字对齐；ESP-IDF usb_dwc_cfg.h，TRM 未写）；控制和等时一次一个包。
-   *       A packet must fit its FIFO whole: the endpoint's TX FIFO for IN,
-   *       rx_packet_limit_ for OUT. Bulk and interrupt take up to 127 packets and 65535
-   *       bytes IN or 65532 bytes OUT per request (7-bit PKTCNT, 16-bit XFERSIZE, OUT
-   *       word aligned; ESP-IDF usb_dwc_cfg.h, not in the TRM); control and
-   *       isochronous one packet.
-   */
+  /// 批量/中断上限 127 包、IN 65535 B / OUT 65532 B；控制/等时单包 /
+  /// Bulk/intr: up to 127 pkts, 65535 B IN / 65532 B OUT; ctrl/iso: 1 pkt.
   HwLimits HardwareLimits(Direction direction, Type type) const override;
 
  private:
   friend class ESP32USBDevice;
   friend class ESP32USBController;
 
-  /// EP0 OUT 当前装的是什么 / What EP0 OUT is armed for
   enum class Ep0Armed : uint8_t
   {
-    SETUP,  ///< ArmSetup：只收 SETUP / ArmSetup: SETUP packets only
-    DATA    ///< StartHardware：数据或状态阶段 / StartHardware: data or status stage
+    SETUP,
+    DATA
   };
 
   bool IsIn() const { return AvailableDirection() == Direction::IN; }
   uint8_t Num() const { return EPNumberToInt8(GetNumber()); }
 
-  /// 硬件标记完成：算 actual，清 active_，OnHardwareComplete(OK) / The hardware flagged
-  /// completion: compute actual, clear active_, OnHardwareComplete(OK)
   void Complete(bool in_isr);
-  /// OUT 已收到的字节；EP0 拷进槽 / Bytes an OUT request received; EP0 copies them
-  /// into the slot
   size_t OutBytes() const;
-  /// IN 被停时主机已取走的字节 / Bytes the host took from a stopped IN request
   size_t InBytesSent() const;
-
-  /// IN：写 SNAK；NAK 已生效就禁用并给结果，否则 PENDING / IN: write SNAK; with the
-  /// NAK in effect disable and give the outcome, else PENDING
   StopOutcome StopIn();
-  /// OUT：请求全局 OUT NAK；已生效就禁用并给结果，否则 PENDING / OUT: request the
-  /// global OUT NAK; with it in effect disable and give the outcome, else PENDING
   StopOutcome StopOut();
-  /// EP0 OUT：只写 SNAK，当场给结果 / EP0 OUT: SNAK only, outcome at once
   StopOutcome StopOutEp0();
-  /// 禁用 IN 端点并刷新它的 TX FIFO；握手超限返回 false / Disable the IN endpoint and
-  /// flush its TX FIFO; false when a handshake exceeds its bound
   bool DisableIn();
-  /// 禁用 OUT 端点；握手超限返回 false / Disable the OUT endpoint; false when the
-  /// handshake exceeds its bound
   bool DisableOut();
-  /// 端点已不使能时被停请求的结果 / Outcome of the stopped request once the endpoint
-  /// is disabled
   StopOutcome DisabledOutcome();
-  /// 停止转为未结束：计数，打开对应的 NAK 生效中断 / The stop becomes pending: count
-  /// it and enable the matching NAK-effective interrupt
   void BeginPending();
-  /**
-   * @brief 停止不再未结束 / The stop is no longer pending
-   * @note 计数减一，最后一个时关中断（OUT 另撤销全局 OUT NAK）。
-   *       Uncount it and, with the last, mask the interrupt (OUT also withdraws the
-   *       global OUT NAK).
-   */
   void EndPending();
-  /**
-   * @brief 尝试结束未结束的停止并报告 / Try to end the pending stop and report it
-   * @param quiescent 调用者已知 NAK 已生效或总线上没有包 / The caller knows the NAK
-   *        took effect or no packet is on the bus
-   * @return 是否已结束并报告 / Whether it ended and was reported
-   */
   bool FinishStop(bool in_isr, bool quiescent);
 
-  ESP32USBController& controller_;  ///< 所属控制器 / Owning controller
+  ESP32USBController& controller_;
 
-  /// @name 在途请求：仅 owner / Request in flight: owner only
+  /// @name 在途请求（仅 owner）/ Request in flight (owner only)
   /// @{
-  /**
-   * @brief 硬件里有本端点的请求 / The hardware holds a request of this endpoint
-   * @note 写：StartHardware 置位，Complete、StopHardware（非 PENDING）和 FinishStop
-   *       清零；读：事件处理（忽略没有请求时的完成）。
-   *       Set by StartHardware, cleared by Complete, StopHardware (unless PENDING) and
-   *       FinishStop; read by the event handling (ignores completions with nothing in
-   *       flight).
-   */
-  bool active_ = false;
-  /// 停止已写下、硬件还没有停稳 / The stop was issued and the hardware is not
-  /// quiescent yet
-  bool stopping_ = false;
-  /// 这次停止是后端自己发起的，核心没有在等 / The backend issued this stop itself; the
-  /// core is not waiting for it
-  bool self_stop_ = false;
-  /// 已为这次停止报告过 TIMEOUT / TIMEOUT was reported for this stop
-  bool stop_failed_ = false;
-  /// 停止未结束期间经过的 SOF 数 / SOFs seen while the stop is pending
-  uint8_t stop_sofs_ = 0U;
-  /// 后端自己发起的停止结束时报告的结果 / Result reported when a backend-issued stop
-  /// ends
-  ErrorCode stop_report_ = ErrorCode::FAILED;
-  uint8_t* hw_data_ = nullptr;  ///< 请求的数据 / Data of the request
-  size_t hw_length_ = 0U;       ///< 请求长度 / Length of the request
-  /// 写进 XFERSIZE 的值 / Value written to XFERSIZE
-  size_t hw_programmed_ = 0U;
-  /**
-   * @brief EP0 OUT 装的是什么 / What EP0 OUT is armed for
-   * @note 写：ArmSetup 写 SETUP，StartHardware 写 DATA；读：EP0 OUT 的完成判断和停止。
-   *       Written by ArmSetup (SETUP) and StartHardware (DATA); read by the EP0 OUT
-   *       completion check and stop.
-   */
-  Ep0Armed ep0_armed_ = Ep0Armed::SETUP;
+  bool active_ = false;       ///< 硬件持有一笔请求 / Request in flight on hardware.
+  bool stopping_ = false;     ///< 停止已下发未停稳 / Stop issued, not quiescent.
+  bool self_stop_ = false;    ///< 后端自发停止 / Backend-initiated stop.
+  bool stop_failed_ = false;  ///< 已报 TIMEOUT / TIMEOUT already reported.
+  uint8_t stop_sofs_ = 0U;    ///< 停止挂起期间 SOF 计数 / SOFs while stopping.
+  ErrorCode stop_report_ = ErrorCode::FAILED;  ///< 自发停止报告结果 / Self-stop result.
+  uint8_t* hw_data_ = nullptr;                 ///< 请求数据指针 / Request data.
+  size_t hw_length_ = 0U;                      ///< 请求长度 / Request length.
+  size_t hw_programmed_ = 0U;                  ///< 写入 XFERSIZE 值 / Programmed size.
+  Ep0Armed ep0_armed_ = Ep0Armed::SETUP;       ///< EP0 OUT 当前装填模式 / EP0 OUT mode.
   /// @}
 };
 

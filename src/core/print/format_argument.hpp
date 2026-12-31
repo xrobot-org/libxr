@@ -12,16 +12,8 @@
 
 namespace LibXR::Print::Detail::FormatArgument
 {
-/**
- * @brief 编译期参数匹配与运行期参数打包共用的内部 C++ 参数类型工具。
- *        Internal C++ argument-type utilities shared by compile-time matching
- *        and runtime packing.
- *
- * 此命名空间内的内容全部属于实现细节，不应泄漏到公开 LibXR::Print 接口中。
- * Everything in this namespace is implementation detail and should not leak into
- * the public LibXR::Print surface.
- * @tparam T 待归类的源 C++ 实参类型 / Source C++ argument type being classified.
- */
+/// 编译期参数匹配与运行期参数打包共用的内部类型工具 / Internal argument-type utilities
+/// for matching and packing
 template <typename T>
 struct TypeTraits
 {
@@ -69,13 +61,8 @@ struct TypeTraits
   /// 是否为 `long double` / Whether `Decayed` is `long double`.
   static constexpr bool IS_LONG_DOUBLE = std::is_same_v<Decayed, long double>;
 
-  /**
-   * @brief 判断当前 C++ 实参类型是否满足某条编译期匹配规则 / Returns whether this C++
-   * argument type satisfies one compile-time rule.
-   * @param rule 待测试的编译期匹配规则 / Compile-time matching rule to test.
-   * @return 当前类型满足 `rule` 时返回 `true`，否则返回 `false`。
-   *         Returns `true` when the current type satisfies `rule`, otherwise `false`.
-   */
+  /// 判断当前 C++ 实参类型是否满足编译期匹配规则 / Return whether this type satisfies one
+  /// compile-time rule
   [[nodiscard]] static consteval bool MatchesRule(FormatArgumentRule rule)
   {
     if (rule == FormatArgumentRule::NONE)
@@ -133,16 +120,7 @@ struct TypeTraits
   }
 };
 
-/**
- * @brief 将一组模板实参与一组规则数组逐项展开比对 / Expand one argument list against one
- * rule array
- * @tparam Args 参与匹配的 C++ 实参类型列表 / C++ argument types being matched
- * @tparam N 规则数组元素个数 / Rule-array element count
- * @tparam I 展开的索引序列 / Expanded index sequence
- * @param arguments 编译后的参数元信息数组 / Compiled argument metadata array
- * @return 仅当每个参数都满足对应规则时返回 `true` / Returns `true` only when every
- * argument satisfies its matching rule
- */
+/// 将模板实参与规则数组逐项展开比对 / Expand argument list against rule array
 template <typename... Args, size_t N, size_t... I>
 [[nodiscard]] consteval bool MatchesImpl(
     const std::array<FormatArgumentInfo, N>& arguments, std::index_sequence<I...>)
@@ -150,15 +128,8 @@ template <typename... Args, size_t N, size_t... I>
   return (TypeTraits<Args>::MatchesRule(arguments[I].rule) && ...);
 }
 
-/**
- * @brief 判断给定实参列表是否与编译得到的参数元信息数组完全匹配 / Return whether the
- * provided argument list exactly matches the compiled argument metadata array
- * @tparam Args 参与匹配的 C++ 实参类型列表 / C++ argument types being matched
- * @tparam N 元信息数组元素个数 / Metadata-array element count
- * @param arguments 编译后的参数元信息数组 / Compiled argument metadata array
- * @return 当参数个数和每一项规则都完全匹配时返回 `true`，否则返回 `false` / Returns
- * `true` when the argument count and every argument rule match exactly, otherwise `false`
- */
+/// 判断实参列表是否与编译参数元信息完全匹配 / Return whether argument list matches
+/// compiled metadata array
 template <typename... Args, size_t N>
 [[nodiscard]] consteval bool Matches(const std::array<FormatArgumentInfo, N>& arguments)
 {

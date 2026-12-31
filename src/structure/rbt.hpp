@@ -26,139 +26,86 @@ template <typename Key>
 class RBTree
 {
  public:
-  /**
-   * @brief 定义红黑树节点的颜色 / Enumeration for node colors in Red-Black Tree.
-   */
+  /// @brief 红黑树节点颜色 / Red-Black Tree node color
   enum class RbtColor : uint8_t
   {
-    RED,   ///< 红色节点 / Red node.
-    BLACK  ///< 黑色节点 / Black node.
+    RED,   ///< 红色节点 / Red node
+    BLACK  ///< 黑色节点 / Black node
   };
 
-  /**
-   * @brief 红黑树的基本节点结构 / Base node structure of the Red-Black Tree.
-   */
+  /// @brief 侵入式红黑树基础节点 / Intrusive Red-Black Tree base node
   class BaseNode
   {
    public:
-    Key key;                     ///< 节点键值 / Key associated with the node.
-    RbtColor color;              ///< 节点颜色 / Color of the node.
-    BaseNode* left = nullptr;    ///< 左子节点 / Left child node.
-    BaseNode* right = nullptr;   ///< 右子节点 / Right child node.
-    BaseNode* parent = nullptr;  ///< 父节点 / Parent node.
-    size_t size;                 ///< 节点大小 / Size of the node.
+    Key key;                     ///< 节点键 / Node key
+    RbtColor color;              ///< 节点颜色 / Node color
+    BaseNode* left = nullptr;    ///< 左子节点 / Left child
+    BaseNode* right = nullptr;   ///< 右子节点 / Right child
+    BaseNode* parent = nullptr;  ///< 父节点 / Parent
+    size_t size;                 ///< 节点数据大小 / Payload size
 
    protected:
-    /**
-     * @brief 基本节点构造函数 / Constructor for BaseNode.
-     * @param size 节点数据大小 / Size of the node's data.
-     */
+    /// @brief 构造基础节点 / Construct `BaseNode`
     explicit BaseNode(size_t size) : size(size) {}
   };
 
   /**
-   * @brief 红黑树的泛型数据节点，继承自 `BaseNode`
-   *        Generic data node for Red-Black Tree, inheriting from `BaseNode`.
-   *
-   * @tparam Data 存储的数据类型 / Type of data stored in the node.
+   * @brief 侵入式泛型数据节点 / Intrusive generic data node
+   * @tparam Data 存储数据类型 / Stored data type
    */
   template <typename Data>
   class Node : public BaseNode
   {
    public:
-    /**
-     * @brief 默认构造函数，初始化数据为空
-     *        Default constructor initializing an empty node.
-     */
+    /// @brief 默认构造空节点 / Default-construct empty node
     Node() : BaseNode(sizeof(Data)), data_{} {}
 
-    /**
-     * @brief 使用指定数据构造节点
-     *        Constructor initializing a node with the given data.
-     * @param data 要存储的数据 / Data to store in the node.
-     */
+    /// @brief 按值构造节点 / Construct node with data
     explicit Node(const Data& data) : BaseNode(sizeof(Data)), data_(data) {}
 
-    /**
-     * @brief 通过参数列表构造节点 / Constructor initializing a node using arguments list.
-     * @tparam Args 参数类型 / Types of arguments for data initialization.
-     * @param args 数据构造参数 / Arguments used for constructing the data.
-     */
+    /// @brief 按参数构造节点 / Construct node with arguments
     template <typename... Args>
     explicit Node(Args... args) : BaseNode(sizeof(Data)), data_{args...}
     {
     }
 
-    /**
-     * @brief 类型转换操作符，隐式转换为数据引用 / Conversion operator to data reference
-     * @return 数据引用 / Reference to stored data
-     */
+    /// @brief 隐式转换为数据引用 / Convert to data reference
     operator Data&() { return data_; }
 
-    /**
-     * @brief 赋值操作符，更新节点存储的数据 / Assignment operator updating stored data
-     * @param data 新数据值 / New data value
-     * @return 当前节点引用 / Reference to this node
-     */
+    /// @brief 赋值数据 / Assign data
     Node& operator=(const Data& data)
     {
       data_ = data;
       return *this;
     }
 
-    /**
-     * @brief 成员访问操作符，返回数据指针 / Member access operator returning data
-     * pointer
-     * @return 数据指针 / Pointer to stored data
-     */
+    /// @brief 成员访问 / Member access
     Data* operator->() { return &data_; }
 
-    /**
-     * @brief 常量成员访问操作符，返回常量数据指针 / Const member access operator
-     * returning const data pointer
-     * @return 常量数据指针 / Const pointer to stored data
-     */
+    /// @brief 只读成员访问 / Const member access
     const Data* operator->() const { return &data_; }
 
-    /**
-     * @brief 解引用操作符，返回数据引用 / Dereference operator returning data reference
-     * @return 数据引用 / Reference to stored data
-     */
+    /// @brief 解引用 / Dereference
     Data& operator*() { return data_; }
 
-    Data data_;  ///< 存储的数据 / Stored data.
+    Data data_;  ///< 存储的数据 / Stored data
   };
 
-  /**
-   * @brief 构造函数，初始化红黑树 / Constructor initializing the Red-Black Tree.
-   * @param compare_fun 比较函数指针，用于键值比较 / Comparison function pointer for key
-   * comparison.
-   */
+  /// @brief 构造红黑树并指定键比较函数 / Construct RBTree with key comparator
   explicit RBTree(int (*compare_fun)(const Key&, const Key&)) : compare_fun_(compare_fun)
   {
     ASSERT(compare_fun_);
   }
 
   /**
-   * @brief 搜索红黑树中的节点 / Search for a node in the Red-Black Tree.
-   * @tparam Data 目标载荷类型，必须与命中节点实际插入时的 `Node<Data>` 动态类型一致 /
-   *         Target payload type; must match the actual `Node<Data>` dynamic type
-   *         inserted for the matched node.
-   * @tparam LimitMode 尺寸检查模式（仅在启用 `LIBXR_DEBUG_BUILD` 时通过 `ASSERT` 检查
-   *         `node->size` 与 `sizeof(Data)` 的关系：`MORE` 要求 `node->size >=
-   * sizeof(Data)`， `EQUAL` 要求相等，`LESS` 要求 `node->size <= sizeof(Data)`，`NONE`
-   * 跳过检查； 未启用 `LIBXR_DEBUG_BUILD` 时不执行运行时类型或尺寸校验） / Size check
-   * mode (checked via `ASSERT` only when `LIBXR_DEBUG_BUILD` is enabled: `MORE` checks
-   * `node->size >= sizeof(Data)`, `EQUAL` checks equality, `LESS` checks
-   * `node->size <= sizeof(Data)`, `NONE` skips; without `LIBXR_DEBUG_BUILD`, no runtime
-   * type or size check runs).
-   * @param key 要搜索的键 / Key to search for.
-   * @return 指向找到的节点的指针，如果未找到返回 `nullptr`
-   *         Pointer to the found node, or `nullptr` if not found.
-   * @note 返回指针通过 `static_cast<Node<Data>*>` 向下转型，无 RTTI；传入不匹配的
-   *       `Data` 类型属于未定义行为。
-   *       Downcasts via `static_cast<Node<Data>*>` without RTTI; passing a mismatched
-   *       `Data` type is undefined behavior.
+   * @brief 按键搜索节点 / Search node by key
+   * @tparam Data 目标载荷类型（须与插入时的 `Node<Data>` 动态类型一致） / Target
+   *         payload type (must match inserted `Node<Data>` dynamic type)
+   * @tparam LimitMode 尺寸检查模式（仅 `LIBXR_DEBUG_BUILD` 下通过 `ASSERT` 校验） /
+   *         Size check mode (checked via `ASSERT` only when `LIBXR_DEBUG_BUILD` is ON)
+   * @return 命中返回节点指针，否则返回 `nullptr` / Found node pointer, or `nullptr`
+   * @note 无 RTTI 向下转型，传入不匹配的 `Data` 类型属未定义行为 / Downcasts without
+   *       RTTI; mismatched `Data` type is undefined behavior
    */
   template <typename Data, SizeLimitMode LimitMode = SizeLimitMode::MORE>
   Node<Data>* Search(const Key& key)

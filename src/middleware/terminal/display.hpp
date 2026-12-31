@@ -1,19 +1,7 @@
-/**
- * @brief  `Terminal` 的显示与历史记录片段
- *         Display and history fragment of `Terminal`
- *
- * @note 这一组函数只负责行编辑、提示符显示、光标移动，以及历史记录的展示/拷回。
- *       This group is responsible only for line editing, prompt rendering,
- *       cursor movement, and displaying / restoring history entries.
- */
+// 行编辑、提示符显示、光标移动与历史记录展示/拷回。
+// Line editing, prompt rendering, cursor movement, and history display/restore.
 
-/**
- * @brief  计算一条历史命令的实际文本长度
- *         Calculates the actual text length of one stored history line
- * @param  line 历史命令缓存 / Stored history line
- * @return size_t 历史命令的实际长度
- *         Actual length of the history line
- */
+/// @brief 计算历史命令实际长度 / Compute stored history line length
 static size_t HistoryLineSize(const HistoryLine& line)
 {
   size_t size = 0;
@@ -24,14 +12,8 @@ static size_t HistoryLineSize(const HistoryLine& line)
   return size;
 }
 
-/**
- * @brief  按“从最新到最旧”的顺序取历史记录
- *         Fetches one history entry counting from newest to oldest
- * @param  index_from_newest 从最新一条开始的偏移；0 表示最新一条
- *         Offset counted from the newest entry; 0 means the newest one
- * @return const HistoryLine& 对应的历史记录
- *         Reference to the requested history entry
- */
+/// @brief 按从新到旧偏移取历史记录（0 为最新） / Fetch history from newest (0 =
+/// newest)
 const HistoryLine& HistoryFromNewest(int index_from_newest)
 {
   DEV_ASSERT(index_from_newest >= 0);
@@ -42,14 +24,7 @@ const HistoryLine& HistoryFromNewest(int index_from_newest)
   return history_[slot];
 }
 
-/**
- * @brief  执行换行操作
- *         Performs a line feed operation
- *
- * @note 具体输出 `\r\n`、`\n` 还是 `\r` 由构造时选定的 `mode_` 决定。
- *       The actual emitted line ending is selected by the `mode_` chosen at
- *       construction time.
- */
+/// @brief 按 `mode_` 输出换行符 / Emit line ending per `mode_`
 void LineFeed()
 {
   if (mode_ == Mode::CRLF)
@@ -66,14 +41,8 @@ void LineFeed()
   }
 }
 
-/**
- * @brief  更新光标位置
- *         Updates cursor position
- *
- * @note 这里只重绘光标右侧的可见后缀；光标左侧的内容已经在输入缓冲区中保留。
- *       This redraws only the visible suffix to the right of the cursor; the
- *       left side is already preserved in the input buffer.
- */
+/// @brief 重绘光标右侧后缀并恢复光标位置 / Redraw suffix right of cursor and restore
+/// cursor
 void UpdateDisplayPosition()
 {
   const size_t cursor = static_cast<size_t>(static_cast<int>(input_len_) + offset_);
@@ -83,25 +52,13 @@ void UpdateDisplayPosition()
   WriteOutput(KEY_LOAD);
 }
 
-/**
- * @brief  检查是否可以显示字符
- *         Checks if a character can be displayed
- * @return bool 是否可以显示字符 / Whether the character can be displayed
- */
+/// @brief 是否还能追加字符 / Whether input buffer has room
 bool CanDisplayChar() { return input_len_ < MAX_LINE_SIZE; }
 
-/**
- * @brief  检查是否可以删除字符
- *         Checks if a character can be deleted
- * @return bool 是否可以删除字符 / Whether the character can be deleted
- */
+/// @brief 光标前是否有字符可删 / Whether a char precedes cursor
 bool CanDeleteChar() { return static_cast<int>(input_len_) + offset_ > 0; }
 
-/**
- * @brief  向输入行中添加字符，支持在光标位置插入
- *         Adds a character to the input line, supports insertion at the cursor position
- * @param  data 要添加的字符 / The character to add
- */
+/// @brief 在光标位置插入字符 / Insert char at cursor
 void AddCharToInputLine(char data)
 {
   DEV_ASSERT(input_len_ < MAX_LINE_SIZE);
@@ -119,12 +76,7 @@ void AddCharToInputLine(char data)
   input_line_[input_len_] = '\0';
 }
 
-/**
- * @brief  在终端上显示字符，并根据历史记录模式进行相应操作
- *         Displays a character on the terminal and updates accordingly if history mode
- * is active
- * @param  data 要显示的字符 / The character to display
- */
+/// @brief 显示字符并按需退出历史浏览模式 / Echo char and copy history line if active
 void DisplayChar(char data)
 {
   bool use_history = false;
@@ -158,11 +110,7 @@ void DisplayChar(char data)
   }
 }
 
-/**
- * @brief  从输入行中删除字符，支持在光标位置删除
- *         Removes a character from the input line, supports deletion at the cursor
- * position
- */
+/// @brief 在光标位置删除一个字符 / Delete char before cursor
 void RemoveCharFromInputLine()
 {
   DEV_ASSERT(CanDeleteChar());
@@ -233,14 +181,7 @@ void ShowHeader()
   WriteOutput("$ ");
 }
 
-/**
- * @brief  输出输入行被截断的提示
- *         Prints the notice that the input line was truncated
- *
- * @note 提示写明保留的字符数，即模板参数 `MAX_LINE_SIZE`，随后换行。
- *       The notice names the kept character count, the template parameter
- *       `MAX_LINE_SIZE`, and ends with a line feed.
- */
+/// 输出输入行被截断为 MAX_LINE_SIZE 的提示 / Print line-truncated notice (MAX_LINE_SIZE)
 void ShowTruncatedLineNotice()
 {
   char digits[20];
@@ -258,25 +199,17 @@ void ShowTruncatedLineNotice()
   LineFeed();
 }
 
-/**
- * @brief  清除当前行
- *         Clears the current line
- */
+/// 清除当前行 / Clear the current line
 void ClearLine() { WriteOutput(CLEAR_LINE); }
 
-/**
- * @brief  清除整个终端屏幕
- *         Clears the entire terminal screen
- */
+/// 清除整个终端屏幕 / Clear the entire terminal screen
 void Clear() { WriteOutput(CLEAR_ALL); }
 
 /**
- * @brief  显示历史记录中的输入行，更新终端显示
- *         Displays the input line from history and updates the terminal display
- *
- * @note 当 `history_index_ < 0` 时，这里回显的是当前尚未提交的输入行，而不是历史项。
- *       When `history_index_ < 0`, this echoes the current in-progress input
- *       line rather than one history entry.
+ * @brief 显示历史记录中的输入行并更新终端显示 / Display history input line and update
+ * terminal
+ * @note `history_index_ < 0` 时回显当前输入行 / Echoes current line when `history_index_
+ * < 0`
  */
 void ShowHistory()
 {
@@ -294,11 +227,7 @@ void ShowHistory()
   }
 }
 
-/**
- * @brief  将历史命令复制到输入行，并重置历史索引、光标偏移和截断标记
- *         Copies the history command to the input line and resets the history index,
- *         the cursor offset and the truncation mark
- */
+/// 复制历史命令到输入行并重置光标与历史索引 / Copy history to input line and reset state
 void CopyHistoryToInputLine()
 {
   const auto& line = HistoryFromNewest(history_index_);
@@ -314,12 +243,9 @@ void CopyHistoryToInputLine()
 }
 
 /**
- * @brief  将当前输入行添加到历史记录
- *         Adds the current input line to the history
- *
- * @note 超过 `MAX_HISTORY_NUMBER` 时，当前实现会丢掉最旧的一条，再压入最新输入。
- *       When `MAX_HISTORY_NUMBER` is exceeded, the current implementation
- *       drops the oldest entry before pushing the newest input line.
+ * @brief 将当前输入行添加到历史记录 / Add current input line to history
+ * @note 超出 `MAX_HISTORY_NUMBER` 时丢弃最旧一条 / Drops oldest when `MAX_HISTORY_NUMBER`
+ * exceeded
  */
 void AddHistory()
 {

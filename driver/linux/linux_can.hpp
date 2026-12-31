@@ -16,42 +16,19 @@ namespace LibXR
 {
 
 /**
- * @brief SocketCAN 驱动，同时支持经典 CAN 与 CAN FD。
- *        SocketCAN driver supporting both classic CAN and CAN FD.
- * @note 两种构造方式 / Two construction modes:
- *       不传配置时等待外部把接口置为 up，与 LinuxUART 等待设备节点一致，构造可能阻塞；
- *       传入 CAN::Configuration / FDCAN::Configuration 时先等接口出现，再用 rtnetlink
- *       设置 bittiming/ctrlmode/FD 并把接口拉起，最后打开 socket，需要 CAP_NET_ADMIN。
- *       Without a configuration the constructor waits for an externally configured, up
- *       interface. With one, it waits for the interface to appear, applies
- *       bittiming/ctrlmode/FD through rtnetlink, brings the link up and opens the
- *       socket (CAP_NET_ADMIN required). Only kernel C APIs are used, so neither
- *       libsocketcan nor iproute2 is required.
- * @note `vcan`/`vxcan` 虚拟链路支持无配置构造：MTU 为 `16` 时仅支持经典 CAN 收发，MTU 为
- * `72` 或 Linux 6.18+ 默认 `CANXL_MTU = 2060` 时支持经典 CAN 与 CAN FD
- * 收发；虚拟链路不支持 位时序/模式配置（`SetConfig` 返回 `NOT_SUPPORT`，带配置构造触发
- * `REQUIRE`）。真实控制 器配置仅支持 bitrate 和 sample_point；显式位时序与开启了 CAN XL
- * 模式的真实控制器均不 支持（`SetConfig` 返回 `NOT_SUPPORT`，构造触发 `REQUIRE`）。
- *       Virtual `vcan`/`vxcan` links support unconfigured construction: MTU `16` supports
- *       classic CAN frame I/O only, while MTU `72` or Linux 6.18+ default
- *       `CANXL_MTU = 2060` supports both classic CAN and CAN FD frame I/O; virtual links
- *       do not support link reconfiguration (`SetConfig` returns `NOT_SUPPORT`;
- * configured constructors trigger `REQUIRE`). Physical controller configuration supports
- *       bitrate and sample_point only; explicit timing and physical controllers in CAN XL
- *       mode are unsupported (`SetConfig` returns `NOT_SUPPORT`; constructors trigger
- *       `REQUIRE`).
- * @note CAN::Configuration 的 bitrate 和时序全为 0 时保留当前时序，mode 各开关始终写入。
- *       Zero bitrate/timing in CAN::Configuration preserves current timing; all mode
- *       switches are always applied, including those in a default configuration.
- * @note Open/Close/析构/SetConfig 须由调用方串行执行，不可与其他调用并发。
- *       Serialize Open/Close/destruction/SetConfig externally against other calls.
- *       Close joins the RX thread; do not destroy the object from an RX callback.
- *       每次有效的 SetConfig 都会短暂 down/up / Each valid SetConfig cycles the link.
- * @note 回调在接收线程执行，不应阻塞；帧引用仅在回调期间有效。
- *       Callbacks run on the RX thread and must not block; frame references are borrowed.
- *       接收线程在允许时使用 SCHED_FIFO，阻塞回调会连带拖延同机的实时线程。
- *       The RX thread uses SCHED_FIFO when permitted, so a blocking callback also
- *       delays other real-time threads on the same system.
+ * @brief SocketCAN 驱动（经典 CAN 与 CAN FD）/ SocketCAN driver (classic CAN & CAN FD).
+ * @note 无配置构造等待外部拉起接口；带配置构造通过 rtnetlink 配置并拉起（需
+ *       `CAP_NET_ADMIN`）。`vcan`/`vxcan` 仅支持无配置构造（`SetConfig` 返回
+ *       `NOT_SUPPORT`）。真实控制器仅支持 bitrate/sample_point 配置（显式位时序与 CAN XL
+ *       返回 `NOT_SUPPORT`）；`bitrate == 0` 保留原时序，mode 开关始终写入。
+ *       构造/`Close`/析构/`SetConfig` 须外部串行，勿在 RX 回调中销毁或调用 `Close`。
+ *       RX 回调在接收线程执行，传入的栈上帧仅在回调期间有效，回调应尽快返回。
+ *       Unconfigured ctor waits for link up; configured ctors apply rtnetlink config
+ *       (`CAP_NET_ADMIN`). `vcan`/`vxcan` reject `SetConfig` (`NOT_SUPPORT`). Physical
+ *       links support bitrate/sample_point only. Externally serialize ctor, `Close()`,
+ *       dtor, and `SetConfig()`; never destroy or `Close()` from RX callbacks. RX
+ *       callbacks run on the RX thread with a stack frame valid only during the callback
+ *       and must return promptly.
  */
 class LinuxCANFD : public FDCAN
 {
@@ -122,31 +99,11 @@ class LinuxCANFD : public FDCAN
   bool SupportsFD() const { return fd_available_.load(std::memory_order_acquire); }
 
   /**
-   * @brief 通过 rtnetlink 修改接口配置并重新拉起 / Reconfigure the link via rtnetlink.
-   *
-   * 只使用内核 C API（NETLINK_ROUTE + IFLA_CAN_*），不依赖 libsocketcan 或 iproute2。
-   * 每次有效调用都会将接口短暂 down/up，即使配置与当前相同；需要 CAP_NET_ADMIN，
-   * 且不应与 Close 并发。
-   * Uses only kernel C APIs; every valid call cycles the link down/up, even if the
-   * configuration is unchanged. CAP_NET_ADMIN is needed; Close must not run concurrently.
-   *
-   * CAN::Configuration 重载只改仲裁相位和工作模式，FD 开关与数据相位保持原状；
-   * FDCAN::Configuration 重载同时按 fd_mode 开关 FD、设置数据相位，并据此切换 MTU
-   * （72 或 16）。BRS 是逐帧发送选项，由 fd_mode.brs 更新；ESI 由控制器决定，忽略。
-   * The CAN overload keeps FD state; the FDCAN overload also applies the data phase and
-   * the FD enable flag, switching the MTU accordingly. BRS is a per-frame TX option
-   * updated from fd_mode.brs; ESI is controller-driven and ignored.
-   * bitrate 和时序全为 0 时保留当前时序；mode 各开关始终按配置置位或清除，
-   * 因此默认 CAN::Configuration 并非“不修改”。
-   * Zero bitrate/timing preserves current timing; mode switches are always set or
-   * cleared as configured, so a default CAN::Configuration is not a no-op.
-   *
-   * @note 仅支持按 bitrate 配置；完整显式位时序返回 NOT_SUPPORT，不完整时序返回 ARG_ERR。
-   *       Only bitrate-based timing is supported; complete explicit timing returns
-   *       NOT_SUPPORT, and incomplete timing returns ARG_ERR.
-   * @return 成功返回 OK，参数非法返回 ARG_ERR，显式时序返回 NOT_SUPPORT。
-   *         OK on success, ARG_ERR for invalid parameters, NOT_SUPPORT for explicit
-   *         timing; other failures return the mapped kernel error.
+   * @brief 通过 rtnetlink 重配接口并短暂 down/up / Reconfigure link via rtnetlink.
+   * @note CAN 重载保留 FD 状态；FDCAN 重载同步设置数据相位与 MTU（`72`/`16`）。
+   *       仅支持 bitrate 定时（显式时序返回 `NOT_SUPPORT`）。
+   *       CAN overload preserves FD state; FDCAN updates data phase and MTU. Supports
+   *       bitrate-based timing only (`NOT_SUPPORT` for explicit timing).
    */
   ErrorCode SetConfig(const CAN::Configuration& config) override;
   /// FD 配置重载 / FD configuration overload.

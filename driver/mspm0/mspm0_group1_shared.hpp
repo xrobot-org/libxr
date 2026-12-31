@@ -27,42 +27,24 @@ constinit inline IrqTable group1_irq_table{};
 constinit inline std::atomic<uint32_t> group1_irq_priority_initialized{0U};
 
 /**
- * @brief 在指定固定槽位登记 GROUP1 回调并使能 GROUP1 中断线 /
+ * @brief 在指定固定槽位登记 GROUP1 回调并使能 GROUP1_IRQn /
  *        Register a GROUP1 handler at fixed `slot` and enable `GROUP1_IRQn`.
- *
- * 非内联定义使静态库 `libxr.a` 链接时必然保留 `GROUP1_IRQHandler` 所在目标文件。
- * Out-of-line definition ensures static library linking retains the object containing
- * `GROUP1_IRQHandler`.
- *
- * @param slot 固定硬件槽位下标（`IIDX - 1U`） / Fixed hardware slot index (`IIDX - 1U`).
- * @param fn 中断回调函数（不可为空） / Non-null IRQ callback.
- * @param irq_priority 中断优先级（默认 `1U`；必须 `>= 1U` 且 `< (1U <<
- * __NVIC_PRIO_BITS)`）。 仅首个启用 INT_GROUP1 的成员会写入 NVIC
- * 优先级；后续成员沿用已有设置。 / Interrupt priority (default `1U`; must be `>= 1U` and
- *                     `< (1U << __NVIC_PRIO_BITS)`). Only the first member enabling
- *                     `INT_GROUP1` writes the NVIC priority; later members keep it.
+ * @param slot 硬件槽位下标（`IIDX - 1U`）/ Fixed hardware slot index (`IIDX - 1U`).
+ * @param fn 中断回调（非空）/ Non-null IRQ callback.
+ * @param irq_priority 优先级（`>= 1U` 且 `< (1U << __NVIC_PRIO_BITS)`，低于时基 0；仅首个
+ *                     成员写入 NVIC）/ IRQ priority (`>= 1U` and
+ *                     `< (1U << __NVIC_PRIO_BITS)`, below timebase 0; first member sets
+ *                     NVIC).
  */
 void RegisterSource(uint32_t slot, IrqFn fn, uint32_t irq_priority = 1U);
 
 /**
- * @brief 首次设置 GROUP1 NVIC 优先级，并在每次调用时使能 GROUP1 中断线 /
- *        Initialize GROUP1 NVIC priority once and enable `GROUP1_IRQn` on every call.
- *
- * 首次优先级设置（由 `irq_priority` 指定，默认 `1U`）与 `group1_irq_priority_initialized`
- * 置位在同一单核 Cortex-M0+ `PRIMASK` 临界区内原子完成，确保先恢复的并发构造任务不会在
- * 应用或先注册成员设置优先级后迟到覆盖；GROUP1
- * 多个成员传入不同优先级时，以首个启用的成员为准， 后续调用不再改写 NVIC
- * 优先级。支持调用方在执行过 `NVIC_DisableIRQ()` 后再次通过本函数 重新使能共享中断线。
- * First-time priority setup (`irq_priority`, default `1U`) and
- * `group1_irq_priority_initialized` publication run inside a single-core Cortex-M0+
- * `PRIMASK` critical section so concurrent initializers cannot overwrite an earlier
- * member's or application-configured priority. When GROUP1 members pass different
- * priorities, the first enabled member takes effect and later calls leave NVIC priority
- * unchanged. Allows callers to re-enable the shared IRQ after `NVIC_DisableIRQ()`.
- *
- * @param irq_priority 期望的中断优先级（默认 `1U`；必须低于时基优先级 `0`） /
- *                     Desired interrupt priority (default `1U`; must be lower than
- *                     timebase priority `0`).
+ * @brief 首次设置 GROUP1 NVIC 优先级并使能 GROUP1_IRQn /
+ *        Initialize GROUP1 NVIC priority once and enable `GROUP1_IRQn`.
+ * @param irq_priority 中断优先级（默认 `1U`，`>= 1U` 且
+ *                     `< (1U << __NVIC_PRIO_BITS)`，低于时基 `0`；仅首个启用者生效）/
+ *                     IRQ priority (default `1U`, `>= 1U` and
+ *                     `< (1U << __NVIC_PRIO_BITS)`, below timebase `0`; first wins).
  */
 // NOLINTNEXTLINE(readability-identifier-naming)
 void EnableGroup1IRQ(uint32_t irq_priority = 1U);

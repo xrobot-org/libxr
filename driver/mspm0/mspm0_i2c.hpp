@@ -32,8 +32,12 @@ class MSPM0I2C : public I2C
   /**
    * @brief 构造 MSPM0I2C 主机驱动实例 / Construct an `MSPM0I2C` master driver instance.
    * @param res 硬件资源描述 / Hardware resource descriptor.
-   * @param stage_buffer 多段写拼接暂存缓冲区（无 DMA 或单段场景可传空） / Optional
-   *                     staging buffer for multi-segment DMA writes (may be empty).
+   * @param stage_buffer 多段写拼接暂存缓冲区（无 DMA 或单段场景可传空；非空时须在
+   *                     驱动生命周期内保持有效、由本实例独占，且不得与调用方 TX/RX
+   *                     负载缓冲区重叠） / Optional staging buffer for multi-segment
+   *                     DMA writes (may be empty; when provided, must stay valid and
+   *                     exclusively owned by this driver without overlapping caller
+   *                     TX/RX payload buffers).
    * @param config 初始 I2C 总线配置 / Initial I2C configuration.
    * @param irq_priority NVIC 中断优先级（默认 `1`，范围 `1..((1<<__NVIC_PRIO_BITS)-1)`）
    * / NVIC interrupt priority (default `1`).

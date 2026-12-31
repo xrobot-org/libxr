@@ -13,38 +13,39 @@ namespace LibXR
  *        Driver-only non-blocking wait: a condition checked on the millisecond tick, with
  *        a notification when it holds or times out
  *
- * 代替驱动中"一边查标志一边看超时"的轮询。Start() 立即返回；min_ms 之前不检查，之后每个
- * 节拍调用一次 check，成立时 done(OK)，过了 max_ms 仍不成立时 done(TIMEOUT)。节拍的
- * 间隔固定为 T 毫秒；Start() 之后可能紧接着来一个节拍，所以检查不早于 min_ms、不晚于
- * min_ms 向上取整到 T 的整数倍再加 T 开始，超时同样不早于 max_ms、不晚于 max_ms 向上
- * 取整到 T 的整数倍再加 T。
+ * Start() 立即返回；min_ms 之前不检查，之后每个节拍调用 check，成立时 done(OK)，
+ * 过 max_ms 仍不成立时 done(TIMEOUT)。节拍间隔为 T 毫秒，检查与超时均不早于设定值，
+ * 不晚于向上取整到 T 的整数倍再加 T。
  *
- * check 和 done 在节拍上下文执行，可能是高于 RTOS 系统调用上限的中断，所以两者都必须是
- * 有界的极短操作：几条寄存器读写，不阻塞、不循环等待、不调用 RTOS 接口。check 只读寄存器
- * 和 arg 中不变的内容。done 可以做一步短的硬件操作，再对下一个条件调用 Start()，
- * 把长流程拆成几段；链的最后一步唤醒驱动自己的上下文。驱动须保证链独占它操作的硬件和
- * 数据。
+ * check 和 done 在节拍上下文执行（可能是高于 RTOS 系统调用上限的中断），必须是有界的
+ * 极短操作：几条寄存器读写，不阻塞、不循环等待、不调用 RTOS 接口。done 可做一步短硬件
+ * 操作后对下一个条件调用 Start() 把长流程拆段，最后一步唤醒驱动上下文；驱动须保证链
+ * 独占其硬件和数据。
  *
- * 节拍由使用它的平台的时基驱动提供（见 OnTick()）。对象由驱动作为成员持有，
- * 构造时挂入全局链表，运行期不分配内存。
+ * @pre 超时前每次节拍都会先调用 check 再判超时，故 check 只能读取寄存器和 arg 中不变的
+ *      数据；会改变硬件状态的操作应放在 done 中。
  *
- * Replaces the driver loops that poll a flag while watching a timeout. Start() returns at
- * once; check is not called before min_ms, then once per tick: done(OK) when it holds,
- * done(TIMEOUT) when it still does not after max_ms. Ticks come every T milliseconds, and
- * one may come right after Start(), so checking starts no earlier than min_ms and no
- * later than min_ms rounded up to a multiple of T plus T; the timeout likewise comes no
- * earlier than max_ms and no later than max_ms rounded up to a multiple of T plus T.
+ * 节拍由平台时基驱动提供（见 OnTick()）。对象由驱动作为成员持有，构造时挂入全局链表，
+ * 运行期不分配内存。
  *
- * check and done run in the tick context, which may be an interrupt above the RTOS system
- * call ceiling, so both must be short bounded operations: a few register accesses, no
- * blocking, no wait loops, no RTOS calls. check only reads registers and what arg holds
- * unchanged. done may take one short hardware step and Start() the next condition,
- * splitting a long procedure into stages; the last stage wakes the driver's own context.
- * The driver must keep the hardware and data of the chain to the chain.
+ * Start() returns at once; check is not called before min_ms, then once per tick:
+ * done(OK) when it holds, done(TIMEOUT) when it still fails after max_ms. With tick
+ * interval T, checks and timeout come no earlier than the given value and no later than
+ * it rounded up to a multiple of T plus T.
  *
- * The timebase driver of a platform that uses it provides the tick (see OnTick()). The
- * driver holds the object as a member; the constructor links it into a global list and
- * nothing is allocated at run time.
+ * check and done run in the tick context (possibly an interrupt above the RTOS syscall
+ * ceiling) and must be short bounded operations: a few register accesses, no blocking,
+ * no wait loops, no RTOS calls. done may take one short hardware step and Start() the
+ * next condition to split a long procedure; the last stage wakes the driver's context.
+ * The driver must keep the chain's hardware and data to the chain.
+ *
+ * @pre Before timeout, each tick evaluates check before checking for timeout, so check
+ *      must only read registers and immutable data in arg; mutating hardware steps
+ *      belong in done.
+ *
+ * The platform timebase driver provides the tick (see OnTick()). The driver holds the
+ * object as a member; the constructor links it into a global list, no run-time
+ * allocation.
  */
 class DriverAsyncCondition
 {
@@ -100,62 +101,49 @@ class DriverAsyncCondition
    * Not reentrant; every platform has at most one tick source, and a platform without a
    * user provides none.
    *
-   * @note 节拍源每个工程一个，由 LibXR 的系统层选（CMake 只编 system/${_xr_system}）：
-   *       - FreeRTOS（STM32、CH32、HPM）：system/freertos 链接时包装 xTaskIncrementTick，
-   *         包装调用 __real_xTaskIncrementTick() 后调用 OnTick(portTICK_PERIOD_MS)，
-   *         原样返回前者的结果（它请求上下文切换）。
-   *       - ESP-IDF：需配置 `CONFIG_FREERTOS_HZ == 1000`；`system/freertos` 在
-   *         `ESP_PLATFORM` 下于 `PlatformInit()` 调用 `driver/esp/esp_tick.cpp` 注册
-   *         CPU 0 的 `esp_register_freertos_tick_hook_for_cpu(..., 0)`（不做链接包装），
-   *         并在闪存 cache 关闭期间跳过节拍（只会使等待略微变长）。
-   *       - ThreadX：system/threadx 包装 _tx_timer_interrupt。
+   * @note 每个工程一个节拍源，由系统层选择：
+   *       - FreeRTOS：需 `configTICK_RATE_HZ == 1000`
+   *         （`system/freertos/libxr_system.cpp`）；链接时包装 xTaskIncrementTick，
+   *         先调 __real_ 版本再调 OnTick(portTICK_PERIOD_MS)，原样返回前者结果。
+   *       - ESP-IDF：需 `CONFIG_FREERTOS_HZ == 1000`；`PlatformInit()` 经
+   *         `driver/esp/esp_tick.cpp` 注册 CPU 0 的 tick hook，闪存 cache 关闭期间
+   *         跳过节拍（等待只会略变长）。
+   *       - ThreadX：包装 _tx_timer_interrupt。
    *       - 裸机 STM32（system/none）：driver/st 包装 HAL_IncTick。
-   *       - 裸机 CH32、HPM：板级工程每毫秒调用一次 OnTick()，并在此前调用一次
-   *         RegisterTickSource()。
-   *       - Linux、主机测试：没有节拍，测试自己调用。
-   *       The tick source is one per project, chosen by LibXR's system layer (CMake
-   *       builds only system/${_xr_system}):
-   *       - FreeRTOS (STM32, CH32, HPM): system/freertos wraps xTaskIncrementTick at link
-   *         time; the wrapper calls __real_xTaskIncrementTick(), then
-   *         OnTick(portTICK_PERIOD_MS), and returns the former's result unchanged (it
-   *         requests the context switch).
-   *       - ESP-IDF: requires `CONFIG_FREERTOS_HZ == 1000`; under `ESP_PLATFORM`,
-   *         `PlatformInit()` calls `driver/esp/esp_tick.cpp` to attach CPU 0 via
-   *         `esp_register_freertos_tick_hook_for_cpu(..., 0)` (no link wrap) and skips
-   *         ticks while flash cache is disabled (only making waits slightly longer).
-   *       - ThreadX: system/threadx wraps _tx_timer_interrupt.
+   *       - 裸机 CH32、HPM：板级工程先调一次 RegisterTickSource()，再每毫秒调 OnTick()。
+   *       - Linux、主机测试：无节拍，测试自行调用。
+   *       节拍周期须为整毫秒；若独立按更长周期调用 OnTick()（如 100 Hz 即
+   *       OnTick(10)），等待按整节拍计只会变长（5 ms 实为 10~20 ms）。tickless idle
+   *       跳过的节拍不会补回。
+   *       One tick source per project, chosen by the system layer:
+   *       - FreeRTOS: requires `configTICK_RATE_HZ == 1000`
+   *         (`system/freertos/libxr_system.cpp`); link-wraps xTaskIncrementTick, calls
+   *         __real_ then OnTick(portTICK_PERIOD_MS), returns the former's result
+   *         unchanged.
+   *       - ESP-IDF: needs `CONFIG_FREERTOS_HZ == 1000`; `PlatformInit()` registers a
+   *         CPU 0 tick hook via `driver/esp/esp_tick.cpp`; ticks are skipped while the
+   *         flash cache is disabled (waits only get slightly longer).
+   *       - ThreadX: wraps _tx_timer_interrupt.
    *       - Bare-metal STM32 (system/none): driver/st wraps HAL_IncTick.
-   *       - Bare-metal CH32 and HPM: the board project calls OnTick() every
-   *         millisecond and calls RegisterTickSource() once before.
-   *       - Linux and host tests: no tick; tests call it themselves.
-   * @note `system/freertos` 强制要求 `configTICK_RATE_HZ == 1000`（`portTICK_PERIOD_MS ==
-   * 1`， 见 `system/freertos/libxr_system.cpp` 静态断言）。通用节拍层仍支持整毫秒周期
-   *       （`configTICK_RATE_HZ` 整除 1000 且不大于 1000）：节拍不是 1 kHz 时
-   * `elapsed_ms` 为节拍周期，等待按整节拍计，只会变长，不会变短（例如 100 Hz 时 5 ms
-   * 实际为 10~20 ms）。tickless idle 跳过的节拍不经 OnTick，唤醒后仅继续按实际传入的
-   * `elapsed_ms` 推进，不会补回跳过期间的时间。
-   *       `system/freertos` enforces `configTICK_RATE_HZ == 1000` (`portTICK_PERIOD_MS ==
-   * 1`, static_assert in `system/freertos/libxr_system.cpp`). The generic tick layer
-   *       supports whole-millisecond periods (`configTICK_RATE_HZ` divides 1000 and is at
-   *       most 1000): at rates below 1 kHz `elapsed_ms` is the tick period and waits
-   * count whole ticks (longer, never shorter; e.g. 10 to 20 ms for 5 ms at 100 Hz). Ticks
-   * skipped by tickless idle do not pass OnTick; after wake-up, waits resume advancing
-   * only by subsequent `elapsed_ms` deliveries without compensating skipped time.
+   *       - Bare-metal CH32/HPM: the board calls RegisterTickSource() once, then
+   *         OnTick() every millisecond.
+   *       - Linux/host tests: no tick; tests call it.
+   *       The tick period must be whole milliseconds; if calling OnTick() standalone at
+   *       a longer period (e.g. OnTick(10) at 100 Hz), waits count whole ticks and only
+   *       get longer (5 ms is 10 to 20 ms). Ticks skipped by tickless idle are not made
+   *       up.
    */
   static void OnTick(uint32_t elapsed_ms = 1);
 
   /**
    * @brief 节拍源登记自己 / The tick source registers itself
-   * @note 每个工程一次（链接包装型节拍源由 `libxr_wrapped_tick_source_present` 弱符号直接
-   *       探测并核验 `--wrap` 在链接中生效，不依赖 `.init_array`；ESP-IDF 在
-   * `PlatformInit` 登记；裸机 CH32、HPM
-   * 由板级工程调用）。已有任一节拍源时再次登记是致命错误
-   *       （REQUIRE），防止两个节拍源同时计数，例如 HAL_IncTick 和 xTaskIncrementTick
-   * 都被 接上。 Once per project (link-wrapped tick sources are weak-probed via
-   *       `libxr_wrapped_tick_source_present`, which verifies `--wrap` is active in the
-   *       link without `.init_array`; ESP-IDF registers in `PlatformInit`; bare-metal
-   *       CH32 and HPM board projects call this). Registering when a tick source is
-   *       already present is a fatal error (REQUIRE) so two sources never count at once.
+   * @note 每个工程一次（链接包装型经弱符号 `libxr_wrapped_tick_source_present`
+   *       探测，ESP-IDF 在 `PlatformInit` 登记，裸机 CH32/HPM 由板级工程调用）。
+   *       已有节拍源时再次登记是致命错误（REQUIRE），防止两个节拍源同时计数。
+   *       Once per project (link-wrapped sources are weak-probed via
+   *       `libxr_wrapped_tick_source_present`; ESP-IDF registers in `PlatformInit`;
+   *       bare-metal CH32/HPM boards call it). Registering when a source already exists
+   *       is fatal (REQUIRE), so two sources never count at once.
    */
   static void RegisterTickSource();
   /**

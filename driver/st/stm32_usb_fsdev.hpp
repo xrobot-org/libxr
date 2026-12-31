@@ -131,49 +131,28 @@ namespace LibXR
  * @class STM32USBDeviceDevFs
  * @brief STM32 FSDEV / DRD 设备 / STM32 FSDEV or DRD device
  *
- * 基于 `USB::FSDevDevice`（经典 16 位 FSDEV，并在 `USB_DRD_FS` 上覆写 32
- * 位寄存器、缓冲描述符 与整字 PMA 访问），对控制器所属 NVIC
- * 线逐条执行屏蔽、开线并挂起首条（LP）线，不关全局中断、 不写 `CNTR`。 Builds on
- * `USB::FSDevDevice` (classic 16-bit FSDEV, overriding 32-bit registers, buffer
- * descriptors and word-only PMA accesses on `USB_DRD_FS`), masking/unmasking the
- * controller's NVIC lines and pending the first (LP) line without disabling global IRQs
- * or touching `CNTR`.
+ * 基于 `USB::FSDevDevice`（在 `USB_DRD_FS` 上覆写 32 位寄存器与整字 PMA 访问），
+ * 逐条屏蔽/开线控制器 NVIC 线并挂起 LP 线，不关全局中断、不写 `CNTR`。
+ * Builds on `USB::FSDevDevice` (overriding 32-bit registers and word-only PMA on
+ * `USB_DRD_FS`), masking/unmasking controller NVIC lines and pending LP without
+ * disabling global IRQs or touching `CNTR`.
  *
- * @note 断开拉低（`LIBXR_STM32_FSDEV_DP_DETACH`，默认 1）：断开期间将收发器断电，在提供对
- *       应 HAL 时钟门控宏的系列上关闭 USB 外设时钟（无对应宏时仅置 `PDWN`），并把 `PA12`
- *       （D+）临时切为推挽低电平，使带固定外部 D+ 上拉的板卡也能触发主机重枚举；`PA12` 不
- *       可被驱动的板卡须定义
- * `LIBXR_STM32_FSDEV_DP_DETACH=0`。断开保持期间不访问控制器寄存
- *       器；非共享线在拉低期间屏蔽，待 `PendInterrupt()` 调用 `WakeHeldOnPend()`
- * 时按需恢复。 D+ detach drive (`LIBXR_STM32_FSDEV_DP_DETACH`, default 1): while
- * detached, powers down the transceiver, gates the USB peripheral clock off where HAL
- *       provides the clock macro (keeping `PDWN` alone otherwise), and drives `PA12` (D+)
- *       push-pull low so boards with a fixed external pull-up re-enumerate; define as `0`
- *       if `PA12` must not be driven. Controller registers stay untouched while held;
- *       non-shared IRQ lines are masked while held and restored as needed via
- *       `PendInterrupt()` -> `WakeHeldOnPend()`.
- * @note 最短断开计时：构造与 `HaltController()` 依赖 `DriverAsyncCondition` 节拍源计时
- *       `DETACH_MS`；到点仅解除重连门控，由 `DeviceCore` 在 owner
- * 中按运行意图决定是否连接。 Detach timing: construction and `HaltController()` count
- * `DETACH_MS` via the `DriverAsyncCondition` tick source; expiry only clears the attach
- * gate, leaving `DeviceCore` to reconnect in the owner when running is requested.
- * @note 中断线与抢占优先级：支持 `LIBXR_STM32_FSDEV_IRQS` 与
- * `LIBXR_STM32_FSDEV_SHARED_IRQ` 覆盖（未重映射 F3 19/20、带 `UCPD1` 的 G0
- * 自动按共享线处理；F1 默认按独立线管理，与 CAN 共用时须定义
- * `LIBXR_STM32_FSDEV_SHARED_IRQ=1`）。Cortex-M3+ 双线平台要求 LP 与 HP
- * 抢占优先级相同：共享线由 BSP 保证（构造期 `REQUIRE`），独立线按 LP 对齐 HP（不抬 高
- * LP）。 IRQ lines and priority: `LIBXR_STM32_FSDEV_IRQS` and
- *       `LIBXR_STM32_FSDEV_SHARED_IRQ` override defaults (unremapped F3 19/20 and G0 with
- *       `UCPD1` mark shared automatically; F1 defaults to dedicated unless
- *       `LIBXR_STM32_FSDEV_SHARED_IRQ=1` is set for CAN sharing). Cortex-M3+ dual-line
- *       parts require equal LP/HP preemption priority: enforced via `REQUIRE` on shared
- *       lines, or aligned from LP onto HP on dedicated lines without raising LP.
- * @note F1/F3 外部上拉：通过 `HAL_PCDEx_SetConnectionState` 控制，优先复用传入
- *       `HAL_PCD_Init`
- * 的持久句柄（须在设备运行期保持有效），未登记时在构造期分配一次句柄。 F1/F3 external
- * pull-up: controlled via `HAL_PCDEx_SetConnectionState`, reusing the persistent handle
- * recorded by `HAL_PCD_Init` (which must outlive the device) or allocating one once at
- * construction if none was registered.
+ * @note 断开拉低（`LIBXR_STM32_FSDEV_DP_DETACH`，默认 1）：断开期间断电收发器、关
+ *       外设时钟（有 HAL 宏时）并将 `PA12` 推挽拉低以触发带固定上拉板卡重枚举；
+ *       `DETACH_MS` 依赖 `DriverAsyncCondition` 节拍。/
+ *       `LIBXR_STM32_FSDEV_DP_DETACH` (default 1) drives `PA12` low while detached;
+ *       `DETACH_MS` uses `DriverAsyncCondition` ticks.
+ * @note 中断线与优先级：可用 `LIBXR_STM32_FSDEV_IRQS` / `LIBXR_STM32_FSDEV_SHARED_IRQ`
+ *       覆盖（F1 与 CAN 共用时需设 `LIBXR_STM32_FSDEV_SHARED_IRQ=1`）；Cortex-M3+ 要求
+ *       LP 与 HP 抢占优先级相同。F1/F3 外部上拉通过 `HAL_PCDEx_SetConnectionState`
+ *       控制，优先复用经 `HAL_PCD_Init` 登记的 `PCD_HandleTypeDef`（须在设备存续期间
+ *       保持有效），否则在构造期分配一次句柄。/
+ *       Override IRQs via `LIBXR_STM32_FSDEV_IRQS` / `LIBXR_STM32_FSDEV_SHARED_IRQ`
+ *       (set `LIBXR_STM32_FSDEV_SHARED_IRQ=1` on F1 with CAN); LP/HP preemption
+ *       priorities must match on Cortex-M3+. F1/F3 external pull-up uses
+ *       `HAL_PCDEx_SetConnectionState`, reusing the `PCD_HandleTypeDef` registered via
+ *       `HAL_PCD_Init` (must remain valid for the device lifetime) or allocating one at
+ *       construction.
  */
 class STM32USBDeviceDevFs : public USB::FSDevDevice
 {

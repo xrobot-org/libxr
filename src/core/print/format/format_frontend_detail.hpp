@@ -1,9 +1,7 @@
 #pragma once
 
-/**
- * @brief brace 前端的编译期分析与降级入口层 / Brace frontend compile-time analysis and
- * lowering entry surface
- */
+/// brace 前端的编译期分析与降级入口 / Brace frontend compile-time analysis and lowering
+/// entry
 
 #include <array>
 #include <cstddef>
@@ -18,10 +16,7 @@
 
 namespace LibXR::Print::Detail::FormatFrontend
 {
-/**
- * @brief brace 风格 format 前端的编译期失败类别 / Compile-time failure categories for
- * the brace-style format frontend.
- */
+/// brace format 前端编译期失败类别 / Compile-time failure categories for brace frontend
 enum class Error : uint8_t
 {
   NONE,             ///< 成功 / success
@@ -60,10 +55,7 @@ enum class Error : uint8_t
 
 };
 
-/**
- * @brief 降为 FormatFlag 位之前的已解析对齐方式 / Parsed alignment directive before
- * lowering into FormatFlag bits.
- */
+/// 降为 FormatFlag 位之前的对齐方式 / Parsed alignment before lowering to FormatFlag bits
 enum class Align : uint8_t
 {
   NONE,    ///< 默认对齐 / default alignment
@@ -72,10 +64,8 @@ enum class Align : uint8_t
   CENTER,  ///< 居中对齐 / '^'
 };
 
-/**
- * @brief 在绑定到具体 C++ 参数类型之前的 brace 字段解析结果 / Parsed brace field before
- * binding it to one concrete C++ argument type.
- */
+/// 绑定到具体 C++ 参数前的 brace 字段解析结果 / Parsed brace field before argument
+/// binding
 struct ParsedField
 {
   size_t arg_index = 0;       ///< 选中的源参数索引 / selected source argument index
@@ -93,10 +83,7 @@ struct ParsedField
       0;  ///< 展示类型字符；缺省时为 0 / parsed presentation character, or 0 for default
 };
 
-/**
- * @brief 前端侧的参数类别，用来选择字段该走哪条解析路径 / Frontend-side argument
- * categories used to choose one field-resolution path.
- */
+/// 前端侧的参数类别 / Frontend-side argument categories
 enum class ArgumentKind : uint8_t
 {
   UNSUPPORTED,  ///< 不支持的 C++ 参数类型 / unsupported C++ argument type
@@ -111,10 +98,7 @@ enum class ArgumentKind : uint8_t
   LONG_DOUBLE,  ///< long double
 };
 
-/**
- * @brief 单个 C++ 参数在前端里的类别摘要，以及对应的宽度策略 / Frontend summary of one
- * C++ argument category plus width policy.
- */
+/// 单个 C++ 参数的类别与宽度摘要 / Frontend summary of one C++ argument category
 struct ArgumentSummary
 {
   ArgumentKind kind =
@@ -123,10 +107,8 @@ struct ArgumentSummary
       false;  ///< 整数是否必须走 64 位存储 / whether integer storage must be 64-bit
 };
 
-/**
- * @brief 将单个已解析 brace 字段解析成共享格式协议后的结果 / Result of resolving one
- * parsed brace field into the shared format protocol.
- */
+/// 将 brace 字段解析为共享格式协议后的结果 / Result of resolving brace field to shared
+/// protocol
 struct ResolvedField
 {
   Error error = Error::NONE;  ///< 字段解析结果 / field-resolution result
@@ -142,32 +124,14 @@ struct ResolvedField
 #include "format_frontend_binding_float.hpp"
 // clang-format on
 
-/**
- * @brief 对单条 brace 风格字面量执行仅源串分析 / Run source-only analysis for one
- * brace-style literal
- * @tparam Source brace 风格格式串字面量 / Brace-style format literal
- * @return 源串分析结果，包含字段顺序、所需参数个数与首个源级错误 / Returns the source
- * analysis result, including field order, required argument count, and the first
- * source-level error
- */
+/// 对单条 brace 字面量执行仅源串分析 / Run source-only analysis for one brace literal
 template <Text Source>
 [[nodiscard]] consteval auto Analyze()
 {
   return SourceSyntax::Analyze<Source>();
 }
 
-/**
- * @brief 遍历一条 brace 风格字面量，并针对具体 C++ 参数列表产出共享 `FormatField` 记录 /
- * Walk one brace-style literal and emit shared `FormatField` records selected for the
- * concrete C++ argument list
- * @tparam Source brace 风格格式串字面量 / Brace-style format literal
- * @tparam Args 这次绑定使用的 C++ 实参类型列表 / Concrete C++ argument types used for
- * this binding
- * @param visitor 接收文本片段与最终 `FormatField` 记录的 visitor / Visitor receiving text
- * spans and final `FormatField` records
- * @return 首个源级错误或字段解析错误；成功时返回 `Error::NONE` / Returns the first
- * source-level or field-resolution error; returns `Error::NONE` on success
- */
+/// 遍历 brace 字面量并产出共享 FormatField / Walk brace literal and emit FormatField
 template <Text Source, typename... Args>
 [[nodiscard]] consteval Error WalkSourceAsFormatFields(auto& visitor)
 {
@@ -196,40 +160,22 @@ template <Text Source, typename... Args>
                                   resolving);
 }
 
-/**
- * @brief 将一条 brace 风格源字面量绑定到一组具体 C++ 参数类型上的前端适配器 / Frontend
- * adapter that binds one brace-style source literal to one concrete C++ argument list
- * @tparam Source brace 风格格式串字面量 / Brace-style format literal
- * @tparam Args 这次绑定使用的 C++ 实参类型列表 / Concrete C++ argument types used for
- * this binding
- */
+/// 将 brace 字面量绑定到具体 C++ 参数列表的前端适配器 / Frontend adapter binding brace
+/// literal to C++ args
 template <Text Source, typename... Args>
 class Compiler
 {
  public:
   using ErrorType = Error;  ///< 前端错误码类型 / Frontend error code type.
 
-  /**
-   * @brief 返回不含结尾零字节的源字符串字节序列 / Return the source string bytes without
-   * a terminating zero byte
-   * @return 指向当前格式字面量正文的指针 / Returns a pointer to the literal body
-   */
+  /// 返回不含结尾零字节的源字符串指针 / Return source string pointer without NUL
+  /// terminator
   [[nodiscard]] static constexpr const char* SourceData() { return Source.Data(); }
-  /**
-   * @brief 返回不含结尾零字节的源字符串长度 / Return the source string length without a
-   * terminating zero byte
-   * @return 当前格式字面量正文长度 / Returns the literal-body size
-   */
+  /// 返回不含结尾零字节的源字符串长度 / Return source string length without NUL
+  /// terminator
   [[nodiscard]] static constexpr size_t SourceSize() { return Source.Size(); }
 
-  /**
-   * @brief 遍历当前已绑定前端，并产出文本片段和最终 `FormatField` 记录 / Walk this bound
-   * frontend and emit text spans plus final `FormatField` records
-   * @param visitor 接收文本片段与最终字段记录的 visitor / Visitor receiving text spans
-   * and final field records
-   * @return 首个源级错误或字段解析错误；成功时返回 `Error::NONE` / Returns the first
-   * source-level or field-resolution error; returns `Error::NONE` on success
-   */
+  /// 遍历已绑定前端并产出文本片段与 FormatField / Walk frontend and emit spans/fields
   [[nodiscard]] static consteval ErrorType Walk(auto& visitor)
   {
     return WalkSourceAsFormatFields<Source, Args...>(visitor);

@@ -5,13 +5,7 @@
 
 using namespace LibXR;
 
-// WCH GCC15 对当前已验证可用的 CH32V2/V3 自擦写路径代码形状很敏感。
-// 这里把擦除/写入热循环放到明确的 noinline 边界后面，
-// 但解锁、降频、清标志这些外围时序仍留在原来的调用点。
-// WCH GCC15 is sensitive to the exact self-programming code shape on the
-// currently validated CH32V2/V3 flash paths.
-// Keep the erase/write hot loops behind hard noinline boundaries, but leave the
-// surrounding unlock/clock/flag choreography in the original call sites.
+// Keep erase/write hot loops behind hard noinline boundaries for WCH GCC15.
 extern "C" LIBXR_NOINLINE ErrorCode CH32FlashWriteHotPath(uint32_t start_addr,
                                                           uint32_t end_addr,
                                                           const uint8_t* src);
@@ -39,14 +33,12 @@ constexpr size_t CH32_FLASH_WRITE_PAGE_SIZE = 0x13Cu;
 static CH32FlashHotPaths ch32_flash_hot_paths;
 static void InitHotPathsOnce();
 
-/** @brief 扇区表的结束地址 / End address of the sector table */
 uint32_t TableEnd(const FlashRegion* regions, size_t region_count)
 {
   const auto& last = regions[region_count - 1];
   return last.address + last.sector_size * last.sector_count;
 }
 
-/** @brief 从 address 开始的扇区的字节数 / Size of the sector starting at address */
 uint32_t SectorSizeAt(const FlashRegion* regions, size_t region_count, uint32_t address)
 {
   for (size_t i = 0; i < region_count; ++i)
@@ -63,7 +55,6 @@ uint32_t SectorSizeAt(const FlashRegion* regions, size_t region_count, uint32_t 
   return 0U;
 }
 
-/** @brief 倒数第二个扇区的地址 / Address of the second-to-last sector */
 uint32_t SecondToLastSector(const FlashRegion* regions, size_t region_count)
 {
   const auto& last = regions[region_count - 1];
@@ -128,32 +119,11 @@ static inline void FlashClearFlagsOnce()
 #endif
 }
 
-// Encapsulate one flash program/erase session:
-// - exit enhanced read mode
-// - slow flash access clock
-// - disable IRQ, halve HCLK above 120 MHz, unlock fast mode, clear status
-// - restore lock/HCLK/IRQ/clock in destructor
-//
-// 主频超过 120 MHz 时，访问时钟取系统时钟一半仍超过 60 MHz；RM 32.1 注 2 要求 Flash
-// 操作期间把 HCLK 二分频，完成后恢复。这里只处理擦写，读取不分频。分频在关中断之后、
-// 恢复在开中断之前，期间挂在 HCLK 上的外设（SysTick、APB 外设）也以一半频率运行。
-// Above 120 MHz, half the system clock still exceeds the 60 MHz flash access limit; RM
-// 32.1 note 2 asks for HCLK to be halved during flash operations and restored after them.
-// Only program and erase do that here; reads are not divided. It is halved after
-// interrupts are disabled and restored before they are enabled again; meanwhile the
-// peripherals clocked from HCLK (SysTick, the APB peripherals) run at half speed too.
-/**
- * @brief CH32 Flash 擦写会话保护器：进入时关闭增强读与全局中断并在超过 120 MHz 时将
- *        HCLK 二分频，退出时恢复。
- *        CH32 Flash program/erase guard that halves HCLK above 120 MHz with IRQs
- *        disabled and restores them on exit.
- */
+/// @cond
+// Above 120 MHz, halve HCLK (RM 32.1 note 2) with IRQs disabled during program/erase.
 class FlashAccessSession
 {
  public:
-  /**
-   * @brief 开启 Flash 擦写临界会话 / Enter a Flash program/erase critical session.
-   */
   FlashAccessSession()
   {
     irq_state_ = libxr_ch32_interrupt_save_and_disable();
@@ -168,10 +138,6 @@ class FlashAccessSession
     FlashClearFlagsOnce();
   }
 
-  /**
-   * @brief 结束 Flash 擦写临界会话并恢复时钟与中断 / Exit the session and restore clocks
-   *        and interrupts.
-   */
   ~FlashAccessSession()
   {
     FlashFastLock();
@@ -180,15 +146,14 @@ class FlashAccessSession
     libxr_ch32_interrupt_restore(irq_state_);
   }
 
-  /** @brief 禁用拷贝构造 / Copy construction is disabled. */
   FlashAccessSession(const FlashAccessSession&) = delete;
-  /** @brief 禁用拷贝赋值 / Copy assignment is disabled. */
   FlashAccessSession& operator=(const FlashAccessSession&) = delete;
 
  private:
-  uint32_t hpre_;       ///< 进入时的 AHB 分频 / AHB prescaler on entry
-  uint32_t irq_state_;  ///< 进入前的中断使能状态 / Saved IRQ mask on entry
+  uint32_t hpre_;
+  uint32_t irq_state_;
 };
+/// @endcond
 
 inline void CH32Flash::ClearFlashFlagsOnce() { FlashClearFlagsOnce(); }
 
@@ -201,11 +166,7 @@ CH32Flash::CH32Flash(const FlashRegion* regions, size_t region_count,
       base_address_(start_address),
       region_count_(region_count)
 {
-  // `Flash` 基类看到的是从 `start_address` 到 Flash 末尾的一整段连续窗口，
-  // `regions_` 仍保留整片 Flash 的扇区表，用于范围检查。
-  // The `Flash` base class sees one contiguous window from `start_address` to the end of
-  // the Flash, while `regions_` still holds the whole Flash's sector table for bounds
-  // checks.
+  // Flash base sees [start_address, end]; regions_ retains full table for bounds checks.
   InitHotPathsOnce();
 }
 
@@ -231,11 +192,7 @@ ErrorCode CH32Flash::Erase(size_t offset, size_t size)
   DEV_ASSERT(erase_hot_path != nullptr);
   FlashAccessSession session;
 
-  // 当前已验证的 CH32V2/V3 快速擦除路径都按 256B 页对齐工作，
-  // 因此子页范围的擦除请求进入 SRAM 热路径前必须先扩到整页边界。
-  // The currently validated CH32V2/V3 fast erase path works on 256-byte pages,
-  // so a sub-page erase request must be widened to page boundaries before
-  // entering the SRAM hot path.
+  // Widen sub-page erase requests to 256-byte page boundaries for the fast-erase path.
   const uint32_t fast_size = 256u;
   const uint32_t ERASE_BEGIN = START_ADDR & ~(fast_size - 1u);
   const uint32_t ERASE_END = (END_ADDR + fast_size - 1u) & ~(fast_size - 1u);
@@ -276,14 +233,7 @@ extern "C" LIBXR_NOINLINE ErrorCode CH32FlashWriteHotPath(uint32_t start_addr,
   FlashAccessSession session;
   ErrorCode ec = ErrorCode::OK;
 
-  // 写入路径拆成三段：
-  // 1) 非对齐 head 走半字循环
-  // 2) 对齐的整 256B 页走整页编程
-  // 3) 非对齐 tail 再回到半字循环
-  // Split the write into:
-  // 1) unaligned head halfword loop
-  // 2) fully aligned 256-byte page program loop
-  // 3) unaligned tail halfword loop
+  // Split write into: unaligned head (halfword), aligned 256 B pages, unaligned tail.
   const uint32_t aligned_begin = (start_addr + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u);
   const uint32_t aligned_end = end_addr & ~(PAGE_SIZE - 1u);
 
@@ -299,12 +249,8 @@ extern "C" LIBXR_NOINLINE ErrorCode CH32FlashWriteHotPath(uint32_t start_addr,
     ec = write_page(aligned_begin, aligned_end, src + (aligned_begin - start_addr));
   }
 
-  // 尾段必须从已经消费完的 head/body 之后开始。
-  // 对“同页内的非对齐小写入”，`head_end` 可能已经等于 `end_addr`，
-  // 这里不能再从 `start_addr` 重放同一段。
-  // Tail begins after the already-consumed head/body segments.
-  // For single-page unaligned writes, `head_end` may already reach `end_addr`,
-  // so the tail must start from `head_end` instead of replaying the same span.
+  // Start tail after consumed head/body (for single-page writes, head_end may equal
+  // end_addr).
   const uint32_t tail_begin = has_full_pages ? aligned_end : head_end;
   if (ec == ErrorCode::OK && tail_begin < end_addr)
   {
@@ -324,14 +270,8 @@ bool CH32Flash::IsInRange(uint32_t addr, size_t size) const
 
 namespace
 {
-// 已验证的 CH32 flash 热路径机器码 blob 直接常驻 SRAM。
-// 这条 review 线当前的实测覆盖包含 CH32V2/V3 目标。
-// `.S` 仍保留在树里作为可读参考，运行时不再依赖重新汇编再 memcpy。
-// Verified CH32 flash hot-path machine code blob kept directly in SRAM.
-// The current validated coverage includes CH32V2/V3 targets exercised in this
-// review line.
-// `.S` remains in the tree as a readable source/reference for future toolchain
-// refreshes, but runtime no longer depends on reassembling and memcpy-ing it.
+// Pre-assembled CH32 flash hot-path machine code blobs kept in SRAM (.S kept as
+// reference).
 // clang-format off
 alignas(ROUTINE_ALIGN) static uint8_t ch32_flash_erase_hot[CH32_FLASH_ERASE_HOT_PATH_SIZE] = {
     0x63, 0x79, 0xb5, 0x04, 0x01, 0x76, 0x7d, 0x16, 0xb7, 0x26, 0x02, 0x40, 0x37, 0x08,
@@ -395,19 +335,11 @@ static void InitHotPathsOnce()
     return;
   }
 
-  // 这些 blob 被当作固定运行时产物使用；只要字节数漂移，
-  // 下面的函数指针转换就会立刻失效。
-  // These blobs are treated as fixed runtime artifacts. If any byte count
-  // drifts, the corresponding function pointer cast below becomes invalid
-  // immediately.
   static_assert(sizeof(ch32_flash_erase_hot) == CH32_FLASH_ERASE_HOT_PATH_SIZE);
   static_assert(sizeof(ch32_flash_write_hot) == CH32_FLASH_WRITE_HOT_LOOP_SIZE);
   static_assert(sizeof(ch32_flash_write_page) == CH32_FLASH_WRITE_PAGE_SIZE);
 
-  // 这些 blob 实际驻留在可写 SRAM 数组里，因此在发布函数指针前
-  // 需要先做一次指令缓存刷新。
-  // The blobs live in writable SRAM arrays, so flush the instruction cache once
-  // before publishing the function pointers.
+  // Flush icache before executing SRAM machine code blobs.
   __builtin___clear_cache(
       reinterpret_cast<char*>(ch32_flash_erase_hot),
       reinterpret_cast<char*>(ch32_flash_erase_hot + sizeof(ch32_flash_erase_hot)));

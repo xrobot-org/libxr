@@ -16,9 +16,7 @@ using USB::FSDevDevice;
 
 #if !defined(USB_DRD_FS)
 
-// 经典型：寄存器模型就是基类那一份，这里核对设备头文件的偏移和位。
-// Classic: the register model is the base class's; the device header's offsets and bits
-// are checked here.
+// Classic FSDEV: verify device header offsets and bits match base model.
 static_assert(offsetof(USB_TypeDef, CNTR) == USB::FSDEV_REG_CNTR &&
                   offsetof(USB_TypeDef, ISTR) == USB::FSDEV_REG_ISTR &&
                   offsetof(USB_TypeDef, FNR) == USB::FSDEV_REG_FNR &&
@@ -34,9 +32,7 @@ static_assert(USB_EP_CTR_RX == USB::FSDEV_EP_CTR_RX &&
 
 USB_TypeDef* Regs() { return reinterpret_cast<USB_TypeDef*>(USB_BASE); }
 
-// PMA 里每个 16 位数据字占几个 16 位地址，取 HAL 的 PMA_ACCESS；没有时按手册回退。
-// How many 16-bit addresses one data word takes in the PMA, from HAL's PMA_ACCESS;
-// without it, as the manuals say.
+// PMA word stride in 16-bit addresses (from HAL PMA_ACCESS or manual fallback).
 constexpr uint8_t PMA_WORD_STRIDE =
 #if defined(PMA_ACCESS)
     PMA_ACCESS
@@ -53,7 +49,7 @@ constexpr uint8_t PMA_WORD_STRIDE =
 
 USB_DRD_TypeDef* Regs() { return USB_DRD_FS; }
 
-/// RXBD 的 BLSIZE 位（RM 给出，H5 的 CMSIS 未给）/ BLSIZE of RXBD (from the RM)
+// BLSIZE bit of RXBD (from RM; missing in H5 CMSIS headers).
 constexpr uint32_t RX_BD_BLSIZE = 0x80000000UL;
 
 #if !defined(USB_DRD_PMAADDR)
@@ -73,7 +69,7 @@ uint32_t EncodeRxCount(uint16_t mps)
   return ((static_cast<uint32_t>(mps) + 31U) / 32U - 1U) << 26U | RX_BD_BLSIZE;
 }
 
-/// 端点 num 的缓冲描述符：TXBD 在前，RXBD 在后 / Buffer descriptor of endpoint num
+// Buffer descriptor for endpoint num (TXBD first, RXBD second).
 volatile uint32_t* Bd(uintptr_t packet_memory, uint8_t num, bool rx)
 {
   // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -82,9 +78,7 @@ volatile uint32_t* Bd(uintptr_t packet_memory, uint8_t num, bool rx)
 
 uint16_t ReadRxCount(volatile uint32_t* bd)
 {
-  // ES0548 §2.16.1 / ES0561 §2.15.1：OUT 完成中断可能早于 RXBD 计数更新，与 HAL
-  // 一致先空转。 ES0548 2.16.1 / ES0561 2.15.1: RXBD count settles a few cycles after OUT
-  // IRQ; spin first.
+  // ES0548 2.16.1 / ES0561 2.15.1: RXBD count settles a few cycles after OUT IRQ.
   volatile uint32_t settle = PCD_RX_PMA_CNT;
   while (settle > 0U)
   {
@@ -135,9 +129,7 @@ STM32USBDeviceDevFs::STM32USBDeviceDevFs(
 void STM32USBDeviceDevFs::InitPlatform()
 {
 #if defined(USB_DRD_FS)
-  // CHEPnR 高 16 位的 ERR/NAK/DEVADDR/LSEP 写 1 保持（HAL 的 USB_CHEP_REG_MASK）。
-  // ERR/NAK/DEVADDR/LSEP in the high half of CHEPnR keep on a written 1 (HAL's
-  // USB_CHEP_REG_MASK).
+  // ERR/NAK/DEVADDR/LSEP in CHEPnR high half are write-1-to-keep (USB_CHEP_REG_MASK).
   ep_err_rx_ = USB_CHEP_ERRRX;
   ep_err_tx_ = USB_CHEP_ERRTX;
   ep_keep_mask_ = USB_CHEP_REG_MASK;
@@ -153,9 +145,7 @@ void STM32USBDeviceDevFs::InitPlatform()
   STM32USBRequireWrap();
   InitInterrupts();
 
-  // owner 总在控制器中断里（PendInterrupt 挂起 NVIC 线），可启用 EP0
-  // 快速确认与状态晚放行。 Owner always runs in the controller IRQ, enabling EP0 fast-ack
-  // and late-status.
+  // Owner always runs in the controller IRQ, enabling EP0 fast-ack and late-status.
   EnableEp0FastAck();
   EnableEp0LateStatus();
   DetachAtConstruction();
@@ -166,18 +156,15 @@ void STM32USBDeviceDevFs::InitInterrupts()
 #if defined(LIBXR_STM32_FSDEV_IRQS)
   const IRQn_Type lines[] = {LIBXR_STM32_FSDEV_IRQS};
 #elif defined(STM32F1)
-  // RM0008 p.202、p.625：LP 与 CAN_RX0 共 20，HP 与 CAN_TX 共 19。
   // RM0008 p.202, p.625: LP shares 20 with CAN_RX0, HP shares 19 with CAN_TX.
   const IRQn_Type lines[] = {USB_LP_CAN1_RX0_IRQn, USB_HP_CAN1_TX_IRQn};
 #elif defined(STM32F3)
 #if defined(SYSCFG_CFGR1_USB_IT_RMP)
-  // RM0316 p.251：USB_IT_RMP=1 时用专用线 74/75，否则与 CAN 共用 19/20。
   // RM0316 p.251: dedicated lines 74/75 with USB_IT_RMP=1, else 19/20 shared with CAN.
   const bool remapped = (SYSCFG->CFGR1 & SYSCFG_CFGR1_USB_IT_RMP) != 0U;
   const IRQn_Type lines[] = {remapped ? USB_LP_IRQn : USB_LP_CAN_RX0_IRQn,
                              remapped ? USB_HP_IRQn : USB_HP_CAN_TX_IRQn};
 #else
-  // F373 无重映射位，固定使用独立 USB_LP / USB_HP 中断线（75/74）。
   // F373 has no remap bit and uses dedicated USB_LP / USB_HP lines (75/74).
   const IRQn_Type lines[] = {USB_LP_IRQn, USB_HP_IRQn};
 #endif
@@ -228,7 +215,6 @@ void STM32USBDeviceDevFs::InitInterrupts()
     }
     else if (lp_preempt != hp_preempt)
     {
-      // 按 LP 抢占优先级对齐 HP，不提高 LP 以免越过 FreeRTOS 系统调用上限。
       // Align HP to LP's preemption priority without raising LP above FreeRTOS limits.
       NVIC_SetPriority(lines_[1],
                        NVIC_EncodePriority(priority_group, lp_preempt, hp_sub));
@@ -240,8 +226,7 @@ void STM32USBDeviceDevFs::InitInterrupts()
 #if LIBXR_STM32_FSDEV_DP_DETACH
 namespace
 {
-/// USB 外设时钟：开 / 关；本系列没有 HAL 宏时什么也不做 / USB peripheral clock on / off;
-/// nothing where the family has no HAL macro
+// USB peripheral clock on/off (no-op where HAL lacks macro).
 void UsbClock(bool on)
 {
 #if defined(__HAL_RCC_USB_CLK_ENABLE) && defined(__HAL_RCC_USB_CLK_DISABLE)
@@ -281,16 +266,14 @@ void UsbClock(bool on)
 bool STM32USBDeviceDevFs::HoldDetached()
 {
 #if LIBXR_STM32_FSDEV_DP_DETACH
-  // 收发器断电并清零 ISTR，再关时钟；寄存器和 PMA 保留。 / Power down transceiver, clear
-  // ISTR so no pending flag remains latched across clock-off, then disable clock.
+  // Power down transceiver and clear ISTR before gating clock (registers/PMA kept).
   WriteCntr(static_cast<uint16_t>(USB::FSDEV_CNTR_FRES | USB::FSDEV_CNTR_PDWN));
   WriteRegister(USB::FSDEV_REG_ISTR, 0U);
   (void)ReadIstr();
   __DSB();
   UsbClock(false);
   __HAL_RCC_GPIOA_CLK_ENABLE();
-  // 先把输出锁存写 0，再切成推挽输出，切换时不会先出一个高电平。 / The output latch is
-  // written 0 before the switch to push-pull output, so no high level appears first.
+  // Write 0 to output latch before switching to push-pull to avoid high glitch.
 #if defined(GPIO_CRH_MODE12)
   // F1：PA12 是 CRH 的 [19:16]（MODE、CNF）。 / F1: PA12 is CRH[19:16] (MODE, CNF).
   dp_saved_[0] = GPIOA->CRH & (0xFUL << 16U);
@@ -318,9 +301,7 @@ bool STM32USBDeviceDevFs::HoldDetached()
 void STM32USBDeviceDevFs::ReleaseDetached()
 {
 #if LIBXR_STM32_FSDEV_DP_DETACH
-  // 引脚先回到 USB 用的配置，再开时钟；ResetControllerBaseline 随后清 PDWN。 / The pin
-  // returns to its USB configuration first, then the clock comes on;
-  // ResetControllerBaseline clears PDWN afterwards.
+  // Restore USB pin config before re-enabling clock; ResetControllerBaseline clears PDWN.
 #if defined(GPIO_CRH_MODE12)
   GPIOA->CRH = (GPIOA->CRH & ~(0xFUL << 16U)) | dp_saved_[0];
   GPIOA->BSRR = dp_saved_[1] != 0U ? (1UL << 12U) : (1UL << (12U + 16U));
@@ -372,7 +353,7 @@ void STM32USBDeviceDevFs::Connect(bool on)
     Regs()->BCDR &= static_cast<uint16_t>(~USB_BCDR_DPPU);
   }
 #elif defined(SYSCFG_PMC_USB_PU)
-  // L1：内部上拉是 SYSCFG_PMC 的 USB_PU 位 / L1: the pull-up is USB_PU of SYSCFG_PMC
+  // L1 internal pull-up via SYSCFG_PMC.USB_PU.
   __HAL_RCC_SYSCFG_CLK_ENABLE();
   if (on)
   {
@@ -383,8 +364,7 @@ void STM32USBDeviceDevFs::Connect(bool on)
     CLEAR_BIT(SYSCFG->PMC, SYSCFG_PMC_USB_PU);
   }
 #else
-  // F1/F3 没有内部上拉，由用户的 HAL_PCDEx_SetConnectionState 控制。
-  // F1/F3 have no internal pull-up; the user's HAL_PCDEx_SetConnectionState controls it.
+  // F1/F3 external pull-up via user's HAL_PCDEx_SetConnectionState.
   HAL_PCDEx_SetConnectionState(connection_handle_, on ? 1U : 0U);
 #endif
 }
@@ -444,9 +424,7 @@ uint16_t STM32USBDeviceDevFs::GetRxCount(uint8_t num)
   return ReadRxCount(Bd(memory_map_.packet_memory, num, true));
 }
 
-// 等时双缓冲：缓冲 0 是 TXBD，缓冲 1 是 RXBD（与经典型的发送、接收位置对应）。
-// Isochronous double buffer: buffer 0 is the TXBD, buffer 1 the RXBD (the transmit and
-// receive locations of the classic layout).
+// Isochronous double buffer: buffer 0 is TXBD, buffer 1 is RXBD.
 void STM32USBDeviceDevFs::SetIsoTxCount(uint8_t num, uint8_t buffer, uint16_t bytes)
 {
   volatile uint32_t* bd = Bd(memory_map_.packet_memory, num, buffer == 1U);
@@ -466,7 +444,6 @@ uint16_t STM32USBDeviceDevFs::GetIsoRxCount(uint8_t num, uint8_t buffer)
 
 void STM32USBDeviceDevFs::PmaWrite(uint16_t addr, const uint8_t* src, size_t len)
 {
-  // DRD PMA 仅允许整字访问；RAM 未对齐或尾部不足一字时逐字节组装。
   // DRD PMA requires word accesses; pack unaligned RAM or tail bytes bytewise.
   // NOLINTNEXTLINE(performance-no-int-to-ptr)
   volatile uint32_t* p =

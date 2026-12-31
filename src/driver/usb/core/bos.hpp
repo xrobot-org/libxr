@@ -47,9 +47,14 @@ struct BosVendorResult
 {
   bool handled = false;              ///< 已处理该请求 / Request consumed by capability
   ConstRawData in_data{nullptr, 0};  ///< IN 数据阶段返回数据 / IN data stage payload
-  bool write_zlp = false;            ///< 状态阶段发送 ZLP / Send ZLP at status stage
-  bool early_read_zlp =
-      true;  ///< 提前准备 OUT 以适配主机短读 / Arm OUT early for short-read tolerance
+  /// 兼容保留字段；当前由 EP0 分发忽略，状态阶段按请求方向与 wLength 决定
+  /// Retained for compatibility; currently ignored by EP0 dispatch (status stage
+  /// follows request direction and wLength).
+  bool write_zlp = false;
+  /// 兼容保留字段；当前由 EP0 分发忽略，状态阶段按请求方向与 wLength 决定
+  /// Retained for compatibility; currently ignored by EP0 dispatch (status stage
+  /// follows request direction and wLength).
+  bool early_read_zlp = true;
 };
 
 /**

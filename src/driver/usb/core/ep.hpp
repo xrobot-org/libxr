@@ -19,87 +19,83 @@ class DeviceService;
  * @class Endpoint
  * @brief USB 端点基类 / USB endpoint base class
  *
- * 端点内存由 BSP 提供，构造时分成固定的若干个槽，个数由后端给定。设备类借槽、写入、
- * 提交（IN），
- * 或挂接收、在完成回调里拿到装着数据的槽、用完交回（OUT）；这些调用可在任何上下文进行，
- * 槽的记账由 EndpointSlots 无锁完成。访问寄存器、启动和停止硬件、处理完成、结束请求只在
- * 设备的串行执行者（owner）中进行：owner 是赢得设备串行服务的调用者，即控制器中断，或
- * 经由 Submit、Receive 等请求服务的应用线程。
+ * 端点内存由 BSP 提供，构造时分成固定个数的槽（个数由后端给定）。设备类借槽、写入、
+ * 提交（IN），或挂接收、在完成回调里拿到装着数据的槽、用完交回（OUT）；这些调用可在
+ * 任何上下文进行，槽的记账由 EndpointSlots 无锁完成。访问寄存器、启动和停止硬件、处理
+ * 完成、结束请求只在设备的串行执行者（owner）中进行：owner 是赢得设备串行服务的调用者，
+ * 即控制器中断，或经由 Submit、Receive 等请求服务的应用线程。
  * Endpoint memory comes from the BSP and is split at construction into a fixed number
- * of slots, which the backend chooses. Device classes borrow, fill and submit a slot
- * (IN), or arm a receive,
- * get the slot holding the bytes in the completion callback and hand it back (OUT);
- * these calls work in any context and EndpointSlots keeps the slot bookkeeping without
- * locks. Register access, starting and stopping the hardware, handling completions and
- * ending requests happen only in the device's serialized executor (owner): whichever
- * caller wins the device's serialized service, i.e. the controller interrupt or an
- * application thread that requests the service through Submit, Receive and the like.
+ * of slots chosen by the backend. Device classes borrow, fill and submit a slot (IN),
+ * or arm a receive, get the slot holding the bytes in the completion callback and hand
+ * it back (OUT); these calls work in any context and EndpointSlots keeps the slot
+ * bookkeeping lock-free. Register access, starting and stopping the hardware, handling
+ * completions and ending requests happen only in the device's serialized executor
+ * (owner): whichever caller wins the device's serialized service, i.e. the controller
+ * interrupt or an application thread that requests the service through Submit, Receive
+ * and the like.
  *
  * @note 每个被接受的请求恰好得到一次完成回调。回调在 owner 中运行，可能在中断里
  *       （in_isr=true）也可能在应用线程里（in_isr=false），不得阻塞。
  *       Every accepted request gets exactly one completion callback. The callback runs
  *       in the owner, in an interrupt (in_isr=true) or in an application thread
  *       (in_isr=false), and must not block.
- * @note 后端函数（XxxHardware）只由 owner 调用。寄存器访问不加锁，靠串行保证并发安全：
- *       通常都在 owner 中进行；后端在 owner 之外访问寄存器时（例如在控制器中断入口先
- *       收下事件），由后端保证它与 owner 不会同时访问同一个寄存器。线程持有 owner 时，
- *       控制器中断只屏蔽自己的中断线、发布事件后返回，由该线程处理硬件事件；这一步由
- *       后端和设备完成，核心不为后端加锁。
+ * @note 后端函数（XxxHardware）只由 owner 调用。寄存器访问不加锁，靠串行保证并发安全；
+ *       后端在 owner 之外访问寄存器时（例如在控制器中断入口收下事件），由后端保证它与
+ *       owner 不会同时访问同一个寄存器。线程持有 owner 时，控制器中断只屏蔽自己的中断
+ *       线、发布事件后返回，由该线程处理硬件事件。
  *       The backend functions (XxxHardware) are called by the owner only. Register
- *       access takes no lock and is safe under concurrency by being serialized: it
- *       normally happens in the owner; where a backend touches registers outside the
- *       owner (such as collecting an event at the entry of the controller interrupt),
- *       the backend makes sure that this and the owner never access the same register
- *       at the same time. While a thread owns, the controller interrupt only masks its
- *       own line, publishes an event and returns, and that thread handles the hardware
- *       events; the backend and the device do this, and the core takes no lock on the
- *       backend's behalf.
- * @note 每次借出都给句柄一个新戳，核心只接受当前这次借出的句柄；同一个 Slot 句柄不得在
- *       两个上下文中同时用于 Submit 或 ReleaseSlot。顺序重复交回或用更早的句柄交回得到
- *       STATE_ERR，不影响槽的当前持有者。Close 使借出的槽作废：持有者之后 Submit 得到
- *       ABORTED，ReleaseSlot 得到 OK。
+ *       access takes no lock and relies on serialization; where a backend touches
+ *       registers outside the owner (such as collecting an event at the controller
+ *       interrupt entry), the backend ensures it never accesses the same register as
+ *       the owner at the same time. While a thread owns, the controller interrupt only
+ *       masks its own line, publishes an event and returns, and that thread handles
+ *       the hardware events.
+ * @note 每次借出都给句柄一个新戳，核心只接受当前这次借出的句柄；Slot 句柄只能归还给
+ *       借出它的同一个 Endpoint 实例，且不得在两个上下文中同时用于 Submit 或
+ *       ReleaseSlot。顺序重复交回或用更早的句柄交回得到 STATE_ERR，不影响槽的当前
+ *       持有者。Close 使借出的槽作废：持有者之后 Submit 得到 ABORTED，ReleaseSlot
+ *       得到 OK。
  *       Each lend gives the handle a new stamp and the core accepts only the handle of
- *       the current lend; one Slot handle must not be used concurrently from two
- *       contexts in Submit or ReleaseSlot. A sequential double hand-back or one through
- *       an older handle gets STATE_ERR and leaves the slot's current holder alone. Close
- *       marks lent slots stale: the holder's later Submit returns ABORTED and
- *       ReleaseSlot returns OK.
+ *       the current lend; a Slot handle must only be returned to the same Endpoint
+ *       instance that lent it, and must not be used concurrently from two contexts in
+ *       Submit or ReleaseSlot. A sequential double hand-back or one through an older
+ *       handle gets STATE_ERR and leaves the slot's current holder alone. Close marks
+ *       lent slots stale: the holder's later Submit returns ABORTED and ReleaseSlot
+ *       returns OK.
  * @note 停止不等待：Close、Flush、Stall 遇到在途请求时发出停止后就返回，每个请求在返回
  *       前都已回调。硬件直接读写槽的端点，被停请求的槽在硬件停稳之前不再借出，其余端点
  *       在停止时就放回。硬件动作（CloseHardware、ConfigureHardware、StallHardware、
- *       ClearStallHardware）和下一个请求的启动推迟到后端报告停止结束；此期间不再装入
- *       新的包。核心和设备核心都不等停止。
- *       Stops do not wait: Close, Flush and Stall issue the stop of an in-flight
- *       request and return, and every request has had its callback by then. On an
- *       endpoint whose hardware reads or writes the slot directly the stopped
- *       request's slot is not lent again until the hardware is quiescent; other
- *       endpoints give it back at the stop. The hardware steps (CloseHardware,
- *       ConfigureHardware, StallHardware, ClearStallHardware) and the start of the next
- *       request wait for the backend's report that the stop ended; no new packet is
- *       loaded meanwhile. Neither this core nor the device core waits for a stop.
+ *       ClearStallHardware）和下一个请求的启动推迟到后端报告停止结束；此期间不装入
+ *       新的包。
+ *       Stops do not wait: Close, Flush and Stall issue the stop of an in-flight request
+ *       and return, and every request has had its callback by then. On an endpoint whose
+ *       hardware reads or writes the slot directly the stopped request's slot is not
+ *       lent again until the hardware is quiescent; other endpoints give it back at the
+ *       stop. The hardware steps (CloseHardware, ConfigureHardware, StallHardware,
+ *       ClearStallHardware) and the start of the next request wait for the backend's
+ *       report that the stop ended; no new packet is loaded meanwhile.
  * @note 等时端点没有握手和重传，一个请求是一个服务区间的数据，最多
  *       PacketsPerInterval() 个包（默认一个）：
  *       - IN 的 OK 表示包在它的服务区间里发上了线，不表示主机收对了。
- *       - 服务区间过去而主机没有取走这个包：后端可以以 FAILED 结束这个请求，也可以让它
- *         留在硬件上，到主机下次来取时发出。设备类不能假设是哪一种。
- *       - OUT 的某个服务区间主机没有发包：不报告，请求继续等下一个包；主机发的零长度包
- *         以 OK、actual 为 0 完成。设备类靠数据内容发现缺口。
- *       - OUT 的一个服务区间里主机发几个包就收几个，不要求发满；请求在这个区间的最后
- *         一个包收下时完成，actual 是它们的总字节数。
+ *       - 服务区间过去而主机没有取走：后端可以以 FAILED 结束请求，也可以让它留在硬件上
+ *         到主机下次来取时发出；设备类不能假设是哪一种。
+ *       - OUT 的某个服务区间主机没有发包：不报告，请求继续等；零长度包以 OK、actual 为
+ *         0 完成。设备类靠数据内容发现缺口。
+ *       - OUT 的一个服务区间里主机发几个包就收几个；请求在该区间最后一个包收下时完成，
+ *         actual 是总字节数。
  *       An isochronous endpoint has no handshake and no retry; one request is the data
  *       of one service interval, at most PacketsPerInterval() packets (one by default):
  *       - OK of an IN means the packet went onto the wire in its service interval, not
  *         that the host received it correctly.
- *       - If the service interval passes and the host has not taken the packet, the
- *         backend may end the request with FAILED, or may leave it on the hardware to be
- *         sent when the host next asks. A device class must not assume either.
- *       - If the host sends no packet in a service interval of an OUT, nothing is
- *         reported and the request keeps waiting for the next packet; a zero-length
- *         packet from the host completes with OK and actual 0. A device class finds
- *         gaps from the data.
- *       - In a service interval of an OUT the packets the host sends are received,
- *         however few; the request completes when the last packet of that interval has
- *         been taken, actual being their total number of bytes.
+ *       - If the interval passes without the host taking the packet, the backend may end
+ *         the request with FAILED or leave it on the hardware to be sent when the host
+ *         next asks; a device class must not assume either.
+ *       - If the host sends no packet in an OUT interval, nothing is reported and the
+ *         request keeps waiting; a zero-length packet completes with OK and actual 0. A
+ *         device class finds gaps from the data.
+ *       - In an OUT interval however many packets the host sends are received; the
+ *         request completes when the last packet of the interval is taken, actual being
+ *         the total bytes.
  */
 class Endpoint
 {
@@ -713,96 +709,79 @@ class Endpoint
    *        The request; IN with length 0 sends a zero-length packet.
    * @param in_isr 是否在中断中 / Whether in an ISR
    * @return OK，或失败（该请求以 FAILED 完成）/ OK, or failure (completes with FAILED)
-   * @note 调用条件：仅 owner；只在硬件上的请求数小于 HardwareLimits 报的 max_requests
-   *       时调用。硬件按调用的先后执行这些请求，完成也按这个先后报告。结尾零长度包在
-   *       数据部分完成后作为第二次调用到来：同一个 data，length 为 0；还欠结尾零长度包的
-   *       请求结束之前，核心不交下一个请求。本函数不关中断、不挂起调度、不等总线。
-   *       Calling conditions: owner only; called only while fewer requests are on the
-   *       hardware than the max_requests HardwareLimits gives. The hardware executes
-   *       these requests in the order of the calls and their completions are reported
-   *       in that order. A closing zero-length packet comes as a second call after the
-   *       data part completed: same data, length 0; until a request that still owes its
-   *       closing zero-length packet has ended the core hands no further request down.
-   *       This function disables no interrupt, suspends no scheduling and never waits
-   *       for the bus.
-   * @note 等时端点的一个请求是一个服务区间的数据。IN：这个区间发 ⌈length / 包长⌉ 个
-   *       包（length 为 0 时一个零长度包），数据 PID 按实际包数排（USB 2.0 5.9.2）。
-   *       OUT：主机在这个区间发来的包都收下后完成，不论几个；收到的 PID 序列不对时以
-   *       FAILED 完成。
+   * @note 仅 owner；只在硬件上的请求数小于 HardwareLimits 报的 max_requests 时调用。
+   *       硬件按调用先后执行，完成也按此先后报告。结尾零长度包在数据部分完成后作为
+   *       第二次调用到来：同一个 data，length 为 0；欠结尾零长度包的请求结束之前，
+   *       核心不交下一个请求。本函数不关中断、不挂起调度、不等总线。
+   *       Owner only; called only while fewer requests are on the hardware than the
+   *       max_requests of HardwareLimits. The hardware executes them in call order and
+   *       reports completions in that order. A closing zero-length packet comes as a
+   *       second call after the data part completed: same data, length 0; until a
+   *       request owing it has ended the core hands down no further request. This
+   *       function disables no interrupt, suspends no scheduling and never waits for
+   *       the bus.
+   * @note 等时端点的一个请求是一个服务区间的数据。IN：该区间发 ⌈length / 包长⌉ 个包
+   *       （length 为 0 时一个零长度包），数据 PID 按实际包数排（USB 2.0 5.9.2）。
+   *       OUT：收下主机在该区间发来的全部包后完成；PID 序列不对时以 FAILED 完成。
    *       One request of an isochronous endpoint is the data of one service interval.
    *       IN: ⌈length / packet size⌉ packets go out in that interval (one zero-length
-   *       packet when length is 0), with the data PIDs of that actual count (USB 2.0
-   *       5.9.2). OUT: it completes once the packets the host sends in that interval
-   *       have been taken, however few; a wrong sequence of received PIDs completes it
-   *       with FAILED.
+   *       packet when length is 0), with data PIDs of that actual count (USB 2.0 5.9.2).
+   *       OUT: completes once the packets the host sends in that interval have been
+   *       taken; a wrong PID sequence completes it with FAILED.
    * @note 可以在本函数内报告完成（同步完成），见 OnHardwareComplete；报告过时必须返回
-   *       OK。硬件上还有更早的请求时不得在本函数内报告。这时返回失败的话，这个请求以
-   *       FAILED 结束，它的回调排在更早那个请求的回调之后。
-   *       The completion may be reported from inside this function (a synchronous
-   *       completion), see OnHardwareComplete; after such a report it must return OK.
-   *       With an earlier request still on the hardware nothing may be reported from
-   *       inside this function. If it returns a failure then, the request ends with
-   *       FAILED and its callback comes after the callback of the earlier request.
-   * @note 控制端点上的规则，与硬件无关：SETUP 取代正在进行的阶段，所以有尚未向设备核心
-   *       报告的 SETUP 时，硬件上不能留着这次装入的请求。
-   *       The rule on a control endpoint, independent of the hardware: a SETUP supersedes
-   *       the stage in progress, so while a SETUP not yet reported to the device core is
-   *       latched, the request loaded here must not stay on the hardware.
-   * @note 怎样满足这条规则，按硬件的行为分：
-   *       1. SETUP 标志清掉之前硬件自己不执行装入的包（回 NAK）：什么都不用做。
-   *       2. 硬件会执行：装入之后立即复读“已收到 SETUP 包”的指示（包到达时就置位的那
-   *          一个，不是 SETUP 阶段完成标志），有未报告的 SETUP 就撤回这次装入。装入到
-   *          复读之间插进来的执行是剩下的窗口。
-   *          - 撤回当场完成（上限由芯片决定的握手）：返回失败，请求以 FAILED 结束，设备
-   *            核心忽略它。
-   *          - 撤回要等线上的包发完（旧应答的一包已在发）：不等，返回 OK；这次装入当作
-   *            未结束的停止，后端在之后的硬件事件处理里结束它、以 ABORTED 报告，并按
-   *            StopHardware 的交接规则 5 先于那个 SETUP 报告。已在线上的那一包是接受
-   *            的残余。
-   *       3. SETUP 包与控制端点的数据共用一块硬件缓冲：装入之前先查一次，已锁存的
-   *          SETUP 先拷出来再装入；装入过程中才到的 SETUP 已被覆盖，后端清掉它、不
-   *          报告，主机超时后重发。
-   *       How the rule is met, by the behaviour of the hardware:
-   *       1. The hardware itself does not execute a loaded packet (it answers NAK) until
-   *          the SETUP flag is cleared: nothing has to be done.
-   *       2. The hardware would execute it: right after the load, re-read the "SETUP
-   *          packet received" indication (the one set when the packet arrives, not the
-   *          SETUP phase done flag) and retract the load if an unreported SETUP is
-   *          latched. Whatever runs between the load and the re-read is the remaining
-   *          window.
-   *          - The retract completes at once (a handshake bounded by the chip): return a
-   *            failure; the request ends with FAILED and the device core ignores it.
-   *          - The retract has to wait for a packet on the wire (a packet of the old
-   *            reply is already being sent): do not wait, return OK; the load counts as
-   *            a pending stop, which the backend ends in its later hardware event
-   *            handling and reports as ABORTED, before that SETUP as handover rule 5 of
-   *            StopHardware requires. The packet already on the wire is the accepted
-   *            residual.
-   *       3. The SETUP packet shares one hardware buffer with the control endpoint's
-   *          data: check before the load and copy a latched SETUP out before loading; a
-   *          SETUP arriving during the load has been overwritten, and the backend clears
-   *          it without reporting it, the host retrying after its timeout.
-   * @note 也可能在硬件已经锁存总线复位或断开、而后端还没报告的时候被调用：启动在
-   *       owner 一轮的最后，这一轮的状态读取之后才发生的复位要到下一轮才报告。后端不得
-   *       因此断言或出错，可以二选一：
+   *       OK。硬件上还有更早的请求时不得在本函数内报告；这时返回失败，则该请求以
+   *       FAILED 结束，其回调排在更早请求的回调之后。
+   *       The completion may be reported from inside this function (synchronous), see
+   *       OnHardwareComplete; after such a report it must return OK. With an earlier
+   *       request still on the hardware nothing may be reported from inside; returning
+   *       a failure then ends the request with FAILED, its callback after that of the
+   *       earlier request.
+   * @note 控制端点规则：SETUP 取代正在进行的阶段，所以有尚未向设备核心报告的 SETUP 时，
+   *       这次装入的请求不能留在硬件上。按硬件行为：
+   *       1. SETUP 标志清掉之前硬件不执行装入的包（回 NAK）：无需处理。
+   *       2. 硬件会执行：装入后立即复读“已收到 SETUP 包”指示（包到达即置位，不是 SETUP
+   *          阶段完成标志），有未报告的 SETUP 就撤回装入。撤回当场完成：返回失败，
+   *          请求以 FAILED 结束，设备核心忽略。撤回要等线上的包发完：不等，返回 OK，
+   *          这次装入当作未结束的停止，后端在之后的硬件事件处理里以 ABORTED 报告，
+   *          并按 StopHardware 交接规则 5 先于该 SETUP 报告；线上那一包是接受的残余。
+   *       3. SETUP 与控制端点数据共用一块硬件缓冲：装入前先查，已锁存的 SETUP 先拷出；
+   *          装入过程中才到的 SETUP 已被覆盖，后端清掉且不报告，主机超时后重发。
+   *       Control endpoint rule: a SETUP supersedes the stage in progress, so while a
+   *       SETUP not yet reported to the device core is latched, the request loaded here
+   *       must not stay on the hardware. By hardware behaviour:
+   *       1. The hardware does not execute a loaded packet (answers NAK) until the SETUP
+   *          flag is cleared: nothing to do.
+   *       2. The hardware would execute it: right after the load re-read the "SETUP
+   *          packet received" indication (set on arrival, not the SETUP phase done
+   *          flag) and retract the load if an unreported SETUP is latched. If the
+   *          retract completes at once, return a failure: the request ends with FAILED
+   *          and the device core ignores it. If it must wait for a packet on the wire,
+   *          do not wait and return OK: the load counts as a pending stop that the
+   *          backend ends in later hardware event handling, reporting ABORTED before
+   *          that SETUP (StopHardware handover rule 5); the packet already on the wire
+   *          is the accepted residual.
+   *       3. The SETUP shares one hardware buffer with the control data: check before
+   *          the load and copy out a latched SETUP first; a SETUP arriving during the
+   *          load is overwritten, the backend clears it without reporting and the host
+   *          retries after its timeout.
+   * @note 也可能在硬件已锁存总线复位或断开、后端还没报告时被调用（启动在 owner 一轮的
+   *       最后，之后才发生的复位要到下一轮报告）。后端不得因此断言或出错，二选一：
    *       - 拒绝：返回失败，请求以 FAILED 结束（STM32 OTG、HPM 的非 EP0 端点：复位已
    *         清掉端点使能）；
-   *       - 接受：复位报告引起的 Close 停掉它，停止可以当场结束，也可以 PENDING，由后端
-   *         平常结束停止的办法结束（FSDEV 等下一个 SOF 或挂起）。
-   *       ESP32-S3 接受：在复位停用的端点上写下的使能位芯片留着，但不发包；复位报告后的
-   *       停止正常结束，没有超时（实测 50 次）。
-   *       It may also be called after the hardware has latched a bus reset or a
-   *       disconnect that the backend has not reported yet: starts come at the end of an
-   *       owner pass, and a reset after that pass's status read is reported in the next
-   *       one. The backend must not assert or fault over this; either is allowed:
+   *       - 接受：复位报告引起的 Close 停掉它，停止可当场结束，也可 PENDING 并按后端
+   *         平常结束停止的办法结束（FSDEV 等下一个 SOF 或挂起）。ESP32-S3 接受：复位
+   *         停用的端点上写下的使能位芯片留着但不发包，复位报告后的停止正常结束。
+   *       It may also be called after the hardware has latched a bus reset or disconnect
+   *       the backend has not reported yet (starts come at the end of an owner pass; a
+   *       later reset is reported in the next pass). The backend must not assert or
+   *       fault over this; either is allowed:
    *       - refuse: return a failure and the request ends with FAILED (STM32 OTG and HPM
-   *         for endpoints other than EP0: the reset has cleared the endpoint's enable);
-   *       - accept: the Close that the reset report triggers stops it; the stop may end
-   *         at once or be PENDING and end the way the backend always ends stops (FSDEV:
-   *         at the next SOF or suspend).
-   *       ESP32-S3 accepts: the chip keeps an enable bit written on an endpoint the reset
-   *       deactivated but sends nothing; the stop after the reset report ends normally,
-   *       without a timeout (measured 50 times).
+   *         for endpoints other than EP0: the reset cleared the endpoint enable);
+   *       - accept: the Close triggered by the reset report stops it; the stop may end at
+   *         once or be PENDING and end the way the backend always ends stops (FSDEV: next
+   *         SOF or suspend). ESP32-S3 accepts: the chip keeps an enable bit written on
+   *         an endpoint the reset deactivated but sends nothing, and the stop after the
+   *         reset report ends normally.
    */
   virtual ErrorCode StartHardware(const HwRequest& request, bool in_isr) = 0;
 
@@ -823,143 +802,124 @@ class Endpoint
   /**
    * @brief 发出停止，不等待 / Issue the stop of the in-flight request without waiting
    * @param in_isr 是否在中断中 / Whether in an ISR
-   * @return 硬件此刻已停稳时为被停请求的结果：OK，硬件已做完整个请求；ABORTED，没有
-   *         做完；FAILED 或 OUT_OF_RANGE，硬件错误。否则 PENDING。核心断言只有这五种。
-   *         The outcome of the stopped request if the hardware is quiescent now: OK, the
-   *         hardware finished the whole request; ABORTED, it did not; FAILED or
-   *         OUT_OF_RANGE, a hardware error. PENDING otherwise. The core asserts that it
-   *         is one of these five.
-   * @note 调用条件：仅 owner，只在硬件上有请求且没有停止未结束时调用（控制器复位之后的
-   *       那一次例外，见交接规则 3），也会在中断里调用。一次调用停掉硬件上的全部请求，
-   *       返回其中最早那个的结果；硬件上还有别的请求时核心接着再调用，每次得到下一个的
-   *       结果，这些调用里硬件已经停稳，不得返回 PENDING。“停稳”指硬件不再为这些请求
-   *       收发数据，也不再读写它们的槽。
-   *       Calling conditions: owner only, called only with a request on the hardware
-   *       and no stop pending (except the one call after a controller reset, see
-   *       handover rule 3), interrupts included. One call stops every request on the
-   *       hardware and returns the outcome of the earliest; while further requests are
-   *       on the hardware the core calls again and gets the outcome of the next each
-   *       time, the hardware being quiescent in those calls, which must not return
-   *       PENDING. Quiescent means the hardware no longer moves data for these requests
-   *       and no longer reads or writes their slots.
-   * @note 与核心的交接，与硬件无关：
-   *       1. 不等总线。本函数不等线上的包；上限由芯片而不是主机决定的寄存器握手可以
-   *          做完，上限要有实测或手册出处。停稳还要等总线时返回 PENDING。本函数内不
-   *          调用 OnHardwareComplete。
-   *       2. 返回 PENDING 之后，后端不再为硬件上的任何请求装入新的包，端点保持使能
-   *          （主机仍得到握手）。确认停稳后，在硬件事件处理中按先后为硬件上的每个请求
-   *          各调用一次 OnHardwareComplete：真实结果（期间完成的包计入 actual，不再
-   *          单独报告），或 TIMEOUT（见停稳的证据，只报一次）。别的端点的事件和 SETUP
-   *          照常报告。报告之后才出现的、属于这些请求的完成标志，在下一次
-   *          StartHardware 之前清掉。
-   *       3. 报告 TIMEOUT 之后不再报告这个请求。控制器成功复位结束所有尚未报告的
-   *          停止，之后再调用本函数立即返回 ABORTED（若复位停机失败，未停稳的直驱 DMA
-   *          槽继续钉住并返回 PENDING 至硬复位）。
-   *       4. 总线复位和断开时，后端在向设备核心报告该事件之前结束每个未结束的停止并
-   *          报告，不等之后的硬件事件。挂起期间停止照常结束。
-   *       5. 控制端点：SETUP 取代正在进行的阶段。向设备核心报告 SETUP 之前，这个控制
-   *          端点上未结束的停止先结束并报告；从报告 SETUP 到下一次报告硬件事件之间，对
-   *          它的停止当场给出结果，不返回 PENDING。SETUP 之前发出的停止和别的停止一样
-   *          结束，主机空闲不得使它超时。
-   *       6. HwLimits::direct_memory 为 false 的端点：本函数返回后后端不再读写这次
-   *          请求的槽，之后才到的 OUT 包丢弃。
+   * @return 硬件此刻已停稳时为被停请求的结果：OK，已做完整个请求；ABORTED，没做完；
+   *         FAILED 或 OUT_OF_RANGE，硬件错误。否则 PENDING。核心断言只有这五种。
+   *         The outcome of the stopped request if the hardware is quiescent now: OK,
+   *         the whole request was done; ABORTED, it was not; FAILED or OUT_OF_RANGE,
+   *         a hardware error. PENDING otherwise. The core asserts one of these five.
+   * @note 仅 owner，只在硬件上有请求且没有停止未结束时调用（控制器复位之后那一次例外，
+   *       见交接规则 3），中断里也会调用。一次调用停掉硬件上的全部请求并返回最早那个的
+   *       结果；还有别的请求时核心接着再调用，每次得到下一个的结果，这些调用里硬件已
+   *       停稳，不得返回 PENDING。“停稳”指硬件不再为这些请求收发数据，也不再读写其槽。
+   *       Owner only, called only with a request on the hardware and no stop pending
+   *       (except the one call after a controller reset, see handover rule 3),
+   *       interrupts included. One call stops every request on the hardware and returns
+   *       the outcome of the earliest; while more are on the hardware the core calls
+   *       again for the next outcome, the hardware being quiescent in those calls, which
+   *       must not return PENDING. Quiescent means the hardware no longer moves data for
+   *       these requests and no longer reads or writes their slots.
+   * @note 与核心的交接：
+   *       1. 不等总线。不等线上的包；上限由芯片而非主机决定的寄存器握手可以做完，且
+   *          上限要有实测或手册出处。停稳还依赖总线时返回 PENDING。本函数内不调用
+   *          OnHardwareComplete。
+   *       2. PENDING 之后，后端不再为硬件上的请求装入新包，端点保持使能（主机仍得到
+   *          握手）。确认停稳后在硬件事件处理中，按先后为硬件上每个请求各调用一次
+   *          OnHardwareComplete：真实结果（期间完成的包计入 actual），或 TIMEOUT
+   *          （只报一次）。别的端点的事件和 SETUP 照常报告。报告之后才出现的完成标志，
+   *          在下一次 StartHardware 之前清掉。
+   *       3. TIMEOUT 之后不再报告该请求。控制器成功复位结束所有未报告的停止，之后再
+   *          调用本函数立即返回 ABORTED（复位停机失败时，未停稳的直驱 DMA 槽继续钉住并
+   *          返回 PENDING，直到硬复位）。
+   *       4. 总线复位和断开时，后端在向设备核心报告该事件之前，结束并报告每个未结束的
+   *          停止，不等之后的硬件事件。挂起期间停止照常结束。
+   *       5. 控制端点：SETUP 取代正在进行的阶段。向设备核心报告 SETUP 之前，该端点未
+   *          结束的停止先结束并报告；从报告 SETUP 到下一次报告硬件事件之间，对它的停止
+   *          当场给出结果，不返回 PENDING。SETUP 之前发出的停止和别的停止一样结束，
+   *          主机空闲不得使它超时。
+   *       6. HwLimits::direct_memory 为 false 的端点：本函数返回后后端不再读写该请求的
+   *          槽，之后到的 OUT 包丢弃。
    *       Handover with the core, independent of the hardware:
-   *       1. Never wait for the bus. This function does not wait for a packet on the
-   *          wire; it may complete a register handshake whose bound is set by the chip,
-   *          not by the host, the bound backed by a measurement or a manual reference.
-   *          It returns PENDING when quiescence still depends on the bus. It never calls
-   *          OnHardwareComplete.
+   *       1. Never wait for the bus. No waiting for a packet on the wire; a register
+   *          handshake whose bound is set by the chip, not the host, may be completed,
+   *          the bound backed by a measurement or manual reference. Return PENDING when
+   *          quiescence still depends on the bus. Never call OnHardwareComplete here.
    *       2. After PENDING the backend loads no new packet for any request on the
    *          hardware and the endpoint stays enabled (the host still gets a handshake).
-   *          Once quiescence is confirmed it calls OnHardwareComplete from its hardware
-   *          event handling once for each request on the hardware, in order: the real
-   *          result (packets completed meanwhile count in actual and are not reported
-   *          on their own), or TIMEOUT (see the evidence of quiescence; reported once).
+   *          Once quiescence is confirmed it calls OnHardwareComplete from hardware
+   *          event handling once per request on the hardware, in order: the real result
+   *          (packets completed meanwhile count in actual), or TIMEOUT (reported once).
    *          Events of other endpoints and a SETUP are reported as usual. A completion
-   *          flag of these requests that shows up after the report is cleared before
-   *          the next StartHardware.
-   *       3. After reporting TIMEOUT nothing more is reported for the request. A
-   *          successful controller reset ends every stop not reported yet; called again
-   *          after that reset, this function returns ABORTED at once (while if the reset
-   *          halt fails, the failed direct-DMA slot stays pinned and PENDING until a
-   *          hardware reset).
-   *       4. On a bus reset or a disconnect the backend ends and reports every pending
-   *          stop before it reports that event to the device core, without waiting for
-   *          a later hardware event. While suspended, stops end as usual.
+   *          flag showing up after the report is cleared before the next StartHardware.
+   *       3. After TIMEOUT nothing more is reported for the request. A successful
+   *          controller reset ends every unreported stop; called after it, this function
+   *          returns ABORTED at once (if the reset halt fails, the unquiesced direct-DMA
+   *          slot stays pinned and PENDING until a hardware reset).
+   *       4. On a bus reset or disconnect the backend ends and reports every pending stop
+   *          before reporting that event to the device core, without waiting for a later
+   *          hardware event. While suspended, stops end as usual.
    *       5. Control endpoints: a SETUP supersedes the stage in progress. Before a SETUP
-   *          is reported to the device core, the pending stops on that control endpoint
-   *          end and are reported; from the report of the SETUP to the next report of a
-   *          hardware event a stop of it gives its outcome at once and never returns
-   *          PENDING. A stop issued before a SETUP ends like any other stop, and an idle
-   *          host must not make it time out.
-   *       6. On an endpoint whose HwLimits::direct_memory is false the backend no longer
-   *          reads or writes the request's slot once this function has returned, and an
-   *          OUT packet arriving later is dropped.
-   * @note 停稳的证据。证据必须晚于停止请求。
-   *       - 协议给的上界：全速和低速下事务不跨帧，停止之后的第一个帧起始就是证据；高速
-   *         下停止之后经过的时间超过一个包在线上的最长时间就是证据。前提是停止写下之后
-   *         硬件不再为这个端点开始新的事务；写下之后还会继续应答的控制器（例如停止要等
-   *         硬件自己确认的队列型控制器）不能用它，只能用硬件自己的证据，时间只用来判
-   *         TIMEOUT。
-   *       - 停止总要在有界时间内结束。TIMEOUT 只用于硬件过了上界仍不确认的情况，报告
-   *         之前在同一次处理里再读一次状态，已停稳就报真实结果。
-   *       - 硬件能更早给出的证据可以用：端点自己的停稳事件；被停请求自己的完成；端点
-   *         已自行禁用。
-   *       - 所有端点共用的状态（例如“总线空闲”）：停止之后读到它成立，是充分证据；
-   *         不能只等它，总线一直忙时它可以长时间不成立，必须同时有协议上界。
+   *          is reported to the device core, pending stops on that endpoint end and are
+   *          reported; from the SETUP report to the next hardware event report a stop of
+   *          it gives its outcome at once and never returns PENDING. A stop issued
+   *          before a SETUP ends like any other, and an idle host must not time it out.
+   *       6. With HwLimits::direct_memory false the backend no longer reads or writes the
+   *          request's slot once this function returned; a later OUT packet is dropped.
+   * @note 停稳的证据必须晚于停止请求：
+   *       - 协议上界：全速/低速事务不跨帧，停止后的第一个 SOF 即证据；高速下停止后经过
+   *         的时间超过一个最长包的线上时间即证据。前提是停止写下后硬件不再为该端点开始
+   *         新事务；之后仍会应答的控制器（如停止要等硬件自己确认的队列型控制器）不能用
+   *         它，只能用硬件自己的证据，时间只用来判 TIMEOUT。
+   *       - 停止总要在有界时间内结束。TIMEOUT 只用于过了上界硬件仍不确认的情况，报告前
+   *         在同一次处理里再读一次状态，已停稳就报真实结果。
+   *       - 硬件更早的证据可用：端点自己的停稳事件；被停请求自己的完成；端点已自行禁用。
+   *       - 所有端点共用的状态（如“总线空闲”）：停止后读到成立即充分；不能只等它，总线
+   *         一直忙时它可长期不成立，必须同时有协议上界。
    *       - 没有中断会让 owner 再处理一轮时，后端用自己的节拍调用
-   *         DeviceService::RequestPoll：发布事件、挂起控制器中断，由中断再处理一轮；
-   *         节拍上下文不碰 USB 寄存器。为此打开的中断不得破坏还没读出的事件。
-   *       Evidence of quiescence. Evidence must be later than the stop request.
-   *       - The bound the protocol gives: at full and low speed a transaction never
-   *         crosses a frame, so the first start of frame after the stop is evidence; at
-   *         high speed a time since the stop longer than the longest packet on the wire
-   *         is evidence. The premise is that the hardware starts no new transaction for
-   *         the endpoint once the stop is written; a controller that goes on answering
-   *         after it (a queue-based controller whose stop awaits the hardware's own
-   *         confirmation, for instance) cannot use the bound, only its own evidence, and
-   *         time serves it for TIMEOUT alone.
-   *       - A stop always has to end within a bounded time. TIMEOUT is for hardware
-   *         that does not confirm even past the bound; before it is reported the status
-   *         is read once more in the same handling and the real result reported if
-   *         quiescent by then.
-   *       - Earlier evidence from the hardware may be used: a quiescence event of the
-   *         endpoint; the stopped request's own completion; the endpoint having
-   *         disabled itself.
-   *       - A status shared by all endpoints (such as "bus idle"): read as holding after
-   *         the stop it is sufficient evidence; it must not be the only thing waited
-   *         for, since it can stay absent for long while the bus is busy, and the
-   *         protocol bound has to stand beside it.
+   *         DeviceService::RequestPoll（发布事件、挂起控制器中断）；节拍上下文不碰 USB
+   *         寄存器，为此打开的中断不得破坏未读出的事件。
+   *       Evidence of quiescence must be later than the stop request:
+   *       - Protocol bound: at full/low speed a transaction never crosses a frame, so the
+   *         first SOF after the stop is evidence; at high speed a time since the stop
+   *         longer than the longest packet on the wire is. The premise is that the
+   *         hardware starts no new transaction for the endpoint once the stop is
+   *         written; a controller that keeps answering (a queue-based one whose stop
+   *         awaits the hardware's own confirmation) cannot use it, only its own evidence,
+   *         and time serves it for TIMEOUT alone.
+   *       - A stop must end within a bounded time. TIMEOUT is for hardware that does not
+   *         confirm even past the bound; the status is read once more in the same
+   *         handling first, and the real result reported if quiescent by then.
+   *       - Earlier hardware evidence may be used: the endpoint's quiescence event; the
+   *         stopped request's own completion; the endpoint having disabled itself.
+   *       - A status shared by all endpoints (such as "bus idle"): holding after the stop
+   *         is sufficient; it must not be the only thing waited for, since it can stay
+   *         absent while the bus is busy, so the protocol bound must stand beside it.
    *       - Where no interrupt makes the owner run another pass, the backend's own tick
-   *         calls DeviceService::RequestPoll: it publishes an event and pends the
-   *         controller interrupt, which runs another pass; the tick context touches no
-   *         USB register. An interrupt enabled for this must not destroy an event not
-   *         yet read.
-   * @note 结果的证据。期间完成的包必须不多不少地计入；硬件有下列缺陷时，后端按对应的
-   *       规则保证这一点，并在自己的头文件里写明它属于哪几类、怎么做、实测依据。
-   *       - 完成事件会被之后的事务改写或合并：不能只靠事件；用硬件按端点保存的状态
-   *         作证据，或在清事件之前确认没有别的完成并进来。
-   *       - 软件写寄存器会抹掉硬件同时做的更新：这一位要么只由软件维护，要么后端能发现
-   *         更新丢了并补回。
-   *       - 停稳的事件会丢：过了协议上界仍没有等到，重新请求一次，之后才报 TIMEOUT。
-   *       - 停止的手段影响别的端点：只允许主机会重试的那种影响（回 NAK）；会丢的数据
-   *         （例如别的等时端点的包）要在后端的说明里写明。
-   *       Evidence of the outcome. The packets completed meanwhile must be counted, none
-   *       missing and none extra; where the hardware has one of the flaws below the
-   *       backend keeps to the rule beside it and states in its own header which flaws
-   *       it has, what it does and the measurement behind it.
-   *       - A completion event can be rewritten by, or merge with, a later transaction:
-   *         the event alone is not enough; state the hardware keeps per endpoint serves
-   *         as evidence, or the backend makes sure before clearing the event that no
-   *         other completion has merged into it.
-   *       - A software write to a register undoes an update the hardware makes at the
-   *         same time: the bit is either maintained by software alone, or the backend
-   *         can detect the lost update and redo it.
-   *       - The quiescence event can be lost: if it has not come once the protocol bound
-   *         has passed, the request is made once more, and only then TIMEOUT.
-   *       - The means of stopping affects other endpoints: only an effect the host
-   *         retries (a NAK) is allowed; data that is lost (such as packets of other
-   *         isochronous endpoints) is stated in the backend's documentation.
+   *         calls DeviceService::RequestPoll (publishes an event and pends the
+   *         controller interrupt); the tick touches no USB register, and an interrupt
+   *         enabled for this must not destroy an unread event.
+   * @note 结果的证据：期间完成的包必须不多不少地计入。硬件有下列缺陷时，后端按对应规则
+   *       保证，并在自己的头文件里写明有哪些缺陷、怎么做和实测依据：
+   *       - 完成事件会被后续事务改写或合并：不能只靠事件；用硬件按端点保存的状态
+   *         作证据，或在清事件前确认没有别的完成并入。
+   *       - 软件写寄存器会抹掉硬件更新：该位只由软件维护，或后端能发现丢失并补回。
+   *       - 停稳事件会丢：过协议上界仍未等到，重请求一次，之后再报 TIMEOUT。
+   *       - 停止影响别的端点：只允许主机会重试的 NAK；会丢的数据（如等时包）
+   *         要在后端说明里写明。
+   *       Evidence of the outcome: packets completed meanwhile must be counted, none
+   *       missing and none extra. Where the hardware has one of these flaws the backend
+   *       keeps to the rule beside it and states in its header which flaws, what it does
+   *       and the measurement behind it:
+   *       - A completion event can be rewritten by or merge with a later transaction: the
+   *         event alone is not enough; use per-endpoint hardware state as evidence, or
+   *         ensure before clearing the event that no other completion merged into it.
+   *       - A software register write undoes a simultaneous hardware update: the bit is
+   *         maintained by software alone, or the backend detects the lost update and
+   *         redoes it.
+   *       - The quiescence event can be lost: if not seen once the protocol bound passed,
+   *         request the stop once more, and only then TIMEOUT.
+   *       - The stopping means affects other endpoints: only effects the host retries
+   *         (NAK) are allowed; lost data (such as packets of other isochronous
+   *         endpoints) is stated in the backend's documentation.
    */
   virtual StopOutcome StopHardware(bool in_isr) = 0;
 
@@ -1109,25 +1069,15 @@ class Endpoint
 
   /**
    * @brief 停止结束后执行推迟的硬件动作 / Run the deferred hardware steps after a stop
-   * @note 调用前 stop_ 已回到 NONE、仍留着的被停槽已空闲（只在 inflight_ 不为空时放，
-   *       已在停止时放回的不再放）。先把 deferred_ 取到局部并清零，
-   *       再依次：DEFER_CLOSE 时 CloseHardware，状态不是 DISABLED 时再以 config_ 调
-   *       ConfigureHardware；状态为 STALLED 时 StallHardware；状态为 IDLE 且有
-   *       DEFER_CLEAR_STALL 时 ClearStallHardware；最后置本端点的待处理位。
-   *       ConfigureHardware 失败（后端违约，断言）时：状态改为 DISABLED、记账停用、不再
-   *       做后面的动作，之后才为排队请求各交付一次 ABORTED；回调里看到的是 stop_ NONE、
-   *       deferred_ 0、DISABLED，可以再 Configure。
-   *       On entry stop_ is NONE again and a stopped slot still held is free (freed
-   *       only if inflight_ is set; one given back at the stop is not freed twice).
-   *       deferred_ is
-   *       copied to a local and cleared first, then in order: with DEFER_CLOSE,
-   *       CloseHardware, then ConfigureHardware with config_ unless the state is
-   *       DISABLED; with the state STALLED, StallHardware; with the state IDLE and
-   *       DEFER_CLEAR_STALL, ClearStallHardware; finally this endpoint's pending bit is
-   *       set. If ConfigureHardware fails (a backend fault, asserted): the state becomes
-   *       DISABLED, the bookkeeping is disabled, no later step runs, and only then one
-   *       ABORTED per queued request is delivered; those callbacks see stop_ NONE,
-   *       deferred_ 0 and DISABLED, and may Configure again.
+   * @note 调用时 stop_ 已回到 NONE。先取走并清零 deferred_，依次：DEFER_CLOSE 时
+   *       CloseHardware，状态不是 DISABLED 时再以 config_ 调 ConfigureHardware（配置已在
+   *       CheckHardware() 阶段校验，返回 void）；STALLED 时 StallHardware；IDLE 且有
+   *       DEFER_CLEAR_STALL 时 ClearStallHardware；最后置本端点待处理位。
+   *       On entry stop_ is NONE again. deferred_ is taken and cleared first, then in
+   *       order: CloseHardware with DEFER_CLOSE, then ConfigureHardware with config_
+   *       unless DISABLED (already validated by CheckHardware(), returns void);
+   *       StallHardware when STALLED; ClearStallHardware when IDLE with
+   *       DEFER_CLEAR_STALL; finally this endpoint's pending bit is set.
    */
   void ApplyDeferred(bool in_isr);
 
@@ -1293,65 +1243,47 @@ class SingleEndpoint : public Endpoint
 
  protected:
   /**
-   * @brief 报告硬件上在途请求的完成 / Report the hardware completion of the request on
-   *        the hardware
+   * @brief 报告硬件上在途请求的完成 / Report completion of the request on the hardware
    * @param in_isr 是否在中断中 / Whether in an ISR
    * @param actual 已传输字节数 / Bytes moved
-   * @param result 普通完成：OK；FAILED 或 OUT_OF_RANGE：硬件错误，等时 IN 的 FAILED
-   *        也用于服务区间已过、主机没有取走（见类说明）；ABORTED：控制端点撤回的装入
-   *        （见 StartHardware）。停止结束的报告另可为 TIMEOUT（停止失败），ABORTED 表示
-   *        没有做完。核心断言只有这些。
-   *        A plain completion: OK; FAILED or OUT_OF_RANGE: a hardware error, FAILED of
-   *        an isochronous IN also standing for a service interval that passed without
-   *        the host taking the packet (see the class note); ABORTED: a control
-   *        endpoint's retracted load (see StartHardware). The report that ends a stop
-   *        may also be TIMEOUT (the stop failed), ABORTED meaning not finished. The core
-   *        asserts one of these.
-   * @note 仅 owner：在后端的硬件事件处理中（控制器中断里，或由持有 owner 的线程执行），
-   *       或在本端点的 StartHardware 之内；StopHardware 和其他后端函数内不调用。每次
-   *       StartHardware 启动的请求恰好结束一次：经本函数报告，或作为 StopHardware 的
-   *       返回值（PENDING 除外）；没有停止未结束、也没有在途请求时报告被忽略。报告
-   *       TIMEOUT 之后再报告破坏本契约：核心断言并丢弃。
-   *       Owner only: from the backend's hardware event handling (in the controller
-   *       interrupt, or run by the thread that owns), or from inside this endpoint's
-   *       StartHardware; never from StopHardware or another backend function. Each
-   *       request started by StartHardware ends exactly once: reported through this
-   *       function or returned by StopHardware (PENDING excepted); a report with no
-   *       stop pending and nothing in flight is ignored. A report after TIMEOUT breaks
-   *       this contract: the core asserts and drops it.
-   * @note 停止未结束时（以 stop_ 判断），报告就是停止结束，即使被停的槽已在停止时放回：
-   *       请求已在停止时回调过，这里不再回调；仍留着的被停槽变空闲，推迟的硬件动作按
-   *       CloseHardware、ConfigureHardware、StallHardware 或 ClearStallHardware 的顺序
-   *       执行（见 ApplyDeferred）。TIMEOUT 时什么也不执行，经设备服务发布
-   *       STOP_FAILED_EVENT。
-   *       With a stop pending (judged by stop_) the report ends the stop, even if the
-   *       stopped slot was already given back at the stop: the request was called back
-   *       when it was stopped and gets no callback here; a stopped slot still held
-   *       becomes free and the deferred hardware steps run in the order CloseHardware,
-   *       ConfigureHardware, StallHardware or ClearStallHardware (see ApplyDeferred).
-   *       With TIMEOUT nothing runs and STOP_FAILED_EVENT is published through the
-   *       device service.
-   * @note 在硬件事件处理中调用时：交付完成（停止结束则不交付），然后只置本端点的待处理
-   *       位。下一个排队请求和结尾零长度包都不在这里启动，而在本轮或之后一轮的端点阶段
-   *       启动，总在本次 ServiceHardware 返回之后，那时本次状态读取里的 SETUP 都已报告、
-   *       已由设备核心处理；之后才锁存的 SETUP 由 StartHardware 的控制端点规则挡住。在
-   *       StartHardware 之内调用时只留存并立即返回，不调用后端函数和回调；StartHardware
-   *       返回后核心处理它，处理完才从引起这次调用的核心函数返回。
-   *       Called from the hardware event handling: the completion is delivered (none
-   *       when a stop ends), then only this endpoint's pending bit is set. Neither the
-   *       next queued request nor a closing zero-length packet starts here; both start
-   *       in the endpoint step of this or a later owner pass, always after this
-   *       ServiceHardware returns, when the SETUPs of this status read have been
-   *       reported and handled by the device core; a SETUP latched later is held off
-   *       by the control endpoint rule of StartHardware. Called from inside
-   *       StartHardware, it is only held and returns at once, calling no backend
-   *       function and no callback; the core handles it after StartHardware returns and
-   *       before the core function that made the call returns.
-   * @note 顺序约定：后端向设备核心报告 SETUP 之前，必须先为这个控制端点上硬件已标记完成
-   *       的请求调用本函数，这些请求因此在 SETUP 之前交付。
-   *       Ordering contract: before a backend reports a SETUP to the device core, it
-   *       calls this for every request on that control endpoint the hardware has
-   *       flagged complete, so those are delivered before the SETUP.
+   * @param result OK；FAILED、OUT_OF_RANGE：硬件错误（等时 IN 的 FAILED 另表示服务
+   *        区间已过而主机没取走）；ABORTED：控制端点撤回的装入（见 StartHardware）；
+   *        结束停止的报告另可为 TIMEOUT（停止失败）。核心断言只有这些。
+   *        OK; FAILED, OUT_OF_RANGE: hardware error (FAILED of an isochronous IN also
+   *        means the interval passed without the host taking the packet); ABORTED: a
+   *        control endpoint's retracted load (see StartHardware); the report that ends a
+   *        stop may also be TIMEOUT (stop failed). The core asserts one of these.
+   * @note 仅 owner：在后端的硬件事件处理中，或在本端点的 StartHardware 之内；
+   *       StopHardware 和其他后端函数内不调用。每个已启动的请求恰好结束一次：经本函数
+   *       报告，或作为 StopHardware 的返回值（PENDING 除外）。没有停止未结束、也没有
+   *       在途请求时报告被忽略；TIMEOUT 之后再报告违约：核心断言并丢弃。
+   *       Owner only: from the backend's hardware event handling, or from inside this
+   *       endpoint's StartHardware; never from StopHardware or other backend functions.
+   *       Each started request ends exactly once: reported here or returned by
+   *       StopHardware (except PENDING). A report with no stop pending and nothing in
+   *       flight is ignored; one after TIMEOUT breaks the contract and is asserted and
+   *       dropped.
+   * @note 停止未结束时（以 stop_ 判断），报告即停止结束：请求已在停止时回调过，不再
+   *       回调；仍留着的被停槽变空闲，推迟的硬件动作依序执行（见 ApplyDeferred）。
+   *       TIMEOUT 时什么也不执行，经设备服务发布 STOP_FAILED_EVENT。
+   *       With a stop pending (judged by stop_) the report ends the stop: the request was
+   *       called back at the stop and gets no callback; a stopped slot still held becomes
+   *       free and the deferred hardware steps run (see ApplyDeferred). With TIMEOUT
+   *       nothing runs and STOP_FAILED_EVENT is published through the device service.
+   * @note 在硬件事件处理中调用：交付完成（停止结束则不交付），只置本端点的待处理位；
+   *       下一个排队请求和结尾零长度包在之后的端点阶段启动，总在本次 ServiceHardware
+   *       返回、本次读到的 SETUP 已由设备核心处理之后。在 StartHardware 之内调用：只
+   *       留存并立即返回，不调用后端函数和回调，StartHardware 返回后由核心处理。
+   *       From hardware event handling: delivers the completion (none when a stop ends)
+   *       and only sets this endpoint's pending bit; the next queued request and the
+   *       closing zero-length packet start in a later endpoint step, after this
+   *       ServiceHardware returns and the SETUPs of this status read are handled. From
+   *       inside StartHardware: only held and returns at once, with no backend call or
+   *       callback; the core handles it after StartHardware returns.
+   * @note 顺序约定：后端向设备核心报告 SETUP 之前，必须先为这个控制端点上硬件已标记
+   *       完成的请求调用本函数，使它们先于 SETUP 交付。
+   *       Ordering: before reporting a SETUP to the device core, the backend calls this
+   *       for every request on that control endpoint the hardware flagged complete.
    */
   void OnHardwareComplete(bool in_isr, size_t actual, ErrorCode result = ErrorCode::OK);
 

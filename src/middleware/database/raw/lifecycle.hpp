@@ -1,29 +1,6 @@
 /**
- * @brief `DatabaseRaw` 的生命周期与主流程片段 / Lifecycle and main-flow fragment of
- *        `DatabaseRaw`
- *
- * @note 这一组函数组成后端真正对外可见的行为：构造时约束检查、启动恢复、运行期
- *       读写、显式还原，以及回收流程。
- *       This group forms the backend's externally visible behavior: contract
- *       checks during construction, startup recovery, runtime read/write,
- *       explicit restore, and recycling flow.
- */
-
-/**
- * @brief 获取数据库中的键值
- *        Retrieve the key's value from the database.
- * @param key 需要获取的键 / Key to retrieve.
- * @return 找到且记录大小一致返回 `ErrorCode::OK`；键不存在或键名超过
- *         `MAX_KEY_NAME_LENGTH` 返回 `ErrorCode::NOT_FOUND`；记录大小不一致返回
- *         `ErrorCode::FAILED`；键名为空指针或正长度配合空数据指针返回
- * `ErrorCode::ARG_ERR` （`{nullptr, 0}` 合法）。 Returns `ErrorCode::OK` if found with a
- * matching size, `ErrorCode::NOT_FOUND` if absent or name exceeds `MAX_KEY_NAME_LENGTH`,
- * `ErrorCode::FAILED` if stored size differs, and `ErrorCode::ARG_ERR` if `key.name_` is
- * null or `key.raw_data_.size_ > 0` with null `addr_` (`{nullptr, 0}` is valid).
- * @note 对空指针键名返回 `ErrorCode::ARG_ERR` 时，`Database::Key` 构造函数不会调用
- *       `Add()`，而是直接使用默认值。
- *       When `Get()` returns `ErrorCode::ARG_ERR` for a null key name, `Database::Key`
- *       constructors keep the default value without invoking `Add()`.
+ * @brief 获取键值（`OK` / `NOT_FOUND` / `FAILED` 尺寸不匹配 / `ARG_ERR`） /
+ *        Get key value (`OK`, `NOT_FOUND`, `FAILED` on size mismatch, `ARG_ERR`)
  */
 ErrorCode Get(Database::KeyBase& key) override
 {
@@ -56,49 +33,21 @@ ErrorCode Get(Database::KeyBase& key) override
   return ErrorCode::OK;
 }
 
-/**
- * @brief 设置数据库中的键值
- *        Set the key's value in the database.
- * @param key 目标键 / Target key.
- * @param data 需要存储的新值 / New value to store.
- * @return 成功返回 `ErrorCode::OK`；键名为空指针、长度超限、数据尺寸超限或正长度配合
- *         空数据指针返回 `ErrorCode::ARG_ERR`（`{nullptr, 0}`
- * 合法）；键不存在或尺寸不匹配 返回 `ErrorCode::FAILED`；主块空间不足返回
- * `ErrorCode::FULL`。 Returns `ErrorCode::OK` on success, `ErrorCode::ARG_ERR` if
- * `key.name_` is null or exceeds `MAX_KEY_NAME_LENGTH`, `data.size_` exceeds format
- * limits, or `data.size_ > 0` with null `data.addr_` (`{nullptr, 0}` is valid),
- *         `ErrorCode::FAILED` if missing or size mismatches, and `ErrorCode::FULL` if
- *         storage is full.
- */
+/// @brief 更新键值（`OK` / `ARG_ERR` / `FAILED` / `FULL`） / Set key value (`OK`,
+/// `ARG_ERR`, `FAILED`, `FULL`)
 ErrorCode Set(KeyBase& key, RawData data) override
 {
   return SetKey(key.name_, data.addr_, data.size_);
 }
 
-/**
- * @brief 添加新键到数据库 / Add a new key to the database.
- * @param key 需要添加的键 / Key to add.
- * @return 成功返回 `ErrorCode::OK`；键名为空指针、长度超限、数据尺寸超限或正长度配合
- *         空数据指针返回 `ErrorCode::ARG_ERR`（`{nullptr, 0}` 合法）；空间不足返回
- *         `ErrorCode::FULL`；同名已存在且尺寸不同返回 `ErrorCode::FAILED`。
- *         Returns `ErrorCode::OK` on success, `ErrorCode::ARG_ERR` if `key.name_` is
- *         null or exceeds `MAX_KEY_NAME_LENGTH`, payload exceeds format limits, or
- *         `size > 0` with null `addr_` (`{nullptr, 0}` is valid), `ErrorCode::FULL` if
- *         storage is full, and `ErrorCode::FAILED` if an existing key has a different
- *         size.
- */
+/// @brief 添加新键（`OK` / `ARG_ERR` / `FULL` / `FAILED` 尺寸冲突） / Add key (`OK`,
+/// `ARG_ERR`, `FULL`, `FAILED` on size mismatch)
 ErrorCode Add(KeyBase& key) override
 {
   return AddKey(key.name_, key.raw_data_.addr_, key.raw_data_.size_);
 }
 
-/**
- * @brief 构造函数，初始化 Flash 存储和缓冲区
- *        Constructor to initialize Flash storage and buffer.
- *
- * @param flash 目标 Flash 存储设备 / Target Flash storage device.
- * @param recycle_threshold 回收阈值 / Recycle threshold.
- */
+/// @brief 构造并初始化 Flash 数据库 / Construct and initialize Flash database
 explicit DatabaseRaw(Flash& flash, size_t recycle_threshold = 128)
     : recycle_threshold_(recycle_threshold), flash_(flash)
 {
@@ -110,20 +59,8 @@ explicit DatabaseRaw(Flash& flash, size_t recycle_threshold = 128)
 }
 
 /**
- * @brief 初始化数据库存储区，确保主备块正确
- *        Initialize database storage, ensuring main and backup blocks are valid.
- * @note 备份块是一次回收写完的完整拷贝时（见 `IsBackupComplete()`），回收是在重写主块
- *       期间或前后被打断的，主块可能只擦了一部分，因此以备份块为准恢复主块；主块无效时
- *       也接受旧版本留下的完整备份块；否则相信有效的主块，主块无效时初始化为空块。仍有
- *       键的其他备份块重新准备，不再作为恢复来源。最后检查主块链表，修复掉电留下的状态。
- *       When the backup is the complete copy written by a recycle (see
- *       `IsBackupComplete()`), that recycle was cut while, just before, or just
- *       after it rewrote the main block, which may be partly erased, so the main
- *       block is restored from the backup; an invalid main block also accepts a
- *       complete backup left by older versions; otherwise a valid main block is
- *       trusted and an invalid one is initialized empty. Any other backup that
- *       still holds keys is prepared again and is no longer a recovery source.
- *       The main chain is then checked and repaired after a power loss.
+ * @brief 初始化存储区：恢复完整备份、初始化无效主块并修复链表 / Initialize storage:
+ *        restore complete backup, init invalid main block, and repair chain
  */
 void Init()
 {
@@ -150,13 +87,7 @@ void Init()
   RepairMainChain();
 }
 
-/**
- * @brief 还原存储数据，清空 Flash 区域
- *        Restore storage data, clearing Flash memory area.
- * @note 这里会把主块初始化为空块、重新准备备份块，不保留任何旧键。
- *       This initializes the main block as an empty block and prepares the
- *       backup block again, keeping no previous key.
- */
+/// @brief 清空主备块并重新初始化为空数据库 / Clear and re-initialize empty database
 void Restore()
 {
   InitBlock(BlockType::MAIN);
@@ -164,28 +95,8 @@ void Restore()
 }
 
 /**
- * @brief 回收 Flash 空间，整理数据
- *        Recycle Flash storage space and organize data.
- *
- * 将主存储块中的有效键移动到备份块，并擦除主存储块。
- * Moves valid keys from the main block to the backup block and erases the main
- * block.
- *
- * @return 操作结果；整理后连同 CRC 单元仍放不下时不做任何写入，返回
- *         `ErrorCode::FULL`
- *         Operation result; when the compacted keys plus the CRC unit do not fit,
- *         nothing is written and `ErrorCode::FULL` is returned.
- * @note 当前流程把备份块当作临时整理区：先把主块链表中的有效键逐个写入备份块，每个键
- *       提交后再链接；全部写完后写 CRC 单元和备份块校验，它从此是完整拷贝；再擦除主块、
- *       用备份块的有效前缀回写主块，最后重新准备备份块。备份块不处于准备好的状态时先
- *       重新准备。
- *       The current flow treats the backup block as a temporary compaction
- *       area: it writes the live keys of the main chain into the backup block
- *       one by one, linking each key after committing it; after all of them it
- *       writes the CRC unit and the backup checksum, which makes the backup the
- *       complete copy; it then erases the main block, rewrites it from the
- *       backup's live prefix, and finally prepares the backup block again. A
- *       backup block that is not in the prepared state is prepared first.
+ * @brief 整理主块有效键到备份块并回写（放不下时直接返回 `FULL` 且不写入） /
+ *        Compact live keys via backup block and rewrite main (`FULL` without write)
  */
 ErrorCode Recycle()
 {

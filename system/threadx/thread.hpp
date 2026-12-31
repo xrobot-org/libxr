@@ -136,9 +136,11 @@ class Thread
    * @pre 用 GetTime 初始化计划时间；目标位于当前时间前后 2^31 毫秒以内。
    *      Initialize the schedule with GetTime. The target must be less than 2^31
    *      milliseconds before or after now for unambiguous modular ordering.
-   * @note 保留计划唤醒时间；错过期限时不休眠，下一次仍按原周期推进。
+   * @note 保留计划唤醒时间；错过期限时不休眠，下一次仍按原周期推进。跨平台可移植代码
+   *       仍应仅传入过去唤醒时间戳（与 FreeRTOS/Linux/裸机契约一致）。
    *       Keep the scheduled wake time; overdue calls do not sleep and retain the
-   * cadence.
+   *       cadence. Portable code should still pass only past wakeup timestamps
+   *       (matching FreeRTOS/Linux/bare-metal).
    */
   static void SleepUntil(MillisecondTimestamp& last_wakeup_time, uint32_t time_to_sleep);
 

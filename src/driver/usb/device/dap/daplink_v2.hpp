@@ -240,16 +240,13 @@ class DapLinkV2Class : public DeviceClass
    * @param resp_cap 响应缓冲容量 / Response buffer capacity
    * @param out_len 响应长度，0 表示没有响应 / Response length; 0 means no response
    * @return 命令处理结果 / Result of the command
-   * @note 延时类命令在本调用里等到完成。本入口要求单调用方串行执行，不可与 `Step()`
-   *       或另一次 `ExecuteExternal()` 并发，也不检查、不排他 USB；跨线程或中断中止在途
-   *       外部传输请调用 `RequestExternalAbort()`，勿并发调用
-   *       `ExecuteExternal(TRANSFER_ABORT)`。
-   *       Delay-type commands are waited for inside this call. This entry requires
-   *       single-caller serial invocation (must not run concurrently with `Step()` or
-   *       another `ExecuteExternal()` call) and neither checks nor excludes USB; to
-   *       cancel an in-flight external transfer from another thread or ISR, call
-   *       `RequestExternalAbort()` instead of calling `ExecuteExternal(TRANSFER_ABORT)`
-   *       concurrently.
+   * @note 延时类命令在本调用内等完。须单调用方串行，不可与 `Step()` 或另一次
+   *       `ExecuteExternal()` 并发，不检查、不排他 USB；跨线程或中断中止请用
+   *       `RequestExternalAbort()`。
+   *       Delay-type commands are waited for inside the call. Single caller, serial:
+   *       not concurrent with `Step()` or another `ExecuteExternal()`; USB is neither
+   *       checked nor excluded. To abort from another thread or ISR, use
+   *       `RequestExternalAbort()`.
    */
   ErrorCode ExecuteExternal(const uint8_t* req, uint16_t req_len, uint8_t* resp,
                             uint16_t resp_cap, uint16_t& out_len)
@@ -266,15 +263,11 @@ class DapLinkV2Class : public DeviceClass
    *        cancellation of an in-flight ExecuteExternal() transfer from another thread
    *        or ISR
    *
-   * @note 仅当没有 USB `Step()` 正在执行（`DAP_EXEC_ACTIVE_BIT == 0`）时置位中止标记，
-   *       不触碰 `DAP_EXEC_ACTIVE_BIT` 与执行序号，也不会并发进入 `ProcessOneCommand()`；
-   *       若调用时没有在途的 `ExecuteExternal()`，下一次 `ExecuteExternal()` 入口会清除
-   *       该滞后标记。请勿并发调用 `ExecuteExternal(TRANSFER_ABORT)` 来打断传输。
-   *       Sets the abort bit only while no USB `Step()` is active (`DAP_EXEC_ACTIVE_BIT
-   *       == 0`), leaving `DAP_EXEC_ACTIVE_BIT` and the execution sequence untouched
-   *       without entering `ProcessOneCommand()` concurrently; if no `ExecuteExternal()`
-   *       is in flight, the next `ExecuteExternal()` entry clears the stale bit. Do not
-   *       call `ExecuteExternal(TRANSFER_ABORT)` concurrently to abort a transfer.
+   * @note 仅在没有 USB `Step()` 执行（`DAP_EXEC_ACTIVE_BIT == 0`）时置位中止标记；
+   *       无在途传输时，标记由下一次 `ExecuteExternal()` 入口清除。
+   *       Sets the abort bit only while no USB `Step()` is active
+   *       (`DAP_EXEC_ACTIVE_BIT == 0`); with no transfer in flight, the next
+   *       `ExecuteExternal()` entry clears it.
    */
   void RequestExternalAbort()
   {
@@ -301,14 +294,12 @@ class DapLinkV2Class : public DeviceClass
    *         OK: something was done (a command executed or dropped, or the session
    *         start/end applied); TIMEOUT: no work arrived in time, or the command still
    *         waits for a response buffer (the next Step goes on waiting).
-   * @note 只在一个应用线程里循环调用，例如 while (true) { dap.Step(); }。没有暂存响应
-   *       在排队且有空闲 IN 槽时，响应直接写进 IN 槽并由本线程提交；否则写进暂存槽，由
-   *       owner 在 IN 槽空出时拷进去提交。暂存槽用完时在这里等。
-   *       Call it in a loop from one application thread only, for example
-   *       while (true) { dap.Step(); }. With no staged response waiting and an IN slot
-   *       free, the response is written into the IN slot and submitted by this thread;
-   *       otherwise it goes into a staging slot and the owner copies it into an IN slot
-   *       and submits it when one is free. With the staging slots used up it waits here.
+   * @note 只在一个应用线程里循环调用。无暂存响应排队且 IN 槽空闲时直接写 IN 槽并
+   *       提交；否则写暂存槽，由 owner 在 IN 槽空出时提交；暂存槽用完则在此等待。
+   *       Call in a loop from one application thread only. With no staged response
+   *       waiting and an IN slot free, the response goes straight to the IN slot;
+   *       otherwise it goes to a staging slot and the owner submits it when an IN slot
+   *       frees up. It waits here when the staging slots are used up.
    */
   ErrorCode Step(uint32_t timeout_ms = UINT32_MAX)
   {
@@ -364,26 +355,19 @@ class DapLinkV2Class : public DeviceClass
    *
    * @param timeout_ms 最长等待时间（毫秒）；0 为非阻塞检查，UINT32_MAX 为永久等待 /
    *                   Timeout in milliseconds (0 polls, UINT32_MAX waits forever)
-   * @param consume_wake 为 true 时在 WaitForWork() 内消费 WakeStep() 外部唤醒；
-   *                     为 false 时保留 timeout_ms == 0 的外部唤醒令牌，并在 timeout_ms >
-   * 0 唤醒时返回 TIMEOUT。无论该值为 true 或 false，只要 SubmitAsyncResponse()
-   * 正在等待暂存槽，WaitForWork() 均会抑制未取 命令造成的忙等，并在释槽后立即返回 OK /
-   *                     When true, consumes WakeStep() external wakes in WaitForWork();
-   *                     when false, preserves tokens on timeout_ms == 0 and wakes with
-   *                     TIMEOUT when timeout_ms > 0. Regardless of consume_wake, while
-   *                     SubmitAsyncResponse() awaits a staging slot, WaitForWork()
-   *                     suppresses queued-command spins and wakes on slot release.
-   * @return ErrorCode::OK 表示有可推进工作；ErrorCode::TIMEOUT 表示超时或仅有被抑制的
-   *         外部唤醒 / ErrorCode::OK when work is actionable; ErrorCode::TIMEOUT
-   * otherwise
-   *
-   * @note 仅由 Step 线程调用，不可与 Step() 并发。无论 consume_wake 取何值，在响应暂存
-   *       池满等待期间，SendStagedResponses 释槽后均会通过 resp_seq 唤醒 WaitForWork()；
-   *       当 consume_wake == false 时，timeout_ms == 0 不会偷走外部唤醒令牌。
-   *       Call from the Step thread only, never concurrently with Step(). For either
-   *       consume_wake setting, SendStagedResponses slot release wakes WaitForWork()
-   *       via resp_seq during staging backpressure; with consume_wake == false,
-   *       timeout_ms == 0 preserves external wake tokens.
+   * @param consume_wake true：消费 WakeStep() 的外部唤醒；false：保留 timeout_ms == 0
+   *        时的唤醒令牌，timeout_ms > 0 时被唤醒返回 TIMEOUT。
+   *        true: consume the WakeStep() wake; false: keep the wake token when
+   *        timeout_ms == 0, and return TIMEOUT when woken with timeout_ms > 0.
+   * @return OK：有可推进的工作；TIMEOUT：超时或仅有被抑制的外部唤醒。
+   *         OK: work is actionable; TIMEOUT: timed out or only a suppressed wake.
+   * @note 仅 Step 线程，不可与 Step() 并发。响应暂存池满时，PollUsbWork() 会跳过普通
+   *       命令队列直到暂存响应排空，因此即使有已排队命令，本函数仍可能继续等待，直至
+   *       释槽将其唤醒。
+   *       Step thread only, never concurrently with Step(). Under response-staging
+   *       backpressure, PollUsbWork() skips the normal command queue until staged
+   *       responses drain, so WaitForWork() may keep waiting even with queued commands
+   *       until a staging slot release wakes it.
    */
   ErrorCode WaitForWork(uint32_t timeout_ms, bool consume_wake = false)
   {
@@ -402,13 +386,11 @@ class DapLinkV2Class : public DeviceClass
    * @brief 非阻塞取走一条排队的 USB DAP 命令，供异步转发链路使用 / Non-blocking take of
    *        one queued USB DAP command for asynchronous forwarders
    *
-   * 仅由 Step 线程调用。若 Step 仍持有未完成命令或缓冲指针为空则返回 false；取到已过期
-   * 会话或长度非法/超容量的命令时会释放命令槽并触发类服务恢复被留住的 OUT 包，然后
-   * 返回 false。
-   * Call from the Step thread only. Returns false when Step still holds an unfinished
-   * command or out_buf is null. A command from an ended session or with invalid/oversized
-   * length releases its slot, requests class service to drain held OUT packets, and
-   * returns false.
+   * 仅 Step 线程。Step 仍持有未完成命令、缓冲为空、命令属旧会话或长度非法时返回
+   * false（后两者同时释放命令槽并触发类服务）。
+   * Step thread only. Returns false when Step still holds an unfinished command,
+   * out_buf is null, or the command is from an old session or has an invalid length
+   * (the latter two also release the slot and request class service).
    */
   bool TryTakeCommand(uint8_t* out_buf, uint16_t cap, uint16_t& out_len,
                       uint32_t& out_epoch)

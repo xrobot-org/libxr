@@ -1,22 +1,13 @@
 #pragma once
 
-/**
- * @brief 为一个已解析 printf 转换选择运行期语义类型 / Choose the runtime semantic type
- * for one parsed printf conversion
- */
+/// 为已解析 printf 转换选择运行期语义类型 / Choose runtime semantic type for parsed
+/// printf conversion
 namespace SourceSyntax
 {
 namespace FieldSelection
 {
-/**
- * @brief 在已知参数匹配规则后，为一个已解析转换选择运行期语义类型 / Choose the runtime
- * semantic type for one parsed conversion after its argument rule is known
- * @param conversion 已解析的 printf 转换项 / Parsed printf conversion
- * @param rule 该转换项对应的编译期参数匹配规则 / Compile-time argument rule selected for
- * that conversion
- * @return 返回该转换项最终选中的运行期语义类型 / Returns the runtime semantic type
- * selected for this conversion
- */
+/// 已知参数匹配规则后选择运行期语义类型 / Choose runtime semantic type after argument
+/// rule is known
 [[nodiscard]] consteval FormatType SelectFormatType(const Conversion& conversion,
                                                     FormatArgumentRule rule)
 {
@@ -91,20 +82,12 @@ namespace FieldSelection
   return FormatType::END;
 }
 
-/**
- * @brief 无效的运行期语义类型占位：非 constexpr，在常量求值中调用即编译失败 / Marker for
- * an invalid runtime semantic type: not constexpr, so calling it during constant
- * evaluation fails compilation.
- */
+/// 无效运行期语义类型占位：非 constexpr，常量求值调用即编译失败 / Non-constexpr marker
+/// for invalid pack-kind type
 inline void InvalidPackKindType() noexcept {}
 
-/**
- * @brief 为一个运行期语义类型选择参数打包存储类别 / Chooses the packed storage kind for
- * one runtime semantic type.
- * @param type 运行期语义类型 / Runtime semantic type.
- * @return 返回该运行期类型使用的参数打包存储类别。
- *         Returns the packed storage kind used by that runtime type.
- */
+/// 为运行期语义类型选择参数打包存储类别 / Choose packed storage kind for runtime semantic
+/// type
 [[nodiscard]] consteval FormatPackKind SelectPackKind(FormatType type)
 {
   switch (type)
@@ -155,13 +138,8 @@ inline void InvalidPackKindType() noexcept {}
   return FormatPackKind::U32;
 }
 
-/**
- * @brief 为一个已解析转换选择它消耗的编译期参数匹配规则 / Chooses which compile-time
- * argument rule one parsed conversion consumes.
- * @param conversion 已解析的 printf 转换项 / Parsed printf conversion.
- * @return 返回该转换项消耗的编译期参数匹配规则。
- *         Returns the compile-time argument rule consumed by this conversion.
- */
+/// 为已解析转换选择编译期参数匹配规则 / Choose compile-time argument rule for parsed
+/// conversion
 [[nodiscard]] consteval FormatArgumentRule SelectArgumentRule(
     const Conversion& conversion)
 {
@@ -201,14 +179,7 @@ inline void InvalidPackKindType() noexcept {}
   return FormatArgumentRule::NONE;
 }
 
-/**
- * @brief 在解析后校验与目标相关的格式选择约束 / Validates target-dependent
- * format-selection constraints after parsing.
- * @param conversion 已解析的 printf 转换项 / Parsed printf conversion.
- * @return 当前目标与配置允许该转换时返回 `Error::NONE`；否则返回首个目标相关错误。
- *         Returns `Error::NONE` when the conversion is legal on the current
- *         target/profile, otherwise the first target-dependent error.
- */
+/// 解析后校验目标相关的格式选择约束 / Validate target-dependent constraints after parsing
 [[nodiscard]] consteval Error ValidateConversion(const Conversion& conversion)
 {
   if ((conversion.type == ValueKind::FLOAT_FIXED ||
@@ -229,13 +200,7 @@ inline void InvalidPackKindType() noexcept {}
   return Error::NONE;
 }
 
-/**
- * @brief 为一个已解析 printf 转换构造共享 FormatField 记录 / Builds the shared
- * FormatField record for one parsed printf conversion.
- * @param conversion 已解析的 printf 转换项 / Parsed printf conversion.
- * @return 返回共享编译后端要消费的 `FormatField` 记录。
- *         Returns the shared `FormatField` record consumed by the compile-time backend.
- */
+/// 为已解析 printf 转换构造共享 FormatField / Build shared FormatField for conversion
 [[nodiscard]] consteval FormatField BuildFormatField(const Conversion& conversion)
 {
   auto rule = SelectArgumentRule(conversion);

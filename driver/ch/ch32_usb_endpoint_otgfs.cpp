@@ -35,7 +35,7 @@ volatile uint32_t* Dma(Endpoint::EPNumber ep)
   return &USBFSD->UEP0_DMA + Endpoint::EPNumberToInt8(ep);
 }
 
-/// UEPn 的模式寄存器和位 / Mode register and bits of UEPn
+// UEPn mode register and bits
 struct ModeBits
 {
   volatile uint8_t* reg;
@@ -73,8 +73,7 @@ ModeBits Mode(Endpoint::EPNumber ep)
   }
 }
 
-/// 设 DMA 地址；硬件双缓冲不用 / Set the DMA address; the hardware double buffer is
-/// not used
+// Set DMA address without hardware double-buffering
 void SetDma(Endpoint::EPNumber ep, const void* value)
 {
   *Dma(ep) = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(value));
@@ -85,7 +84,7 @@ void SetDma(Endpoint::EPNumber ep, const void* value)
   }
 }
 
-/// EP0 没有使能位（总是使能）/ EP0 has no enable bits (always enabled)
+// EP0 has no enable bits (always enabled)
 void Enable(Endpoint::EPNumber ep, bool tx, bool on)
 {
   const ModeBits mode = Mode(ep);
@@ -97,16 +96,7 @@ void Enable(Endpoint::EPNumber ep, bool tx, bool on)
   *mode.reg = static_cast<uint8_t>(on ? (*mode.reg | bit) : (*mode.reg & ~bit));
 }
 
-/**
- * @brief SIE 此刻空闲，或总线正在复位 / The SIE is free now, or the bus is in reset
- * @note SIE_FREE 反映整个 SIE：别的端点正在进行的事务也让它为 0（实测）。总线复位期间
- *       SIE_FREE 一直为 0（CH32V208 实测），而复位中不会有事务，所以 MIS_ST.BUS_RESET
- *       也算停稳。
- *       SIE_FREE covers the whole SIE: a transaction of another endpoint in progress also
- *       reads 0 (measured). SIE_FREE stays 0 during a bus reset (measured on a CH32V208)
- *       and no transaction runs during a reset, so MIS_ST.BUS_RESET counts as quiescent
- *       too.
- */
+// SIE_FREE stays 0 during bus reset, so BUS_RESET also counts as quiescent.
 bool SieQuiet()
 {
   return (USBFSD->MIS_ST & (USBFS_UMS_SIE_FREE | USBFS_UMS_BUS_RESET)) != 0U;
@@ -140,8 +130,7 @@ void CH32EndpointOtgFs::InitHardware()
       {
         continue;
       }
-      // 共享块两个方向都把 UEPn_DMA 指向块基址。 / Both directions of a shared block
-      // point UEPn_DMA at the block base.
+      // Both directions of a shared block point UEPn_DMA at the block base.
       SetDma(ep_num, ep->block_dma_base_);
       if (static_cast<Direction>(d) == Direction::IN)
       {
@@ -175,15 +164,14 @@ void CH32EndpointOtgFs::ConfigureHardware(const Config& cfg)
   const EPNumber ep = GetNumber();
   if (!single_direction_ && ep != EPNumber::EP0)
   {
-    // 共享块两个使能保持不变，各方向以 NAK 为闸门。 / A shared block keeps both enables
-    // on; NAK gates each direction.
+    // Shared block keeps both enables on; NAK gates each direction.
     Enable(ep, true, true);
     Enable(ep, false, true);
   }
   if (cfg.direction == Direction::IN)
   {
     SetTxLen(ep, 0U);
-    // DATA0，自动翻转不开。 / DATA0, automatic toggle off.
+    // DATA0, hardware auto-toggle off.
     *TxCtrl(ep) = USBFS_UEP_T_RES_NAK;
     Enable(ep, true, true);
     if (single_direction_)
@@ -250,12 +238,7 @@ ErrorCode CH32EndpointOtgFs::StartHardware(const HwRequest& request, bool in_isr
   transfer_armed_ = 0U;
   transfer_active_ = true;
 
-  // 共享块不能动 UEPn_DMA：硬件的 IN 区固定在基址 +64，改了会把发送区推到 +128，OUT
-  // 也会收进 IN 区。共享端点的数据由 CPU 在槽和这块缓冲之间逐包拷贝。
-  // A shared block must not move UEPn_DMA: the hardware IN area is fixed at base +64,
-  // moving it would transmit from +128 and receive OUT into the IN area. A shared
-  // endpoint's data is copied by the CPU, packet by packet, between the slot and that
-  // buffer.
+  // Keep UEPn_DMA fixed at base for shared blocks (IN is at base+64); CPU copies packets.
   if (!shared)
   {
     SetDma(ep, request.data);
@@ -280,7 +263,7 @@ ErrorCode CH32EndpointOtgFs::StartHardware(const HwRequest& request, bool in_isr
     }
     else
     {
-      // EP0 IN 每次启动翻一次 toggle。 / EP0 IN flips the toggle at every start.
+      // EP0 IN flips software toggle on every start.
       *ctrl = static_cast<uint8_t>(USBFS_UEP_T_RES_ACK | (tog_ ? USBFS_UEP_T_TOG : 0U));
       tog_ = !tog_;
     }
@@ -295,9 +278,7 @@ ErrorCode CH32EndpointOtgFs::StartHardware(const HwRequest& request, bool in_isr
   }
   else
   {
-    // EP0 OUT：数据阶段按 tog_ 交替（SETUP 后 DATA1），状态阶段（长度 0）固定 DATA1。
-    // EP0 OUT: the data stage alternates per tog_ (DATA1 after SETUP); the status stage
-    // (length 0) is always DATA1.
+    // EP0 OUT: data stage alternates per tog_ (DATA1 after SETUP); status stage is DATA1.
     const bool data1 = request.length == 0U || tog_;
     *ctrl = static_cast<uint8_t>(USBFS_UEP_R_RES_ACK | (data1 ? USBFS_UEP_R_TOG : 0U));
   }
@@ -307,8 +288,7 @@ ErrorCode CH32EndpointOtgFs::StartHardware(const HwRequest& request, bool in_isr
 Endpoint::StopOutcome CH32EndpointOtgFs::StopHardware(bool in_isr)
 {
   UNUSED(in_isr);
-  // 停止失败或控制器复位之后，硬件上已没有这个请求。
-  // After a failed stop or a controller reset the request is no longer on the hardware.
+  // Request already retired after failed stop or controller reset.
   if (!transfer_active_)
   {
     return {ErrorCode::ABORTED, 0U};
@@ -317,27 +297,20 @@ Endpoint::StopOutcome CH32EndpointOtgFs::StopHardware(bool in_isr)
   const bool is_in = GetDirection() == Direction::IN;
   const bool is_ep0 = ep == EPNumber::EP0;
 
-  // 1) NAK 从下一个事务起生效；写入时已在线上的事务照常完成。
-  // 1) NAK applies from the next transaction on; one already on the wire completes.
+  // 1) NAK applies from the next transaction; one on the wire completes.
   if (!stopping_)
   {
     SetResponse(is_in ? USBFS_UEP_T_RES_NAK : USBFS_UEP_R_RES_NAK);
   }
 
-  // 2) 线上还有事务就不等：停止未结束。处理 SETUP 期间控制器对所有令牌回 NAK，控制端点
-  //    当场停稳。
-  // 2) A transaction on the wire is not waited for: the stop is pending. During SETUP
-  //    handling the controller NAKs every token, so the control endpoint is quiescent at
-  //    once.
+  // 2) Do not spin on wire traffic; EP0 during SETUP_ACT already NAKs all tokens.
   if (!(is_ep0 && setup_held_) && !SieQuiet())
   {
     BeginPending();
     return {ErrorCode::PENDING, 0U};
   }
 
-  // 3) 收下锁存的本端点完成（令牌 SETUP 不算）；别的端点的留给事件循环，并挂起本线。
-  // 3) Collect a latched completion of this endpoint (a SETUP token never is); another
-  //    endpoint's stays for the event loop, and the line is set pending.
+  // 3) Collect latched completion for this endpoint; pend IRQ if it belongs to another.
   bool mine = false;
   uint8_t int_st = 0U;
   uint16_t rx_len = 0U;
@@ -351,9 +324,7 @@ Endpoint::StopOutcome CH32EndpointOtgFs::StopHardware(bool in_isr)
       mine = (int_st & USBFS_UIS_IS_NAK) == 0U;
       rx_len = USBFSD->RX_LEN;
       USBFSD->INT_FG = USBFS_UIF_TRANSFER;
-      // 这个事件不再经过事件循环：主机 ACK 过的包在这里推进 toggle。
-      // This event no longer goes through the event loop: a packet the host ACKed
-      // advances the toggle here.
+      // Bypassed event loop: advance toggle for ACKed packet here.
       if (mine && (is_in || (int_st & USBFS_UIS_TOG_OK) != 0U))
       {
         AdvanceToggle();
@@ -386,12 +357,8 @@ Endpoint::StopOutcome CH32EndpointOtgFs::SettleStop(const StopEvent& event)
             confirmed};
   }
 
-  // OUT：本端点的完成事件是已应答的整包（实测），必须计入；TOG_OK=0 是主机重发的旧包。
-  // 只计字节数：被停的 OUT 请求以 ABORTED 交付、不借出槽，共享端点的这一包不拷进槽。
-  // OUT: a completion event of this endpoint is a whole acknowledged packet (measured)
-  // and must be counted; TOG_OK=0 is a resend of an old packet. Only the bytes are
-  // counted: a stopped OUT request is delivered ABORTED and lends no slot, so a shared
-  // endpoint's packet is not copied into the slot.
+  // OUT completion is a whole ACKed packet; stopped OUT returns ABORTED without lending
+  // slot.
   bool done = false;
   if (mine && (iso || tog_ok))
   {
@@ -416,13 +383,7 @@ void CH32EndpointOtgFs::BeginPending()
     return;
   }
   stopping_ = true;
-  // NAK 已写下。此刻已经锁存的 SOF（本轮快照里的，或快照之后到的）早于 NAK，不能证明
-  // 停稳：标志留着（它还要报告给设备类），处理到它时本停止跳过一次。恰好这时到来的
-  // SOF 被算进去也只是多等一帧。
-  // The NAK is written. A SOF latched by now (in this round's snapshot or arrived after
-  // it) precedes the NAK and proves nothing: its flag stays (it is still reported to the
-  // device classes) and this stop skips it once when it is handled. A SOF arriving right
-  // now and counted as latched only costs one more frame.
+  // Any SOF already latched precedes the NAK and must be skipped once.
   sof_before_stop_ = (USBFSD->INT_FG & USBFS_UIF_HST_SOF) != 0U;
   ++pending_stops_;
 }
@@ -451,9 +412,7 @@ void CH32EndpointOtgFs::FinishQuietStops(bool in_isr, bool force, bool only_ep0)
   {
     return;
   }
-  // 还有传输事件没处理时不判断：它可能就是被停端点的完成，由事件循环交给 FinishStop。
-  // Nothing is decided while a transfer event waits: it may be the stopped endpoint's
-  // completion, which the event loop hands to FinishStop.
+  // Wait if a transfer event is pending (it may be this endpoint's completion).
   if (!force && (!SieQuiet() || (USBFSD->INT_FG & USBFS_UIF_TRANSFER) != 0U))
   {
     return;
@@ -503,23 +462,10 @@ ErrorCode CH32EndpointOtgFs::ClearStallHardware(bool in_isr)
   UNUSED(in_isr);
   if (GetNumber() == EPNumber::EP0)
   {
-    // 下一个 SETUP 已把 EP0 恢复为 NAK/DATA1；再复位 toggle 会让数据阶段首包变成
-    // DATA0。 / The next SETUP has already restored EP0 to NAK/DATA1; resetting the
-    // toggle again would send the first data packet as DATA0.
+    // Next SETUP already reset EP0 to NAK/DATA1.
     return ErrorCode::OK;
   }
-  // 翻转位回到 DATA0（USB 2.0 9.4.5）。RES 只在 STALL 时改成 NAK：端点没有 STALL 时硬件
-  // 上可能挂着请求（主机对没有 STALL 的端点也会清 HALT，例如 libusb_clear_halt），它的
-  // ACK 原样留着，请求继续等主机。调用者是处理 SETUP 的那一轮（全速控制器一轮一个
-  // 令牌），INT_BUSY 让控制器对其他事务回 NAK，所以这次读改写不会撞上本端点的事务；主机
-  // 只看到它会重试的 NAK。
-  // The toggle returns to DATA0 (USB 2.0 9.4.5). RES becomes NAK only when it is STALL:
-  // an endpoint that is not halted may have a request on the hardware (a host clears the
-  // halt of an endpoint that is not halted too, e.g. libusb_clear_halt); its ACK stays
-  // and the request goes on waiting for the host. The caller is the round that handles
-  // the SETUP (the full-speed controller has one token per round), and INT_BUSY makes
-  // the controller NAK other transactions, so this read-modify-write cannot meet a
-  // transaction of this endpoint; the host sees only NAKs, which it retries.
+  // Reset toggle to DATA0 (USB 2.0 9.4.5); only clear RES to NAK if currently STALL.
   if (GetDirection() == Direction::IN)
   {
     volatile uint8_t* ctrl = TxCtrl(GetNumber());
@@ -547,17 +493,8 @@ ErrorCode CH32EndpointOtgFs::ClearStallHardware(bool in_isr)
 
 Endpoint::HwLimits CH32EndpointOtgFs::HardwareLimits(Direction direction, Type type) const
 {
-  // 手册表 23-4（p.359）：只有 EP3 单向等时可超过 64 字节（1023），其余最大 64；EP0
-  // 64（p.355）。控制和等时一次请求一包；共享块 OUT 槽只有 64 字节、每包完成，也是一包；
-  // 其余由软件逐包推进，包数不限。
-  // Manual table 23-4 (p.359): only a single-direction isochronous EP3 goes above 64
-  // bytes (1023), everything else is 64 at most; EP0 is 64 (p.355). Control and
-  // isochronous carry one packet per request; a shared OUT slot has 64 bytes and
-  // completes per packet, so one packet too; the rest advances packet by packet in
-  // software, with no packet limit.
-  // 单向端点和 EP0 由硬件直接读写槽；共享端点的槽只由 CPU 拷贝访问。
-  // The hardware reads and writes the slot of a single-direction endpoint and of EP0; a
-  // shared endpoint's slot is accessed by the CPU copy only.
+  // Manual table 23-4 (p.359): only single-dir iso EP3 exceeds 64 B (1023 B); EP0 is 64 B
+  // (p.355).
   const bool direct = single_direction_ || GetNumber() == EPNumber::EP0;
   if (type == Type::CONTROL)
   {
@@ -577,9 +514,7 @@ Endpoint::HwLimits CH32EndpointOtgFs::HardwareLimits(Direction direction, Type t
 
 void CH32EndpointOtgFs::AdvanceToggle()
 {
-  // 等时固定 DATA0。EP0 的相位由 StartHardware 每次整字节写入，这里翻的位不起作用。
-  // Isochronous stays DATA0. EP0's phase is written whole by every StartHardware, so the
-  // bit flipped here has no effect on it.
+  // Isochronous stays DATA0; EP0 phase is written whole on every StartHardware.
   if (GetConfig().type == Type::ISOCHRONOUS)
   {
     return;
@@ -598,12 +533,8 @@ void CH32EndpointOtgFs::AdvanceToggle()
 
 void CH32EndpointOtgFs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
 {
-  // 发送完成事件是主机 ACK 过的包，TOG_OK 的接收事件是硬件应答过的新包：主机已推进它的
-  // 相位，软件跟着翻，没有请求在途时也翻。TOG_OK=0 是主机重发的旧包，不翻。
-  // A transmit completion event is a packet the host ACKed, and a receive event with
-  // TOG_OK is a new packet the hardware acknowledged: the host has advanced its phase and
-  // software follows, also with no request in flight. TOG_OK=0 is a resend of an old
-  // packet and does not flip.
+  // Advance toggle on ACKed IN or TOG_OK OUT even with no request in flight; ignore
+  // TOG_OK=0 resend.
   if (GetDirection() == Direction::IN || tog_ok)
   {
     AdvanceToggle();
@@ -614,9 +545,7 @@ void CH32EndpointOtgFs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
   }
   if (stopping_)
   {
-    // 停止未结束时到来的本端点完成：线上的那个事务结束了，停止随之结束。
-    // A completion of this endpoint while its stop is pending: the transaction on the
-    // wire has ended, and so does the stop.
+    // Completion while stop is pending ends the stop.
     FinishStop(in_isr, {true, size, tog_ok});
     return;
   }
@@ -636,11 +565,7 @@ void CH32EndpointOtgFs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
       }
       else
       {
-        // 共享块的 IN 区固定在基址 +64、只有一个 64 字节槽：包长小于 64 时请求可有多包，
-        // 下一包先挪到 IN 区开头。
-        // A shared block's IN area is fixed at base +64 with one 64-byte slot: with a
-        // packet below 64 a request can span packets, and the next one moves to the
-        // start of the IN area first.
+        // Shared block IN area is fixed at base+64; move next packet there.
         std::memmove(block_dma_base_ + SHARED_BLOCK_HALF, transfer_cursor_, chunk);
       }
       SetTxLen(ep, chunk);
@@ -659,18 +584,14 @@ void CH32EndpointOtgFs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
 
   if (!iso && !tog_ok)
   {
-    // toggle 不符：主机重发了已收下的包。丢掉它，原样重新挂接收。
-    // Toggle mismatch: the host resent a packet already taken. Drop it and arm the
-    // receive again as it was.
+    // Toggle mismatch (host resend): drop and re-arm.
     SetResponse(USBFS_UEP_R_RES_ACK);
     return;
   }
 
   if (!is_ep0 && single_direction_ && !iso)
   {
-    // 单向：DMA 逐包推进，收满或短包时整个请求完成一次。
-    // Single direction: the DMA advances per packet and the request completes once when
-    // full or on a short packet.
+    // Single direction: DMA advances per packet; complete once when full or short.
     transfer_accumulated_ += size;
     if (transfer_accumulated_ < transfer_requested_ &&
         size == GetConfig().max_packet_size)
@@ -685,16 +606,11 @@ void CH32EndpointOtgFs::TransferComplete(bool in_isr, size_t size, bool tog_ok)
     return;
   }
 
-  // 共享块、EP0 和等时：每包完成。回到 NAK：标志清掉后 INT_BUSY 不再挡事务，下一个接收
-  // 要等核心来挂，其间到达的包会被硬件应答而没人收。
-  // Shared block, EP0 and isochronous: one completion per packet. Back to NAK: once the
-  // flag is cleared INT_BUSY holds nothing off, and the next receive waits for the core;
-  // a packet arriving in between would be acknowledged and taken by nobody.
+  // Shared/EP0/iso: complete per packet and return to NAK so next RX waits for core.
   SetResponse(USBFS_UEP_R_RES_NAK);
   if (!single_direction_ && !is_ep0)
   {
-    // 共享端点：包在后端的缓冲里，拷进槽。
-    // Shared endpoint: the packet is in the backend's buffer and is copied into the slot.
+    // Shared endpoint: copy packet from backend buffer into slot.
     size = size > transfer_requested_ ? transfer_requested_ : size;
     if (size != 0U)
     {

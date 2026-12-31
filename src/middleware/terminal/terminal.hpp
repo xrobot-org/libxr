@@ -273,25 +273,16 @@ class Terminal
   bool bound_stdio_ = false;  ///< 构造时是否绑定了全局 STDIO 写流 / Bound global STDIO
                               ///< write stream at init
 
-  /**
-   * @brief 行编辑、显示与历史记录实现 / Line editing, display, and command history.
-   */
+  /// 行编辑、显示与历史记录实现 / Line editing, display, and command history.
 #include "display.hpp"
 
-  /**
-   * @brief 路径解析、命令执行与补全实现
-   *        / Path parsing, command execution, and completion.
-   */
+  /// 路径解析、命令执行与补全实现 / Path parsing, command execution, and completion.
 #include "command.hpp"
 
-  /**
-   * @brief 输入与控制字符解析实现 / Input and control-character parsing.
-   */
+  /// 输入与控制字符解析实现 / Input and control-character parsing.
 #include "input.hpp"
 
-  /**
-   * @brief 线程与轮询入口实现 / Thread and polling entry point implementations.
-   */
+  /// 线程与轮询入口实现 / Thread and polling entry point implementations.
 #include "driver.hpp"
 };
 

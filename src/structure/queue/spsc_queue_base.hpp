@@ -9,88 +9,40 @@
 namespace LibXR
 {
 /**
- * @class SPSCQueueBase
- * @brief 单生产者单消费者字节队列内核 / Single-producer single-consumer byte-queue core
- *
- * 这个内核只负责 SPSC ring 的索引推进、容量判断与原始字节存储，不包含多消费者
- * 抢占逻辑，也不暴露任何 CAS 路径。上层 `SPSCQueue<Data>` 只负责把具体类型
- * `Data` 映射到这些字节槽位。
- *
- * This core contains only the SPSC ring progression, capacity checks, and raw
- * byte storage. It does not include any multi-consumer claiming logic or expose
- * any CAS-based path. The upper `SPSCQueue<Data>` wrapper is responsible only
- * for mapping the concrete `Data` type onto these byte slots.
+ * @brief 单生产者单消费者无类型字节队列内核（无 CAS） / Typeless SPSC byte-queue core
+ *        (no CAS)
  */
 class alignas(LibXR::CONCURRENCY_ALIGNMENT) SPSCQueueBase
 {
  public:
-  using IndexType = size_t;  ///< 环形缓冲区索引类型 / Ring-buffer index type.
+  using IndexType = size_t;  ///< 环形缓冲区索引类型 / Ring-buffer index type
 
-  /**
-   * @brief 构造 SPSC 字节队列内核 / Construct the SPSC byte-queue core
-   * @param element_size 单个 payload 的字节数 / Byte size of one payload
-   * @param capacity 队列容量 / Queue capacity
-   */
+  /// @brief 构造 SPSC 字节队列内核 / Construct SPSC byte-queue core
   SPSCQueueBase(size_t element_size, size_t capacity);
 
   /**
-   * @brief 构造 SPSC 字节队列内核并指定元素对齐 / Construct the SPSC byte-queue core
-   *        with explicit element alignment
-   * @param element_size 单个 payload 的字节数 / Byte size of one payload
-   * @param element_align 单个 payload 的对齐要求（须为 2 的幂且不超过
-   *        `alignof(std::max_align_t)`）/ Alignment requirement of one payload (must be a
-   *        power of two and at most `alignof(std::max_align_t)`)
-   * @param capacity 队列容量 / Queue capacity
+   * @brief 构造 SPSC 字节队列内核并指定对齐（须为 2 的幂且 `<= alignof(max_align_t)`）
+   *        / Construct SPSC core with alignment (power of 2, `<= alignof(max_align_t)`)
    */
   SPSCQueueBase(size_t element_size, size_t element_align, size_t capacity);
 
-  /**
-   * @brief 析构 SPSC 字节队列内核 / Destroy the SPSC byte-queue core
-   */
+  /// @brief 析构 SPSC 字节队列内核 / Destroy SPSC byte-queue core
   ~SPSCQueueBase();
 
-  /**
-   * @brief 按字节入队一个 payload / Enqueue one payload by bytes
-   * @param value 指向待入队 payload 的指针 / Pointer to the payload to enqueue
-   * @return 成功返回 `ErrorCode::OK`；队列满返回 `ErrorCode::FULL`；空指针返回
-   *         `ErrorCode::PTR_NULL`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::FULL` when
-   *         the queue is full; returns `ErrorCode::PTR_NULL` when `value` is null
-   */
+  /// @brief 按字节入队一个 payload，返回 `OK`/`FULL`/`PTR_NULL` / Push one payload,
+  /// returns `OK`/`FULL`/`PTR_NULL`
   ErrorCode PushBytes(const void* value);
 
-  /**
-   * @brief 按字节出队一个 payload；传空指针时仅丢弃队头元素
-   *        / Dequeue one payload by bytes; pass null to discard the front item only
-   * @param value 用于接收 payload 的缓冲区；传 `nullptr` 时仅丢弃
-   *        / Buffer that receives the payload; pass `nullptr` to discard only
-   * @return 成功返回 `ErrorCode::OK`；队列空返回 `ErrorCode::EMPTY`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::EMPTY` when
-   *         the queue is empty
-   */
+  /// @brief 按字节出队一个 payload（`nullptr` 时仅丢弃），返回 `OK`/`EMPTY` / Pop one
+  /// payload (`nullptr` discards), returns `OK`/`EMPTY`
   ErrorCode PopBytes(void* value = nullptr);
 
-  /**
-   * @brief 按字节查看一个队头 payload 但不出队 / Peek one front payload by bytes without
-   *        dequeuing it
-   * @param value 用于接收 payload 的缓冲区 / Buffer that receives the payload
-   * @return 成功返回 `ErrorCode::OK`；队列空返回 `ErrorCode::EMPTY`；空指针返回
-   *         `ErrorCode::PTR_NULL`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::EMPTY` when
-   *         the queue is empty; returns `ErrorCode::PTR_NULL` when `value` is null
-   */
+  /// @brief 查看队头 payload 但不出队，返回 `OK`/`EMPTY`/`PTR_NULL` / Peek front
+  /// payload without popping, returns `OK`/`EMPTY`/`PTR_NULL`
   ErrorCode PeekBytes(void* value);
 
-  /**
-   * @brief 按字节批量入队多个 payload / Enqueue multiple payloads by bytes
-   * @param data 指向 payload 数组的字节指针 / Byte pointer to the payload array
-   * @param count payload 个数 / Number of payloads
-   * @return 成功返回 `ErrorCode::OK`；队列满返回 `ErrorCode::FULL`；
-   *         `count` 不为 0 且 `data` 为空时返回 `ErrorCode::PTR_NULL`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::FULL` when the queue
-   *         is full; returns `ErrorCode::PTR_NULL` when `data` is null and `count`
-   *         is not 0
-   */
+  /// @brief 批量入队多个 payload，返回 `OK`/`FULL`/`PTR_NULL` / Batch-push payloads,
+  /// returns `OK`/`FULL`/`PTR_NULL`
   ErrorCode PushBatchBytes(const void* data, size_t count);
 
   /**
@@ -141,15 +93,8 @@ class alignas(LibXR::CONCURRENCY_ALIGNMENT) SPSCQueueBase
     return produced;
   }
 
-  /**
-   * @brief 按字节批量出队多个 payload / Dequeue multiple payloads by bytes
-   * @param data 用于接收 payload 的字节缓冲区；传 `nullptr` 时仅丢弃
-   *        / Byte buffer receiving payloads; pass `nullptr` to discard only
-   * @param count payload 个数 / Number of payloads
-   * @return 成功返回 `ErrorCode::OK`；元素不足返回 `ErrorCode::EMPTY`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::EMPTY` when
-   *         there are not enough payloads available
-   */
+  /// @brief 批量出队多个 payload（`nullptr` 仅丢弃），返回 `OK`/`EMPTY` / Batch-pop
+  /// payloads (`nullptr` discards), returns `OK`/`EMPTY`
   ErrorCode PopBatchBytes(void* data, size_t count);
 
   /**
@@ -200,49 +145,24 @@ class alignas(LibXR::CONCURRENCY_ALIGNMENT) SPSCQueueBase
     return accepted;
   }
 
-  /**
-   * @brief 按字节批量查看多个 payload 但不出队
-   *        / Peek multiple payloads by bytes without dequeuing them
-   * @param data 用于接收 payload 的字节缓冲区 / Byte buffer receiving payloads
-   * @param count payload 个数 / Number of payloads
-   * @return 成功返回 `ErrorCode::OK`；元素不足返回 `ErrorCode::EMPTY`；
-   *         `count` 不为 0 且 `data` 为空时返回 `ErrorCode::PTR_NULL`
-   *         Returns `ErrorCode::OK` on success; returns `ErrorCode::EMPTY` when there are
-   *         not enough payloads available; returns `ErrorCode::PTR_NULL` when `data` is
-   *         null and `count` is not 0
-   */
+  /// @brief 批量查看多个 payload 但不出队，返回 `OK`/`EMPTY`/`PTR_NULL` / Batch-peek
+  /// payloads without popping, returns `OK`/`EMPTY`/`PTR_NULL`
   ErrorCode PeekBatchBytes(void* data, size_t count);
 
   /**
-   * @brief 从 consumer 侧丢弃当前可见的全部 payload / Discard all currently available
-   *        payloads from the consumer side
-   *
-   * 本方法读取 producer 已发布的 tail 快照，并将 consumer head 推进到该位置；不会
-   * 写入 tail，因此单个 producer 可以继续运行。与该快照并发发布的 payload 可能被
-   * 丢弃，也可能保留。
-   *
-   * This method snapshots the producer-published tail and advances the consumer
-   * head to it. It never writes tail, so the single producer may continue.
-   * Payloads published concurrently with the snapshot may be discarded or retained.
+   * @brief 从 consumer 侧丢弃当前可见全部 payload（只写 head，producer 可继续运行） /
+   *        Discard all currently visible payloads from consumer side (producer may
+   *        continue)
    */
   void Reset();
 
-  /**
-   * @brief 获取当前已用元素数 / Get the current element count
-   * @return 当前元素个数 / Current number of stored payloads
-   */
+  /// @brief 获取当前已用元素数 / Get current element count
   [[nodiscard]] size_t Size() const;
 
-  /**
-   * @brief 获取剩余空槽数 / Get the current free-slot count
-   * @return 当前空槽个数 / Current number of free slots
-   */
+  /// @brief 获取剩余空槽数 / Get current free-slot count
   [[nodiscard]] size_t EmptySize() const;
 
-  /**
-   * @brief 获取队列最大容量 / Get the maximum queue capacity
-   * @return 队列容量 / Queue capacity
-   */
+  /// @brief 获取队列最大容量 / Get maximum queue capacity
   [[nodiscard]] size_t MaxSize() const { return capacity_; }
 
  private:

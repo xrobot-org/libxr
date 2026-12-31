@@ -646,9 +646,6 @@ void CH32UART::TxDmaIRQHandler()
   }
 }
 
-/**
- * @brief 清除接收 DMA 中断标志并通知后端 / Clear RX DMA flags and notify the backend.
- */
 void CH32UART::RxDmaIRQHandler()
 {
   bool has_rx = false;

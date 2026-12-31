@@ -1,33 +1,19 @@
 #pragma once
 
-/**
- * @brief printf 降级阶段共享的描述表与策略辅助函数 / Shared descriptor-table and policy
- * helpers for printf lowering
- */
+/// printf 降级共享的描述表与策略辅助 / Shared descriptor-table and policy helpers
 namespace SourceSyntax
 {
 namespace FieldSelection
 {
 
-/**
- * @brief 将一个归一化长度标签转换为描述表索引 / Converts one normalized length tag to its
- * descriptor-table index.
- * @param length 归一化后的 printf 长度标签 / Normalized printf length tag.
- * @return 返回该长度标签对应的描述表索引。
- *         Returns the descriptor-table index for that length.
- */
+/// 将归一化长度标签转换为描述表索引 / Convert normalized length tag to descriptor-table
+/// index
 [[nodiscard]] constexpr size_t LengthIndex(Length length)
 {
   return static_cast<size_t>(length);
 }
 
-/**
- * @brief 判断某个前端语义族是否应使用无符号存储与匹配规则 / Returns whether one frontend
- * semantic family should use unsigned storage/rules.
- * @param type 前端语义族 / Frontend semantic family.
- * @return 应使用无符号存储与匹配规则时返回 `true`，否则返回 `false`。
- *         Returns `true` when unsigned storage/rules should be used, otherwise `false`.
- */
+/// 判断语义族是否使用无符号存储与规则 / Return whether family uses unsigned storage/rules
 [[nodiscard]] constexpr bool IsUnsignedType(ValueKind type)
 {
   switch (type)
@@ -43,13 +29,7 @@ namespace FieldSelection
   }
 }
 
-/**
- * @brief 在描述表中查找一个源级转换字符 / Looks up one source conversion character in the
- * descriptor table.
- * @param token 源级转换字符 / Source conversion character.
- * @return 返回匹配的描述项；找不到时返回空描述项。
- *         Returns the matching descriptor, or an empty one when not found.
- */
+/// 在描述表中查找源级转换字符 / Look up source conversion character in descriptor table
 [[nodiscard]] consteval SpecifierDescriptor LookupSpecifier(char token)
 {
   for (const auto& descriptor : SPECIFIERS)
@@ -63,14 +43,8 @@ namespace FieldSelection
   return {};
 }
 
-/**
- * @brief 判断某个说明符家族在当前功能开关下是否启用 / Return whether one specifier family
- * is enabled under the current feature gates
- * @param gate 待检查的功能开关类别 / Feature-switch family to test
- * @param length 已解析的归一化长度修饰符 / Parsed normalized length modifier
- * @return 该说明符家族在当前配置下启用时返回 `true`，否则返回 `false` / Returns `true`
- * when the selected family is enabled, otherwise `false`
- */
+/// 判断说明符家族在当前功能开关下是否启用 / Return whether specifier family is enabled
+/// under feature gates
 [[nodiscard]] constexpr bool TypeEnabled(FeatureGate gate, Length length)
 {
   switch (gate)
@@ -97,15 +71,8 @@ namespace FieldSelection
   return false;
 }
 
-/**
- * @brief 判断某个长度修饰符对当前说明符家族是否合法 / Returns whether one parsed length
- * modifier is legal for the selected specifier family.
- * @param policy 描述项选中的长度策略族 / Length-policy family selected by the descriptor.
- * @param length 已解析的归一化长度修饰符 / Parsed normalized length modifier.
- * @return 当前长度对该策略合法时返回 `true`，否则返回 `false`。
- *         Returns `true` when this length is legal for the selected policy, otherwise
- *         `false`.
- */
+/// 判断长度修饰符对当前说明符家族是否合法 / Return whether length modifier is legal for
+/// specifier family
 [[nodiscard]] constexpr bool LengthAllowed(LengthPolicy policy, Length length)
 {
   switch (policy)
@@ -121,27 +88,16 @@ namespace FieldSelection
   return false;
 }
 
-/**
- * @brief 返回某个归一化长度索引选中的参数匹配规则 / Return the argument rule selected by
- * one normalized length index
- * @param rules 按长度索引的规则表 / Length-indexed rule table
- * @param length 已解析的归一化长度修饰符 / Parsed normalized length modifier
- * @return 返回选中的编译期参数匹配规则 / Returns the selected compile-time argument rule
- */
+/// 返回归一化长度索引选中的参数匹配规则 / Return argument rule selected by normalized
+/// length index
 [[nodiscard]] constexpr FormatArgumentRule RuleFromTable(
     const std::array<FormatArgumentRule, LENGTH_RULE_COUNT>& rules, Length length)
 {
   return rules[LengthIndex(length)];
 }
 
-/**
- * @brief 判断某个参数规则在当前目标上是否需要 64 位打包存储 / Returns whether one
- * argument rule requires 64-bit packed storage on this target.
- * @param rule 编译期参数匹配规则 / Compile-time argument rule.
- * @return 该规则在当前目标上需要 64 位打包存储时返回 `true`，否则返回 `false`。
- *         Returns `true` when this rule requires 64-bit packed storage on the current
- *         target, otherwise `false`.
- */
+/// 判断参数规则在当前目标上是否需要 64 位打包存储 / Return whether rule requires 64-bit
+/// packed storage
 [[nodiscard]] consteval bool RuleUses64BitStorage(FormatArgumentRule rule)
 {
   switch (rule)
@@ -171,13 +127,7 @@ namespace FieldSelection
   }
 }
 
-/**
- * @brief 判断普通 printf 浮点转换是否降为 double 存储 / Returns whether ordinary printf
- * float conversions lower to double storage.
- * @return 普通 printf 浮点转换降为 double 存储时返回 `true`，否则返回 `false`。
- *         Returns `true` when ordinary printf float conversions lower to double-backed
- *         storage, otherwise `false`.
- */
+/// 判断 printf 浮点转换是否降为 double 存储 / Return whether float lowers to double
 [[nodiscard]] constexpr bool UsesDoubleFloatStorage()
 {
   return Config::ENABLE_FLOAT_DOUBLE;

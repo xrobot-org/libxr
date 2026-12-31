@@ -23,7 +23,6 @@ constexpr uint8_t OTG_FS_ENDPOINTS = USB_OTG_FS_MAX_IN_ENDPOINTS;
 #elif defined(STM32H7)
 constexpr uint8_t OTG_FS_ENDPOINTS = 9;
 #elif defined(STM32F1)
-// F105/F107：EP0 加 3 个 IN、3 个 OUT 端点（RM0008 "OTG_FS main features"）。
 // F105/F107: EP0 plus 3 IN and 3 OUT endpoints (RM0008 "OTG_FS main features").
 constexpr uint8_t OTG_FS_ENDPOINTS = 4;
 #else
@@ -79,29 +78,18 @@ constexpr size_t OTG_HS2_FIFO = 4096;
 #endif
 
 constexpr uint32_t PKTCNT_POS = 19U;
-// DIEPTSIZ 的 MULCNT 字段（位 30:29）；器件头文件里的名字不统一（MULCNT、MCNT）。
-// MULCNT field of DIEPTSIZ (bits 30:29); the device headers name it differently.
+// DIEPTSIZ.MULCNT field (bits 30:29); device headers vary in naming.
 constexpr uint32_t MULCNT_POS = 29U;
-// EP0 OUT 可接收的连续 SETUP 包数。
-// Back-to-back SETUP packets EP0 OUT accepts.
 constexpr uint32_t SETUP_COUNT = 3U;
 constexpr size_t SETUP_SIZE = 8U;
 constexpr size_t EP0_DMA_SIZE = 64U;
-// 一次请求的上限：PKTCNT 10 位；XFRSIZ 19 位，OUT 要按字对齐，取 524287 向下的 4 的倍数。
-// Limits of one request: PKTCNT has 10 bits; XFRSIZ has 19 bits and OUT sizes are word
-// aligned, so the multiple of 4 below 524287.
+// Request limits: 10-bit PKTCNT, 19-bit word-aligned XFRSIZ.
 constexpr size_t MAX_PACKETS = 1023U;
 constexpr size_t MAX_BYTES = 524284U;
-// INEPNE 之外的全部 DIEPINT 事件位；INEPNE 由 IN 停止自己管理。
-// Every DIEPINT event bit except INEPNE; the IN stop manages INEPNE itself.
+// Every DIEPINT bit except INEPNE (managed by IN stop).
 constexpr uint32_t DIEPINT_ALL_BUT_NAK_EFFECTIVE = 0xFB7FU & ~USB_OTG_DIEPINT_INEPNE;
 
-// 写 0 到 EPENA、EPDIS、SODDFRM、SD0PID_SEVNFRM、SNAK、CNAK 均无效果；读改写回
-// EPENA=1 会破坏 IN TX FIFO 状态（STM32H723
-// 实测）。统一清掉这些一次写位，仅保留配置与状态位。 Writing 0 to EPENA, EPDIS, SODDFRM,
-// SD0PID_SEVNFRM, SNAK, and CNAK is a no-op; reading-modifying-writing EPENA=1 back
-// corrupts IN TX FIFO state (STM32H723 measured). Clear all write-1 action bits in every
-// read-modify-write, preserving config and status bits.
+// Clear write-1 action bits in RMW; writing EPENA=1 back corrupts IN TX FIFO state.
 constexpr uint32_t DXEPCTL_KEEP =
     ~(USB_OTG_DIEPCTL_EPENA | USB_OTG_DIEPCTL_EPDIS | USB_OTG_DIEPCTL_SODDFRM |
       USB_OTG_DIEPCTL_SD0PID_SEVNFRM | USB_OTG_DIEPCTL_SNAK | USB_OTG_DIEPCTL_CNAK);
@@ -125,7 +113,7 @@ uint32_t Address(const void* pointer)
   return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pointer));
 }
 
-/// DIEPCTL0 的 MPSIZ 编码：64、32、16 和 8 字节 / MPSIZ code of DIEPCTL0
+// DIEPCTL0 MPSIZ encoding: 64, 32, 16, 8 bytes.
 uint32_t Ep0SizeCode(uint32_t packet)
 {
   return packet >= 64U ? 0U : packet >= 32U ? 1U : packet >= 16U ? 2U : 3U;
@@ -133,18 +121,12 @@ uint32_t Ep0SizeCode(uint32_t packet)
 
 uint32_t EndpointType(Endpoint::Type type) { return static_cast<uint32_t>(type) << 18U; }
 
-/// 当前帧号是否为奇数 / Whether the current frame number is odd
 bool OddFrame(USB_OTG_DeviceTypeDef* device)
 {
   return (((device->DSTS & USB_OTG_DSTS_FNSOF) >> USB_OTG_DSTS_FNSOF_Pos) & 1U) != 0U;
 }
 
-/**
- * @brief 读寄存器直到 done 成立，最多 HANDSHAKE_SPINS 次 / Read registers until done
- *        holds, HANDSHAKE_SPINS times at most
- * @note 只用于与总线无关的握手。
- *       Bus-independent handshakes only.
- */
+// Poll bus-independent register handshake up to HANDSHAKE_SPINS times.
 template <typename Done>
 bool Spin(Done done)
 {
@@ -174,13 +156,8 @@ STM32OtgController::STM32OtgController(
           rx_ep_cfgs.size() <= endpoint_count && tx_ep_cfgs.size() > 0 &&
           tx_ep_cfgs.size() <= endpoint_count);
   REQUIRE(rx_fifo_size % 4U == 0U && 64U * rx_ep_cfgs.size() <= rx_fifo_size);
-  // RX FIFO 除了一个最大包及其状态字，还要容纳 SETUP（5 × 控制端点数 + 8）、每个 OUT
-  // 端点的传输完成状态（2 × OUT 端点数，含 EP0）和全局 OUT NAK（1），单位为 32 位字
-  // （RM0090 "FIFO RAM allocation"，设备模式）。剩下的才是一个 OUT 包能用的空间。
-  // Besides one largest packet and its status word the RX FIFO holds the SETUP packets
-  // (5 x control endpoints + 8), the transfer-complete status of every OUT endpoint (2 x
-  // OUT endpoints, EP0 included) and the global OUT NAK (1), in 32-bit words (RM0090
-  // "FIFO RAM allocation", device mode). What is left is the room of one OUT packet.
+  // Reserve RX FIFO overhead for SETUPs, OUT transfer-complete entries, and global OUT
+  // NAK (RM0090 "FIFO RAM allocation", device mode).
   const size_t rx_overhead = (5U + 8U + 1U + 2U * rx_ep_cfgs.size() + 1U) * 4U;
   REQUIRE(rx_fifo_size > rx_overhead);
   rx_packet_limit_ = rx_fifo_size - rx_overhead;
@@ -188,13 +165,11 @@ STM32OtgController::STM32OtgController(
                       hw.ep0_dma_buffer.size_ >= EP0_DMA_SIZE &&
                       Address(hw.ep0_dma_buffer.addr_) % 32U == 0U));
 
-  // 时钟、引脚和 NVIC 由 CubeMX 的 HAL_PCD_MspInit 配置。
-  // Clocks, pins and NVIC come from CubeMX's HAL_PCD_MspInit.
+  // Clocks, pins, and NVIC come from CubeMX HAL_PCD_MspInit.
   (void)Detail::STM32USBMspInit(*core_);
   STM32USBRequireWrap();
 
-  // 与 HAL_PCD_Init() 相同的 core 初始化，但不使用句柄。
-  // The same core initialization as HAL_PCD_Init(), without the handle.
+  // Initialize core directly without a PCD handle.
   core_->GAHBCFG &= ~USB_OTG_GAHBCFG_GINT;
   USB_OTG_CfgTypeDef cfg = {};
   cfg.dev_endpoints = endpoint_count_;
@@ -229,8 +204,7 @@ STM32OtgController::STM32OtgController(
   cfg.vbus_sensing_enable = hw.vbus_sensing ? 1U : 0U;
   const HAL_StatusTypeDef core_init_result = USB_CoreInit(core_, cfg);
   REQUIRE(core_init_result == HAL_OK);
-  // GSNPSID 紧跟在 CID 之后（偏移 0x40）；器件头文件没有这个成员，HAL 也这样读。
-  // GSNPSID follows CID (offset 0x40); the device headers lack it, HAL reads it so too.
+  // GSNPSID sits at CID + 0x04 (not named in CMSIS headers).
   core_id_ = *(reinterpret_cast<const volatile uint32_t*>(&core_->CID) + 1U);
   const HAL_StatusTypeDef mode_result = USB_SetCurrentMode(core_, USB_DEVICE_MODE);
   REQUIRE(mode_result == HAL_OK);
@@ -282,9 +256,7 @@ STM32OtgController::STM32OtgController(
 
 void STM32OtgController::ProgramFifos(size_t rx_fifo_size)
 {
-  // FIFO RAM：先 RX，再 TX0 及各 IN 端点的 TX FIFO（IN 端点 n 使用 TX FIFO n）。
-  // FIFO RAM: RX first, then TX0 and the TX FIFO of each IN endpoint (IN endpoint n
-  // uses TX FIFO n).
+  // Layout: RX FIFO first, then TX0..TXn.
   const uint32_t rx_words = static_cast<uint32_t>(rx_fifo_size / 4U);
   core_->GRXFSIZ = rx_words;
   uint32_t offset = rx_words;
@@ -332,8 +304,7 @@ volatile uint32_t& STM32OtgController::Fifo(uint8_t num) const
 void STM32OtgController::ArmSetup()
 {
   auto* out0 = OutEp(0);
-  // 较新的 core 在 EP0 OUT 仍使能时不得重新配置（与 HAL 一致）。
-  // Newer cores must not be reprogrammed while EP0 OUT is still enabled (as HAL does).
+  // Newer cores must not reprogram EP0 OUT while EPENA is set (as in HAL).
   if (core_id_ > USB_OTG_CORE_ID_300A && (out0->DOEPCTL & USB_OTG_DOEPCTL_EPENA) != 0U)
   {
     return;
@@ -349,9 +320,7 @@ void STM32OtgController::ArmSetup()
 
 void STM32OtgController::DrainRxFifo()
 {
-  // 有界：每次最多处理这么多条状态项；其余由电平中断或停止的下一次循环带出。
-  // Bounded: at most this many status entries per call; the level interrupt or the next
-  // turn of a stop's loop brings the rest.
+  // Bounded to 16 entries per call; remaining entries stay for IRQ/next loop.
   for (unsigned i = 0; i < 16U && (core_->GINTSTS & USB_OTG_GINTSTS_RXFLVL) != 0U; ++i)
   {
     const uint32_t entry = core_->GRXSTSP;
@@ -364,8 +333,7 @@ void STM32OtgController::DrainRxFifo()
     }
     else
     {
-      // SETUP 拷进 setup_；其他数据（没有端点对象）丢弃。
-      // A SETUP goes into rx_setup_; other data (no endpoint object) is dropped.
+      // Copy SETUP into rx_setup_; drop entries for unbound endpoints.
       if (kind == STS_SETUP_UPDT)
       {
         setup_pending_ = true;
@@ -384,11 +352,7 @@ void STM32OtgController::DrainRxFifo()
 
 void STM32OtgController::RequestGlobalOutNak()
 {
-  // 没有 OUT 停止在等而 GONAKEFF 仍置位：是上一次全局 OUT NAK 留下的（撤销还没生效，或
-  // FIFO 模式下撤销之后才弹出那一次的状态项）。
-  // GONAKEFF still set with no OUT stop waiting is left from the previous global OUT NAK
-  // (its withdrawal has not taken effect yet, or in FIFO mode its status entry was popped
-  // after the withdrawal).
+  // Clear leftover GONAKEFF from a prior global OUT NAK before asserting SGONAK.
   auto* core = core_;
   if ((core->GINTSTS & USB_OTG_GINTSTS_BOUTNAKEFF) != 0U)
   {
@@ -400,11 +364,7 @@ void STM32OtgController::RequestGlobalOutNak()
 
 bool STM32OtgController::SetupLatched() const
 {
-  // STUP 要到主机的下一个令牌才置位（STM32H723 实测晚 0.7~1.1 ms），所以还要看更早
-  // 出现的标志：STPKTRX，以及 FIFO 模式下已弹出或还在 RX FIFO 队首的 SETUP。
-  // STUP is set only at the host's next token (0.7 to 1.1 ms later, measured on an
-  // STM32H723), so the earlier indications count too: STPKTRX and, in FIFO mode, a SETUP
-  // already popped or still at the head of the RX FIFO.
+  // STUP sets only on the host's next token; check earlier STPKTRX and RX FIFO head too.
   if (setup_pending_ ||
       (OutEp(0)->DOEPINT & (USB_OTG_DOEPINT_STUP | USB_OTG_DOEPINT_STPKTRX)) != 0U)
   {
@@ -510,10 +470,7 @@ bool STM32USBOtgDevice::PendInterrupt()
 
 void STM32USBOtgDevice::SetAddress(uint8_t address, AddressStage stage)
 {
-  // core 在状态阶段之前采用新地址（RM0090 "Endpoint initialization on SetAddress
-  // command"）。
-  // The core takes the new address before the status stage (RM0090 "Endpoint
-  // initialization on SetAddress command").
+  // Core adopts the new address before status stage (RM0090 SetAddress command).
   if (stage == AddressStage::BEFORE_STATUS)
   {
     Device()->DCFG =
@@ -528,14 +485,8 @@ bool STM32USBOtgDevice::HaltHardware()
 {
   (void)USB_DevDisconnect(core_);
   bool all_quiescent = true;
-  // 断开后总线上没有包，NAK 生效和禁用只取决于芯片，照停止的步骤做完（RM0468 p.2807、
-  // p.2799-2800）。只写 EPDIS 而不等握手会把端点留在使能状态：STM32H723 实测重新接上后
-  // EP0 IN 还带着旧请求，主机枚举晚 5.7~7.1 s 或失败。
-  // Detached, no packet is on the bus, so the NAK and the disable depend on the chip
-  // alone and the stop procedure is carried through (RM0468 p.2807, p.2799-2800).
-  // Writing EPDIS without the handshakes leaves endpoints enabled: measured on an
-  // STM32H723, EP0 IN still held the old request after the re-attach and the host
-  // enumerated 5.7 to 7.1 s late or not at all.
+  // Detached: complete chip-bounded NAK and disable handshakes (RM0468 p.2807,
+  // p.2799-2800).
   for (uint8_t i = 0; i < endpoint_count_; ++i)
   {
     if (in_[i] == nullptr)
@@ -569,8 +520,7 @@ bool STM32USBOtgDevice::HaltHardware()
   }
   if (out_enabled)
   {
-    // 未结束的 OUT 停止已经请求过全局 OUT NAK。 / A pending OUT stop has requested the
-    // global OUT NAK already.
+    // Pending OUT stops already requested global OUT NAK.
     if (out_stops_ == 0U)
     {
       RequestGlobalOutNak();
@@ -595,8 +545,7 @@ bool STM32USBOtgDevice::HaltHardware()
       }
     }
   }
-  // EP0 OUT 不能禁用（RM0468 p.2736），只置 NAK。 / EP0 OUT cannot be disabled (RM0468
-  // p.2736); it only gets NAK.
+  // EP0 OUT cannot be disabled (RM0468 p.2736); only set NAK.
   if ((OutEp(0)->DOEPCTL & USB_OTG_DOEPCTL_EPENA) != 0U)
   {
     UpdateEpCtl(OutEp(0)->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
@@ -621,18 +570,11 @@ bool STM32USBOtgDevice::HaltHardware()
   last_sof_position_ = NO_SOF_POSITION;
   if (halt_failed_)
   {
-    // 硬件未能停稳：关闭控制器中断并锁存故障，直至硬件复位前拒绝重新接通或释放仍占用的
-    // DMA 槽位。
-    // Hardware failed to quiesce: silence controller interrupts and latch the fault,
-    // refusing reconnect or reuse of still-live DMA slots until hardware reset.
+    // Quiesce failed: silence controller IRQs and latch fault until hardware reset.
     core_->GAHBCFG &= ~USB_OTG_GAHBCFG_GINT;
     core_->GINTMSK = 0U;
   }
-  // 停稳时硬件上已没有任何请求：未结束的停止作废、不再报告，全局 OUT NAK 撤销；未能停稳
-  // 时保留 active_ 以锁住对应槽位，直到上层 StopHardware() 见到 halt_failed_ 返回
-  // PENDING。 When quiescent the hardware holds no request: pending stops are void and
-  // reported no more, and global OUT NAK is withdrawn; on failure keep active_ so live
-  // DMA slots stay pinned until StopHardware() observes halt_failed_ and returns PENDING.
+  // Void pending stops when quiescent; on failure keep active_ set to pin DMA slots.
   for (uint8_t i = 0; i < endpoint_count_; ++i)
   {
     for (STM32OtgEndpoint* ep : {in_[i], out_[i]})
@@ -709,8 +651,7 @@ void STM32USBOtgDevice::Dispatch(USB_OTG_GlobalTypeDef* core)
   STM32USBOtgDevice* device = devices_[index];
   if (device == nullptr)
   {
-    // 设备还没构造：在驱动接管控制器之前保持中断线静默。
-    // No device yet: keep the line quiet until the driver owns the controller.
+    // No device yet: silence GINT until driver owns the controller.
     core->GAHBCFG &= ~USB_OTG_GAHBCFG_GINT;
     return;
   }
@@ -723,11 +664,8 @@ void STM32USBOtgDevice::ServiceHardware(bool in_isr)
   {
     return;
   }
-  // 一次快照，不重读。顺序：总线复位、枚举完成（报告复位）、RX FIFO、IN（完成先于
-  // SETUP）、OUT（数据完成、EP0 IN 完成、SETUP）、等时漏帧、SOF、恢复、挂起、断开。
-  // One snapshot, no re-read. Order: bus reset, enumeration done (reports the reset),
-  // RX FIFO, IN (completions before the SETUP), OUT (data completion, EP0 IN completion,
-  // SETUP), missed isochronous frame, SOF, resume, suspend, disconnect.
+  // Single snapshot in fixed order: reset, enum done, RX FIFO, IN, OUT/SETUP, iso, SOF,
+  // resume/suspend/disconnect.
   const uint32_t status = core_->GINTSTS & core_->GINTMSK;
   if ((status & USB_OTG_GINTSTS_USBRST) != 0U)
   {
@@ -759,27 +697,9 @@ void STM32USBOtgDevice::ServiceHardware(bool in_isr)
   }
   if ((status & USB_OTG_GINTSTS_PXFR_INCOMPISOOUT) != 0U)
   {
-    // 未完成的等时 OUT（RM0468 p.2803-2804）：仍使能、EONUM 等于本帧奇偶的端点在这一帧
-    // 没收到包。手册的处理是禁用端点、等禁用完成、再为下一帧重新使能；这里不禁用，只把
-    // 奇偶位改成下一帧，请求继续在硬件上等，也不向核心报告（等时 OUT 的服务区间没有包时
-    // 不报告，见 Endpoint 的类说明）。禁用要先请求全局 OUT NAK，那会丢掉别的等时 OUT 包，
-    // 而且赶不上下一帧。STM32H723 实测（FIFO 和 DMA）：约 5 万次改写读回都生效；开流后
-    // 第一包被丢从 300 次里 137 次降到 0，主机隔帧漏发时的丢包从 40% 降到 0；有 2 次正
-    // 赶上包在接收，数据和计数都没有出错。要在 SOF 之前处理：晚了帧号已变，奇偶对不上，
-    // 什么也不做。
-    // Incomplete isochronous OUT (RM0468 p.2803-2804): an endpoint still enabled whose
-    // EONUM equals the parity of this frame received nothing in it. The manual disables
-    // the endpoint, waits for the disable and enables it again for the next frame; here
-    // it stays enabled and only its parity bit is moved to the next frame, the request
-    // keeps waiting on the hardware and nothing is reported to the core (a service
-    // interval of an isochronous OUT without a packet reports nothing, see the class
-    // note of Endpoint). A disable needs global OUT NAK first, which drops the
-    // isochronous OUT packets of other endpoints and misses the next frame. Measured on
-    // an STM32H723 (FIFO and DMA): about 50,000 rewrites all read back as written; first
-    // packet lost after a start from 137 of 300 to 0, loss with the host skipping every
-    // other frame from 40 % to 0; twice the write met a packet being received and
-    // neither data nor counts went wrong. This must run before the SOF: once the frame
-    // number has moved on the parity no longer matches and nothing is done.
+    // Incomplete iso OUT (RM0468 p.2803-2804): flip parity to next frame without
+    // disabling (disabling requires global OUT NAK and drops other iso OUTs); must run
+    // before SOF.
     const bool frame_odd = OddFrame(Device());
     core_->GINTSTS = USB_OTG_GINTSTS_PXFR_INCOMPISOOUT;
     for (uint8_t i = 1; i < endpoint_count_; ++i)
@@ -792,9 +712,7 @@ void STM32USBOtgDevice::ServiceHardware(bool in_isr)
       }
       auto* regs = OutEp(i);
       const uint32_t control = regs->DOEPCTL;
-      // DOEPCTL 的 EONUM 与 DIEPCTL 同为位 16，器件头文件只给了 DIEPCTL 的名字。
-      // EONUM is bit 16 in DOEPCTL as in DIEPCTL; the device header names only the
-      // latter.
+      // EONUM is bit 16 in DOEPCTL as in DIEPCTL (device header names only DIEPCTL).
       const bool armed_odd = (control & USB_OTG_DIEPCTL_EONUM_DPID) != 0U;
       if ((control & USB_OTG_DOEPCTL_EPENA) == 0U || armed_odd != frame_odd)
       {
@@ -844,11 +762,8 @@ void STM32USBOtgDevice::ServiceHardware(bool in_isr)
 
 void STM32USBOtgDevice::HandleGlobalOutNak(bool in_isr)
 {
-  // 全局 OUT NAK 生效后各 OUT 端点可以禁用（RM0468 p.2799-2800）。这是电平状态：处理一次
-  // 就屏蔽，禁用握手没有完成的端点留给 SOF 计数再查。
-  // With the global OUT NAK in effect the OUT endpoints may be disabled (RM0468
-  // p.2799-2800). The status is a level: it is masked after one handling, and an endpoint
-  // whose disable handshake did not finish is left to the SOF count.
+  // Global OUT NAK effective (RM0468 p.2799-2800): disable OUT EPs; mask level IRQ after
+  // one pass.
   for (uint8_t i = 1; i < endpoint_count_; ++i)
   {
     STM32OtgEndpoint* ep = out_[i];
@@ -890,10 +805,7 @@ void STM32USBOtgDevice::FinishPendingStops(bool in_isr)
   {
     return;
   }
-  // 全局 OUT NAK 已在停止时请求；总线上没有包，生效只取决于芯片。FIFO 模式要先弹出 RX
-  // FIFO 里的状态项（RM0468 p.2798）。
-  // The global OUT NAK was requested at the stop; with no packet on the bus its effect
-  // depends on the chip alone. FIFO mode pops the RX FIFO status entries first (RM0468
+  // Global OUT NAK already requested; FIFO mode pops RX FIFO entries first (RM0468
   // p.2798).
   const bool effective = Spin(
       [this]()
@@ -925,24 +837,8 @@ void STM32USBOtgDevice::FinishPendingStops(bool in_isr)
 
 void STM32USBOtgDevice::CountStopTimeouts(bool in_isr)
 {
-  // FIFO 模式下全局 OUT NAK 靠弹出 RX FIFO 里的“已生效”状态项才生效（RM0468 p.2798）。
-  // 这一项紧挨着一个 SETUP 项出现时内容会错乱，GONAKEFF 不再置位，RX FIFO 之后一直是
-  // 空的（STM32H723 实测：134 219 次请求里 4 次，都夹着一个 SETUP）。请求已过一帧、仍未
-  // 生效、RX FIFO 为空，就撤销后重新请求（实测 4 次都在 2.3 µs 内生效）。
-  // In FIFO mode the global OUT NAK takes effect when its "effective" status entry is
-  // popped from the RX FIFO (RM0468 p.2798). When that entry appears right next to a
-  // SETUP entry its content can be garbled; GONAKEFF then never sets and the RX FIFO
-  // stays empty (measured on an STM32H723: 4 of 134,219 requests, each with a SETUP in
-  // between). A request one frame old, still not effective, with an empty RX FIFO is
-  // withdrawn and made again (measured: effective within 2.3 us in 4 of 4).
-  // DMA 模式下同样会丢（实测 2 次现场：GONSTS 为 1，GONAKEFF 16 帧里一直是 0，RX 状态
-  // 队首是 EP0 的 SETUP 完成项），也重新请求；这时控制器自己排空 RX FIFO，RXFLVL 不
-  // 适用，只看 GONAKEFF（实测遇到 1 次，重新请求后在下一帧生效）。
-  // The same loss occurs in DMA mode (two captures: GONSTS at 1, GONAKEFF at 0 through
-  // 16 frames, an EP0 SETUP-done entry at the head of the RX status queue) and is
-  // re-requested as well; there the controller drains the RX FIFO itself and RXFLVL
-  // does not apply, so only GONAKEFF is looked at (met once, effective in the frame
-  // after the re-request).
+  // Global OUT NAK effective status can be lost when adjacent to a SETUP entry (RM0468
+  // p.2798); withdraw and reissue if still unset after a frame.
   const uint32_t not_yet = hw_.dma
                                ? USB_OTG_GINTSTS_BOUTNAKEFF
                                : (USB_OTG_GINTSTS_BOUTNAKEFF | USB_OTG_GINTSTS_RXFLVL);
@@ -971,10 +867,7 @@ void STM32USBOtgDevice::CountStopTimeouts(bool in_isr)
       {
         continue;
       }
-      // 到上限再查一次；后端自己发起的停止无核心在等，停不稳则通过 NotifyStopFailed
-      // 锁存故障。
-      // One more check at the bound; a backend-issued stop has no core waiting for it, so
-      // a stalled stop latches a fault via NotifyStopFailed.
+      // Re-check at bound; latch fault via NotifyStopFailed on backend-issued stops.
       if (!ep->FinishStop(in_isr, false))
       {
         ep->stop_failed_ = true;
@@ -993,13 +886,8 @@ void STM32USBOtgDevice::CountStopTimeouts(bool in_isr)
 
 void STM32USBOtgDevice::OnUsbReset(bool in_isr)
 {
-  // RM0468 p.2793 "Endpoint initialization on USB reset"。端点上的请求由 ENUMDNE 报告的
-  // 复位关闭（每个端点自己的停止，含 TX FIFO 刷新，p.2807 要求刷新在禁用之后）。这里
-  // 给所有端点写 SNAK，让旧数据不再上线；XFRC 和 INEPNE 留给停止判断结果。
-  // RM0468 p.2793 "Endpoint initialization on USB reset". Requests on the endpoints are
-  // closed by the reset reported at ENUMDNE (each endpoint's own stop, TX FIFO flush
-  // included; p.2807 puts the flush after the disable). Here every endpoint gets SNAK
-  // so old data stays off the wire; XFRC and INEPNE are left for the stop's result.
+  // RM0468 p.2793 "Endpoint initialization on USB reset": set SNAK, preserve XFRC/INEPNE
+  // for stops.
   core_->GINTSTS = USB_OTG_GINTSTS_USBRST;
   last_sof_position_ = NO_SOF_POSITION;
   Device()->DCTL &= ~USB_OTG_DCTL_RWUSIG;
@@ -1012,9 +900,7 @@ void STM32USBOtgDevice::OnUsbReset(bool in_isr)
     out->DOEPINT = 0xFB7FU & ~USB_OTG_DOEPINT_XFRC;
     UpdateEpCtl(out->DOEPCTL, USB_OTG_DOEPCTL_SNAK, USB_OTG_DOEPCTL_STALL);
   }
-  // 复位期间总线上没有包：未结束的停止在这里结束，早于 ENUMDNE 报告的复位。
-  // No packet is on the bus during the reset: pending stops end here, before the reset
-  // that ENUMDNE reports.
+  // No wire traffic during reset: finish pending stops before ENUMDNE reports reset.
   FinishPendingStops(in_isr);
   setup_pending_ = false;
   Device()->DIEPEMPMSK = 0U;
@@ -1073,27 +959,20 @@ void STM32USBOtgDevice::HandleInEndpoints(bool in_isr)
     }
     if (ep != nullptr && ep->stopping_ && !ep->stop_failed_)
     {
-      // NAK 生效，或请求已自己结束（上面的 XFRC 已经报告并清掉 stopping_ 时不会到这里）。
-      // The NAK took effect, or the request ended by itself (when the XFRC above was
-      // reported and cleared stopping_, this is not reached).
+      // Either NAK took effect or endpoint disabled; skip if XFRC already retired it.
       if (((raw & USB_OTG_DIEPINT_INEPNE) != 0U ||
            (regs->DIEPCTL & USB_OTG_DIEPCTL_EPENA) == 0U) &&
           !ep->FinishStop(in_isr, true))
       {
-        // 禁用握手没有在上限内完成：清掉标志，免得掩码开着时反复进中断；SOF 计数到
-        // 上限时再查，仍不行就报 TIMEOUT。
-        // The disable handshake did not finish within its bound: the flag is cleared so
-        // that the open mask does not keep raising the interrupt; the SOF count checks
-        // again at its bound and reports TIMEOUT if it still fails.
+        // Disable handshake incomplete within bound: clear flag to avoid IRQ storm; SOF
+        // retries.
         regs->DIEPINT = USB_OTG_DIEPINT_INEPNE;
       }
     }
     else if ((raw & USB_OTG_DIEPINT_INEPNE) != 0U &&
              (Device()->DIEPMSK & USB_OTG_DIEPMSK_INEPNEM) != 0U)
     {
-      // 别的端点在等 INEPNE 时掩码是开着的；这个端点没有停止，清掉以免反复进中断。
-      // The mask is open while another endpoint waits for INEPNE; this endpoint has no
-      // stop, so the flag is cleared to keep the interrupt from repeating.
+      // Another endpoint holds INEPNEM open; clear spurious INEPNE on idle endpoint.
       regs->DIEPINT = USB_OTG_DIEPINT_INEPNE;
     }
     if (fill)
@@ -1125,11 +1004,8 @@ void STM32USBOtgDevice::HandleOutEndpoints(bool in_isr)
                   USB_OTG_DOEPINT_STPKTRX | USB_OTG_DOEPINT_NAK);
     if (num == 0U)
     {
-      // STPKTRX 先到、STUP 要等主机的下一个令牌：这里清掉了 STPKTRX，所以记下“SETUP 已
-      // 收到、还没有交付”，交付时清零。
-      // STPKTRX comes first and STUP only at the host's next token: STPKTRX was cleared
-      // above, so "a SETUP was received and not handed over" is remembered until the
-      // hand-over.
+      // STPKTRX arrives before STUP (cleared above); track pending SETUP until handed
+      // over.
       if ((events & USB_OTG_DOEPINT_STPKTRX) != 0U)
       {
         setup_pending_ = true;
@@ -1147,18 +1023,13 @@ void STM32USBOtgDevice::HandleSetup(bool in_isr, USB_OTG_OUTEndpointTypeDef* out
                                     uint32_t events)
 {
   const bool setup = (events & USB_OTG_DOEPINT_STUP) != 0U;
-  // SETUP 先拷出来：下面报告的完成可能让核心重新装填 EP0 OUT（DMA 时改 DOEPDMA），
-  // 停止也可能再弹 RX FIFO（覆盖 setup_）。
-  // Copy the SETUP out first: a completion reported below may make the core re-arm EP0
-  // OUT (DOEPDMA changes with DMA), and a stop may pop the RX FIFO again (overwriting
-  // rx_setup_).
+  // Copy SETUP first before completions re-arm EP0 OUT or pop RX FIFO.
   USB::SetupPacket packet = {};
   if (setup)
   {
     if (hw_.dma)
     {
-      // 最后一个 SETUP 位于 core 前移后的 DMA 地址的正下方。
-      // The last SETUP sits right below the DMA address the core advanced to.
+      // Latest SETUP sits just below the advanced DOEPDMA address.
       STM32_InvalidateDCacheByAddr(hw_.ep0_dma_buffer.addr_, EP0_DMA_SIZE);
       const uintptr_t start = reinterpret_cast<uintptr_t>(hw_.ep0_dma_buffer.addr_);
       uintptr_t at = static_cast<uintptr_t>(out0->DOEPDMA) - SETUP_SIZE;
@@ -1176,13 +1047,7 @@ void STM32USBOtgDevice::HandleSetup(bool in_isr, USB_OTG_OUTEndpointTypeDef* out
   STM32OtgEndpoint* ep = out_[0];
   if ((events & USB_OTG_DOEPINT_XFRC) != 0U)
   {
-    // EP0 OUT 也会把 SETUP 和状态阶段事件报告为 XFRC。数据完成的判据：FIFO 模式下 XFRC
-    // 只来自“传输完成”状态项（310A 的 STPKTRX 除外，同 HAL）；DMA 模式下没有 SETUP 时
-    // 同 HAL，有 SETUP 时看数据请求在途且 PKTCNT 已减到 0（SETUP 只减 STUPCNT）。
-    // EP0 OUT also reports SETUP and status-phase events as XFRC. A data completion is:
-    // in FIFO mode, XFRC from the "transfer complete" entry (except STPKTRX on 310A, as
-    // HAL); with DMA, as HAL without a SETUP, and with a SETUP, a data request in flight
-    // whose PKTCNT reached 0 (a SETUP decrements STUPCNT only).
+    // Filter out SETUP/status XFRC events per HAL and core_id_ rules.
     bool data = false;
     if (!hw_.dma)
     {
@@ -1201,10 +1066,7 @@ void STM32USBOtgDevice::HandleSetup(bool in_isr, USB_OTG_OUTEndpointTypeDef* out
     {
       ep->Complete(in_isr);
     }
-    // DMA 时 EP0 OUT 只有在使能时 core 才存 SETUP，传输完成让它停在禁用；没有新 SETUP
-    // 时在这里重新装填。
-    // With DMA a SETUP is stored only while EP0 OUT is enabled and a completion leaves
-    // it disabled; without a new SETUP it is re-armed here.
+    // DMA mode disables EP0 OUT on completion; re-arm to keep accepting SETUPs.
     if (hw_.dma && !setup)
     {
       ArmSetup();
@@ -1214,10 +1076,7 @@ void STM32USBOtgDevice::HandleSetup(bool in_isr, USB_OTG_OUTEndpointTypeDef* out
   {
     return;
   }
-  // 顺序约定：交 SETUP 之前报告 EP0 上硬件已标记的完成。IN 的事件在第 1 步快照之后才
-  // 置位的，这里再读一次。
-  // Ordering contract: report every completion the hardware flagged on EP0 before the
-  // SETUP. An IN completion flagged after the snapshot is caught by this second read.
+  // Ordering contract: settle flagged EP0 completions before handing over SETUP.
   auto* in0 = InEp(0);
   if ((in0->DIEPINT & USB_OTG_DIEPINT_XFRC) != 0U)
   {
@@ -1228,11 +1087,7 @@ void STM32USBOtgDevice::HandleSetup(bool in_isr, USB_OTG_OUTEndpointTypeDef* out
       in_[0]->Complete(in_isr);
     }
   }
-  // 控制端点上未结束的停止在交 SETUP 之前结束：core 收到 SETUP 时已让 EP0 IN 回 NAK
-  // （RM0468 p.2797），禁用握手由芯片定上限。
-  // A pending stop on the control endpoint ends before the SETUP is handed over: the
-  // core made EP0 IN NAK when the SETUP arrived (RM0468 p.2797), so the disable
-  // handshake is bounded by the chip.
+  // Core forces EP0 IN NAK on SETUP arrival (RM0468 p.2797); finish pending EP0 IN stop.
   if (in_[0] != nullptr && in_[0]->stopping_)
   {
     if (in_[0]->stop_failed_)
@@ -1263,14 +1118,8 @@ void STM32USBOtgDevice::HandleSetup(bool in_isr, USB_OTG_OUTEndpointTypeDef* out
 
 void STM32USBOtgDevice::HandleIsoIncomplete(bool in_isr)
 {
-  // 参考手册 "Incomplete isochronous IN data transfers"：至少一个等时 IN 端点在刚结束的
-  // 帧里没有发出数据。端点仍使能、且奇偶帧位等于中断到来时帧号奇偶的，就是没发完的那
-  // 个；同步停止它，请求以 FAILED 结束（停止前已发完的照实报 OK）。帧号在清标志之前读。
-  // "Incomplete isochronous IN data transfers" (reference manual): at least one
-  // isochronous IN endpoint sent nothing in the frame that ended. The one still enabled
-  // whose even/odd bit equals the parity of the frame number read now is it; stop it
-  // synchronously and end the request with FAILED (OK if it was sent before the stop).
-  // The frame number is read before the flag is cleared.
+  // Incomplete iso IN: read frame parity before clearing flag, then stop matching active
+  // EPs.
   const bool ended_odd = OddFrame(Device());
   core_->GINTSTS = USB_OTG_GINTSTS_IISOIXFR;
   for (uint8_t i = 1; i < endpoint_count_; ++i)
@@ -1294,9 +1143,7 @@ void STM32USBOtgDevice::HandleIsoIncomplete(bool in_isr)
     const auto outcome = ep->StopIn();
     if (outcome.result == ErrorCode::PENDING)
     {
-      // 后端自己发起的停止：核心没有在等，结束时作为普通完成报告 FAILED。
-      // A stop issued by the backend: the core is not waiting, and its end is reported
-      // as a plain completion with FAILED.
+      // Backend-issued stop: report as plain completion with FAILED when done.
       ep->self_stop_ = true;
       ep->stop_report_ = ErrorCode::FAILED;
       continue;
@@ -1313,11 +1160,7 @@ void STM32USBOtgDevice::HandleSof(bool in_isr)
   core_->GINTSTS = USB_OTG_GINTSTS_SOF;
   const uint32_t position =
       (Device()->DSTS & USB_OTG_DSTS_FNSOF) >> USB_OTG_DSTS_FNSOF_Pos;
-  // 同一个 SOF 令牌，core 可能约 1.4 µs 后再置一次 GINTSTS.SOF（STM32H723 内置全速 PHY
-  // 实测），两次 DSTS.FNSOF 相同，所以刚处理过的位置跳过。高速时低 3 位是微帧号。
-  // The core can set GINTSTS.SOF again about 1.4 µs later for the same token (measured
-  // on an STM32H723 with the embedded full-speed PHY) with the same DSTS.FNSOF, so a
-  // position just handled is skipped. At high speed the low 3 bits are the microframe.
+  // Skip duplicate SOF interrupt for the same DSTS.FNSOF position.
   if (position == last_sof_position_)
   {
     return;
@@ -1348,9 +1191,7 @@ STM32OtgEndpoint::STM32OtgEndpoint(STM32OtgController& controller, EPNumber numb
       controller_(controller),
       fifo_size_(fifo_size)
 {
-  // EP0 OUT DMA 收进控制器自带的 ep0_dma_buffer 后由 CPU 拷入槽，其余 DMA 端点直写槽。
-  // EP0 OUT DMA receives into controller_.hw_.ep0_dma_buffer and the CPU copies it into
-  // the slot; all other DMA endpoints access their slot memory directly.
+  // EP0 OUT DMA uses controller ep0_dma_buffer; others DMA directly to slot memory.
   if (Dma() && !(number == EPNumber::EP0 && direction == Direction::OUT))
   {
 #if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
@@ -1381,17 +1222,12 @@ Endpoint::HwLimits STM32OtgEndpoint::HardwareLimits(Direction direction, Type ty
   HwLimits limits;
   if (type == Type::CONTROL)
   {
-    // DIEPTSIZ0 XFRSIZ 7 位、PKTCNT 2 位，DOEPTSIZ0 PKTCNT 1 位（RM0468
-    // p.2734、p.2740）。
-    // DIEPTSIZ0 has a 7-bit XFRSIZ and a 2-bit PKTCNT, DOEPTSIZ0 a 1-bit PKTCNT
-    // (RM0468 p.2734, p.2740).
+    // DIEPTSIZ0: 7-bit XFRSIZ, 2-bit PKTCNT; DOEPTSIZ0: 1-bit PKTCNT (RM0468 p.2734,
+    // p.2740).
     limits.max_packet_size = LibXR::min<size_t>(64U, room);
     limits.max_packets = 1U;
     limits.max_bytes = limits.max_packet_size;
-    // EP0 OUT 总是收进设备的 EP0 缓冲或由 CPU 从 RX FIFO 拷贝；EP0 IN 在 DMA 时由 core
-    // 直接读槽。
-    // EP0 OUT always receives into the device's EP0 buffer or is copied from the RX FIFO
-    // by the CPU; with DMA the core reads the EP0 IN slot itself.
+    // EP0 OUT uses device buffer or RX FIFO copy; EP0 IN DMA reads slot directly.
     limits.direct_memory = direction == Direction::IN && Dma();
     return limits;
   }
@@ -1399,8 +1235,7 @@ Endpoint::HwLimits STM32OtgEndpoint::HardwareLimits(Direction direction, Type ty
   limits.max_packet_size = room;
   if (type == Type::ISOCHRONOUS)
   {
-    // MULCNT=1：一帧一个事务，奇偶帧位按一次使能设定。
-    // MULCNT=1: one transaction per frame; the even/odd bit is set per enable.
+    // MULCNT=1: one transaction per frame.
     limits.max_packets = 1U;
     limits.max_bytes = room;
     return limits;
@@ -1453,11 +1288,7 @@ void STM32OtgEndpoint::CloseHardware(bool in_isr)
   {
     return;
   }
-  // 关闭的端点保持 USBAEP 并置 NAK：清掉 USBAEP 的端点对令牌不应答，主机记传输错误，
-  // Windows usbser 随后停用管道（STM32H723 实测：线程里的 Close 到 Configure 之间）。
-  // A closed endpoint keeps USBAEP and NAKs: one with USBAEP cleared does not answer
-  // tokens, the host counts transaction errors and Windows usbser then halts the pipe
-  // (measured on an STM32H723, between a Close and a Configure made in a thread).
+  // Keep USBAEP set and assert SNAK on close; clearing USBAEP causes host pipe errors.
   auto* dev = controller_.Device();
   if (IsIn())
   {
@@ -1490,9 +1321,7 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   if (IsIn())
   {
     auto* regs = controller_.InEp(num);
-    // 总线复位清掉非 EP0 端点的 USBAEP（RM0468 p.2732）；复位后、重新配置之前不启动。
-    // A bus reset clears USBAEP of every endpoint but EP0 (RM0468 p.2732); nothing
-    // starts between the reset and the next configuration.
+    // Bus reset clears USBAEP on non-EP0 endpoints (RM0468 p.2732).
     if (num != 0U && (regs->DIEPCTL & USB_OTG_DIEPCTL_USBAEP) == 0U)
     {
       return ErrorCode::STATE_ERR;
@@ -1530,11 +1359,7 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
     }
     if (num == 0U && controller_.SetupLatched())
     {
-      // 装入之后发现硬件已收到还没有交付的 SETUP：上面的 CNAK 撤掉了 core 为它置的
-      // NAK，这个应答属于被取代的传输，撤回。
-      // A SETUP not handed over yet was found after the load: the CNAK above removed the
-      // NAK the core set for it, and this reply belongs to the superseded transfer, so
-      // it is retracted.
+      // Retract if an undelivered SETUP arrived before CNAK took effect.
       dev->DIEPEMPMSK &= ~1UL;
       UpdateEpCtl(regs->DIEPCTL, USB_OTG_DIEPCTL_SNAK);
       if (DisableIn())
@@ -1542,11 +1367,7 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
         active_ = false;
         return ErrorCode::FAILED;
       }
-      // 禁用没有在芯片的上限内完成：这个应答已有一包在线上。不等它；按后端自己发起的
-      // 停止处理，在交付那个 SETUP 之前结束并报告 ABORTED。
-      // The disable did not finish within the chip's bound: a packet of this reply is
-      // on the wire. It is not waited for; this becomes a stop issued by the backend,
-      // ended and reported as ABORTED before that SETUP is handed over.
+      // Packet on the wire: finish as backend-issued stop before SETUP hand-over.
       self_stop_ = true;
       stop_report_ = ErrorCode::ABORTED;
       BeginPending();
@@ -1558,9 +1379,7 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   uint32_t out_ctl_set = USB_OTG_DOEPCTL_CNAK | USB_OTG_DOEPCTL_EPENA;
   if (num == 0U)
   {
-    // 已收到还没有交付的 SETUP 时不装入：DMA 模式下改写 DOEPDMA 会丢掉它的位置。
-    // Nothing is loaded while a SETUP waits to be handed over: with DMA, rewriting
-    // DOEPDMA would lose where it was stored.
+    // Do not overwrite DOEPDMA while an undelivered SETUP is latched.
     if (controller_.SetupLatched())
     {
       return ErrorCode::FAILED;
@@ -1583,20 +1402,14 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
     {
       return ErrorCode::STATE_ERR;
     }
-    // 长度是包长的整数倍（Endpoint::Receive）；OUT 大小按字对齐（RM0468 p.2801）。
-    // The length is a packet multiple (Endpoint::Receive); OUT sizes are word aligned
-    // (RM0468 p.2801).
+    // Length is a packet multiple; OUT sizes are word-aligned (RM0468 p.2801).
     ASSERT_FROM_CALLBACK(length != 0U, in_isr);
     const uint32_t size = (length + 3U) & ~3U;
     hw_programmed_ = size;
     regs->DOEPTSIZ = (packets << PKTCNT_POS) | size;
     if (Dma())
     {
-      // 先
-      // clean：之后被换出的脏行不得覆盖已接收的字节。后端构造保证到缓存行的整数倍可写。
-      // Clean first: a dirty line evicted later must not overwrite received bytes. The
-      // backend constructor guarantees the bytes up to a cache-line multiple are
-      // writable.
+      // Clean cache first so dirty-line eviction cannot overwrite DMA-received bytes.
       STM32_CleanDCacheByAddr(hw_data_, (size + HW_CACHE_LINE_SIZE - 1U) /
                                             HW_CACHE_LINE_SIZE * HW_CACHE_LINE_SIZE);
       regs->DOEPDMA = Address(hw_data_);
@@ -1611,9 +1424,7 @@ ErrorCode STM32OtgEndpoint::StartHardware(const HwRequest& request, bool in_isr)
   UpdateEpCtl(regs->DOEPCTL, out_ctl_set);
   if (num == 0U && controller_.SetupLatched())
   {
-    // 装入之后才看到 SETUP：EP0 OUT 不能禁用，写回 NAK；SETUP 的接收不受影响。
-    // The SETUP showed up after the load: EP0 OUT cannot be disabled, so the NAK is
-    // written back; SETUP reception is not affected.
+    // EP0 OUT cannot be disabled; restore SNAK if a SETUP arrived after load.
     UpdateEpCtl(regs->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
     active_ = false;
     return ErrorCode::FAILED;
@@ -1671,8 +1482,7 @@ void STM32OtgEndpoint::FillFifo()
 void STM32OtgEndpoint::ReadFifo(size_t bytes)
 {
   volatile uint32_t& fifo = controller_.Fifo(0);
-  // 停止写下之后到达的数据只弹出、不进槽。
-  // Data arriving after the stop was issued is popped and never reaches the slot.
+  // Pop and discard data arriving after stop was issued.
   const size_t room =
       active_ && !stopping_ && hw_length_ > hw_done_ ? hw_length_ - hw_done_ : 0U;
   const size_t take = LibXR::min(bytes, room);
@@ -1724,8 +1534,7 @@ size_t STM32OtgEndpoint::InBytesSent() const
   const size_t remaining =
       (controller_.InEp(Num())->DIEPTSIZ & USB_OTG_DIEPTSIZ_PKTCNT) >> PKTCNT_POS;
   const size_t total = hw_length_ == 0U ? 1U : (hw_length_ + packet - 1U) / packet;
-  // 包离开 FIFO 时 PKTCNT 递减；最后一个包可能还没有主机的 ACK。
-  // PKTCNT drops when a packet leaves the FIFO; the last one may lack the host's ACK.
+  // PKTCNT decrements when leaving FIFO; last packet may still lack host ACK.
   size_t sent = total > remaining ? total - remaining : 0U;
   if (sent != 0U)
   {
@@ -1740,9 +1549,7 @@ void STM32OtgEndpoint::Complete(bool in_isr)
   {
     return;
   }
-  // 请求在停止未结束时自己完成：这次报告同时结束那次停止。端点已不使能，硬件不再碰槽。
-  // The request completed by itself while a stop was pending: this report ends that
-  // stop too. The endpoint is disabled and the hardware no longer touches the slot.
+  // Self-completion while stopping also retires the pending stop.
   const size_t actual =
       IsIn() ? hw_length_ : (stopping_ && !Dma() ? hw_done_ : OutBytes());
   EndPending();
@@ -1763,10 +1570,7 @@ Endpoint::StopOutcome STM32OtgEndpoint::StopHardware(bool in_isr)
   {
     return {ErrorCode::PENDING, 0U};
   }
-  // 核心来停的时候，后端自己发起的停止（或已报过 TIMEOUT 的停止）可能还没有结束：从这里
-  // 起它算核心的停止。
-  // When the core stops the request, a stop the backend issued itself (or one already
-  // reported as TIMEOUT) may still be pending: from here on it is the core's stop.
+  // Core stops supersede any pending backend-issued stop or prior TIMEOUT.
   self_stop_ = false;
   stop_failed_ = false;
   StopOutcome outcome;
@@ -1879,16 +1683,9 @@ bool STM32OtgEndpoint::FinishStop(bool in_isr, bool quiescent)
 
 Endpoint::StopOutcome STM32OtgEndpoint::StopIn()
 {
-  // RM0468 p.2807：SNAK → INEPNE → EPDIS|SNAK → EPDISD → 刷新 TX FIFO。进入时 NAKSTS 已
-  // 为 1 的，NAK 早已生效（SETUP 时 core 自己置的，p.2797；总线复位时写的；STM32H723
-  // 实测 SETUP 之后 12 900 次都是这样），当场禁用。否则写 SNAK：NAKSTS 写完立刻读作 1，
-  // 不能当作已生效，生效由 INEPNE 报告，要等线上的包结束，这里不等。
-  // RM0468 p.2807: SNAK → INEPNE → EPDIS|SNAK → EPDISD → TX FIFO flush. With NAKSTS
-  // already 1 on entry the NAK has long been in effect (set by the core at a SETUP,
-  // p.2797, or written at the bus reset; 12,900 of 12,900 after a SETUP on an
-  // STM32H723) and the endpoint is disabled at once. Otherwise SNAK is written: NAKSTS
-  // reads 1 right after the write and proves nothing; INEPNE reports the effect, which
-  // has to wait for the packet on the wire and is not waited for here.
+  // RM0468 p.2807: SNAK -> INEPNE -> EPDIS|SNAK -> EPDISD -> TX FIFO flush.
+  // If NAKSTS is already 1 (e.g. set by SETUP, p.2797), disable immediately;
+  // otherwise wait for INEPNE without spinning on the bus.
   const uint8_t num = Num();
   auto* regs = controller_.InEp(num);
   controller_.Device()->DIEPEMPMSK &= ~(1UL << num);
@@ -1936,9 +1733,7 @@ bool STM32OtgEndpoint::DisableIn()
     }
   }
   regs->DIEPINT = USB_OTG_DIEPINT_INEPNE | USB_OTG_DIEPINT_EPDISD;
-  // 禁用之后刷新 TX FIFO（p.2807）；请求已自己发完时 FIFO 是空的，刷新无害。
-  // The TX FIFO is flushed after the disable (p.2807); when the request was sent whole
-  // the FIFO is empty and the flush harmless.
+  // Flush TX FIFO after disable (RM0468 p.2807).
   if (!Spin([core]() { return (core->GRSTCTL & USB_OTG_GRSTCTL_AHBIDL) != 0U; }))
   {
     return false;
@@ -1978,15 +1773,8 @@ Endpoint::StopOutcome STM32OtgEndpoint::DisabledOutcome()
 
 Endpoint::StopOutcome STM32OtgEndpoint::StopOut()
 {
-  // RM0468 p.2799-2800：全局 OUT NAK → EPDIS|SNAK → EPDISD → 清全局 OUT NAK。全局 OUT
-  // NAK 生效要等线上的包结束（FIFO 模式还要等 RX FIFO 里的状态项被弹出，p.2798），这里
-  // 不等：没有生效就返回 PENDING，由 GONAKEFF 中断结束。几个 OUT 端点的停止共用同一个
-  // 全局 OUT NAK，最后一个结束时才撤销。
-  // RM0468 p.2799-2800: global OUT NAK → EPDIS|SNAK → EPDISD → clear the global OUT NAK.
-  // The global OUT NAK takes effect after the packet on the wire (in FIFO mode also after
-  // the RX FIFO status entries are popped, p.2798) and is not waited for: without it
-  // PENDING is returned and the GONAKEFF interrupt ends the stop. The stops of several
-  // OUT endpoints share the one global OUT NAK; the last to end withdraws it.
+  // RM0468 p.2799-2800: global OUT NAK -> EPDIS|SNAK -> EPDISD -> clear global OUT NAK.
+  // Several OUT stops share one global OUT NAK; the last one clears it.
   auto* regs = controller_.OutEp(Num());
   auto* core = controller_.core_;
   if (!Dma() && !stopping_)
@@ -2005,9 +1793,7 @@ Endpoint::StopOutcome STM32OtgEndpoint::StopOut()
       controller_.RequestGlobalOutNak();
     }
     const bool effective = (core->GINTSTS & USB_OTG_GINTSTS_BOUTNAKEFF) != 0U;
-    // 停止写下之后本端点不再读写槽：先置 stopping_，禁用握手里弹出的数据只丢弃。
-    // Once the stop is issued the endpoint no longer touches the slot: stopping_ is set
-    // first, so data popped during the disable handshake is only dropped.
+    // Set stopping_ before DisableOut so data popped during handshake is dropped.
     BeginPending();
     if (!effective || !DisableOut())
     {
@@ -2047,13 +1833,8 @@ bool STM32OtgEndpoint::DisableOut()
 
 Endpoint::StopOutcome STM32OtgEndpoint::StopOutEp0()
 {
-  // EP0 OUT 不能禁用（RM0468 p.2736），只写 SNAK。硬件从不写槽：DMA 收进 EP0 缓冲，FIFO
-  // 模式由 CPU 拷贝，所以写完 SNAK 就算停稳。保持 EPENA 和 STUPCNT，DMA 靠它们继续收
-  // SETUP。
-  // EP0 OUT cannot be disabled (RM0468 p.2736); only SNAK is written. The hardware never
-  // writes the slot: DMA receives into the EP0 buffer and FIFO mode copies by CPU, so
-  // the endpoint is quiescent once SNAK is written. EPENA and STUPCNT stay, DMA needs
-  // them to keep receiving SETUPs.
+  // EP0 OUT cannot be disabled (RM0468 p.2736); SNAK suffices as hardware never writes
+  // slot.
   auto* regs = controller_.OutEp(0);
   UpdateEpCtl(regs->DOEPCTL, USB_OTG_DOEPCTL_SNAK);
   const uint32_t events = regs->DOEPINT;
@@ -2110,9 +1891,7 @@ ErrorCode STM32OtgEndpoint::ClearStallHardware(bool in_isr)
   {
     return ErrorCode::OK;
   }
-  // 一次写入，EPENA、EPDIS 写 0（0 不改变它们）：CNAK、SNAK、SD1PID 也写 0，NAK
-  // 状态不变。 One write with EPENA and EPDIS written as 0 (0 leaves them unchanged):
-  // CNAK, SNAK and SD1PID are written as 0 too, so the NAK state stays.
+  // Single write: write 0 to EPENA/EPDIS/CNAK/SNAK/SD1PID to leave them unchanged.
   const uint32_t data0 =
       (GetConfig().type == Type::BULK || GetConfig().type == Type::INTR)
           ? USB_OTG_DIEPCTL_SD0PID_SEVNFRM
@@ -2195,11 +1974,8 @@ STM32USBDeviceOtgHS2::STM32USBDeviceOtgHS2(
 }
 #endif
 
-// 由包装后的 HAL_PCD_IRQHandler() 进入（stm32_usb_wrap.cpp）。句柄只作提示：main()
-// 没运行 MX_USB_OTG_*_PCD_Init() 时其 Instance 为空，改由当前异常号确定控制器。
-// Entry from the wrapped HAL_PCD_IRQHandler() (stm32_usb_wrap.cpp). The handle is a
-// hint only: when main() never ran MX_USB_OTG_*_PCD_Init() its Instance is null, so the
-// active exception names the controller.
+// Entry from wrapped HAL_PCD_IRQHandler (stm32_usb_wrap.cpp); falls back to IPSR if
+// Instance is null.
 extern "C" void libxr_stm32_otg_dispatch(PCD_HandleTypeDef* hpcd)
 {
   USB_OTG_GlobalTypeDef* core = hpcd != nullptr ? hpcd->Instance : nullptr;

@@ -2,19 +2,9 @@
 
 #include "printf_frontend_parse_util.hpp"
 
-/**
- * @brief 单个 printf 转换体的源级解析器 / Source parser for one printf conversion body
- */
+/// 单个 printf 转换体的源级解析器 / Source parser for one printf conversion body
 
-/**
- * @brief 解析单个转换项前导的标志位簇 / Parse the leading flag cluster of one conversion
- * @param source 完整 printf 源字符串 / Full printf source string
- * @param pos 当前解析位置，成功时推进到已解析标志之后 / Current parse position; advanced
- * past parsed flags
- * @param conversion 当前正在填充的转换项 / Conversion being filled
- * @return 成功返回 `Error::NONE`；遇到非法标志时返回对应错误 / Returns `Error::NONE` on
- * success, or the first invalid flag error
- */
+/// 解析转换项前导的标志位簇 / Parse leading flag cluster of one conversion
 [[nodiscard]] consteval Error ParseFlags(std::string_view source, size_t& pos,
                                          Conversion& conversion)
 {
@@ -50,15 +40,7 @@
   return Error::NONE;
 }
 
-/**
- * @brief 解析一个可选的常量宽度字段 / Parse one optional constant width field
- * @param source 完整 printf 源字符串 / Full printf source string
- * @param pos 当前解析位置，成功时推进到宽度片段之后 / Current parse position; advanced
- * past the width fragment on success
- * @param conversion 当前正在填充的转换项 / Conversion being filled
- * @return 成功返回 `Error::NONE`；动态宽度或非法宽度时返回对应错误 / Returns
- * `Error::NONE` on success, or the first dynamic-field or invalid-width error
- */
+/// 解析可选常量宽度字段 / Parse optional constant width field
 [[nodiscard]] consteval Error ParseWidth(std::string_view source, size_t& pos,
                                          Conversion& conversion)
 {
@@ -75,15 +57,7 @@
   return ParseByte(source, pos, std::numeric_limits<uint8_t>::max(), conversion.width);
 }
 
-/**
- * @brief 解析一个可选的常量精度字段 / Parse one optional constant precision field
- * @param source 完整 printf 源字符串 / Full printf source string
- * @param pos 当前解析位置，成功时推进到精度片段之后 / Current parse position; advanced
- * past the precision fragment on success
- * @param conversion 当前正在填充的转换项 / Conversion being filled
- * @return 成功返回 `Error::NONE`；精度相关错误时返回对应错误 / Returns `Error::NONE` on
- * success, or the first precision-related error
- */
+/// 解析可选常量精度字段 / Parse optional constant precision field
 [[nodiscard]] consteval Error ParsePrecision(std::string_view source, size_t& pos,
                                              Conversion& conversion)
 {
@@ -116,13 +90,7 @@
   return Error::NONE;
 }
 
-/**
- * @brief 解析一个可选的长度修饰符序列 / Parse one optional length modifier sequence
- * @param source 完整 printf 源字符串 / Full printf source string
- * @param pos 当前解析位置；若存在长度修饰符则推进到其后 / Current parse position;
- * advanced past the length modifier when present
- * @param conversion 当前正在填充的转换项 / Conversion being filled
- */
+/// 解析可选长度修饰符序列 / Parse optional length modifier sequence
 consteval void ParseLength(std::string_view source, size_t& pos, Conversion& conversion)
 {
   if (pos >= source.size())
@@ -166,16 +134,7 @@ consteval void ParseLength(std::string_view source, size_t& pos, Conversion& con
   }
 }
 
-/**
- * @brief 解析并校验最终的转换说明符字符 / Parse and validate the final conversion
- * specifier token
- * @param source 完整 printf 源字符串 / Full printf source string
- * @param pos 当前解析位置，成功时推进到说明符之后 / Current parse position; advanced past
- * the specifier on success
- * @param conversion 当前正在填充的转换项 / Conversion being filled
- * @return 成功返回 `Error::NONE`；说明符、长度或功能开关不合法时返回对应错误 / Returns
- * `Error::NONE` on success, or the first specifier, length, or gate error
- */
+/// 解析并校验最终转换说明符字符 / Parse and validate final conversion specifier token
 [[nodiscard]] consteval Error ParseSpecifier(std::string_view source, size_t& pos,
                                              Conversion& conversion)
 {
@@ -204,17 +163,7 @@ consteval void ParseLength(std::string_view source, size_t& pos, Conversion& con
   return Error::NONE;
 }
 
-/**
- * @brief 在前导 `%` 之后解析一个完整 printf 转换项 / Parse one complete printf conversion
- * after the leading `%`
- * @param source 完整 printf 源字符串 / Full printf source string
- * @param pos 当前解析位置，进入时应指向 `%`，成功时推进到该转换项之后 / Current parse
- * position; must point at `%` on entry and lands after the conversion on success
- * @param indexing 源级索引模式跟踪状态 / Source-level indexing mode tracker
- * @param conversion 输出转换项结果 / Conversion result output
- * @return 成功返回 `Error::NONE`；解析或校验失败时返回对应错误 / Returns `Error::NONE` on
- * success, or the first parse or validation failure
- */
+/// 在前导 `%` 之后解析完整 printf 转换项 / Parse complete printf conversion after `%`
 [[nodiscard]] consteval Error Parse(std::string_view source, size_t& pos,
                                     IndexingState& indexing, Conversion& conversion)
 {

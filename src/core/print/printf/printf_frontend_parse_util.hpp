@@ -1,9 +1,6 @@
 #pragma once
 
-/**
- * @brief 源级位置参数或顺序参数索引状态 / Source-level positional or sequential indexing
- * state
- */
+/// 源级位置参数或顺序参数索引状态 / Source-level positional or sequential indexing state
 struct IndexingState
 {
   bool uses_positional =
@@ -14,20 +11,10 @@ struct IndexingState
   size_t next_index = 0;         ///< 下一个顺序参数索引 / next sequential argument index
 };
 
-/**
- * @brief 判断一个源字节是否为 ASCII 十进制数字 / Return whether one source byte is an
- * ASCII decimal digit
- * @return 若是 ASCII 十进制数字则返回 `true`，否则返回 `false` / Returns `true` for an
- * ASCII decimal digit, otherwise `false`
- */
+/// 判断源字节是否为 ASCII 十进制数字 / Return whether source byte is ASCII decimal digit
 [[nodiscard]] constexpr bool IsDigit(char ch) { return ch >= '0' && ch <= '9'; }
 
-/**
- * @brief 判断源字符串在结尾终止字节之前是否包含嵌入式 NUL / Return whether the source
- * contains an embedded NUL byte before the terminator
- * @return 若终止前包含嵌入式 NUL 则返回 `true`，否则返回 `false` / Returns `true` when an
- * embedded NUL exists before the terminator, otherwise `false`
- */
+/// 判断源字符串在终止前是否包含嵌入式 NUL / Return whether source contains embedded NUL
 [[nodiscard]] constexpr bool HasEmbeddedNul(std::string_view source)
 {
   for (char ch : source)
@@ -41,21 +28,9 @@ struct IndexingState
 }
 
 /**
- * @brief 解析可选的前导 n$ 位置参数选择器 / Parse the optional leading n$ positional
- * argument selector
- *
- * 只有当数字后面紧跟 '$' 时，这个探测才会真正消费它们；像 %05d 这样的普通宽度
- * 数字会完整保留给后续宽度解析阶段。
- * This probe only consumes digits when they are immediately followed by '$'.
- * Plain width digits such as %05d stay untouched for the later width parser.
- * @param source 完整 printf 源字符串 / Full printf source string
- * @param pos 当前解析位置，成功时推进到 `n$` 之后 / Current parse position; advanced past
- * `n$` on success
- * @param indexing 源级索引模式跟踪状态 / Source-level indexing mode tracker
- * @param conversion 当前正在填充的转换项 / Conversion being filled
- * @return 解析成功或本段没有位置参数选择器时返回 `Error::NONE`；出错时返回首个解析错误 /
- * Returns the first parse error, or `Error::NONE` when no positional selector is present
- * or parsing succeeds
+ * @brief 解析可选的前导 n$ 位置参数选择器 / Parse optional leading n$ positional selector
+ * @note 仅当数字后紧跟 '$' 时才消费，普通宽度数字（如 %05d）保留给宽度解析 / Only
+ * consumes digits followed by '$'; width digits such as %05d stay for width parsing
  */
 [[nodiscard]] consteval Error ParseArgumentIndex(std::string_view source, size_t& pos,
                                                  IndexingState& indexing,
@@ -106,17 +81,8 @@ struct IndexingState
   return Error::NONE;
 }
 
-/**
- * @brief 解析一个目标为字节宽度的十进制整数字段片段，并检查是否溢出 / Parse one decimal
- * byte-sized integer fragment with overflow checking
- * @param source 含该十进制片段的源字符串 / Source string holding the decimal fragment
- * @param pos 当前解析位置，成功时推进到片段之后 / Current parse position; advanced past
- * the fragment on success
- * @param limit 该字段允许的最大值 / Inclusive upper bound accepted by this field
- * @param value 输出解析结果 / Parsed result output
- * @return 成功返回 `Error::NONE`；溢出或语法非法时返回对应错误 / Returns `Error::NONE` on
- * success, or the first overflow or syntax failure
- */
+/// 解析字节宽度的十进制整数字段并检查溢出 / Parse byte-sized decimal integer fragment
+/// with overflow check
 [[nodiscard]] consteval Error ParseByte(std::string_view source, size_t& pos,
                                         uint8_t limit, uint8_t& value)
 {

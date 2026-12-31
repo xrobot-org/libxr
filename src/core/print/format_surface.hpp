@@ -47,27 +47,14 @@ class Format
                 "LibXR::Format: invalid presentation type");
 
  public:
-  /**
-   * @brief 面向用户的 brace 风格编译期失败类别 / Public brace-style compile-time failure
-   * categories
-   */
+  /// @brief brace 风格编译期失败类别 / Public brace-style compile-time errors
   using Error = Print::Detail::FormatFrontend::Error;
 
-  /**
-   * @brief 绑定到一组具体 C++ 参数类型上的前端适配器 / Frontend adapter bound to one
-   * concrete C++ argument list
-   * @tparam Args 这次调用点对应的 C++ 实参类型列表 / Concrete C++ argument types at one
-   * call site
-   */
+  /// @brief 绑定到具体 C++ 参数类型的前端适配器 / Frontend adapter bound to `Args...`
   template <typename... Args>
   using Compiler = Print::Detail::FormatFrontend::Compiler<Source, Args...>;
 
-  /**
-   * @brief 一条 brace 风格源串绑定到具体调用点参数后的编译结果 / One brace-style source
-   * bound to a concrete call-site argument list
-   * @tparam Args 这份编译结果对应的 C++ 实参类型列表 / Concrete C++ argument types bound
-   * into this compiled result
-   */
+  /// @brief 绑定到具体调用点参数的编译结果 / Compiled brace-style format for `Args...`
   template <typename... Args>
   struct Compiled
   {
@@ -117,42 +104,24 @@ class Format
                   "LibXR::Format: text span is too large");
 
    public:
-    /**
-     * @brief 返回运行期 writer 最终会执行的字节流 / Returns the final byte stream that
-     * the runtime writer will execute.
-     */
-    inline static constexpr auto codes = RESULT.codes;
-    /**
-     * @brief 返回当前格式需要哪些 writer 分支的编译期摘要 / Returns the compile-time
-     * summary of which writer branches this format needs.
-     */
-    inline static constexpr Print::FormatProfile profile = RESULT.profile;
+    inline static constexpr auto codes =
+        RESULT.codes;  ///< 编译字节流 / Compiled bytecode
+    inline static constexpr Print::FormatProfile profile =
+        RESULT.profile;  ///< 执行器配置摘要 / Executor profile summary
 
-    /**
-     * @brief 返回运行期参数打包时要按字段顺序读取的参数列表 / Returns the field-ordered
-     * argument list the runtime packer will follow.
-     */
+    /// @brief 按字段顺序排列的参数元信息 / Field-ordered argument metadata
     [[nodiscard]] static constexpr auto ArgumentList() { return RESULT.arg_info; }
 
-    /**
-     * @brief 返回每个字段对应的是第几个源参数 / Returns, for each field, which source
-     * argument index it refers to.
-     */
+    /// @brief 每个字段对应的源参数索引 / Source argument index per field
     [[nodiscard]] static constexpr auto ArgumentOrder()
     {
       return SOURCE_ANALYSIS.argument_order;
     }
 
-    /**
-     * @brief 返回与 `codes` 相同的最终字节流 / Returns the same final byte stream as
-     * `codes`.
-     */
+    /// @brief 返回编译字节流 / Return compiled bytecode
     [[nodiscard]] static constexpr const auto& Codes() { return codes; }
 
-    /**
-     * @brief 返回当前编译格式携带的 writer 分支摘要 / Returns the writer-branch summary
-     * carried by this compiled format.
-     */
+    /// @brief 返回执行器配置摘要 / Return executor profile summary
     [[nodiscard]] static constexpr Print::FormatProfile Profile() { return profile; }
 
     /**
