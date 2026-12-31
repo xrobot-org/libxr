@@ -3,10 +3,11 @@
  * @brief Thread 在 Linux 上的测试 / Thread tests on Linux.
  */
 
-#include "libxr.hpp"
 #include "libxr_def.hpp"
-#include "test.hpp"
+#include "libxr_time.hpp"
+#include "semaphore.hpp"
 #include "test_assert.hpp"
+#include "thread.hpp"
 
 void test_thread()
 {

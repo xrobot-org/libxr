@@ -5,10 +5,11 @@
 
 #include <cstdint>
 
-#include "ep.hpp"
-#include "ep_pool.hpp"
 #include "test_assert.hpp"
-#include "usb_service.hpp"
+#include "usb/core/ep.hpp"
+#include "usb/core/ep_pool.hpp"
+#include "usb/core/usb_service.hpp"
+#include "usb_test_stubs.hpp"
 
 namespace
 {
@@ -43,7 +44,7 @@ class PoolEp final : public SingleEndpoint
   }
 };
 
-class PoolDev final : public DeviceService
+class PoolDev final : public LibXRUsbTest::StubDeviceService
 {
  public:
   PoolDev() { SetDeviceHandler(Callback<uint32_t>::Create(OnEv, this)); }
@@ -52,11 +53,6 @@ class PoolDev final : public DeviceService
     return (ep_ = e, c_ = c, spd_ = s, res_ = ErrorCode::PENDING, Request(ev, false),
             res_);
   }
-
- protected:
-  void ServiceHardware(bool) override {}
-  void MaskInterrupt() override {}
-  void UnmaskInterrupt() override {}
 
  private:
   static void OnEv(bool isr, PoolDev* d, uint32_t ev)

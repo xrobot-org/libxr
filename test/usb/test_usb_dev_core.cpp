@@ -16,8 +16,8 @@
 
 #include "fake_usb.hpp"
 #include "test_assert.hpp"
-#include "webusb.hpp"
-#include "winusb_msos20.hpp"
+#include "usb/device/bos/webusb.hpp"
+#include "usb/device/bos/winusb_msos20.hpp"
 
 namespace
 {
@@ -392,18 +392,22 @@ void TestControlAndSetupReplace()
 {
   CfgFix fx;
   auto& [hw, cls, dev] = fx;
-  for (const auto& c :
-       std::initializer_list<std::tuple<size_t, size_t, std::vector<size_t>>>{
-           {150U, 200U, {64U, 64U, 22U}},
-           {128U, 255U, {64U, 64U, 0U}},
-           {128U, 128U, {64U, 64U}},
-           {0U, 16U, {0U}}})
+  struct CtrlInCase
   {
-    cls.response.assign(std::get<0>(c), uint8_t(std::get<1>(c)));
+    size_t resp_len;
+    size_t req_len;
+    size_t count;
+    size_t exp[3];
+  };
+  for (const CtrlInCase& c : {CtrlInCase{150U, 200U, 3U, {64U, 64U, 22U}},
+                              CtrlInCase{128U, 255U, 3U, {64U, 64U, 0U}},
+                              CtrlInCase{128U, 128U, 2U, {64U, 64U, 0U}},
+                              CtrlInCase{0U, 16U, 1U, {0U, 0U, 0U}}})
+  {
+    cls.response.assign(c.resp_len, uint8_t(c.req_len));
     std::vector<size_t> lens;
-    TEST_ASSERT(ControlIn(dev, hw, ClsIn(uint16_t(std::get<1>(c))), &lens) ==
-                    cls.response &&
-                lens == std::get<2>(c));
+    TEST_ASSERT(ControlIn(dev, hw, ClsIn(uint16_t(c.req_len)), &lens) == cls.response &&
+                lens.size() == c.count && std::equal(lens.begin(), lens.end(), c.exp));
   }
   Bytes data(100U, 0x5AU);
   ControlOut(dev, hw, ClsOut(100U), data);

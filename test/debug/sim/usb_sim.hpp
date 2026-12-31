@@ -26,11 +26,11 @@
 #include <thread>
 #include <vector>
 
-#include "dev_core.hpp"
-#include "ep.hpp"
-#include "ep_pool.hpp"
 #include "test_assert.hpp"
-#include "usb_service.hpp"
+#include "usb/core/ep.hpp"
+#include "usb/core/ep_pool.hpp"
+#include "usb/core/usb_service.hpp"
+#include "usb/device/dev_core.hpp"
 
 namespace LibXR::USB::Sim
 {

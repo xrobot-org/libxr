@@ -14,10 +14,10 @@
 #include <thread>
 #include <vector>
 
-#include "daplink_v2.hpp"
 #include "debug/swd_general_gpio.hpp"
 #include "sim/swd_target.hpp"
-#include "usb_sim.hpp"
+#include "sim/usb_sim.hpp"
+#include "usb/device/dap/daplink_v2.hpp"
 
 using namespace LibXR;
 using namespace LibXR::USB;

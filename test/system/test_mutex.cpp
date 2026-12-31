@@ -5,10 +5,11 @@
 
 #include <atomic>
 
-#include "libxr.hpp"
 #include "libxr_def.hpp"
-#include "test.hpp"
+#include "mutex.hpp"
+#include "semaphore.hpp"
 #include "test_assert.hpp"
+#include "thread.hpp"
 
 void test_mutex()
 {

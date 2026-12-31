@@ -22,28 +22,27 @@ void test_usb_uac();
 
 namespace
 {
+using LibXRTest::Case;
 using LibXRTest::GroupedTestCase;
-using LibXRTest::RunVoidEntry;
 
 constexpr GroupedTestCase USB_TEST_CASES[] = {
-    {"usb_core", {"usb_ep_slots", &RunVoidEntry<test_usb_ep_slots>, false}},
-    {"usb_core", {"usb_ep", &RunVoidEntry<test_usb_ep>, false}},
-    {"usb_core", {"usb_ep_pool", &RunVoidEntry<test_usb_ep_pool>, false}},
-    {"usb_core", {"usb_dev_core", &RunVoidEntry<test_usb_dev_core>, false}},
-    {"usb_core", {"usb_fsdev", &RunVoidEntry<test_usb_fsdev>, false}},
-    {"usb_core", {"usb_detach_timer", &RunVoidEntry<test_usb_detach_timer>, false}},
-    {"usb_core",
-     {"usb_detach_timer_fatal", &RunVoidEntry<test_usb_detach_timer_fatal>, true, false}},
-    {"usb_core",
-     {"usb_core_contracts", &RunVoidEntry<test_usb_core_contracts>, true, false}},
+    Case<test_usb_ep_slots>("usb_core", "usb_ep_slots", {.isolated = true}),
+    Case<test_usb_ep>("usb_core", "usb_ep", {.isolated = true, .in_default = false}),
+    Case<test_usb_ep_pool>("usb_core", "usb_ep_pool"),
+    Case<test_usb_dev_core>("usb_core", "usb_dev_core"),
+    Case<test_usb_fsdev>("usb_core", "usb_fsdev"),
+    Case<test_usb_detach_timer>("usb_core", "usb_detach_timer"),
+    Case<test_usb_detach_timer_fatal>("usb_core", "usb_detach_timer_fatal",
+                                      {.isolated = true}),
+    Case<test_usb_core_contracts>("usb_core", "usb_core_contracts", {.isolated = true}),
 
-    {"usb_class", {"usb_cdc", &RunVoidEntry<test_usb_cdc>, false}},
-    {"usb_class", {"usb_dfu", &RunVoidEntry<test_usb_dfu>, false}},
-    {"usb_class", {"usb_gsusb", &RunVoidEntry<test_usb_gsusb>, false}},
+    Case<test_usb_cdc>("usb_class", "usb_cdc"),
+    Case<test_usb_dfu>("usb_class", "usb_dfu"),
+    Case<test_usb_gsusb>("usb_class", "usb_gsusb"),
     // 改动全局定时任务列表 / Replaces the global timer task list
-    {"usb_class", {"usb_gsusb_user_id", &RunVoidEntry<test_usb_gsusb_user_id>, true}},
-    {"usb_class", {"usb_hid", &RunVoidEntry<test_usb_hid>, false}},
-    {"usb_class", {"usb_uac", &RunVoidEntry<test_usb_uac>, false}},
+    Case<test_usb_gsusb_user_id>("usb_class", "usb_gsusb_user_id", {.isolated = true}),
+    Case<test_usb_hid>("usb_class", "usb_hid"),
+    Case<test_usb_uac>("usb_class", "usb_uac"),
 };
 }  // namespace
 

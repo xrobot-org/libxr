@@ -12,10 +12,10 @@
 #include <thread>
 #include <vector>
 
-#include "daplink_v2.hpp"
 #include "sim/swd_target.hpp"
+#include "sim/usb_sim.hpp"
 #include "timer.hpp"
-#include "usb_sim.hpp"
+#include "usb/device/dap/daplink_v2.hpp"
 
 using namespace LibXR;
 using namespace LibXR::USB;

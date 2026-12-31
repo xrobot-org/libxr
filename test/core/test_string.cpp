@@ -12,7 +12,6 @@
 
 #include "libxr_def.hpp"
 #include "libxr_string.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 template <typename T>

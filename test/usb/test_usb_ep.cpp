@@ -13,17 +13,12 @@
 #include <utility>
 #include <vector>
 
-#ifdef __unix__
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
-
 #include "driver_async_condition.hpp"
-#include "ep.hpp"
-#include "libxr.hpp"
+#include "fatal_hook.hpp"
 #include "libxr_assert.hpp"
 #include "test_assert.hpp"
-#include "usb_service.hpp"
+#include "usb/core/ep.hpp"
+#include "usb/core/usb_service.hpp"
 
 using namespace LibXR;
 using namespace LibXR::USB;
@@ -81,23 +76,8 @@ enum class Ender : uint8_t
   STALL
 };
 
-#ifdef __unix__
-template <typename Fn>
-void EndsFatally(Fn&& fn)
-{
-  std::fflush(nullptr);
-  const pid_t pid = fork();
-  TEST_ASSERT(pid >= 0);
-  if (pid == 0)
-  {
-    fn();
-    _exit(0);
-  }
-  int status = 0;
-  TEST_ASSERT(waitpid(pid, &status, 0) == pid);
-  TEST_ASSERT(!WIFEXITED(status) || WEXITSTATUS(status) != 0);
-}
-#define EP_FATAL_EXIT(expr) EndsFatally([&]() { (void)(expr); })
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+#define EP_FATAL_EXIT(expr) LibXR::TestFatalHook::ExpectHookFatal([&]() { (void)(expr); })
 #else
 #define EP_FATAL_EXIT(expr) ((void)0)
 #endif
@@ -1342,8 +1322,7 @@ struct EndpointSuite
       struct RxCtx
       {
         FakeEndpoint* ep = nullptr;
-        uint32_t cbs = 0, outside_isr = 0;
-        std::atomic<uint32_t> ok_96{0};
+        std::atomic<uint32_t> cbs{0}, outside_isr{0}, ok_96{0};
       } rctx{&ep};
       uint32_t starts = 0;
       ep.on_start = [&](FakeEndpoint& self, const HwRequest& req, bool isr)
@@ -1358,8 +1337,8 @@ struct EndpointSuite
       ep.SetOnComplete(Callback<const Completion&>::Create(
           [](bool in_isr, RxCtx* p, const Completion& c)
           {
-            ++p->cbs;
-            if (!in_isr) ++p->outside_isr;
+            p->cbs.fetch_add(1U, std::memory_order_relaxed);
+            if (!in_isr) p->outside_isr.fetch_add(1U, std::memory_order_relaxed);
             if (c.result == EC::OK)
             {
               uint16_t start_mps = 0U;
@@ -1368,7 +1347,7 @@ struct EndpointSuite
               std::memcpy(&start_mps, c.slot.data.addr_, sizeof(start_mps));
               TEST_ASSERT((start_mps == 32U || start_mps == 64U) &&
                           (c.actual == 64U || (start_mps == 32U && c.actual == 96U)));
-              if (c.actual == 96U) p->ok_96.fetch_add(1U, std::memory_order_relaxed);
+              if (c.actual == 96U) p->ok_96.fetch_add(1U, std::memory_order_release);
             }
             else
             {
@@ -1377,6 +1356,31 @@ struct EndpointSuite
             if (c.slot.Valid()) TEST_ASSERT(p->ep->ReleaseSlot(c.slot) == EC::OK);
           },
           &rctx));
+      if (illegal_rebind)
+      {
+        dev.RunInOwner(
+            [&](bool isr)
+            { TEST_ASSERT(ep.Configure({Dir::OUT, T::BULK, 32U}, isr) == EC::OK); });
+        TEST_ASSERT(ep.Receive(0U, false) == EC::SIZE_ERR &&
+                    ep.Receive(96U, false) == EC::OK);
+        while (rctx.ok_96.load(std::memory_order_acquire) != 1U)
+          std::this_thread::yield();
+        dev.RunInOwner([&](bool isr) { ep.Close(isr); });
+        dev.RunInOwner(
+            [&](bool isr)
+            { TEST_ASSERT(ep.Configure({Dir::OUT, T::BULK, 64U}, isr) == EC::OK); });
+        TEST_ASSERT(ep.Receive(96U, false) == EC::SIZE_ERR &&
+                    ep.Receive(0U, false) == EC::SIZE_ERR);
+        dev.RunInOwner(
+            [&](bool isr)
+            {
+              ep.Close(isr);
+              starts = 0U;
+              rctx.cbs.store(0U, std::memory_order_relaxed);
+              rctx.outside_isr.store(0U, std::memory_order_relaxed);
+              rctx.ok_96.store(0U, std::memory_order_relaxed);
+            });
+      }
       std::atomic<uint32_t> acc{0}, odd{0}, size_err_96{0}, size_err_0{0};
       std::thread rx(
           [&]()
@@ -1416,14 +1420,19 @@ struct EndpointSuite
       }
       stop_rx.store(true, std::memory_order_release);
       rx.join();
-      dev.RunInOwner([&](bool isr) { ep.Close(isr); });
-      TEST_ASSERT(odd.load() == 0U && acc.load() > 0U && rctx.cbs == acc.load() &&
-                  (!pend || rctx.outside_isr == 0U) &&
-                  (illegal_rebind
-                       ? (rctx.ok_96.load() > 0U && size_err_96.load() > 0U &&
-                          size_err_0.load() > 0U)
-                       : (rctx.ok_96.load() == 0U && size_err_96.load() == 0U &&
-                          size_err_0.load() == 0U)));
+      uint32_t final_cbs = 0U, final_out_isr = 0U, final_ok96 = 0U;
+      dev.RunInOwner(
+          [&](bool isr)
+          {
+            ep.Close(isr);
+            final_cbs = rctx.cbs.load(std::memory_order_relaxed);
+            final_out_isr = rctx.outside_isr.load(std::memory_order_relaxed);
+            final_ok96 = rctx.ok_96.load(std::memory_order_relaxed);
+          });
+      TEST_ASSERT(odd.load() == 0U && final_cbs == acc.load() &&
+                  (!pend || final_out_isr == 0U) &&
+                  (illegal_rebind || (final_ok96 == 0U && size_err_96.load() == 0U &&
+                                      size_err_0.load() == 0U)));
       dev.RunInOwner(
           [&](bool isr)
           {
@@ -1775,7 +1784,8 @@ struct EndpointSuite
         });
     dev.RunInOwner([&](bool) { dev.SetStartGate(Gate::ALL); });
     std::atomic<const uint8_t*> held{nullptr};
-    uint32_t starts = 0, stops = 0, cbs = 0;
+    uint32_t starts = 0, stops = 0;
+    std::atomic<uint32_t> cbs{0};
     const uint8_t* loaded = nullptr;
     ep.on_start = [&](FakeEndpoint& self, const HwRequest& req, bool isr)
     {
@@ -1811,15 +1821,17 @@ struct EndpointSuite
       return {EC::PENDING, 0U};
     };
     ep.SetOnComplete(Callback<const Completion&>::Create(
-        [](bool, uint32_t* cnt, const Completion&) { ++*cnt; }, &cbs));
+        [](bool, std::atomic<uint32_t>* cnt, const Completion&)
+        { cnt->fetch_add(1U, std::memory_order_relaxed); }, &cbs));
     EC res = EC::PENDING;
     dev.RunInOwner([&](bool isr) { res = ep.Configure({Dir::IN, T::BULK, 64U}, isr); });
     TEST_ASSERT(res == EC::OK);
     std::atomic<bool> stop{false};
-    std::atomic<uint32_t> acc{0}, odd{0};
+    std::atomic<uint32_t> acc{0}, odd{0}, ready{0};
     std::atomic<int> holders[2] = {};
     auto sub_fn = [&]()
     {
+      bool announced = false;
       while (!stop.load(std::memory_order_acquire))
       {
         Slot sl;
@@ -1827,6 +1839,11 @@ struct EndpointSuite
         if (lend != EC::OK)
         {
           if (lend != EC::BUSY && lend != EC::STATE_ERR) odd.fetch_add(1U);
+          if (!announced && lend == EC::BUSY)
+          {
+            announced = true;
+            ready.fetch_add(1U, std::memory_order_release);
+          }
           std::this_thread::yield();
           continue;
         }
@@ -1837,12 +1854,24 @@ struct EndpointSuite
         holders[idx].store(0);
         const EC sub = ep.Submit(sl, 8U, false, false);
         if (sub == EC::OK)
-          acc.fetch_add(1U, std::memory_order_relaxed);
+        {
+          acc.fetch_add(1U, std::memory_order_release);
+          if (!announced)
+          {
+            announced = true;
+            ready.fetch_add(1U, std::memory_order_release);
+          }
+        }
         else if (sub != EC::ABORTED)
           odd.fetch_add(1U);
       }
     };
     std::thread s0(sub_fn), s1(sub_fn);
+    while (ready.load(std::memory_order_acquire) < 2U ||
+           acc.load(std::memory_order_acquire) == 0U)
+    {
+      std::this_thread::yield();
+    }
     for (uint32_t i = 0; i < 600U; ++i)
     {
       dev.RunInOwner(
@@ -1864,24 +1893,38 @@ struct EndpointSuite
     stop.store(true, std::memory_order_release);
     s0.join();
     s1.join();
+    auto drain = [&]()
+    {
+      const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      bool idle = false;
+      while (!idle)
+      {
+        TEST_ASSERT(std::chrono::steady_clock::now() < dl);
+        dev.RunInOwner([&](bool)
+                       { idle = !ep.busy && !ep.stop_pending && ep.LaterCount() == 0U; });
+      }
+    };
+    dev.RunInOwner([&](bool isr) { (void)ep.ClearStall(isr); });
+    drain();
+    dev.RunInOwner([&](bool isr) { ep.Close(isr); });
+    drain();
+    uint32_t delivered = 0U;
+    bool saw_nested = false;
     dev.RunInOwner(
         [&](bool isr)
         {
-          (void)ep.ClearStall(isr);
-          ep.Close(isr);
+          delivered = cbs.load(std::memory_order_relaxed);
+          saw_nested = ep.nested;
+          res = ep.Configure({Dir::IN, T::BULK, 64U}, isr);
         });
-    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    bool idle = false;
-    while (!idle)
-    {
-      TEST_ASSERT(std::chrono::steady_clock::now() < dl);
-      dev.RunInOwner([&](bool)
-                     { idle = !ep.busy && !ep.stop_pending && ep.LaterCount() == 0U; });
-    }
+    TEST_ASSERT(odd.load() == 0U && acc.load() != 0U && delivered == acc.load() &&
+                !saw_nested && res == EC::OK);
+    Slot sa, sb;
+    TEST_ASSERT(ep.AcquireSlot(sa) == EC::OK && ep.AcquireSlot(sb) == EC::OK &&
+                ep.ReleaseSlot(sa) == EC::OK && ep.ReleaseSlot(sb) == EC::OK);
     stop_tick.store(true, std::memory_order_release);
     tick.join();
     dev.StopIrq();
-    TEST_ASSERT(odd.load() == 0U && acc.load() != 0U && cbs == acc.load());
   }
 
   static void CheckIntervalPackets()

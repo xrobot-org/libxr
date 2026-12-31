@@ -8,35 +8,14 @@
 #include <vector>
 
 #include "debug/jtag_general_gpio.hpp"
-#include "gpio.hpp"
+#include "recording_pin.hpp"
 #include "test_assert.hpp"
 
 using namespace LibXR;
 
 namespace
 {
-class RecordingPin : public GPIO
-{
- public:
-  bool Read() override { return level; }
-  void Write(bool value) override
-  {
-    level = value;
-    writes.push_back(value);
-  }
-  ErrorCode EnableInterrupt() override { return ErrorCode::OK; }
-  ErrorCode DisableInterrupt() override { return ErrorCode::OK; }
-  ErrorCode SetConfig(Configuration cfg) override
-  {
-    last_cfg = cfg;
-    ++cfg_calls;
-    return ErrorCode::OK;
-  }
-  bool level = false;
-  Configuration last_cfg{};
-  unsigned cfg_calls = 0u;
-  std::vector<bool> writes;
-};
+using LibXRDebugTest::RecordingPin;
 
 struct AnsweringTdoPin : public RecordingPin
 {

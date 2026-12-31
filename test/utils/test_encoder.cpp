@@ -8,7 +8,6 @@
 
 #include "float_encoder.hpp"
 #include "libxr_def.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 void test_float_encoder()

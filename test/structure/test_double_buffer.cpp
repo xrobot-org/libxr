@@ -9,7 +9,6 @@
 #include "double_buffer.hpp"
 #include "libxr_def.hpp"
 #include "libxr_type.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 void test_double_buffer()

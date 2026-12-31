@@ -10,7 +10,6 @@
 #include <cmath>
 
 #include "cycle_value.hpp"
-#include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "test.hpp"
 #include "test_assert.hpp"

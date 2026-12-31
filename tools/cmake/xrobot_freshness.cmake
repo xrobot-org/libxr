@@ -10,7 +10,16 @@
 # expects the same value; differing algorithms would make the build and xrobot describe
 # disagree about one header.
 
-file(REMOVE_RECURSE "${WORK}")
+if(NOT DEFINED WORK OR "${WORK}" STREQUAL "")
+  message(FATAL_ERROR "WORK must be set.")
+endif()
+if(NOT DEFINED CHECK OR "${CHECK}" STREQUAL "")
+  set(CHECK "${CMAKE_CURRENT_LIST_DIR}/../../cmake/XRobotFreshness.cmake")
+endif()
+get_filename_component(WORK "${WORK}" ABSOLUTE)
+get_filename_component(CHECK "${CHECK}" ABSOLUTE)
+include("${CMAKE_CURRENT_LIST_DIR}/work_dir_guard.cmake")
+xr_prepare_cmake_test_work_dir("${WORK}" "${CMAKE_CURRENT_LIST_DIR}/../.." WORK)
 set(_user "${WORK}/User")
 set(_header "${_user}/xrobot_main.hpp")
 set(_lock "${WORK}/xrobot.lock")

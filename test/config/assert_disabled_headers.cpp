@@ -9,6 +9,7 @@
 
 #include "cdc_to_uart.hpp"
 #include "ekf.hpp"
+#include "libxr.hpp"
 #include "linux_shared_topic.hpp"
 #include "object_pool.hpp"
 

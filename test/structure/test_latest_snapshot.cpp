@@ -11,7 +11,6 @@
 #include <type_traits>
 
 #include "latest_snapshot.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 namespace

@@ -7,27 +7,16 @@
 #include <vector>
 
 #include "debug/swd_general_gpio.hpp"
-#include "gpio.hpp"
+#include "recording_pin.hpp"
 #include "test_assert.hpp"
 
 using namespace LibXR;
 
 namespace
 {
-class RecordingPin : public GPIO
+struct RecordingPin : public LibXRDebugTest::RecordingPin
 {
- public:
-  bool Read() override { return level; }
-  void Write(bool value) override
-  {
-    level = value;
-    writes.push_back(value);
-  }
-  ErrorCode EnableInterrupt() override { return ErrorCode::OK; }
-  ErrorCode DisableInterrupt() override { return ErrorCode::OK; }
-  ErrorCode SetConfig(Configuration) override { return ErrorCode::OK; }
-  bool level = true;
-  std::vector<bool> writes;
+  RecordingPin() : LibXRDebugTest::RecordingPin(true) {}
 };
 
 struct ClockedPin : public RecordingPin

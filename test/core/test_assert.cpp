@@ -10,12 +10,12 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string_view>
 
-#include "libxr.hpp"
+#include "libxr_assert.hpp"
 #include "libxr_def.hpp"
-#include "test.hpp"
 
 namespace
 {

@@ -7,9 +7,8 @@
 #include <latch>
 #include <thread>
 
-#include "libxr.hpp"
+#include "event.hpp"
 #include "libxr_def.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 namespace

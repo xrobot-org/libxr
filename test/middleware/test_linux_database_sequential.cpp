@@ -16,7 +16,8 @@ using namespace LinuxDatabaseTestCommon;
 
 void TestDatabaseSequentialSaveAndBoundaries()
 {
-  const char* save_path = "/tmp/flash_test_seq_save_current.bin";
+  DbTempDir tmp;
+  const char* save_path = tmp.Path("flash_test_seq_save_current.bin");
   {
     LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash(save_path, 512, 8, true, true);
     DatabaseRawSequential db(flash);
@@ -27,7 +28,7 @@ void TestDatabaseSequentialSaveAndBoundaries()
   }
   TEST_ASSERT(ReopenDatabaseValue(save_path, 0, "seq", true) == 2);
 
-  const char* bound_path = "/tmp/flash_test_seq_key_name_bounds.bin";
+  const char* bound_path = tmp.Path("flash_test_seq_key_name_bounds.bin");
   const std::string max_name(DatabaseRawSequential::MAX_KEY_NAME_LENGTH, 'k');
   const char* utf8 = "\xE4\xB8\xAD\xE6\x96\x87_seq";
   {
@@ -42,7 +43,8 @@ void TestDatabaseSequentialSaveAndBoundaries()
 
 void TestDatabaseSequentialCapacityAndOddBlocks()
 {
-  const char* cap_path = "/tmp/flash_test_seq_cap_shrunk.bin";
+  DbTempDir tmp;
+  const char* cap_path = tmp.Path("flash_test_seq_cap_shrunk.bin");
   {
     LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash(cap_path, 512U, 8U, true, true);
     DatabaseRawSequential db(flash, 64U);
@@ -73,7 +75,7 @@ void TestDatabaseSequentialCapacityAndOddBlocks()
   }
 
   constexpr size_t ODD_SZ = 3U * 512U;
-  const char* odd_path = "/tmp/flash_test_seq_odd_blocks.bin";
+  const char* odd_path = tmp.Path("flash_test_seq_odd_blocks.bin");
   {
     LinuxBinaryFileFlash<ODD_SZ> flash(odd_path, 512U, 8U, true, true);
     TEST_ASSERT(flash.Erase(0U, ODD_SZ) == ErrorCode::OK);
@@ -164,8 +166,9 @@ void RunLinuxDatabaseSequentialFailureTests()
 
 void test_linux_database_sequential()
 {
+  DbTempDir tmp;
   {
-    LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash("/tmp/flash_test.bin", 512, 8, true,
+    LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash(tmp.Path("flash_test.bin"), 512, 8, true,
                                                  true);
     DatabaseRawSequential db(flash);
     RunFourKeyChurnSmoke(db, true);

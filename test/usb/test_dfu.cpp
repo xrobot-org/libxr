@@ -14,11 +14,12 @@
 
 #include "class_lifecycle_test_common.hpp"
 #include "crc.hpp"
-#include "dfu_bootloader.hpp"
-#include "dfu_runtime.hpp"
 #include "flash.hpp"
 #include "test_assert.hpp"
-#include "winusb_msos20.hpp"
+#include "usb/device/bos/winusb_msos20.hpp"
+#include "usb/device/dfu/dfu_bootloader.hpp"
+#include "usb/device/dfu/dfu_runtime.hpp"
+#include "usb_test_stubs.hpp"
 
 namespace
 {
@@ -35,38 +36,7 @@ namespace WinUsb = LibXR::USB::WinUsbMsOs20;
 using Hw = FakeHw;
 using Boot = DfuBootloaderClassT<256U>;
 
-class RamFlash : public LibXR::Flash
-{
- public:
-  RamFlash(size_t me, size_t mw, RawData area) : Flash(me, mw, area), area_(area) {}
-  ErrorCode Erase(size_t off, size_t sz) override
-  {
-    TEST_ASSERT(off + sz <= area_.size_);
-    std::memset(static_cast<uint8_t*>(area_.addr_) + off, 0xFF, sz);
-    erases.fetch_add(1U, std::memory_order_relaxed);
-    return ErrorCode::OK;
-  }
-  ErrorCode Write(size_t off, ConstRawData data) override
-  {
-    if (hold.load(std::memory_order_acquire))
-    {
-      held.store(true, std::memory_order_release);
-      while (hold.load(std::memory_order_acquire))
-      {
-        std::this_thread::yield();
-      }
-    }
-    TEST_ASSERT(off + data.size_ <= area_.size_);
-    std::memcpy(static_cast<uint8_t*>(area_.addr_) + off, data.addr_, data.size_);
-    writes.fetch_add(1U, std::memory_order_relaxed);
-    return ErrorCode::OK;
-  }
-  std::atomic<bool> hold{false}, held{false};
-  std::atomic<size_t> erases{0U}, writes{0U};
-
- private:
-  RawData area_;
-};
+using LibXRUsbTest::RamFlash;
 
 std::atomic<unsigned> app_jumps{0U}, boot_jumps{0U};
 void JumpToApp(void*) { app_jumps.fetch_add(1U, std::memory_order_relaxed); }

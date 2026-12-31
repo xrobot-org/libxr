@@ -28,12 +28,12 @@
 #include <utility>
 #include <vector>
 
-#include "dev_core.hpp"
-#include "device_class.hpp"
-#include "ep.hpp"
-#include "ep_pool.hpp"
 #include "test_assert.hpp"
-#include "usb_service.hpp"
+#include "usb/core/ep.hpp"
+#include "usb/core/ep_pool.hpp"
+#include "usb/core/usb_service.hpp"
+#include "usb/device/dev_core.hpp"
+#include "usb/device/device_class.hpp"
 
 namespace FakeUsbTest
 {

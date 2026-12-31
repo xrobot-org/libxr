@@ -8,9 +8,8 @@
 #include <iterator>
 #include <string_view>
 
-#include "libxr.hpp"
+#include "libxr_color.hpp"
 #include "libxr_def.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 void test_color()

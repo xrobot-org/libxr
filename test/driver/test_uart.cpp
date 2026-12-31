@@ -17,7 +17,6 @@
 #include <vector>
 
 #include "linux_uart.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 namespace

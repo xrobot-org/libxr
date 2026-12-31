@@ -9,9 +9,11 @@
  * queue is full.
  */
 
+#include <cstring>
 #include <string_view>
 
-#include "rw_port_test_common.hpp"
+#include "libxr_rw.hpp"
+#include "rw_test_common.hpp"
 #include "test_assert.hpp"
 
 namespace

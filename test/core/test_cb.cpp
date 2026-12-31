@@ -10,9 +10,10 @@
 #include <thread>
 #include <vector>
 
-#include "libxr.hpp"
-#include "test.hpp"
+#include "libxr_cb.hpp"
+#include "libxr_def.hpp"
 #include "test_assert.hpp"
+#include "thread.hpp"
 
 namespace
 {

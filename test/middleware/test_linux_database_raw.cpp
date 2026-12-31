@@ -32,12 +32,13 @@ class EraseCountingFlash : public LinuxBinaryFileFlash<XR_DB_FLASH_SIZE>
 
 void TestDatabaseRawSaveExactAndRecycle()
 {
+  DbTempDir tmp;
   auto make_flash = [](const char* p)
   {
     return LinuxBinaryFileFlash<XR_DB_FLASH_SIZE>(p, XR_DB_MIN_ERASE_SIZE,
                                                   XR_DB_MIN_WRITE_SIZE, false, true);
   };
-  const char* save_path = "/tmp/flash_test_raw_save_current.bin";
+  const char* save_path = tmp.Path("flash_test_raw_save_current.bin");
   {
     auto flash = make_flash(save_path);
     DatabaseRaw<16> db(flash, 5);
@@ -48,7 +49,7 @@ void TestDatabaseRawSaveExactAndRecycle()
   }
   TEST_ASSERT(ReopenDatabaseValue(save_path, 0, "raw") == 2);
 
-  const char* size_path = "/tmp/flash_test_raw_exact_size.bin";
+  const char* size_path = tmp.Path("flash_test_raw_exact_size.bin");
   {
     auto flash = make_flash(size_path);
     DatabaseRaw<16> db(flash, 5);
@@ -64,7 +65,7 @@ void TestDatabaseRawSaveExactAndRecycle()
   }
   TEST_ASSERT(ReopenDatabaseValue(size_path, 0, "shape") == 0x11223344U);
 
-  const char* defer_path = "/tmp/flash_test_raw_defer_threshold_recycle.bin";
+  const char* defer_path = tmp.Path("flash_test_raw_defer_threshold_recycle.bin");
   {
     EraseCountingFlash flash(defer_path);
     DatabaseRaw<16> db(flash, 3);
@@ -86,7 +87,7 @@ void TestDatabaseRawSaveExactAndRecycle()
                 DatabaseRaw<16>::Key<uint32_t>(db, "counter", 0U).data_ == 4U);
   }
 
-  const char* full_path = "/tmp/flash_test_raw_full_immediate_recycle.bin";
+  const char* full_path = tmp.Path("flash_test_raw_full_immediate_recycle.bin");
   uint32_t exp_val = 0U;
   {
     EraseCountingFlash flash(full_path);
@@ -160,6 +161,7 @@ void RunLinuxDatabaseRawFailureTests()
 
 void RunLinuxDatabaseRawRecoveryTests()
 {
+  DbTempDir tmp;
   auto check_rec = [](const char* path, bool two_keys, bool copy_backup, auto mutator,
                       bool check_hdr, uint32_t d1, uint32_t e1, uint32_t d2 = 0,
                       uint32_t e2 = 0)
@@ -216,8 +218,8 @@ void RunLinuxDatabaseRawRecoveryTests()
   for (bool broken : {false, true})
   {
     check_rec(
-        broken ? "/tmp/flash_test_partial_broken_main.bin"
-               : "/tmp/flash_test_partial_valid_main.bin",
+        broken ? tmp.Path("flash_test_partial_broken_main.bin")
+               : tmp.Path("flash_test_partial_valid_main.bin"),
         false, false,
         [&](auto& b)
         {
@@ -231,10 +233,10 @@ void RunLinuxDatabaseRawRecoveryTests()
         false, broken ? 55 : 0, broken ? 55 : 1234);
   }
   check_rec(
-      "/tmp/flash_test_raw_invalid_main_key_metadata.bin", true, false, [](auto& b)
+      tmp.Path("flash_test_raw_invalid_main_key_metadata.bin"), true, false, [](auto& b)
       { b[XR_DB_RAW_UNINIT_FLAG_LAST_BYTE_OFFSET] = 0xFF; }, true, 77, 77, 88, 2222);
   check_rec(
-      "/tmp/flash_test_raw_invalid_backup_metadata.bin", false, true,
+      tmp.Path("flash_test_raw_invalid_backup_metadata.bin"), false, true,
       [](auto& b)
       {
         b[XR_DB_BLOCK_SIZE + XR_DB_RAW_AVAILABLE_FLAG_OFFSET] = 0x00;
@@ -242,10 +244,10 @@ void RunLinuxDatabaseRawRecoveryTests()
       },
       false, 55, 55);
   check_rec(
-      "/tmp/flash_test_raw_restore_from_valid_backup.bin", false, true,
+      tmp.Path("flash_test_raw_restore_from_valid_backup.bin"), false, true,
       [](auto& b) { WriteLe32(b, XR_DB_CHECKSUM_OFFSET, 0); }, false, 55, 1234);
   check_rec(
-      "/tmp/flash_test_raw_cut_backup_copy.bin", true, true,
+      tmp.Path("flash_test_raw_cut_backup_copy.bin"), true, true,
       [](auto& b)
       {
         constexpr size_t K2 = XR_DB_RAW_FIRST_KEY_OFFSET +
@@ -255,7 +257,7 @@ void RunLinuxDatabaseRawRecoveryTests()
       },
       false, 77, 1111, 88, 2222);
   check_rec(
-      "/tmp/flash_test_raw_corrupt_first_key_size.bin", true, false,
+      tmp.Path("flash_test_raw_corrupt_first_key_size.bin"), true, false,
       [](auto& b) { WriteLe32(b, XR_DB_RAW_FIRST_KEY_RAW_INFO_OFFSET, 0x7FFFFFFFU); },
       true, 77, 77, 88, 88);
 
@@ -264,7 +266,7 @@ void RunLinuxDatabaseRawRecoveryTests()
     uint8_t bytes[XR_DB_CHECKSUM_OFFSET - XR_DB_RAW_FIRST_KEY_OFFSET -
                   XR_DB_RAW_KEYINFO_ALIGNED_SIZE - XR_DB_MIN_WRITE_SIZE];
   };
-  const char* full_path = "/tmp/flash_test_raw_full_block.bin";
+  const char* full_path = tmp.Path("flash_test_raw_full_block.bin");
   Big first{}, second{};
   std::memset(first.bytes, 0x11, sizeof(first.bytes));
   std::memset(second.bytes, 0x22, sizeof(second.bytes));
@@ -287,15 +289,16 @@ void RunLinuxDatabaseRawRecoveryTests()
 
 void test_linux_database_raw()
 {
+  DbTempDir tmp;
   {
-    LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash("/tmp/flash_test_2.bin", 512, 16, false,
-                                                 true);
+    LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash(tmp.Path("flash_test_2.bin"), 512, 16,
+                                                 false, true);
     DatabaseRaw<16> db(flash, 5);
     RunFourKeyChurnSmoke(db, false);
   }
   TestDatabaseRawSaveExactAndRecycle();
   {
-    const char* path = "/tmp/flash_test_raw_key_name_bounds.bin";
+    const char* path = tmp.Path("flash_test_raw_key_name_bounds.bin");
     const std::string max_name(DatabaseRaw<16>::MAX_KEY_NAME_LENGTH, 'k');
     const char* utf8 = "\xE4\xB8\xAD\xE6\x96\x87_key";
     {

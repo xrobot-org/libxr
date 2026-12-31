@@ -9,9 +9,10 @@
 #include <string_view>
 #include <thread>
 
-#include "libxr.hpp"
 #include "libxr_def.hpp"
-#include "test.hpp"
+#include "libxr_pipe.hpp"
+#include "logger.hpp"
+#include "stdio.hpp"
 #include "test_assert.hpp"
 
 static_assert(LibXR::Detail::LoggerLiteral::SelectFrontend<

@@ -8,7 +8,8 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "libxr.hpp"
+#include "libxr_def.hpp"
+#include "message.hpp"
 
 struct ByteStablePayload
 {

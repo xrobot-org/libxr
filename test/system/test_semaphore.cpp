@@ -3,10 +3,10 @@
  * @brief Semaphore 计数与唤醒测试 / Semaphore counting and wakeup tests.
  */
 
-#include "libxr.hpp"
 #include "libxr_def.hpp"
-#include "test.hpp"
+#include "semaphore.hpp"
 #include "test_assert.hpp"
+#include "thread.hpp"
 
 void test_semaphore()
 {

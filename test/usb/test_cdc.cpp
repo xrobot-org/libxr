@@ -13,12 +13,12 @@
 #include <utility>
 #include <vector>
 
-#include "cdc_test.hpp"
-#include "cdc_to_uart.hpp"
-#include "cdc_uart.hpp"
 #include "class_lifecycle_test_common.hpp"
 #include "libxr_pipe.hpp"
 #include "test_assert.hpp"
+#include "usb/device/cdc/cdc_test.hpp"
+#include "usb/device/cdc/cdc_to_uart.hpp"
+#include "usb/device/cdc/cdc_uart.hpp"
 
 namespace
 {

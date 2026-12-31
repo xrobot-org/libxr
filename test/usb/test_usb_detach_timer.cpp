@@ -3,11 +3,7 @@
  * @brief DetachTimer 与节拍源登记测试 / Tests of DetachTimer and tick-source registration
  */
 
-#include <sys/wait.h>
-#include <unistd.h>
-
 #include <chrono>
-#include <cstdio>
 #include <thread>
 
 #include "driver_async_condition.hpp"
@@ -16,6 +12,7 @@
 #include "test_assert.hpp"
 #include "usb/core/usb_detach_timer.hpp"
 #include "usb/core/usb_service.hpp"
+#include "usb_test_stubs.hpp"
 
 namespace
 {
@@ -24,7 +21,7 @@ using LibXR::USB::DetachTimer;
 using LibXR::USB::DeviceService;
 constexpr uint32_t DETACH_MS = 5U;
 
-class FakeSvc final : public DeviceService
+class FakeSvc final : public LibXRUsbTest::StubDeviceService
 {
  public:
   using DeviceService::RequestPoll;
@@ -46,8 +43,6 @@ class FakeSvc final : public DeviceService
 
  protected:
   void ServiceHardware(bool isr) override { in_isr = isr; }
-  void MaskInterrupt() override {}
-  void UnmaskInterrupt() override {}
   bool PendInterrupt() override { return pend_ ? (++pends, pended = true, true) : false; }
 
  private:
@@ -65,31 +60,23 @@ void Ticks(int n)
 
 bool FatalProbe(int mode)
 {
-  std::fflush(nullptr);
-  const pid_t child = fork();
-  TEST_ASSERT(child >= 0);
-  if (child == 0)
-  {
-    LibXR::TestFatalHook::ArmExitOnFatal(77);
-    FakeSvc s(mode != 1);
-    if (mode == 0)
-      DriverAsyncCondition::RegisterTickSource();
-    else if (mode == 1)
-      s.RequestPoll(true);
-    else
-    {
-      DetachTimer t(s, DETACH_MS);
-      t.Arm();
-      Ticks(mode == 3 ? 1 : 0);
-      if (mode != 4) std::this_thread::sleep_for(std::chrono::milliseconds(20U));
-      TEST_ASSERT(!t.Elapsed());
-    }
-    _exit(0);
-  }
-  int st = 0;
-  TEST_ASSERT(waitpid(child, &st, 0) == child && WIFEXITED(st) &&
-              (WEXITSTATUS(st) == 0 || WEXITSTATUS(st) == 77));
-  return WEXITSTATUS(st) == 77;
+  return LibXR::TestFatalHook::EndsWithHookFatal(
+      [mode]()
+      {
+        FakeSvc s(mode != 1);
+        if (mode == 0)
+          DriverAsyncCondition::RegisterTickSource();
+        else if (mode == 1)
+          s.RequestPoll(true);
+        else
+        {
+          DetachTimer t(s, DETACH_MS);
+          t.Arm();
+          Ticks(mode == 3 ? 1 : 0);
+          if (mode != 4) std::this_thread::sleep_for(std::chrono::milliseconds(20U));
+          TEST_ASSERT(!t.Elapsed());
+        }
+      });
 }
 bool DeferCb(void* a)
 {

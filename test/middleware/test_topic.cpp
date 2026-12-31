@@ -3,19 +3,16 @@
  * @brief Topic 发布与订阅测试 / Topic publication and subscription tests.
  */
 
-#include <sys/wait.h>
-#include <unistd.h>
-
 #include <cstdint>
 #include <latch>
 #include <limits>
 #include <thread>
 
+#include "contract_test_common.hpp"
 #include "crc.hpp"
-#include "libxr.hpp"
 #include "libxr_def.hpp"
+#include "message.hpp"
 #include "message_test_payloads.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 namespace
@@ -222,25 +219,6 @@ void TestConcurrentDomainAndTopicRegistration()
                  });
 }
 
-template <typename Func>
-void ExpectTopicFatal(bool expect_fatal, Func&& func)
-{
-  std::fflush(nullptr);
-  pid_t child = fork();
-  TEST_ASSERT(child >= 0);
-  if (child == 0)
-  {
-    auto cb = LibXR::Assert::FatalCallback::Create(
-        [](bool, int code, const char*, uint32_t) { _exit(code); }, 42);
-    LibXR::Assert::RegisterFatalErrorCallback(cb);
-    func();
-    _exit(0);
-  }
-  int status = 0;
-  TEST_ASSERT(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
-              WEXITSTATUS(status) == (expect_fatal ? 42 : 0));
-}
-
 }  // namespace
 
 void test_message_topic()
@@ -267,43 +245,44 @@ void test_message_topic_contract()
   auto domain = LibXR::Topic::Domain("message_topic_contract_domain");
   auto topic = LibXR::Topic::CreateTopic<double>("contract_tp", &domain);
 
-  ExpectTopicFatal(
+  LibXRTest::ExpectCallbackFatal(
       false, [&] { (void)LibXR::Topic::FindOrCreate<double>("contract_tp", &domain); });
-  ExpectTopicFatal(
+  LibXRTest::ExpectCallbackFatal(
       true, [&] { (void)LibXR::Topic::CreateTopic<float>("contract_tp", &domain); });
-  ExpectTopicFatal(
+  LibXRTest::ExpectCallbackFatal(
       true, [&] { (void)LibXR::Topic::FindOrCreate<int64_t>("contract_tp", &domain); });
-  ExpectTopicFatal(true,
-                   [&]
-                   {
-                     static float v = 0;
-                     LibXR::Topic::SyncSubscriber<float> s(topic, v);
-                     UNUSED(s);
-                   });
-  ExpectTopicFatal(true,
-                   [&]
-                   {
-                     auto cb = LibXR::Topic::Callback::Create(
-                         [](bool, void*, float&) {}, static_cast<void*>(nullptr));
-                     topic.RegisterCallback(cb);
-                   });
-  ExpectTopicFatal(
+  LibXRTest::ExpectCallbackFatal(true,
+                                 [&]
+                                 {
+                                   static float v = 0;
+                                   LibXR::Topic::SyncSubscriber<float> s(topic, v);
+                                   UNUSED(s);
+                                 });
+  LibXRTest::ExpectCallbackFatal(true,
+                                 [&]
+                                 {
+                                   auto cb = LibXR::Topic::Callback::Create(
+                                       [](bool, void*, float&) {},
+                                       static_cast<void*>(nullptr));
+                                   topic.RegisterCallback(cb);
+                                 });
+  LibXRTest::ExpectCallbackFatal(
       true,
       [&] { (void)LibXR::Topic::CreateTopic<double>("contract_tp", &domain, true); });
-  ExpectTopicFatal(
+  LibXRTest::ExpectCallbackFatal(
       true,
       [&] { (void)LibXR::Topic::FindOrCreate<double>("contract_tp", &domain, true); });
   for (size_t sz : {LibXR::Topic::PACK_BASE_SIZE,
                     std::numeric_limits<size_t>::max() - LibXR::CACHE_LINE_SIZE})
   {
-    ExpectTopicFatal(true,
-                     [sz]
-                     {
-                       LibXR::Topic::Server s(sz);
-                       UNUSED(s);
-                     });
+    LibXRTest::ExpectCallbackFatal(true,
+                                   [sz]
+                                   {
+                                     LibXR::Topic::Server s(sz);
+                                     UNUSED(s);
+                                   });
   }
-  ExpectTopicFatal(
+  LibXRTest::ExpectCallbackFatal(
       true,
       [&]
       {

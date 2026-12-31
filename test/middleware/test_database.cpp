@@ -6,7 +6,6 @@
 #include <cstdint>
 
 #include "database.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 using namespace LibXR;

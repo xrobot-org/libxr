@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "spsc_queue.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 namespace

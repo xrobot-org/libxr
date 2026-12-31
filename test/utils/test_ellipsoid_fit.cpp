@@ -10,7 +10,6 @@
 #include <limits>
 
 #include "ellipsoid_fit.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 namespace

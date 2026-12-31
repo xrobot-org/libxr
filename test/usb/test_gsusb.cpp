@@ -15,10 +15,11 @@
 
 #include "class_lifecycle_test_common.hpp"
 #include "flash.hpp"
-#include "gs_usb.hpp"
 #include "raw_sequential.hpp"
 #include "test_assert.hpp"
 #include "timer.hpp"
+#include "usb/device/gsusb/gs_usb.hpp"
+#include "usb_test_stubs.hpp"
 
 namespace
 {
@@ -810,24 +811,8 @@ void TestUserId()
 {
   LibXR::Timer::thread_started_.store(1U, std::memory_order_relaxed);
   LibXR::Timer::head_.store(&LibXR::Timer::tail_sentinel_, std::memory_order_relaxed);
-  class RamFlash : public LibXR::Flash
-  {
-   public:
-    RamFlash(size_t me, size_t mw, RawData a) : Flash(me, mw, a), area_(a) {}
-    ErrorCode Erase(size_t off, size_t sz) override
-    {
-      std::memset(static_cast<uint8_t*>(area_.addr_) + off, 0xFF, sz);
-      return ErrorCode::OK;
-    }
-    ErrorCode Write(size_t off, ConstRawData d) override
-    {
-      std::memcpy(static_cast<uint8_t*>(area_.addr_) + off, d.addr_, d.size_);
-      return ErrorCode::OK;
-    }
-    RawData area_;
-  };
   std::array<uint8_t, 8192> db_mem{};
-  RamFlash flash(256U, 8U, {db_mem.data(), db_mem.size()});
+  LibXRUsbTest::RamFlash flash(256U, 8U, {db_mem.data(), db_mem.size()});
   LibXR::DatabaseRawSequential db(flash, 256U);
   db.Init();
   Fixture f(32U, 32U, &db);

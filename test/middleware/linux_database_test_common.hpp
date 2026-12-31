@@ -25,7 +25,6 @@
 #include "database.hpp"
 #include "libxr_def.hpp"
 #include "linux_flash.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
@@ -34,6 +33,43 @@ namespace LinuxDatabaseTestCommon
 {
 
 using namespace LibXR;
+
+struct DbTempDir
+{
+  std::string dir;
+  std::vector<std::unique_ptr<std::string>> paths;
+
+  DbTempDir()
+  {
+    const char* base = std::getenv("TMPDIR");
+    if (!base || !*base)
+    {
+      base = "/tmp";
+    }
+    std::string tmpl = std::string(base) + "/libxr_db_test_XXXXXX";
+    char* created = ::mkdtemp(tmpl.data());
+    TEST_ASSERT(created != nullptr);
+    dir = created;
+  }
+
+  ~DbTempDir()
+  {
+    for (const auto& p : paths)
+    {
+      ::unlink(p->c_str());
+    }
+    if (!dir.empty())
+    {
+      ::rmdir(dir.c_str());
+    }
+  }
+
+  const char* Path(const char* name)
+  {
+    paths.push_back(std::make_unique<std::string>(dir + "/" + name));
+    return paths.back()->c_str();
+  }
+};
 
 constexpr size_t XR_DB_FLASH_SIZE = 4096, XR_DB_MIN_ERASE_SIZE = 512,
                  XR_DB_MIN_WRITE_SIZE = 16, XR_DB_BLOCK_SIZE = XR_DB_FLASH_SIZE / 2,

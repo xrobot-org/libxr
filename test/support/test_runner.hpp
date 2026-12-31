@@ -10,12 +10,15 @@
 #pragma once
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #include "driver_async_condition.hpp"
-#include "libxr.hpp"
+#include "libxr_assert.hpp"
+#include "libxr_def.hpp"
+#include "libxr_system.hpp"
 #include "test_assert.hpp"
 
 #if defined(LIBXR_SYSTEM_POSIX_HOST)
@@ -35,9 +38,16 @@ struct TestCase
   bool isolated = false;
   // 内部要 fork 或接管 STDIO 写端的用例跳过 PlatformInit。
   // Skip PlatformInit for cases that fork internally or hijack the STDIO writer.
-  bool platform_init = true;
+  bool platform_init = false;
   // 默认运行是否包含；Fuzz/Replay 等独立 CTest 用例设为 false。
   // Included in default no-arg run; false for cases registered as separate CTests.
+  bool in_default = true;
+};
+
+struct CaseOptions
+{
+  bool isolated = false;
+  bool platform_init = false;
   bool in_default = true;
 };
 
@@ -52,6 +62,13 @@ int RunVoidEntry()
 {
   Fn();
   return 0;
+}
+
+template <void (*Fn)()>
+constexpr GroupedTestCase Case(const char* group, const char* name, CaseOptions opts = {})
+{
+  return {group,
+          {name, &RunVoidEntry<Fn>, opts.isolated, opts.platform_init, opts.in_default}};
 }
 
 inline const char* current_test_name = nullptr;
@@ -114,10 +131,14 @@ int RunTestMain(int argc, char** argv, const GroupedTestCase (&cases)[N],
   bool direct = false;
   bool allow_platform_init = true;
   bool run_all = false;
-  const char* selected[MAX_FILTERS] = {};
-  size_t selected_count = 0;
-  const char* excluded[MAX_FILTERS] = {};
-  size_t excluded_count = 0;
+  const char* selected_cases[MAX_FILTERS] = {};
+  size_t selected_case_count = 0;
+  const char* excluded_cases[MAX_FILTERS] = {};
+  size_t excluded_case_count = 0;
+  const char* selected_groups[MAX_FILTERS] = {};
+  size_t selected_group_count = 0;
+  const char* excluded_groups[MAX_FILTERS] = {};
+  size_t excluded_group_count = 0;
 
   for (int i = 1; i < argc; ++i)
   {
@@ -131,34 +152,121 @@ int RunTestMain(int argc, char** argv, const GroupedTestCase (&cases)[N],
     }
     else if (std::strcmp(argv[i], "--case") == 0 && i + 1 < argc)
     {
-      if (selected_count >= MAX_FILTERS)
+      if (selected_case_count >= MAX_FILTERS)
       {
         std::fprintf(stderr, "Too many --case filters (max %zu)\n", MAX_FILTERS);
         return 2;
       }
-      selected[selected_count++] = argv[++i];
+      selected_cases[selected_case_count++] = argv[++i];
     }
     else if (std::strcmp(argv[i], "--exclude-case") == 0 && i + 1 < argc)
     {
-      if (excluded_count >= MAX_FILTERS)
+      if (excluded_case_count >= MAX_FILTERS)
       {
         std::fprintf(stderr, "Too many --exclude-case filters (max %zu)\n", MAX_FILTERS);
         return 2;
       }
-      excluded[excluded_count++] = argv[++i];
+      excluded_cases[excluded_case_count++] = argv[++i];
+    }
+    else if (std::strcmp(argv[i], "--group") == 0 && i + 1 < argc)
+    {
+      if (selected_group_count >= MAX_FILTERS)
+      {
+        std::fprintf(stderr, "Too many --group filters (max %zu)\n", MAX_FILTERS);
+        return 2;
+      }
+      selected_groups[selected_group_count++] = argv[++i];
+    }
+    else if (std::strcmp(argv[i], "--exclude-group") == 0 && i + 1 < argc)
+    {
+      if (excluded_group_count >= MAX_FILTERS)
+      {
+        std::fprintf(stderr, "Too many --exclude-group filters (max %zu)\n", MAX_FILTERS);
+        return 2;
+      }
+      excluded_groups[excluded_group_count++] = argv[++i];
     }
     else if (std::strcmp(argv[i], "--direct-case") == 0 && i + 1 < argc)
     {
       direct = true;
-      selected_count = 1;
-      selected[0] = argv[++i];
+      selected_case_count = 1;
+      selected_cases[0] = argv[++i];
     }
     else
     {
       std::fprintf(stderr,
-                   "Usage: %s [--case NAME | --exclude-case NAME | --all] "
-                   "[--no-platform-init]\n",
+                   "Usage: %s [--case NAME | --exclude-case NAME | --group GROUP | "
+                   "--exclude-group GROUP | --all] [--no-platform-init]\n",
                    argv[0]);
+      return 2;
+    }
+  }
+
+  auto contains = [](const char* const* list, size_t count, const char* value) -> bool
+  {
+    for (size_t i = 0; i < count; ++i)
+    {
+      if (std::strcmp(list[i], value) == 0)
+      {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto case_exists = [&](const char* name) -> bool
+  {
+    for (const auto& entry : cases)
+    {
+      if (std::strcmp(entry.test_case.name, name) == 0)
+      {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto group_exists = [&](const char* group) -> bool
+  {
+    for (const auto& entry : cases)
+    {
+      if (std::strcmp(entry.group, group) == 0)
+      {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (size_t i = 0; i < selected_case_count; ++i)
+  {
+    if (!case_exists(selected_cases[i]))
+    {
+      std::fprintf(stderr, "Unknown test case: %s\n", selected_cases[i]);
+      return 2;
+    }
+  }
+  for (size_t i = 0; i < excluded_case_count; ++i)
+  {
+    if (!case_exists(excluded_cases[i]))
+    {
+      std::fprintf(stderr, "Unknown test case: %s\n", excluded_cases[i]);
+      return 2;
+    }
+  }
+  for (size_t i = 0; i < selected_group_count; ++i)
+  {
+    if (!group_exists(selected_groups[i]))
+    {
+      std::fprintf(stderr, "Unknown test group: %s\n", selected_groups[i]);
+      return 2;
+    }
+  }
+  for (size_t i = 0; i < excluded_group_count; ++i)
+  {
+    if (!group_exists(excluded_groups[i]))
+    {
+      std::fprintf(stderr, "Unknown test group: %s\n", excluded_groups[i]);
       return 2;
     }
   }
@@ -185,22 +293,18 @@ int RunTestMain(int argc, char** argv, const GroupedTestCase (&cases)[N],
     std::fflush(stderr);
   }
 
+  const bool has_selection = (selected_case_count > 0 || selected_group_count > 0);
   unsigned executed = 0;
   const char* current_group = nullptr;
   for (const auto& entry : cases)
   {
-    if (selected_count > 0)
+    if (has_selection)
     {
-      bool matched = false;
-      for (size_t i = 0; i < selected_count; ++i)
-      {
-        if (std::strcmp(selected[i], entry.test_case.name) == 0)
-        {
-          matched = true;
-          break;
-        }
-      }
-      if (!matched)
+      const bool case_match =
+          contains(selected_cases, selected_case_count, entry.test_case.name);
+      const bool group_match =
+          contains(selected_groups, selected_group_count, entry.group);
+      if (!case_match && !group_match)
       {
         continue;
       }
@@ -210,21 +314,10 @@ int RunTestMain(int argc, char** argv, const GroupedTestCase (&cases)[N],
       continue;
     }
 
-    if (excluded_count > 0)
+    if (contains(excluded_cases, excluded_case_count, entry.test_case.name) ||
+        contains(excluded_groups, excluded_group_count, entry.group))
     {
-      bool excluded_match = false;
-      for (size_t i = 0; i < excluded_count; ++i)
-      {
-        if (std::strcmp(excluded[i], entry.test_case.name) == 0)
-        {
-          excluded_match = true;
-          break;
-        }
-      }
-      if (excluded_match)
-      {
-        continue;
-      }
+      continue;
     }
 
     if (!direct &&
@@ -247,8 +340,7 @@ int RunTestMain(int argc, char** argv, const GroupedTestCase (&cases)[N],
 
   if (executed == 0)
   {
-    std::fprintf(stderr, "Unknown test case: %s\n",
-                 selected_count > 0 ? selected[0] : "");
+    std::fprintf(stderr, "No matching test cases selected.\n");
     return 2;
   }
 

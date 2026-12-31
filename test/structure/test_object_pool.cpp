@@ -12,8 +12,8 @@
 #include <type_traits>
 #include <utility>
 
-#include "libxr.hpp"
-#include "test.hpp"
+#include "libxr_def.hpp"
+#include "object_pool.hpp"
 #include "test_assert.hpp"
 
 namespace

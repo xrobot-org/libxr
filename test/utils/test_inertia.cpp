@@ -7,10 +7,11 @@
  * of mass.
  */
 
-#include "libxr.hpp"
+#include "inertia.hpp"
 #include "libxr_def.hpp"
 #include "test.hpp"
 #include "test_assert.hpp"
+#include "transform.hpp"
 
 void test_inertia()
 {

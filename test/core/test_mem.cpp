@@ -7,11 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 
-#include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "libxr_mem.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 static int Sign(int v) { return (v > 0) - (v < 0); }

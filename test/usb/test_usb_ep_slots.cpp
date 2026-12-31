@@ -3,9 +3,6 @@
  * @brief 端点槽记账的单线程与多线程检查 / Single- and multi-threaded EndpointSlots checks
  */
 
-#include <sys/wait.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -15,9 +12,9 @@
 #include <thread>
 #include <vector>
 
-#include "ep_slots.hpp"
-#include "libxr.hpp"
+#include "contract_test_common.hpp"
 #include "test_assert.hpp"
+#include "usb/core/ep_slots.hpp"
 
 namespace
 {
@@ -221,27 +218,6 @@ void CheckManySlots(uint8_t count)
 }
 
 #ifdef LIBXR_DEBUG_BUILD
-constexpr int SLOTS_FATAL_EXIT = 43;
-
-template <typename Func>
-bool EndsFatally(Func&& func)
-{
-  std::fflush(nullptr);
-  const pid_t child = fork();
-  TEST_ASSERT(child >= 0);
-  if (child == 0)
-  {
-    auto cb = LibXR::Assert::FatalCallback::Create(
-        [](bool, int code, const char*, uint32_t) { _exit(code); }, SLOTS_FATAL_EXIT);
-    LibXR::Assert::RegisterFatalErrorCallback(cb);
-    func();
-    _exit(0);
-  }
-  int status = 0;
-  TEST_ASSERT(waitpid(child, &status, 0) == child && WIFEXITED(status));
-  return WEXITSTATUS(status) == SLOTS_FATAL_EXIT;
-}
-
 void CheckEnableWithSlotInFlight(uint8_t count)
 {
   EndpointSlots slots(count);
@@ -255,8 +231,8 @@ void CheckEnableWithSlotInFlight(uint8_t count)
                (slots.ClaimForReceiving(claim) == ErrorCode::OK && claim.index == 1U)) &&
               slots.ClaimForReceiving(claim) == ErrorCode::BUSY);
   slots.FinishFree(0U);
-  TEST_ASSERT(slots.ClaimForReceiving(claim) == ErrorCode::OK && claim.index == 0U &&
-              EndsFatally([&slots]() { slots.FinishFree(0U); }));
+  TEST_ASSERT(slots.ClaimForReceiving(claim) == ErrorCode::OK && claim.index == 0U);
+  LibXRTest::ExpectCallbackFatal(true, [&slots]() { slots.FinishFree(0U); });
 }
 #endif
 
@@ -289,10 +265,11 @@ void CheckFinishLentAndSingle()
 #ifdef LIBXR_DEBUG_BUILD
   CheckEnableWithSlotInFlight(1U);
   CheckEnableWithSlotInFlight(2U);
-  TEST_ASSERT(
-      EndsFatally([]() { const EndpointSlots none(0U); }) &&
-      EndsFatally([]() { const EndpointSlots m(EndpointSlots::MAX_SLOTS + 1U); }) &&
-      !EndsFatally([]() { const EndpointSlots most(EndpointSlots::MAX_SLOTS); }));
+  LibXRTest::ExpectCallbackFatal(true, []() { const EndpointSlots none(0U); });
+  LibXRTest::ExpectCallbackFatal(
+      true, []() { const EndpointSlots m(EndpointSlots::MAX_SLOTS + 1U); });
+  LibXRTest::ExpectCallbackFatal(
+      false, []() { const EndpointSlots most(EndpointSlots::MAX_SLOTS); });
 #endif
 }
 

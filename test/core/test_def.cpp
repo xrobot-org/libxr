@@ -9,7 +9,6 @@
 #include <string_view>
 #include <utility>
 
-#include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "test.hpp"
 #include "test_assert.hpp"
@@ -51,3 +50,6 @@ void test_def()
   TEST_ASSERT(LibXR::SizeLimitCheck(M::NONE, 8, 0) &&
               LibXR::SizeLimitCheck(M::NONE, 8, 99));
 }
+
+// Check umbrella header after libxr_def.hpp self-containment is verified above.
+#include "libxr.hpp"

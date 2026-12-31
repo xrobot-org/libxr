@@ -13,6 +13,17 @@
  * real implementation.
  */
 
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <utility>
+
+#include "test_assert.hpp"
+#endif
+
 namespace LibXR::TestFatalHook
 {
 /**
@@ -26,4 +37,36 @@ void ArmExitOnFatal(int exit_code) noexcept;
  * @brief 关闭致命入口拦截，恢复转发至真实实现 / Disarm fatal-entry interception.
  */
 void DisarmExitOnFatal() noexcept;
+
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+template <typename Fn>
+inline bool EndsWithHookFatal(Fn&& fn)
+{
+  constexpr int FATAL_EXIT = 77;
+  std::fflush(nullptr);
+  const pid_t child = fork();
+  TEST_ASSERT(child >= 0);
+  if (child == 0)
+  {
+    ArmExitOnFatal(FATAL_EXIT);
+    fn();
+    _exit(0);
+  }
+
+  int status = 0;
+  pid_t waited = 0;
+  do
+  {
+    waited = waitpid(child, &status, 0);
+  } while (waited == -1 && errno == EINTR);
+  TEST_ASSERT(waited == child);
+  return WIFEXITED(status) && WEXITSTATUS(status) == FATAL_EXIT;
+}
+
+template <typename Fn>
+inline void ExpectHookFatal(Fn&& fn)
+{
+  TEST_ASSERT(EndsWithHookFatal(std::forward<Fn>(fn)));
+}
+#endif
 }  // namespace LibXR::TestFatalHook

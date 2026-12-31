@@ -10,10 +10,9 @@
 #include <vector>
 
 #include "crc.hpp"
-#include "libxr.hpp"
 #include "libxr_def.hpp"
+#include "message.hpp"
 #include "message_test_payloads.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 inline uint64_t TimestampUs(const LibXR::MicrosecondTimestamp& ts)
@@ -331,6 +330,8 @@ void TestPacketValidationAndResync()
   }
 
   std::vector<uint8_t> mixed, burst;
+  mixed.reserve(PKT_SZ * 4 + 1);
+  burst.reserve(PKT_SZ * 9);
   AppendPacket(mixed, &other, PKT_SZ);
   mixed.push_back(LibXR::Topic::PACKET_PREFIX);
   AppendPacket(mixed, &real, PKT_SZ);

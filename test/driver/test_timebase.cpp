@@ -5,10 +5,10 @@
 
 #include <chrono>
 
-#include "libxr.hpp"
 #include "libxr_def.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
+#include "thread.hpp"
+#include "timebase.hpp"
 
 namespace
 {

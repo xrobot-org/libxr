@@ -12,11 +12,11 @@
 #include <vector>
 
 #include "class_lifecycle_test_common.hpp"
-#include "hid.hpp"
-#include "hid_gamepad.hpp"
-#include "hid_keyboard.hpp"
-#include "hid_mouse.hpp"
 #include "test_assert.hpp"
+#include "usb/device/hid/hid.hpp"
+#include "usb/device/hid/hid_gamepad.hpp"
+#include "usb/device/hid/hid_keyboard.hpp"
+#include "usb/device/hid/hid_mouse.hpp"
 
 namespace
 {
@@ -391,6 +391,10 @@ void TestBindUnbindThreadsSlots()
                   {
                     hw.ep1_in.Done(isr, hw.ep1_in.LastLength());
                   }
+                  if (hw.ep2_out.inflight && steps % 3U == 0U)
+                  {
+                    hw.ep2_out.HostSends(isr, {static_cast<uint8_t>(steps), 0x00U});
+                  }
                   if (!ctrl_open && steps % 7U == 0U)
                   {
                     dev.HwSetup(isr, Make(0x00U, 9U, cfg = 3U - cfg, 0U, 0U)),
@@ -400,29 +404,64 @@ void TestBindUnbindThreadsSlots()
             std::this_thread::yield();
           }
         });
-    std::vector<uint32_t> ok[2];
+    constexpr size_t PER_SENDER = 160U;
+    std::vector<uint32_t> ok[4];
     auto send = [&](uint8_t id, TestHid& h, uint8_t tag, bool isr)
     {
-      for (uint32_t seq = 0; ok[id].size() < 250U; ++seq)
+      for (uint32_t seq = 0; ok[id].size() < PER_SENDER; ++seq)
       {
-        uint8_t r[8] = {tag, id, 0, 0, 0, 0, 0, 0};
+        uint8_t r[8] = {tag,
+                        id,
+                        0,
+                        0,
+                        0,
+                        0,
+                        static_cast<uint8_t>(~id),
+                        static_cast<uint8_t>(tag ^ id)};
         std::memcpy(r + 2, &seq, sizeof(seq));
-        if (h.SendInputReport({r, 8U}, isr) == ErrorCode::OK)
+        const ErrorCode res = h.SendInputReport({r, 8U}, isr);
+        TEST_ASSERT(res == ErrorCode::OK || res == ErrorCode::BUSY ||
+                    res == ErrorCode::FAILED);
+        if (res == ErrorCode::OK)
         {
           ok[id].push_back(seq);
         }
-        std::this_thread::yield();
+        else
+        {
+          std::this_thread::yield();
+        }
       }
     };
     std::thread s0(send, 0U, std::ref(a), 0xA1U, false),
-        s1(send, 1U, std::ref(b), 0xB2U, true);
-    s0.join(), s1.join(), stop.store(true, std::memory_order_release), irq.join();
+        s1(send, 1U, std::ref(a), 0xA1U, true), s2(send, 2U, std::ref(a), 0xA1U, false),
+        s3(send, 3U, std::ref(b), 0xB2U, false);
+    s0.join(), s1.join(), s2.join(), s3.join();
+    stop.store(true, std::memory_order_release), irq.join();
     Drain(dev, hw.ep1_in);
-    TEST_ASSERT(!dev.masked.load() && switches > 2U);
+    TEST_ASSERT(!dev.masked.load());
+    size_t a_starts = 0, b_starts = 0;
     for (const FakeEp::Start& st : hw.ep1_in.starts)
     {
-      TEST_ASSERT((st.epoch % 2U == 1U) == (st.bytes[0] == 0xA1U));
+      TEST_ASSERT(st.bytes.size() == 8U &&
+                  (st.bytes[0] == 0xA1U || st.bytes[0] == 0xB2U) &&
+                  (st.epoch % 2U == 1U) == (st.bytes[0] == 0xA1U));
+      (st.bytes[0] == 0xA1U ? a_starts : b_starts)++;
     }
+    size_t next_at[4] = {};
+    for (const Bytes& r : hw.ep1_in.transfers)
+    {
+      const uint8_t id = r[1];
+      TEST_ASSERT(r.size() == 8U && id < 4U && r[6] == static_cast<uint8_t>(~id) &&
+                  r[7] == static_cast<uint8_t>(r[0] ^ id) &&
+                  (id == 3U) == (r[0] == 0xB2U));
+      uint32_t seq = 0;
+      std::memcpy(&seq, r.data() + 2, sizeof(seq));
+      size_t& at = next_at[id];
+      while (at < ok[id].size() && ok[id][at] != seq) ++at;
+      TEST_ASSERT(at < ok[id].size());
+      ++at;
+    }
+    TEST_ASSERT(switches > 2U && a_starts > 0U && b_starts > 0U);
   }
   for (uint8_t slots : {0U, 1U, 8U})
   {

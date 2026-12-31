@@ -12,7 +12,7 @@
 
 #include "class_lifecycle_test_common.hpp"
 #include "test_assert.hpp"
-#include "uac_mic.hpp"
+#include "usb/device/uac/uac_mic.hpp"
 
 namespace
 {

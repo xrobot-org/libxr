@@ -3,20 +3,18 @@
  * @brief USB 核心构造前置契约负向测试 / USB core construction contract REQUIRE tests
  */
 
-#include <sys/wait.h>
-#include <unistd.h>
-
-#include <cstdio>
 #include <type_traits>
 
-#include "desc_cfg.hpp"
-#include "desc_str.hpp"
-#include "device_class.hpp"
-#include "device_composition.hpp"
-#include "ep_pool.hpp"
+#include "contract_test_common.hpp"
 #include "test_assert.hpp"
-#include "usb_service.hpp"
-#include "winusb_msos20.hpp"
+#include "usb/core/desc_cfg.hpp"
+#include "usb/core/desc_str.hpp"
+#include "usb/core/ep_pool.hpp"
+#include "usb/core/usb_service.hpp"
+#include "usb/device/bos/winusb_msos20.hpp"
+#include "usb/device/device_class.hpp"
+#include "usb/device/device_composition.hpp"
+#include "usb_test_stubs.hpp"
 
 namespace
 {
@@ -37,13 +35,7 @@ constexpr auto PACK = DescriptorStrings::MakeLanguagePack(
 #define XR_R255(x) XR_R64(x), XR_R64(x), XR_R127(x)
 #define XR_R256(x) XR_R64(x), XR_R64(x), XR_R64(x), XR_R64(x)
 
-class StubSvc final : public DeviceService
-{
- protected:
-  void ServiceHardware(bool) override {}
-  void MaskInterrupt() override {}
-  void UnmaskInterrupt() override {}
-};
+using LibXRUsbTest::StubDeviceService;
 class GuidClass final : public DeviceClass
 {
  protected:
@@ -85,38 +77,28 @@ void test_usb_core_contracts()
                   sizeof(ConfigDescriptorItem::Header) + 48U);
   for (int id = 0; id < 6; ++id)
   {
-    std::fflush(nullptr);
-    const pid_t child = fork();
-    TEST_ASSERT(child >= 0);
-    if (child == 0)
-    {
-      auto cb =
-          Assert::FatalCallback::Create([](bool isr, int, const char* f, uint32_t l)
-                                        { _exit((!isr && !f && l == 0U) ? 43 : 44); }, 0);
-      Assert::RegisterFatalErrorCallback(cb);
-      EndpointPool p;
-      StubSvc s;
-      GuidClass a, b;
-      const std::initializer_list<DeviceClass*> empty = {}, pair = {&a, &b};
-      volatile char f = 'A';
-      char nn[2] = {f, f};
-      if (id == 0)
-        DeviceComposition(p, s, {&PACK}, {});
-      else if (id == 1)
-        DeviceComposition(p, s, {&PACK}, {{nullptr}});
-      else if (id == 2)
-        DeviceComposition(p, s, {&PACK}, {XR_R256(empty)});
-      else if (id == 3)
-        DescriptorStrings({XR_R127(&PACK)});
-      else if (id == 4)
-        DescriptorStrings::MakeLanguagePack(DescriptorStrings::Language::EN_US, nn, "P",
-                                            "S");
-      else
-        DeviceComposition(p, s, {&PACK}, {XR_R255(pair)});
-      _exit(0);
-    }
-    int st = 0;
-    TEST_ASSERT(waitpid(child, &st, 0) == child && WIFEXITED(st) &&
-                WEXITSTATUS(st) == 43);
+    LibXRTest::ExpectRequireFailure(
+        [id]()
+        {
+          EndpointPool p;
+          StubDeviceService s;
+          GuidClass a, b;
+          const std::initializer_list<DeviceClass*> empty = {}, pair = {&a, &b};
+          volatile char f = 'A';
+          char nn[2] = {f, f};
+          if (id == 0)
+            DeviceComposition(p, s, {&PACK}, {});
+          else if (id == 1)
+            DeviceComposition(p, s, {&PACK}, {{nullptr}});
+          else if (id == 2)
+            DeviceComposition(p, s, {&PACK}, {XR_R256(empty)});
+          else if (id == 3)
+            DescriptorStrings({XR_R127(&PACK)});
+          else if (id == 4)
+            DescriptorStrings::MakeLanguagePack(DescriptorStrings::Language::EN_US, nn,
+                                                "P", "S");
+          else
+            DeviceComposition(p, s, {&PACK}, {XR_R255(pair)});
+        });
   }
 }

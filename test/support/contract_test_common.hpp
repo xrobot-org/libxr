@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 
@@ -19,6 +20,18 @@
 namespace LibXRTest
 {
 #if defined(LIBXR_SYSTEM_POSIX_HOST)
+inline int WaitChild(pid_t child)
+{
+  int status = 0;
+  pid_t waited = 0;
+  do
+  {
+    waited = waitpid(child, &status, 0);
+  } while (waited == -1 && errno == EINTR);
+  TEST_ASSERT(waited == child);
+  return status;
+}
+
 template <typename Fn>
 inline void ExpectRequireFailure(Fn&& fn)
 {
@@ -42,9 +55,30 @@ inline void ExpectRequireFailure(Fn&& fn)
     _exit(0);
   }
 
-  int status = 0;
-  TEST_ASSERT(waitpid(child, &status, 0) == child);
+  const int status = WaitChild(child);
   TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_REQUIRE_HIT);
+}
+
+template <typename Fn>
+inline void ExpectCallbackFatal(bool expect_fatal, Fn&& fn)
+{
+  constexpr int EXIT_FATAL_HIT = 42;
+
+  std::fflush(nullptr);
+  const pid_t child = fork();
+  TEST_ASSERT(child >= 0);
+  if (child == 0)
+  {
+    auto cb = LibXR::Assert::FatalCallback::Create(
+        [](bool, int code, const char*, uint32_t) { _exit(code); }, EXIT_FATAL_HIT);
+    LibXR::Assert::RegisterFatalErrorCallback(cb);
+    fn();
+    _exit(0);
+  }
+
+  const int status = WaitChild(child);
+  TEST_ASSERT(WIFEXITED(status) &&
+              WEXITSTATUS(status) == (expect_fatal ? EXIT_FATAL_HIT : 0));
 }
 #endif
 }  // namespace LibXRTest

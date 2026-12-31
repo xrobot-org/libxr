@@ -5,9 +5,13 @@
 #include <string_view>
 
 #include "gpio.hpp"
-#include "libxr.hpp"
+#include "libxr_def.hpp"
+#include "libxr_pipe.hpp"
+#include "libxr_rw.hpp"
+#include "mutex.hpp"
 #include "power.hpp"
 #include "ramfs.hpp"
+#include "stdio.hpp"
 #include "test_assert.hpp"
 
 namespace power_test

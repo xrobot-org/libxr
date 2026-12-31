@@ -19,8 +19,12 @@
 #include <thread>
 #include <vector>
 
-#include "libxr.hpp"
-#include "test.hpp"
+#include "libxr_def.hpp"
+#include "libxr_pipe.hpp"
+#include "libxr_rw.hpp"
+#include "libxr_type.hpp"
+#include "mutex.hpp"
+#include "stdio.hpp"
 
 namespace LibXRLinuxStdioPrintTest
 {

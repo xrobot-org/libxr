@@ -13,13 +13,13 @@
 #include <string>
 #include <vector>
 
-#include "cdc_uart.hpp"
-#include "dev_core.hpp"
-#include "device_class.hpp"
 #include "driver_async_condition.hpp"
-#include "ep.hpp"
 #include "test_assert.hpp"
 #include "usb/backend/fsdev.hpp"
+#include "usb/core/ep.hpp"
+#include "usb/device/cdc/cdc_uart.hpp"
+#include "usb/device/dev_core.hpp"
+#include "usb/device/device_class.hpp"
 
 namespace
 {

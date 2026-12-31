@@ -16,12 +16,12 @@
 #include <utility>
 #include <vector>
 
-#include "daplink_v2.hpp"
 #include "debug/jtag_general_gpio.hpp"
 #include "debug/swd.hpp"
 #include "fake_usb.hpp"
 #include "sim/jtag_target.hpp"
 #include "test_assert.hpp"
+#include "usb/device/dap/daplink_v2.hpp"
 
 namespace
 {

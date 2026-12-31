@@ -11,7 +11,6 @@
 
 #include "libxr_def.hpp"
 #include "libxr_type.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 static_assert(!std::is_convertible_v<std::string, LibXR::ConstRawData> &&

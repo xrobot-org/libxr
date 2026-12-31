@@ -16,23 +16,15 @@ jobs:
           - build_type: Debug
             dev_assert: "ON"
             generator: Unix Makefiles
-            full_mem_matrix: "OFF"
-            ctest_args: "-E '^(dap_fuzz|dap_replay)$'"
           - build_type: Release
             dev_assert: "ON"
             generator: Unix Makefiles
-            full_mem_matrix: "OFF"
-            ctest_args: "-E '^(dap_fuzz|dap_replay)$'"
           - build_type: Release
             dev_assert: "OFF"
             generator: Unix Makefiles
-            full_mem_matrix: "OFF"
-            ctest_args: "-E '^(dap_fuzz|dap_replay)$'"
           - build_type: Debug
             dev_assert: "ON"
             generator: Ninja
-            full_mem_matrix: "ON"
-            ctest_args: ""
 
     runs-on: ubuntu-latest
     container:
@@ -41,11 +33,11 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - name: configure
-      run: cmake -S . -B build -G "${{ matrix.generator }}" -DLIBXR_TEST_BUILD=ON -DLIBXR_DEV_ASSERT_BUILD=${{ matrix.dev_assert }} -DLIBXR_TEST_FULL_MEM_MATRIX=${{ matrix.full_mem_matrix }} -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+      run: cmake -S . -B build -G "${{ matrix.generator }}" -DLIBXR_TEST_BUILD=ON -DLIBXR_DEV_ASSERT_BUILD=${{ matrix.dev_assert }} -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
     - name: build
       run: cd build && cmake --build . -j"$(nproc)"
     - name: automatic tests
-      run: ctest --test-dir build --output-on-failure --no-tests=error ${{ matrix.ctest_args }}
+      run: ctest --test-dir build --output-on-failure --no-tests=error
 
   clang-format:
     runs-on: ubuntu-latest

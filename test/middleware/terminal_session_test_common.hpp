@@ -10,11 +10,14 @@
 #include <string>
 #include <string_view>
 
-#include "libxr.hpp"
 #include "libxr_def.hpp"
 #include "libxr_pipe.hpp"
-#include "test.hpp"
+#include "ramfs.hpp"
+#include "stdio.hpp"
+#include "terminal.hpp"
 #include "test_assert.hpp"
+#include "thread.hpp"
+#include "timebase.hpp"
 
 namespace
 {

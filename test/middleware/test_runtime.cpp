@@ -7,10 +7,11 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "libxr.hpp"
 #include "libxr_def.hpp"
-#include "test.hpp"
+#include "message.hpp"
+#include "semaphore.hpp"
 #include "test_assert.hpp"
+#include "thread.hpp"
 
 namespace
 {

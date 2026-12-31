@@ -4,10 +4,10 @@
 #include <cstdio>
 #include <cstdlib>
 
-#include "dfu_runtime.hpp"
-#include "ep_pool.hpp"
 #include "test_assert.hpp"
 #include "timebase.hpp"
+#include "usb/core/ep_pool.hpp"
+#include "usb/device/dfu/dfu_runtime.hpp"
 
 namespace
 {

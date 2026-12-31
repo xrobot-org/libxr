@@ -10,10 +10,10 @@
 #include <cstdio>
 
 #include "contract_test_common.hpp"
-#include "libxr.hpp"
 #include "libxr_def.hpp"
-#include "test.hpp"
+#include "lockfree_list.hpp"
 #include "test_assert.hpp"
+#include "thread.hpp"
 
 namespace
 {

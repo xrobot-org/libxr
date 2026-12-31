@@ -15,7 +15,8 @@
 #include <thread>
 #include <vector>
 
-#include "rw_thread_test_common.hpp"
+#include "libxr_rw.hpp"
+#include "rw_test_common.hpp"
 #include "test_assert.hpp"
 
 namespace

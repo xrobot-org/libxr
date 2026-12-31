@@ -17,19 +17,20 @@ void test_usb_dap();
 
 namespace
 {
+using LibXRTest::Case;
 using LibXRTest::GroupedTestCase;
-using LibXRTest::RunVoidEntry;
 
 constexpr GroupedTestCase DEBUG_TEST_CASES[] = {
-    {"debug", {"dap", &RunVoidEntry<test_usb_dap>, false}},
-    {"debug", {"swd_protocol", &RunVoidEntry<test_swd_protocol>, false}},
-    {"debug", {"jtag_protocol", &RunVoidEntry<test_jtag_protocol>, false}},
-    {"debug", {"swd_general_gpio", &RunVoidEntry<test_swd_general_gpio>, false}},
-    {"debug", {"jtag_general_gpio", &RunVoidEntry<test_jtag_general_gpio>, false}},
-    {"debug", {"swd_target", &RunVoidEntry<test_swd_target>, false}},
-    {"debug", {"jtag_target", &RunVoidEntry<test_jtag_target>, false}},
-    {"debug_sim", {"dap_fuzz", &RunVoidEntry<test_dap_fuzz>, true, false, false}},
-    {"debug_sim", {"dap_replay", &RunVoidEntry<test_dap_replay>, true, false, false}},
+    Case<test_usb_dap>("debug", "dap"),
+    Case<test_swd_protocol>("debug", "swd_protocol"),
+    Case<test_jtag_protocol>("debug", "jtag_protocol"),
+    Case<test_swd_general_gpio>("debug", "swd_general_gpio"),
+    Case<test_jtag_general_gpio>("debug", "jtag_general_gpio"),
+    Case<test_swd_target>("debug", "swd_target"),
+    Case<test_jtag_target>("debug", "jtag_target"),
+    Case<test_dap_fuzz>("debug_sim", "dap_fuzz", {.isolated = true, .in_default = false}),
+    Case<test_dap_replay>("debug_sim", "dap_replay",
+                          {.isolated = true, .in_default = false}),
 };
 }  // namespace
 

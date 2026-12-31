@@ -2,12 +2,7 @@ if(NOT _xr_system STREQUAL "linux")
   message(FATAL_ERROR "Automatic tests require LIBXR_SYSTEM=linux.")
 endif()
 
-add_compile_options(-g)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
-
-option(LIBXR_TEST_FULL_MEM_MATRIX
-       "Build the full exhaustive Memory::Fast* policy matrix" ON
-)
 
 if(LIBXR_SHARED_BUILD)
   target_link_options(xr PRIVATE -Wl,-Bno-symbolic)
@@ -40,7 +35,13 @@ function(xr_add_test_binary target)
   target_include_directories(
     ${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/support"
   )
-  xr_configure_fatal_hook(${target})
+endfunction()
+
+function(xr_add_direct_case_tests binary)
+  foreach(case IN LISTS ARGN)
+    add_test(NAME ${case} COMMAND ${binary} --direct-case ${case})
+    set_tests_properties(${case} PROPERTIES TIMEOUT 60)
+  endforeach()
 endfunction()
 
 # ---- 编译期断言与配置矩阵检查 / Compile-time assertion and config probes ----
@@ -189,25 +190,23 @@ if(_xr_has_fast_unaligned_word)
   )
 endif()
 
-if(LIBXR_TEST_FULL_MEM_MATRIX)
+xr_add_mem_policy_test(
+  shifted_all_32 LIBXR_FASTCOPY_POLICY_SHIFTED_ALL LIBXR_MEM_POLICY_BUILTIN
+  LIBXR_MEM_POLICY_BUILTIN LIBXR_MEM_POLICY_BUILTIN 4U
+)
+xr_add_mem_policy_test(
+  shifted_all_64 LIBXR_FASTCOPY_POLICY_SHIFTED_ALL LIBXR_MEM_POLICY_BUILTIN
+  LIBXR_MEM_POLICY_BUILTIN LIBXR_MEM_POLICY_BUILTIN 8U
+)
+if(_xr_mem_supports_lto)
   xr_add_mem_policy_test(
-    shifted_all_32 LIBXR_FASTCOPY_POLICY_SHIFTED_ALL LIBXR_MEM_POLICY_BUILTIN
-    LIBXR_MEM_POLICY_BUILTIN LIBXR_MEM_POLICY_BUILTIN 4U
+    lto_32 LIBXR_FASTCOPY_POLICY_SHIFTED_ODD LIBXR_MEM_POLICY_BUILTIN
+    LIBXR_MEM_POLICY_BUILTIN LIBXR_MEM_POLICY_BUILTIN 4U LTO
   )
   xr_add_mem_policy_test(
-    shifted_all_64 LIBXR_FASTCOPY_POLICY_SHIFTED_ALL LIBXR_MEM_POLICY_BUILTIN
-    LIBXR_MEM_POLICY_BUILTIN LIBXR_MEM_POLICY_BUILTIN 8U
+    lto_64 LIBXR_FASTCOPY_POLICY_SHIFTED_ODD LIBXR_MEM_POLICY_BUILTIN
+    LIBXR_MEM_POLICY_BUILTIN LIBXR_MEM_POLICY_BUILTIN 8U LTO
   )
-  if(_xr_mem_supports_lto)
-    xr_add_mem_policy_test(
-      lto_32 LIBXR_FASTCOPY_POLICY_SHIFTED_ODD LIBXR_MEM_POLICY_BUILTIN
-      LIBXR_MEM_POLICY_BUILTIN LIBXR_MEM_POLICY_BUILTIN 4U LTO
-    )
-    xr_add_mem_policy_test(
-      lto_64 LIBXR_FASTCOPY_POLICY_SHIFTED_ODD LIBXR_MEM_POLICY_BUILTIN
-      LIBXR_MEM_POLICY_BUILTIN LIBXR_MEM_POLICY_BUILTIN 8U LTO
-    )
-  endif()
 endif()
 
 # ---- 独立链接 / 独立运行目标 / Standalone link & runtime targets ----
@@ -305,12 +304,12 @@ endif()
 add_test(NAME test_power_hooks COMMAND test_power_hooks)
 set_tests_properties(test_power_hooks PROPERTIES TIMEOUT 10)
 
-# ---- 四个普通测试可执行程序 / Four normal test executables ----
+# ---- 五个普通测试可执行程序 / Five normal test executables ----
 
 xr_add_test_binary(
   xr_test_core
-  core/main.cpp
-  config/test_assert.cpp
+  support/main_core.cpp
+  core/test_assert.cpp
   core/test_cb.cpp
   core/test_color.cpp
   core/test_def.cpp
@@ -319,11 +318,7 @@ xr_add_test_binary(
   core/test_string.cpp
   core/test_time.cpp
   core/test_type.cpp
-  core/test_format_frontend.cpp
   core/test_print.cpp
-  core/test_print_api.cpp
-  core/test_printf_frontend.cpp
-  core/test_print_failure.cpp
   core/test_make_sync.cpp
   core/test_read_port.cpp
   core/test_linux_stdio_print.cpp
@@ -351,12 +346,10 @@ xr_add_test_binary(
   utils/test_pid.cpp
   utils/test_serialized_service.cpp
   utils/test_transform.cpp
-  utils/test_transform_euler_orders.cpp
 )
 add_test(NAME xr_test_core COMMAND xr_test_core)
-set_tests_properties(
-  xr_test_core PROPERTIES TIMEOUT 120 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
+set_tests_properties(xr_test_core PROPERTIES TIMEOUT 120)
+xr_add_direct_case_tests(xr_test_core timer_semantics timer_scheduler)
 
 set(_xr_driver_test_sources
     driver/main.cpp
@@ -369,53 +362,75 @@ set(_xr_driver_test_sources
     driver/test_shared_resource.cpp
     driver/test_timebase.cpp
     driver/test_uart.cpp
-    middleware/test_database.cpp
-    middleware/test_linux_database_raw.cpp
-    middleware/test_linux_database_sequential.cpp
-    middleware/test_event.cpp
-    middleware/test_logger.cpp
-    middleware/test_packet.cpp
-    middleware/test_linux_shm_topic.cpp
-    middleware/test_linux_shm_topic_scenarios.cpp
-    middleware/test_runtime.cpp
-    middleware/test_topic.cpp
-    middleware/test_ramfs.cpp
-    middleware/test_command.cpp
-    middleware/test_display.cpp
-    middleware/test_input.cpp
-    middleware/test_integration.cpp
 )
 if(_xr_driver STREQUAL "linux")
   list(APPEND _xr_driver_test_sources driver/linux_can_error.cpp)
 endif()
 xr_add_test_binary(xr_test_driver ${_xr_driver_test_sources})
+xr_configure_fatal_hook(xr_test_driver)
 if(_xr_driver STREQUAL "linux")
   target_compile_definitions(xr_test_driver PRIVATE LIBXR_TEST_HAS_LINUX_CAN_ERROR=1)
 endif()
+add_test(NAME xr_test_driver COMMAND xr_test_driver)
+set_tests_properties(xr_test_driver PROPERTIES TIMEOUT 60)
+xr_add_direct_case_tests(
+  xr_test_driver
+  timebase
+  linux_flash
+  uart_rx_space
+  uart_tx_partial
+  uart_block_timeout
+  uart_callback_write
+  uart_stream_config
+  uart_reconnect
+  uart_partial_disconnect
+  uart_initial_recovery
+)
+
+xr_add_test_binary(
+  xr_test_middleware
+  middleware/main.cpp
+  middleware/test_database.cpp
+  middleware/test_linux_database_raw.cpp
+  middleware/test_linux_database_sequential.cpp
+  middleware/test_event.cpp
+  middleware/test_logger.cpp
+  middleware/test_packet.cpp
+  middleware/test_linux_shm_topic.cpp
+  middleware/test_runtime.cpp
+  middleware/test_topic.cpp
+  middleware/test_ramfs.cpp
+  middleware/test_command.cpp
+  middleware/test_display.cpp
+  middleware/test_input.cpp
+  middleware/test_integration.cpp
+)
+add_test(NAME xr_test_middleware COMMAND xr_test_middleware --exclude-group terminal)
+set_tests_properties(xr_test_middleware PROPERTIES TIMEOUT 60)
+xr_add_direct_case_tests(
+  xr_test_middleware linux_database_sequential linux_database_raw linux_shm_topic
+)
+set_tests_properties(linux_database_sequential linux_database_raw PROPERTIES TIMEOUT 180)
+
 find_program(XR_TEST_SCRIPT_EXECUTABLE script)
-if(NOT XR_TEST_SCRIPT_EXECUTABLE)
+if(XR_TEST_SCRIPT_EXECUTABLE)
+  add_test(
+    NAME xr_test_terminal
+    COMMAND
+      "${XR_TEST_SCRIPT_EXECUTABLE}" -q -e -c
+      "\"$<TARGET_FILE:xr_test_middleware>\" --group terminal" /dev/null
+  )
+else()
   message(
-    FATAL_ERROR "Driver/terminal tests require util-linux script for a pseudo-terminal."
+    STATUS
+      "util-linux script not found; running xr_test_terminal with --no-platform-init."
+  )
+  add_test(
+    NAME xr_test_terminal
+    COMMAND xr_test_middleware --group terminal --no-platform-init
   )
 endif()
-add_test(
-  NAME xr_test_driver
-  COMMAND xr_test_driver --exclude-case terminal_command --exclude-case terminal_display
-          --exclude-case terminal_input --exclude-case terminal
-)
-set_tests_properties(
-  xr_test_driver PROPERTIES TIMEOUT 600 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
-add_test(
-  NAME xr_test_terminal
-  COMMAND
-    "${XR_TEST_SCRIPT_EXECUTABLE}" -q -e -c
-    "\"$<TARGET_FILE:xr_test_driver>\" --case terminal_command --case terminal_display --case terminal_input --case terminal"
-    /dev/null
-)
-set_tests_properties(
-  xr_test_terminal PROPERTIES TIMEOUT 120 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
+set_tests_properties(xr_test_terminal PROPERTIES TIMEOUT 60)
 
 xr_add_test_binary(
   xr_test_usb
@@ -433,15 +448,10 @@ xr_add_test_binary(
   usb/test_hid.cpp
   usb/test_uac.cpp
 )
-target_include_directories(
-  xr_test_usb PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src/driver/usb/core"
-                      "${CMAKE_CURRENT_SOURCE_DIR}/../src/driver/usb/device"
-                      "${CMAKE_CURRENT_SOURCE_DIR}/../src/driver/usb/device/bos"
-)
+xr_configure_fatal_hook(xr_test_usb)
 add_test(NAME xr_test_usb COMMAND xr_test_usb)
-set_tests_properties(
-  xr_test_usb PROPERTIES TIMEOUT 120 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
+set_tests_properties(xr_test_usb PROPERTIES TIMEOUT 120)
+xr_add_direct_case_tests(xr_test_usb usb_ep)
 
 xr_add_test_binary(
   xr_test_debug
@@ -461,17 +471,11 @@ target_compile_definitions(
   xr_test_debug PRIVATE DAP_REPLAY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/debug/replay"
 )
 add_test(NAME xr_test_debug COMMAND xr_test_debug)
-set_tests_properties(
-  xr_test_debug PROPERTIES TIMEOUT 120 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
-add_test(NAME dap_fuzz COMMAND xr_test_debug --case dap_fuzz)
-set_tests_properties(
-  dap_fuzz PROPERTIES TIMEOUT 300 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
-add_test(NAME dap_replay COMMAND xr_test_debug --case dap_replay)
-set_tests_properties(
-  dap_replay PROPERTIES TIMEOUT 120 WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
-)
+set_tests_properties(xr_test_debug PROPERTIES TIMEOUT 120)
+add_test(NAME dap_fuzz COMMAND xr_test_debug --direct-case dap_fuzz)
+set_tests_properties(dap_fuzz PROPERTIES TIMEOUT 300)
+add_test(NAME dap_replay COMMAND xr_test_debug --direct-case dap_replay)
+set_tests_properties(dap_replay PROPERTIES TIMEOUT 120)
 
 # ---- CMake 脚本检查 / CMake script checks ----
 

@@ -4,9 +4,10 @@
  * Tests red-black tree insertion, lookup, ordered traversal and deletion counts.
  */
 
-#include "libxr.hpp"
+#include <iterator>
+
 #include "libxr_def.hpp"
-#include "test.hpp"
+#include "rbt.hpp"
 #include "test_assert.hpp"
 
 void test_rbt()

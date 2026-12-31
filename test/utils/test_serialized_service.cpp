@@ -15,7 +15,6 @@
 #include <type_traits>
 
 #include "serialized_service.hpp"
-#include "test.hpp"
 #include "test_assert.hpp"
 
 namespace
