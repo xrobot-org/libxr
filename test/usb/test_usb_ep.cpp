@@ -908,8 +908,13 @@ struct EndpointSuite
       r.Send(20U);
       EC inner = EC::PENDING;
       std::vector<Completion> reb;
+      bool reb_once = false;
       r.rec.hook = [&](const Completion&, bool isr)
       {
+        if (std::exchange(reb_once, true))
+        {
+          return;
+        }
         inner = r.ep.Configure({Dir::IN, T::BULK, 64U}, isr);
         r.ep.SetOnComplete(Callback<const Completion&>::Create(
             [](bool, std::vector<Completion>* out, const Completion& c)
@@ -917,12 +922,13 @@ struct EndpointSuite
       };
       Close(r.dev, r.ep);
       TEST_ASSERT(inner == EC::OK && r.ep.GetState() == State::IDLE &&
-                  r.rec.seen.size() == 1U && reb.size() == 1U &&
-                  reb[0].result == EC::ABORTED);
+                  SeenAre(r.rec, {EC::ABORTED, EC::ABORTED}) && reb.empty());
       SetGate(r.dev, Gate::ALL);
       r.Send(5U);
+      TEST_ASSERT(r.ep.Count(Hw::START) == (inf ? 2U : 1U));
       r.Report(5U);
-      TEST_ASSERT(reb.size() == 2U && reb[1].result == EC::OK);
+      TEST_ASSERT(r.rec.seen.size() == 2U && reb.size() == 1U &&
+                  reb[0].result == EC::OK && reb[0].actual == 5U);
     }
     for (Ender how : {Ender::CLOSE, Ender::FLUSH, Ender::STALL})
     {

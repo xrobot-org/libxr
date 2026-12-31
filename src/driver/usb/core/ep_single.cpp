@@ -211,6 +211,7 @@ void SingleEndpoint::EndRequests(bool in_isr, Ending ending)
     deferred_ |= DEFER_CLOSE;
   }
 
+  const Callback<const Completion&> on_complete = OnComplete();
   if (stopping)
   {
     const bool out = config_.direction == Direction::OUT;
@@ -223,11 +224,11 @@ void SingleEndpoint::EndRequests(bool in_isr, Ending ending)
     const bool data_done = closing_ == Closing::ON_WIRE || closing_ == Closing::DUE;
     const size_t actual = data_done ? data_length_ : (pending ? 0U : stopped.actual);
     closing_ = Closing::NONE;
-    Deliver(in_isr, result, actual, Slot{});
+    Deliver(on_complete, in_isr, result, actual, Slot{});
   }
   for (uint8_t i = 0U; i < dropped; ++i)
   {
-    Deliver(in_isr, ErrorCode::ABORTED, 0U, Slot{});
+    Deliver(on_complete, in_isr, ErrorCode::ABORTED, 0U, Slot{});
   }
 }
 
@@ -249,11 +250,12 @@ void SingleEndpoint::CloseAfterReset(bool in_isr)
       deferred_ &= static_cast<uint8_t>(~DEFER_CLEAR_STALL);
       if (GetState() != State::DISABLED)
       {
+        const Callback<const Completion&> on_complete = OnComplete();
         SetState(State::DISABLED);
         const uint8_t dropped = slot_states_.Disable();
         for (uint8_t i = 0U; i < dropped; ++i)
         {
-          Deliver(in_isr, ErrorCode::ABORTED, 0U, Slot{});
+          Deliver(on_complete, in_isr, ErrorCode::ABORTED, 0U, Slot{});
         }
       }
       return;

@@ -404,6 +404,7 @@ ErrorCode CH32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
   {
     return ErrorCode::ARG_ERR;
   }
+  DEV_ASSERT_FROM_CALLBACK(HasValidBufferOverlap(read_data, write_data), in_isr);
   const size_t need = max(read_data.size_, write_data.size_);
   if (need > UINT16_MAX)
   {

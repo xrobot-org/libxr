@@ -388,6 +388,7 @@ void PipelinedEndpoint::EndRequests(bool in_isr, Ending ending)
     deferred_ |= DEFER_CLOSE;
   }
 
+  const Callback<const Completion&> on_complete = OnComplete();
   if (stopping)
   {
     // 被停的 OUT 和还欠结尾零长度包的 IN 即使硬件报 OK 也没有完成。
@@ -404,7 +405,7 @@ void PipelinedEndpoint::EndRequests(bool in_isr, Ending ending)
     const size_t actual = data_done ? data_length_ : (pending ? 0U : stopped.actual);
     closing_ = Closing::NONE;
     inflight_failed_ = false;
-    Deliver(in_isr, result, actual, Slot{});
+    Deliver(on_complete, in_isr, result, actual, Slot{});
     for (uint8_t i = 0U; i < ahead_count; ++i)
     {
       // 它的数据做完了而结尾零长度包还没发，同样算没有完成。
@@ -419,12 +420,12 @@ void PipelinedEndpoint::EndRequests(bool in_isr, Ending ending)
         ahead_result = ErrorCode::ABORTED;
         ahead_actual = out ? ahead_actual : ahead.length;
       }
-      Deliver(in_isr, ahead_result, ahead_actual, Slot{});
+      Deliver(on_complete, in_isr, ahead_result, ahead_actual, Slot{});
     }
   }
   for (uint8_t i = 0U; i < dropped; ++i)
   {
-    Deliver(in_isr, ErrorCode::ABORTED, 0U, Slot{});
+    Deliver(on_complete, in_isr, ErrorCode::ABORTED, 0U, Slot{});
   }
 }
 
@@ -446,11 +447,12 @@ void PipelinedEndpoint::CloseAfterReset(bool in_isr)
       deferred_ &= static_cast<uint8_t>(~DEFER_CLEAR_STALL);
       if (GetState() != State::DISABLED)
       {
+        const Callback<const Completion&> on_complete = OnComplete();
         SetState(State::DISABLED);
         const uint8_t dropped = slot_states_.Disable();
         for (uint8_t i = 0U; i < dropped; ++i)
         {
-          Deliver(in_isr, ErrorCode::ABORTED, 0U, Slot{});
+          Deliver(on_complete, in_isr, ErrorCode::ABORTED, 0U, Slot{});
         }
       }
       return;

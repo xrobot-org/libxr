@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "class_lifecycle_test_common.hpp"
+#include "fatal_hook.hpp"
 #include "libxr_pipe.hpp"
 #include "test_assert.hpp"
 #include "usb/device/cdc/cdc_test.hpp"
@@ -511,6 +512,12 @@ void TestBindUnbindThreadsSlots()
                   hw.pool.Release(ep) == ErrorCode::OK);
     }
   }
+  auto make_recorder = [](std::vector<ErrorCode>* out)
+  {
+    return Callback<ErrorCode>::Create(
+        [](bool, std::vector<ErrorCode>* dst, ErrorCode result)
+        { dst->push_back(result); }, out);
+  };
   for (int how = 0; how < 4; ++how)
   {
     Hw hw;
@@ -519,17 +526,67 @@ void TestBindUnbindThreadsSlots()
     Enumerate(dev, hw);
     SetLineState(dev, hw, 0x01U);
     const Bytes data = Pattern(1500, 50);
-    Write(cdc, data);
+    const Bytes queued = Pattern(200, 55);
+    std::vector<ErrorCode> partial_results;
+    std::vector<ErrorCode> queued_results;
+    TEST_ASSERT(cdc.Write({data.data(), data.size()}, make_recorder(&partial_results)) ==
+                ErrorCode::OK);
+    TEST_ASSERT(hw.ep1_in.inflight && hw.ep1_in.LastLength() == 512U);
+    TEST_ASSERT(cdc.Write->Size() == 1500U - 1024U);
+    TEST_ASSERT(partial_results.empty());
+    TEST_ASSERT(cdc.Write({queued.data(), queued.size()},
+                          make_recorder(&queued_results)) == ErrorCode::OK);
+    TEST_ASSERT(cdc.Write->Size() == (1500U - 1024U) + queued.size());
+    TEST_ASSERT(queued_results.empty());
     const Bytes first = Pattern(64, 60);
     HostOut(dev, hw.ep2_out, first);
     HostOut(dev, hw.ep2_out, Pattern(64, 61));
     TriggerUnbind(dev, hw, how);
     TEST_ASSERT(hw.ep1_in.stops == 1U && hw.ep2_out.stops == 1U &&
-                hw.ep3_in.stops == 1U && hw.ep1_in.wire.empty() && !cdc.IsDtrSet() &&
+                hw.ep3_in.stops == 1U && hw.ep1_in.wire.empty() &&
+                partial_results == std::vector<ErrorCode>{ErrorCode::FAILED} &&
+                (how == 2 ? queued_results == std::vector<ErrorCode>{ErrorCode::OK}
+                          : queued_results.empty()) &&
+                (how == 2 || cdc.Write->Size() == queued.size()) && !cdc.IsDtrSet() &&
                 ReadAll(cdc) == first);
     RebindAfterUnbind(dev, hw, how);
+    TEST_ASSERT(hw.ep1_in.inflight && hw.ep1_in.LastLength() == queued.size());
     Drain(dev, hw.ep1_in);
-    TEST_ASSERT(hw.ep1_in.wire == Bytes(data.begin() + 1024, data.end()));
+    TEST_ASSERT(hw.ep1_in.wire == queued &&
+                partial_results == std::vector<ErrorCode>{ErrorCode::FAILED} &&
+                queued_results == std::vector<ErrorCode>{ErrorCode::OK});
+  }
+  {
+    Hw hw;
+    CDCUart cdc(EPNumber::EP1, EPNumber::EP2, EPNumber::EP3, 64, 2048, 8);
+    FakeUsb dev(hw, {{&cdc}});
+    Enumerate(dev, hw);
+
+    const Bytes s1 = Pattern(512, 11);
+    const Bytes s2 = Pattern(512, 22);
+    const Bytes untouched = Pattern(120, 33);
+    std::vector<ErrorCode> r1;
+    std::vector<ErrorCode> r2;
+    std::vector<ErrorCode> r3;
+    TEST_ASSERT(cdc.Write({s1.data(), s1.size()}, make_recorder(&r1)) == ErrorCode::OK &&
+                cdc.Write({s2.data(), s2.size()}, make_recorder(&r2)) == ErrorCode::OK &&
+                cdc.Write({untouched.data(), untouched.size()}, make_recorder(&r3)) ==
+                    ErrorCode::OK);
+    TEST_ASSERT(r1 == std::vector<ErrorCode>{ErrorCode::OK} &&
+                r2 == std::vector<ErrorCode>{ErrorCode::OK} && r3.empty() &&
+                cdc.Write->Size() == untouched.size());
+
+    SetConfiguration(dev, hw, 0U);
+    dev.Reset();
+    TEST_ASSERT(r1 == std::vector<ErrorCode>{ErrorCode::OK} &&
+                r2 == std::vector<ErrorCode>{ErrorCode::OK} && r3.empty() &&
+                cdc.Write->Size() == untouched.size());
+
+    ControlNone(dev, hw, Make(0x00U, 5U, 7U, 0U, 0U));
+    SetConfiguration(dev, hw, 1U);
+    Drain(dev, hw.ep1_in);
+    TEST_ASSERT(hw.ep1_in.wire == untouched &&
+                r3 == std::vector<ErrorCode>{ErrorCode::OK});
   }
   {
     Hw hw;
@@ -668,6 +725,25 @@ void TestBindUnbindThreadsSlots()
   }
 }
 
+void TestTxQueueConfig()
+{
+  {
+    Hw hw;
+    CDCUart cdc(EPNumber::EP1, EPNumber::EP2, EPNumber::EP3, 128, 0, 0);
+    FakeUsb dev(hw, {{&cdc}});
+    Enumerate(dev, hw);
+    const Bytes payload = Pattern(16, 5);
+    TEST_ASSERT(cdc.Write({payload.data(), payload.size()}) == ErrorCode::NOT_SUPPORT);
+    HostOut(dev, hw.ep2_out, payload);
+    TEST_ASSERT(ReadAll(cdc) == payload);
+  }
+
+#if defined(LIBXR_DEBUG_BUILD) && defined(LIBXR_SYSTEM_POSIX_HOST)
+  LibXR::TestFatalHook::ExpectHookFatal(
+      []() { CDCUart cdc(EPNumber::EP1, EPNumber::EP2, EPNumber::EP3, 128, 128, 0); });
+#endif
+}
+
 }  // namespace
 
 void test_usb_cdc()
@@ -676,4 +752,5 @@ void test_usb_cdc()
   TestCdcToUart();
   TestTransmitReceiveAndTestClasses();
   TestBindUnbindThreadsSlots();
+  TestTxQueueConfig();
 }

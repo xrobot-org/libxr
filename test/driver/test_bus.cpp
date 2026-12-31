@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "async_request.hpp"
+#include "fatal_hook.hpp"
 #include "i2c.hpp"
 #include "make_sync.hpp"
 #include "spi.hpp"
@@ -880,6 +881,164 @@ void TestLockedPendingSubmitImmediateUnlock()
     TEST_ASSERT(ctx.st_b.Done() && cs_b.value);
   }
 }
+
+void TestSpiBufferOverlapContract()
+{
+  std::array<uint8_t, 8> buf{};
+  std::array<uint8_t, 8> other{};
+
+  // Disjoint, adjacent, empty/null, and exact same-address in-place are valid.
+  TEST_ASSERT(SPI::HasValidBufferOverlap({buf.data(), 4}, {other.data(), 4}));
+  TEST_ASSERT(SPI::HasValidBufferOverlap({buf.data() + 4, 4}, {buf.data(), 4}));
+  TEST_ASSERT(SPI::HasValidBufferOverlap({buf.data(), 4}, {buf.data() + 4, 4}));
+  TEST_ASSERT(SPI::HasValidBufferOverlap({buf.data(), 8}, {buf.data(), 8}));
+  TEST_ASSERT(SPI::HasValidBufferOverlap({buf.data(), 4}, {buf.data(), 8}));
+  TEST_ASSERT(SPI::HasValidBufferOverlap({buf.data() + 1, 0}, {buf.data(), 4}));
+  TEST_ASSERT(SPI::HasValidBufferOverlap({nullptr, 0}, {buf.data(), 4}));
+
+  // Partial overlap with distinct base addresses is invalid.
+  TEST_ASSERT(!SPI::HasValidBufferOverlap({buf.data() + 1, 4}, {buf.data(), 4}));
+  TEST_ASSERT(!SPI::HasValidBufferOverlap({buf.data(), 4}, {buf.data() + 2, 4}));
+  TEST_ASSERT(!SPI::HasValidBufferOverlap({buf.data() + 3, 2}, {buf.data(), 4}));
+
+  // Exact same-address in-place transfer succeeds through SPIDevice::ReadAndWrite.
+  FakeSPI bus;
+  bus.deferred = false;
+  auto dev = bus.RegisterDevice();
+  std::array<uint8_t, 4> inplace{0x11, 0x22, 0x33, 0x44};
+  StatusProbe st;
+  TEST_ASSERT(dev.ReadAndWrite({inplace.data(), inplace.size()},
+                               {inplace.data(), inplace.size()}, st.MakeCb())
+                  .Ok());
+  TEST_ASSERT(st.Done());
+  TEST_ASSERT((inplace == std::array<uint8_t, 4>{0x11, 0x22, 0x33, 0x44}));
+
+  // Partially overlapping internal rx_buffer_/tx_buffer_ must not corrupt tx_buffer_
+  // or trip overlap checks during a short polling ReadAndWrite on caller buffers.
+  struct ShortPollingSPI : public SPI
+  {
+    enum : uint32_t
+    {
+      DMA_MIN_SIZE = 4U
+    };
+
+    ShortPollingSPI(RawData rx_buf, RawData tx_buf) : SPI(rx_buf, tx_buf) {}
+
+    ErrorCode SetConfig(Configuration cfg) override
+    {
+      auto ec = ValidateConfig(cfg);
+      if (ec == ErrorCode::OK)
+      {
+        GetConfig() = cfg;
+      }
+      return ec;
+    }
+    uint32_t GetMaxBusSpeed() const override { return 64000000; }
+    Prescaler GetMaxPrescaler() const override { return Prescaler::DIV_256; }
+
+    ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data, Callback callback,
+                           bool in_isr) override
+    {
+      if ((read_data.size_ && !read_data.addr_) ||
+          (write_data.size_ && !write_data.addr_))
+      {
+        return ErrorCode::ARG_ERR;
+      }
+      DEV_ASSERT_FROM_CALLBACK(HasValidBufferOverlap(read_data, write_data), in_isr);
+      const size_t need =
+          (read_data.size_ > write_data.size_) ? read_data.size_ : write_data.size_;
+      if (need == 0U)
+      {
+        callback.Run(in_isr, ErrorCode::OK);
+        return ErrorCode::OK;
+      }
+      if (need <= DMA_MIN_SIZE)
+      {
+        auto* rx_bytes = static_cast<uint8_t*>(read_data.addr_);
+        const auto* tx_bytes = static_cast<const uint8_t*>(write_data.addr_);
+        for (size_t i = 0U; i < need; ++i)
+        {
+          const uint8_t tx_byte =
+              (tx_bytes != nullptr && i < write_data.size_) ? tx_bytes[i] : 0U;
+          if (rx_bytes != nullptr && i < read_data.size_)
+          {
+            rx_bytes[i] = static_cast<uint8_t>(tx_byte ^ 0xFFU);
+          }
+        }
+        callback.Run(in_isr, ErrorCode::OK);
+        return ErrorCode::OK;
+      }
+      const RawData rx_slot = GetRxBuffer();
+      const RawData tx_slot = GetTxBuffer();
+      DEV_ASSERT_FROM_CALLBACK(
+          HasValidBufferOverlap({rx_slot.addr_, need}, {tx_slot.addr_, need}), in_isr);
+      return ErrorCode::OK;
+    }
+
+    ErrorCode Transfer(bool second, size_t size, Callback callback, bool in_isr) override
+    {
+      auto r = GetRxBuffer(second);
+      auto t = GetTxBuffer(second);
+      DEV_ASSERT_FROM_CALLBACK(HasValidBufferOverlap({r.addr_, size}, {t.addr_, size}),
+                               in_isr);
+      callback.Run(in_isr, ErrorCode::OK);
+      return ErrorCode::OK;
+    }
+  };
+
+  std::array<uint8_t, 16> internal_buf{0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+                                       0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF};
+  const std::array<uint8_t, 16> expected_internal = internal_buf;
+  ShortPollingSPI short_bus({internal_buf.data(), 8}, {internal_buf.data() + 1, 8});
+  TEST_ASSERT(
+      !SPI::HasValidBufferOverlap(short_bus.GetRxBuffer(), short_bus.GetTxBuffer()));
+  auto short_dev = short_bus.RegisterDevice();
+  std::array<uint8_t, 2> inplace_short{0x12, 0x34};
+  StatusProbe short_st;
+  TEST_ASSERT(short_dev
+                  .ReadAndWrite({inplace_short.data(), 2}, {inplace_short.data(), 2},
+                                short_st.MakeCb())
+                  .Ok());
+  TEST_ASSERT(short_st.Done());
+  TEST_ASSERT((inplace_short == std::array<uint8_t, 2>{0xED, 0xCB}));
+  TEST_ASSERT(internal_buf == expected_internal);
+}
+
+void TestSpiOverlapFatalContract()
+{
+#if defined(LIBXR_SYSTEM_POSIX_HOST)
+  std::array<uint8_t, 8> buf{1, 2, 3, 4, 5, 6, 7, 8};
+
+  // Same-address in-place transfer must never hit DEV_ASSERT in any build.
+  TEST_ASSERT(!LibXR::TestFatalHook::EndsWithHookFatal(
+      [&]()
+      {
+        FakeSPI bus;
+        bus.deferred = false;
+        auto dev = bus.RegisterDevice();
+        TEST_ASSERT(dev.ReadAndWrite({buf.data(), 4}, {buf.data(), 4}).Ok());
+      }));
+
+#ifdef LIBXR_DEV_ASSERT_BUILD
+  LibXR::TestFatalHook::ExpectHookFatal(
+      [&]()
+      {
+        FakeSPI bus;
+        bus.deferred = false;
+        auto dev = bus.RegisterDevice();
+        (void)dev.ReadAndWrite({buf.data() + 1, 4}, {buf.data(), 4});
+      });
+  LibXR::TestFatalHook::ExpectHookFatal(
+      [&]()
+      {
+        FakeSPI bus;
+        bus.deferred = false;
+        auto dev = bus.RegisterDevice();
+        (void)dev.ReadAndWrite({buf.data(), 4}, {buf.data() + 2, 4});
+      });
+#endif
+#endif
+}
 }  // namespace
 
 void test_bus()
@@ -893,4 +1052,6 @@ void test_bus()
   RunFourThreadSpiStress(true, 500U, 9U);
   TestCancelTicketsAndInvalidTimeouts();
   TestLockedPendingSubmitImmediateUnlock();
+  TestSpiBufferOverlapContract();
+  TestSpiOverlapFatalContract();
 }

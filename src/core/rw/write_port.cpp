@@ -117,12 +117,13 @@ WritePort::WriteQueue WritePort::GetWriteQueue(bool in_isr)
   if (GetReleasedCount(state_.load(std::memory_order_acquire)) == 0U)
   {
     DEV_ASSERT_FROM_CALLBACK(front_remaining_ == 0U, in_isr);
-    return WriteQueue(*this, in_isr, 0U);
+    return WriteQueue(*this, in_isr, 0U, false);
   }
 
   Request request{};
   [[maybe_unused]] const auto peek_result = queue_requests_->Peek(request);
   DEV_ASSERT_FROM_CALLBACK(peek_result == ErrorCode::OK, in_isr);
+  const bool partial = (front_remaining_ != 0U && front_remaining_ < request.size);
   if (front_remaining_ == 0U)
   {
     DEV_ASSERT_FROM_CALLBACK(request.size != 0U, in_isr);
@@ -133,7 +134,7 @@ WritePort::WriteQueue WritePort::GetWriteQueue(bool in_isr)
     DEV_ASSERT_FROM_CALLBACK(front_remaining_ <= request.size, in_isr);
   }
 
-  return WriteQueue(*this, in_isr, front_remaining_);
+  return WriteQueue(*this, in_isr, front_remaining_, partial);
 }
 
 void WritePort::WriteQueue::PopAll(uint8_t* destination)
