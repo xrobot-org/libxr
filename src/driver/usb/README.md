@@ -62,7 +62,7 @@ device controller used by XRUSB. `CDC-JTAG` on ESP32-C3 and ESP32-C6 is implemen
 | STM32 | OTG HS（`USB_OTG_HS`） | `driver/st/stm32_usb_otg.hpp`、`stm32_usb_otg.cpp` | STM32F407、STM32H723、STM32H750 |
 | ESP32-S2 / S3 | OTG FS | `driver/esp/esp_usb.hpp`、`esp_usb.cpp` | ESP32-S3（ESP32-S2 仅编译验证 / ESP32-S2 compile-only） |
 | CH32 | FSDEV | `driver/ch/ch32_usb_fsdev.hpp`、`ch32_usb_fsdev.cpp` | CH32V203 |
-| CH32 | USBFS（OTG FS） | `driver/ch/ch32_usb_dev.hpp`、`ch32_usb_otgfs.cpp` | CH32V307、CH32V203（CH32V208 仅编译验证 / CH32V208 compile-only） |
+| CH32 | USBFS（OTG FS） | `driver/ch/ch32_usb_dev.hpp`、`ch32_usb_otgfs.cpp` | CH32V307、CH32V203、CH32V208 |
 | CH32 | USBHS（OTG HS） | `driver/ch/ch32_usb_dev.hpp`、`ch32_usb_otghs.cpp` | CH32V307 |
 | HPM | USBHS（`HPMUSBDevice`） | `driver/hpm/hpm_usb.hpp`、`hpm_usb.cpp` | HPM5301 |
 

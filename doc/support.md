@@ -98,7 +98,7 @@ In the table above, `✅` indicates driver support when the specific MCU model i
 | ADC | ❌ | ❌ |
 | DAC | ❌ | ❌ |
 | PWM | ✅ | ⚙️ |
-| USB-DEVICE | ✅ | ⚙️ |
+| USB-DEVICE | ✅ | ✅ |
 | WDG | ✅ | ⚙️ |
 
 | `Network` | CH32V307 | CH32V208 |
