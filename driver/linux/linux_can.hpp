@@ -25,10 +25,10 @@ namespace LibXR
  *       RX 回调在接收线程执行，传入的栈上帧仅在回调期间有效，回调应尽快返回。
  *       Unconfigured ctor waits for link up; configured ctors apply rtnetlink config
  *       (`CAP_NET_ADMIN`). `vcan`/`vxcan` reject `SetConfig` (`NOT_SUPPORT`). Physical
- *       links support bitrate/sample_point only. Externally serialize
- * ctor/`Close()`/dtor/ `SetConfig()`; never destroy or `Close()` from RX callbacks. RX
- * callbacks run on the RX thread with a stack frame valid only during the callback and
- * must return promptly.
+ *       links support bitrate/sample_point only. Externally serialize ctor, `Close()`,
+ *       dtor, and `SetConfig()`; never destroy or `Close()` from RX callbacks. RX
+ *       callbacks run on the RX thread with a stack frame valid only during the callback
+ *       and must return promptly.
  */
 class LinuxCANFD : public FDCAN
 {
