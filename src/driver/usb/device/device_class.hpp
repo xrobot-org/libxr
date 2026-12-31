@@ -363,13 +363,14 @@ class DeviceClass : public BosCapabilityProvider
    * @brief 类或厂商请求的 SETUP 阶段 / SETUP stage of a class or vendor request
    * @param in_isr owner 是否在中断中 / Whether the owner is in an ISR
    * @param setup 本次传输的 SETUP / SETUP of this transfer
-   * @param in_data 输出：IN 请求的数据，核心按 wLength 截短并补结尾零长度包；必须保持
-   *        有效且不变，直到本次传输的 OnControlComplete 或 OnControlAbort。OUT 和无数据
-   *        阶段的请求不写它。
+   * @param in_data 输出：IN 请求的数据，核心按 wLength 截短，并在实际应答短于 wLength
+   *        且末包为非零满包时补零长度包；必须保持有效且不变，直到本次传输的
+   *        OnControlComplete 或 OnControlAbort。OUT 和无数据阶段的请求不写它。
    *        Output: the data of an IN request; the core truncates it to wLength and
-   *        adds the closing zero-length packet. It must stay valid and unchanged until
-   *        this transfer's OnControlComplete or OnControlAbort. OUT and no-data
-   *        requests leave it alone.
+   *        appends a zero-length packet when the response is shorter than wLength and
+   *        ends on a non-zero full packet. It must stay valid and unchanged until this
+   *        transfer's OnControlComplete or OnControlAbort. OUT and no-data requests leave
+   *        it alone.
    * @return OK：接受，本次传输之后恰好得到一次 OnControlComplete 或 OnControlAbort；
    *         其他：核心 STALL，不再回调。
    *         OK: accepted, and the transfer later gets exactly one OnControlComplete or

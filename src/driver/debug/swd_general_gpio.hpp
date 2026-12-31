@@ -27,14 +27,14 @@ enum class SwdIoDriveMode : uint8_t
  *
  * 带延时路径每个 SWCLK 周期耗时 a + b·N 个 CPU 周期（N 为每半周期延时循环次数），
  * 无延时路径为 c 个。b 由所用时基类的 BusyLoop() 决定，参数只对标定时的时基类有效。
- * 默认值保守（b = 2, a = 0, c = 1），未标定平台实际时钟通常明显慢于请求值。
+ * 默认值保守（b = 2, a = 0, c = 1），按经验估算未标定平台实际时钟通常明显慢于请求值。
  * 构造函数仅编译期求值，参数可带小数，如 `SwdGpioTiming{9.0f, 16.9f, 11.4f}`。
  * A delayed SWCLK period costs a + b·N CPU cycles (N = delay-loop count per half
  * period); the undelayed path costs c. b depends on the timebase BusyLoop(), so a
  * parameter set is valid only for the timebase it was calibrated with. Defaults are
- * conservative (b = 2, a = 0, c = 1): an uncalibrated platform runs well below the
- * requested clock. The constructor is consteval; fractions are allowed, e.g.
- * `SwdGpioTiming{9.0f, 16.9f, 11.4f}`.
+ * conservative (b = 2, a = 0, c = 1): empirically, an uncalibrated platform typically
+ * runs well below the requested clock. The constructor is consteval; fractions are
+ * allowed, e.g. `SwdGpioTiming{9.0f, 16.9f, 11.4f}`.
  */
 class SwdGpioTiming
 {
@@ -473,9 +473,9 @@ class SwdGeneralGPIO final : public Swd
     GenOneClk<DELAYED>();
   }
 
-  // 字节收发展开成 8 位、无逐位循环：避免取指有等待周期的平台上耗时随代码布局变化。
-  // Byte functions are unrolled to 8 bits with no loop, so per-bit time does not vary
-  // with code layout on platforms with instruction-fetch wait states.
+  // 字节收发展开成 8 位、无逐位循环：消除逐位循环跳转开销及取指等待周期平台上的布局抖动。
+  // Byte functions are unrolled to 8 bits with no loop, eliminating per-bit loop
+  // branch overhead and layout-dependent jitter on wait-state flash.
   /// 输出一个字节，LSB 在先 / Sends one byte, LSB first.
   template <bool DELAYED>
   inline void WriteByteLSB(uint8_t b)

@@ -31,16 +31,20 @@ constinit inline std::atomic<uint32_t> group1_irq_priority_initialized{0U};
  *        Register a GROUP1 handler at fixed `slot` and enable `GROUP1_IRQn`.
  * @param slot 硬件槽位下标（`IIDX - 1U`）/ Fixed hardware slot index (`IIDX - 1U`).
  * @param fn 中断回调（非空）/ Non-null IRQ callback.
- * @param irq_priority 优先级（>= 1U 且低于时基 0；仅首个成员写入 NVIC）/
- *                     IRQ priority (>= 1U, below timebase 0; first member sets NVIC).
+ * @param irq_priority 优先级（`>= 1U` 且 `< (1U << __NVIC_PRIO_BITS)`，低于时基 0；仅首个
+ *                     成员写入 NVIC）/ IRQ priority (`>= 1U` and
+ *                     `< (1U << __NVIC_PRIO_BITS)`, below timebase 0; first member sets
+ *                     NVIC).
  */
 void RegisterSource(uint32_t slot, IrqFn fn, uint32_t irq_priority = 1U);
 
 /**
  * @brief 首次设置 GROUP1 NVIC 优先级并使能 GROUP1_IRQn /
  *        Initialize GROUP1 NVIC priority once and enable `GROUP1_IRQn`.
- * @param irq_priority 中断优先级（默认 `1U`，低于时基 `0`；仅首个启用者生效）/
- *                     IRQ priority (default `1U`, below timebase `0`; first wins).
+ * @param irq_priority 中断优先级（默认 `1U`，`>= 1U` 且
+ *                     `< (1U << __NVIC_PRIO_BITS)`，低于时基 `0`；仅首个启用者生效）/
+ *                     IRQ priority (default `1U`, `>= 1U` and
+ *                     `< (1U << __NVIC_PRIO_BITS)`, below timebase `0`; first wins).
  */
 // NOLINTNEXTLINE(readability-identifier-naming)
 void EnableGroup1IRQ(uint32_t irq_priority = 1U);

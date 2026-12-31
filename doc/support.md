@@ -48,6 +48,10 @@
 | USB-DEVICE | ✅ | ⚙️ |
 | WDG | ✅ | ⚙️ |
 
+上表中的 `✅` 表示当具体 MCU 型号具备对应硬件外设（例如 `FDCAN` 与经典 `bxCAN`，或 `DAC`）时，驱动层提供支持。
+
+In the table above, `✅` indicates driver support when the specific MCU model includes that hardware peripheral (for example `FDCAN` vs. classic `bxCAN`, or `DAC`).
+
 | `Network` | STM32 |
 | ----------- | ----- |
 | WIFI Client | ❌ |
@@ -56,76 +60,76 @@
 
 ## ESP32 Support
 
-| `Peripheral` | ESP32 | ESP32-S3 | ESP32-C3 | ESP32-C6 |
-| ------------ | ----- | -------- | -------- | -------- |
-| POWER | ✅ | ✅ | ✅ | ✅ |
-| GPIO | ✅ | ✅ | ✅ | ✅ |
-| FLASH | ✅ | ✅ | ✅ | ✅ |
-| UART | ✅ | ✅ | ✅ | ✅ |
-| SPI | ✅ | ✅ | ✅ | ✅ |
-| I2C | ✅ | ✅ | ✅ | ✅ |
-| CAN | ❌ | ❌ | ❌ | ❌ |
-| CANFD | 🚫 | 🚫 | 🚫 | 🚫 |
-| ADC | ✅ | ✅ | ✅ | ✅ |
-| DAC | ✅ | 🚫 | 🚫 | 🚫 |
-| PWM | ✅ | ✅ | ✅ | ✅ |
-| USB-DEVICE | 🚫 | ✅ | 🚫 | 🚫 |
-| CDC-JTAG | 🚫 | 🚫 | ✅ | ✅ |
-| WDG | ✅ | ✅ | ✅ | ✅ |
+| `Peripheral` | ESP32 | ESP32-S2 | ESP32-S3 | ESP32-C3 | ESP32-C6 |
+| ------------ | ----- | -------- | -------- | -------- | -------- |
+| POWER | ✅ | ⚙️ | ✅ | ✅ | ✅ |
+| GPIO | ✅ | ⚙️ | ✅ | ✅ | ✅ |
+| FLASH | ✅ | ⚙️ | ✅ | ✅ | ✅ |
+| UART | ✅ | ⚙️ | ✅ | ✅ | ✅ |
+| SPI | ✅ | ⚙️ | ✅ | ✅ | ✅ |
+| I2C | ✅ | ⚙️ | ✅ | ✅ | ✅ |
+| CAN | ❌ | ❌ | ❌ | ❌ | ❌ |
+| CANFD | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 |
+| ADC | ✅ | ⚙️ | ✅ | ✅ | ✅ |
+| DAC | ✅ | ⚙️ | 🚫 | 🚫 | 🚫 |
+| PWM | ✅ | ⚙️ | ✅ | ✅ | ✅ |
+| USB-DEVICE | 🚫 | ⚙️ | ✅ | 🚫 | 🚫 |
+| CDC-JTAG | 🚫 | 🚫 | ❌ | ✅ | ✅ |
+| WDG | ✅ | ⚙️ | ✅ | ✅ | ✅ |
 
-| `Network` | ESP32 | ESP32-S3 | ESP32-C3 | ESP32-C6 |
-| ----------- | ----- | -------- | -------- | -------- |
-| WIFI Client | ✅ | ✅ | ✅ | ✅ |
-| SmartConfig | ❌ | ❌ | ❌ | ❌ |
-| Bluetooth | ❌ | ❌ | ❌ | ❌ |
+| `Network` | ESP32 | ESP32-S2 | ESP32-S3 | ESP32-C3 | ESP32-C6 |
+| ----------- | ----- | -------- | -------- | -------- | -------- |
+| WIFI Client | ✅ | ⚙️ | ✅ | ✅ | ✅ |
+| SmartConfig | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Bluetooth | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 ## CH32 Support
 
-| `Peripheral` | CH32V305/CH32V307/CH32V203 |
-| ------------ | -------------------------- |
-| POWER | ✅ |
-| GPIO | ✅ |
-| FLASH | ✅ |
-| UART | ✅ |
-| SPI | ✅ |
-| I2C | ✅ |
-| CAN | ✅ |
-| CANFD | 🚫 |
-| ADC | ❌ |
-| DAC | ❌ |
-| PWM | ✅ |
-| USB-DEVICE | ✅ |
-| WDG | ✅ |
+| `Peripheral` | CH32V305/CH32V307/CH32V203 | CH32V208 |
+| ------------ | -------------------------- | -------- |
+| POWER | ✅ | ⚙️ |
+| GPIO | ✅ | ⚙️ |
+| FLASH | ✅ | ⚙️ |
+| UART | ✅ | ⚙️ |
+| SPI | ✅ | ⚙️ |
+| I2C | ✅ | ⚙️ |
+| CAN | ✅ | ⚙️ |
+| CANFD | 🚫 | 🚫 |
+| ADC | ❌ | ❌ |
+| DAC | ❌ | ❌ |
+| PWM | ✅ | ⚙️ |
+| USB-DEVICE | ✅ | ⚙️ |
+| WDG | ✅ | ⚙️ |
 
-| `Network` | CH32V307 |
-| ----------- | -------- |
-| WIFI Client | ❌ |
-| SmartConfig | ❌ |
-| Bluetooth | ❌ |
+| `Network` | CH32V307 | CH32V208 |
+| ----------- | -------- | -------- |
+| WIFI Client | ❌ | ❌ |
+| SmartConfig | ❌ | ❌ |
+| Bluetooth | ❌ | ❌ |
 
 ## HPM Support
 
-| `Peripheral` | HPM5301/HPM5361 |
-| ------------ | --------------- |
-| POWER | ❌ |
-| GPIO | ✅ |
-| FLASH | ❌ |
-| UART | 🔄 |
-| SPI | 🔄 |
-| I2C | ✅ |
-| CAN | 🔄 |
-| CANFD | 🔄 |
-| ADC | ❌ |
-| DAC | ❌ |
-| PWM | ✅ |
-| USB-DEVICE | ✅ |
-| WDG | ❌ |
+| `Peripheral` | HPM5301 | HPM5361 |
+| ------------ | ------- | ------- |
+| POWER | ✅ | ⚙️ |
+| GPIO | ✅ | ⚙️ |
+| FLASH | ❌ | ❌ |
+| UART | 🔄 | 🔄 |
+| SPI | 🔄 | 🔄 |
+| I2C | ✅ | ⚙️ |
+| CAN | 🔄 | 🔄 |
+| CANFD | 🔄 | 🔄 |
+| ADC | ❌ | ❌ |
+| DAC | ❌ | ❌ |
+| PWM | ✅ | ⚙️ |
+| USB-DEVICE | ✅ | ⚙️ |
+| WDG | ❌ | ❌ |
 
 ## MSPM0 Support
 
 | `Peripheral` | MSPM0G3507/MSPM0G3519 |
 | ------------ | --------------------- |
-| POWER | ❌ |
+| POWER | ✅ |
 | GPIO | ✅ |
 | FLASH | ❌ |
 | UART | ✅ |

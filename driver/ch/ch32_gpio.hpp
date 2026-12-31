@@ -63,8 +63,10 @@ class CH32GPIO final : public GPIO
   /**
    * @brief 构造 GPIO 对象 / Construct GPIO object
    * @param port GPIO 端口 / GPIO port.
-   * @param pin 引脚掩码（须为单引脚掩码，`PIN_0 | PIN_1` 无效） /
-   *            Single-pin bitmask (`PIN_0 | PIN_1` is invalid).
+   * @param pin 引脚掩码（EXTI/IRQ 注册及引脚配置路径须为单引脚掩码，`PIN_0 | PIN_1`
+   *            无效） /
+   *            Pin bitmask (single-pin bitmask required for EXTI/IRQ registration and pin
+   *            configuration paths; `PIN_0 | PIN_1` is invalid).
    * @param direction 引脚方向 / Pin direction.
    * @param pull 上下拉配置 / Pull configuration.
    * @param irq 外部中断线 / EXTI interrupt line.

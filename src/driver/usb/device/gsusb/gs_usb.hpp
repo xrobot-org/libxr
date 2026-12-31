@@ -63,10 +63,10 @@ namespace LibXR::USB
  * echo follows once the driver accepts it; a full staging queue drops the frame and
  * echoes at once.
  *
- * 来自主机：任何时刻只有一个 OUT 接收在途，长度为 MaxTransferSize()，主机的短包结束
- * 请求，所以一次完成恰好是一帧。帧先交给 CAN，再入队回显；回显队列满时留住这个槽
+ * 来自主机：任何时刻至多有一个 OUT 接收在途，长度为 MaxTransferSize()，主机的短包
+ * 结束请求，所以一次完成恰好是一帧。帧先交给 CAN，再入队回显；回显队列满时留住这个槽
  * （主机被 NAK），owner 腾出空间后补推回显、交回槽、再挂接收。
- * From the host: exactly one OUT receive is armed at any time, MaxTransferSize() long;
+ * From the host: at most one OUT receive is armed at any time, MaxTransferSize() long;
  * the host's short packet ends the request, so one completion is one frame. The frame
  * goes to CAN first and its echo is queued next; with the echo queue full the slot is
  * kept (the host is NAKed) until the owner frees space, pushes the echo, hands the slot

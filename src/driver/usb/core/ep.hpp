@@ -1070,18 +1070,14 @@ class Endpoint
   /**
    * @brief 停止结束后执行推迟的硬件动作 / Run the deferred hardware steps after a stop
    * @note 调用时 stop_ 已回到 NONE。先取走并清零 deferred_，依次：DEFER_CLOSE 时
-   *       CloseHardware，状态不是 DISABLED 时再以 config_ 调 ConfigureHardware；
-   *       STALLED 时 StallHardware；IDLE 且有 DEFER_CLEAR_STALL 时 ClearStallHardware；
-   *       最后置本端点待处理位。ConfigureHardware 失败（后端违约，断言）时：状态改为
-   *       DISABLED、记账停用、跳过后面的动作，再为排队请求各交付一次 ABORTED；回调里
-   *       可以再 Configure。
+   *       CloseHardware，状态不是 DISABLED 时再以 config_ 调 ConfigureHardware（配置已在
+   *       CheckHardware() 阶段校验，返回 void）；STALLED 时 StallHardware；IDLE 且有
+   *       DEFER_CLEAR_STALL 时 ClearStallHardware；最后置本端点待处理位。
    *       On entry stop_ is NONE again. deferred_ is taken and cleared first, then in
    *       order: CloseHardware with DEFER_CLOSE, then ConfigureHardware with config_
-   *       unless DISABLED; StallHardware when STALLED; ClearStallHardware when IDLE with
-   *       DEFER_CLEAR_STALL; finally this endpoint's pending bit is set. If
-   *       ConfigureHardware fails (backend fault, asserted): the state becomes DISABLED,
-   *       bookkeeping is disabled, later steps are skipped, then one ABORTED per queued
-   *       request is delivered; those callbacks may Configure again.
+   *       unless DISABLED (already validated by CheckHardware(), returns void);
+   *       StallHardware when STALLED; ClearStallHardware when IDLE with
+   *       DEFER_CLEAR_STALL; finally this endpoint's pending bit is set.
    */
   void ApplyDeferred(bool in_isr);
 

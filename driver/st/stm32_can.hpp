@@ -32,6 +32,9 @@ typedef enum
 
 static_assert(STM32_CAN_NUMBER >= 1, "No CAN instance detected for this MCU");
 
+/// 按外设基址映射 CAN 实例 ID，未匹配返回 `STM32_CAN_ID_ERROR` /
+/// Map CAN instance ID by peripheral base address; returns `STM32_CAN_ID_ERROR` if
+/// unmatched.
 stm32_can_id_t STM32_CAN_GetID(CAN_TypeDef* addr);  // NOLINT
 
 namespace LibXR

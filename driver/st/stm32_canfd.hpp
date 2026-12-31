@@ -36,6 +36,9 @@ typedef enum : uint8_t
   STM32_FDCAN_ID_ERROR
 } stm32_fdcan_id_t;
 
+/// 按外设基址映射 FDCAN 实例 ID，未匹配返回 `STM32_FDCAN_ID_ERROR` /
+/// Map FDCAN instance ID by peripheral base address; returns `STM32_FDCAN_ID_ERROR` if
+/// unmatched.
 stm32_fdcan_id_t STM32_FDCAN_GetID(FDCAN_GlobalTypeDef* addr);  // NOLINT
 
 template <typename, typename = void>

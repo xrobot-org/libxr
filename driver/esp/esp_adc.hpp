@@ -50,9 +50,10 @@ class ESP32ADC
     /**
      * @brief 读取当前通道电压值 / Read the voltage of this channel.
      * @return 换算后的电压值（V） / Converted voltage in volts.
-     * @note 当底层处于 ONESHOT 模式时，仅可从任务/线程上下文调用，禁止在 ISR 中调用。 /
-     *       When the underlying backend is in ONESHOT mode, call from task/thread
-     *       context only (never from an ISR).
+     * @note `ONESHOT` 与 `CONTINUOUS` 模式均仅限任务/线程上下文调用，禁止在 ISR 中调用
+     *       （连续模式首帧就绪前可能阻塞）。 /
+     *       Call from task/thread context only in both `ONESHOT` and `CONTINUOUS`
+     *       modes, never from an ISR (`CONTINUOUS` may block before the first frame).
      */
     float Read() override;
 

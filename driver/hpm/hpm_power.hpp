@@ -36,8 +36,11 @@ class HPMPowerManager : public PowerManager
 
   /**
    * @brief 显式进入 ROM ISP / Explicitly enter the ROM ISP bootloader.
-   * @note HPM5301/5361 `HasPlatformBootloader()` 暂为 `false`，直调回退 `Reset()`。
-   *       `HasPlatformBootloader()` is `false` on HPM5301/5361; falls back to `Reset()`.
+   * @note 直接调用 ROM ISP（若 ROM 返回则复位整机）；`JumpToBootloader()` 在未设置外部
+   *       钩子且 `HasPlatformBootloader()` 为 `false`（HPM5301/5361）时回退 `Reset()`。
+   *       Directly calls ROM ISP (resets if ROM returns); `JumpToBootloader()` falls back
+   *       to `Reset()` on HPM5301/5361 when no external hook is set
+   *       (`HasPlatformBootloader()` is `false`).
    */
   void EnterRomBootloader() { EnterBootloader(); }
 

@@ -153,10 +153,11 @@ namespace LibXR
  *      HAL_UART_IRQHandler(&huart)（不得先以外设标志门控），并启用
  *      `--wrap=HAL_UART_IRQHandler`（相关 TU 关闭 LTO）。USART v2/v3
  *      （LIBXR_STM32_UART_ASYNC_ACK）构造前须已登记 DriverAsyncCondition 节拍源。/
- *      Requires USE_HAL_UART_REGISTER_CALLBACKS == 0, equal UART/DMA IRQ preemption
- *      priority, unconditional HAL_UART_IRQHandler(&huart) in NVIC handler,
- *      `--wrap=HAL_UART_IRQHandler` (no LTO on HAL UART/wrapper TUs), and a
- *      DriverAsyncCondition tick source before ctor on LIBXR_STM32_UART_ASYNC_ACK.
+ *      Requires USE_HAL_UART_REGISTER_CALLBACKS == 0, UART global NVIC IRQ enabled before
+ *      construction (`REQUIRE`), equal UART/DMA IRQ preemption priority, unconditional
+ *      HAL_UART_IRQHandler(&huart) in NVIC handler, `--wrap=HAL_UART_IRQHandler` (no LTO
+ *      on HAL UART/wrapper TUs), and a DriverAsyncCondition tick source before ctor on
+ *      LIBXR_STM32_UART_ASYNC_ACK.
  * @pre H5 RX 须挂接静止循环链表，缓冲区为 4 的倍数且每段 <= 65535 B；TX 用单次 DMA。/
  *      On H5, RX uses a stopped circular list (size multiple of 4, <= 65535 B/node);
  *      TX uses one-shot DMA.

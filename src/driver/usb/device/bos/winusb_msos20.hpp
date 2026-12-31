@@ -502,10 +502,10 @@ class MsOs20BosCapability final : public LibXR::USB::BosCapability
         return ErrorCode::NOT_SUPPORT;
       }
 
-      // 所有 wLength 值都应答 / Acknowledge regardless of wLength.
+      // 应答无数据阶段的 Vendor OUT 请求 / Acknowledge no-data Vendor OUT request.
       result.handled = true;
       result.in_data = {nullptr, 0};
-      result.write_zlp = true;  // complete status stage
+      result.write_zlp = true;
       result.early_read_zlp = true;
       return ErrorCode::OK;
     }

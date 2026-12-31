@@ -74,8 +74,10 @@ class STM32GPIO final : public GPIO
   /**
    * @brief 构造 GPIO 对象 / Construct GPIO object
    * @param port GPIO 端口 / GPIO port.
-   * @param pin 单引脚掩码（`PIN_0 | PIN_1` 无效） /
-   *            Single-pin bitmask (`PIN_0 | PIN_1` is invalid).
+   * @param pin 引脚掩码（EXTI/IRQ 注册及引脚配置路径须为单引脚掩码，`PIN_0 | PIN_1`
+   *            无效） /
+   *            Pin bitmask (single-pin bitmask required for EXTI/IRQ registration and pin
+   *            configuration paths; `PIN_0 | PIN_1` is invalid).
    * @param irq 外部中断线 / EXTI interrupt line.
    */
   STM32GPIO(GPIO_TypeDef* port, uint16_t pin, IRQn_Type irq = NonMaskableInt_IRQn);

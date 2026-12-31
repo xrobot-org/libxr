@@ -154,11 +154,10 @@ class EndpointPool
    * @return 包数；0 的条件同 PacketSizeFor，另加 cfg.max_packets_per_interval 为 0。
    *         The count; 0 under the conditions of PacketSizeFor, and when
    *         cfg.max_packets_per_interval is 0.
-   * @note 只读，调用条件同 PacketSizeFor；结果等于之后以同一 cfg 在同一速度下
-   *       Configure 选出、PacketsPerInterval() 读回的包数。
-   *       Read-only, called as PacketSizeFor; the result equals the count a later
-   *       Configure with the same cfg at the same speed chooses and PacketsPerInterval()
-   *       reads back.
+   * @note 只读，调用条件同 PacketSizeFor；仅当以同一 cfg 在同一速度下调用 Configure()
+   *       成功后，PacketsPerInterval() 读回的已配置包数才与该结果一致。
+   *       Read-only, called as PacketSizeFor; only after Configure() succeeds with the
+   *       same cfg at the same speed does PacketsPerInterval() reflect this count.
    */
   uint8_t PacketsPerIntervalFor(Endpoint::EPNumber ep_num, const Endpoint::Config& cfg,
                                 Speed speed) const;

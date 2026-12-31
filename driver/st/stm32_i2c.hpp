@@ -65,12 +65,15 @@ class STM32I2C : public I2C
    *       `HAL_I2C_EV_IRQHandler` 与 `HAL_I2C_ER_IRQHandler`；合并向量则在共享中断中
    *       接入两者）、所配置 DMA 通道/流中断（DMA 须与 I2C `EV`/`ER` 同抢占优先级）、
    *       注册 `DriverAsyncCondition` 节拍源，并链接 `driver/st` 的
-   *       `HAL_I2C_EV/ER_IRQHandler` `--wrap` 选项。/
+   *       `HAL_I2C_EV/ER_IRQHandler` `--wrap` 选项（`EV` 或合并向量须在软件挂起 NVIC
+   *       触发时也进入包装函数，不得先以外设标志过滤，否则看门狗超时无法完成）。/
    *       Requires I2C IRQs enabled and wired to HAL (both `EV` and `ER` on split-vector
    *       parts via `HAL_I2C_EV_IRQHandler` / `HAL_I2C_ER_IRQHandler`, or both in the
    *       shared IRQ on combined-vector parts), configured DMA IRQs sharing the same
    *       preemption priority as `EV`/`ER`, a `DriverAsyncCondition` tick source, and
-   *       `driver/st` `--wrap` on `HAL_I2C_EV/ER_IRQHandler`.
+   *       `driver/st` `--wrap` on `HAL_I2C_EV/ER_IRQHandler` (`EV` or combined IRQ
+   *       vectors must enter the wrapper even on software-pended NVIC triggers; BSP
+   *       filtering on peripheral flags blocks watchdog timeout completion).
    */
   STM32I2C(I2C_HandleTypeDef* hi2c, RawData buff);
 

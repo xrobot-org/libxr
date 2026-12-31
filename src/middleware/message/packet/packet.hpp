@@ -50,13 +50,11 @@ static_assert(offsetof(Topic::PackedDataHeader, pack_header_crc8) == 15);
  *
  * @note 这里暴露的是 packet 字节布局，不承诺 `raw.data_` 自身具备 `Data` 的自然对齐。
  *       wire payload 须为纯连续值字节存储，不含指针、句柄或构造函数建立的内部不变量，
- *       并依赖收发端目标 ABI 与端序一致（有意不强制 `std::is_trivially_copyable_v`，
- *       以直接支持固定大小数值 `Eigen` / `Transform` 类型）。
+ *       并依赖收发端目标 ABI 与端序一致（无额外编译期或运行期校验）。
  *       Exposes packet byte layout without guaranteeing natural alignment of `raw.data_`.
  *       Wire payloads must use pure contiguous value-byte storage with no pointers,
- *       handles, or constructor-established internal invariants, relying on matching
- *       target ABI and endianness (`std::is_trivially_copyable_v` is intentionally not
- *       enforced so fixed-size numeric `Eigen` / `Transform` types work directly).
+ *       handles, or constructor-established internal invariants, with matching target
+ *       ABI and endianness across peers (no extra compile-time or runtime checks).
  */
 template <typename Data>
 class Topic::PackedData
@@ -90,6 +88,11 @@ LIBXR_PACKED_END
  * @brief 按当前 topic 的名字和类型契约把一条消息打包成 packet / Pack one message into
  *        one packet using the current topic name and type contract
  * @tparam Data payload 类型 / Payload type
+ * @pre wire payload 须为纯连续值字节存储，不含指针、句柄或构造函数建立的内部不变量，
+ *      且收发端目标 ABI 与端序一致（无额外编译期或运行期校验）。
+ *      Wire payloads must use pure contiguous value-byte storage with no pointers,
+ *      handles, or constructor-established internal invariants, with matching target
+ *      ABI and endianness across peers (no extra compile-time or runtime checks).
  * @return 操作结果错误码 / Error code
  */
 template <typename Data>

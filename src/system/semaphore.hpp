@@ -33,10 +33,8 @@ class Semaphore
   ErrorCode Wait(uint32_t timeout = UINT32_MAX);
 
   /**
-   * @brief 读取当前计数值（瞬时快照；建立同步仍须经 `Wait()`） / Snapshot current
-   *        count (synchronization still requires `Wait()`)
-   * @note 裸机/WebAsm 后端仅允许在静止无并发时读值 / On bare-metal/WebAsm, valid
-   *       only while quiescent
+   * @brief 读取当前计数值（原子瞬时快照；获取资源仍须经 `Wait()`） / Atomic snapshot
+   *        of current count (acquiring resources still requires `Wait()`)
    */
   size_t Value();
 

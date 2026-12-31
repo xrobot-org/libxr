@@ -5,7 +5,8 @@ extern "C" uint32_t __StackTop;
 
 using namespace LibXR;
 
-// 退出 SHUTDOWN 后需在重新配置 IO 后写 SHDNIOREL 解锁（SLAU846B 2.4.7）；
+// 退出 SHUTDOWN 唤醒后须先重新配置引脚再构造 MSPM0PowerManager（构造函数会写
+// SHDNIOREL 释放 IO 锁存，SLAU846B 2.4.7）；
 // 用 SYSSTATUS.SHDNIOLOCK 而非读即清的 RSTCAUSE 判断。
 MSPM0PowerManager::MSPM0PowerManager() : MSPM0PowerManager(0U) {}
 

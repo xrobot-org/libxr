@@ -33,12 +33,15 @@ class STM32Watchdog : public Watchdog
    * @brief 配置看门狗参数 / Configure watchdog parameters.
    * @param config 目标超时与喂狗周期配置 / Target timeout and auto-feed configuration.
    * @note `Start()` 前直接更新 `hiwdg_->Init`；`Start()` 后记录挂起配置并由 `Feed()`
-   *       非阻塞应用。降分频且重载增大时先写 `RLR` 并经一次 `Feed()` 刷新后再降 `PR`；
-   *       过渡期将 `auto_feed_interval_ms` 收紧至 `<= min(old_feed_ms, new_feed_ms)`。/
+   *       非阻塞应用。降分频且重载增大时先写 `RLR` 并经一次独立 `Feed()` 刷新后再降
+   *       `PR`；过渡期将 `auto_feed_interval_ms` 收紧至 `<= min(old_feed_ms,
+   *       new_feed_ms)`，外部喂狗调用方的实际最大间隔也须低于过渡期较短超时。/
    *       Before `Start()`, updates `hiwdg_->Init` directly; after `Start()`, stages the
    *       config for non-blocking `Feed()` application. When lowering `PR` with a larger
-   *       `RLR`, writes `RLR` first and refreshes once before lowering `PR`, clamping
-   *       `auto_feed_interval_ms` to `<= min(old_feed_ms, new_feed_ms)`.
+   *       `RLR`, writes `RLR` first and runs a standalone refresh before lowering `PR`,
+   *       clamping `auto_feed_interval_ms` to `<= min(old_feed_ms, new_feed_ms)`;
+   *       external feed callers must also keep actual max intervals below the shorter
+   *       transitional timeout.
    * @return ErrorCode 操作结果 / Operation result.
    */
   ErrorCode SetConfig(const Configuration& config) override;
@@ -47,10 +50,12 @@ class STM32Watchdog : public Watchdog
    * @brief 喂狗并推进非阻塞 IWDG 重配状态机 / Refresh watchdog and advance IWDG
    *        reconfiguration state machine.
    * @note `Start()` 后须从单一喂狗上下文调用；等待 `IWDG->SR` 更新标志
-   *       （`PVU`/`RVU`/`WVU`/`EWU`）清零后按安全顺序写入并提交。/
+   *       （`PVU`/`RVU`/`WVU`/`EWU`）清零后按安全顺序写入并提交。扩大 `RLR` 后、降低
+   *       `PR` 前的独立刷新阶段，两次 `Feed()` 间隔须覆盖 LSI 重载延迟。/
    *       After `Start()`, call from a single feed context; writes and commits once
    *       `IWDG->SR` update flags clear (`HAL_IWDG_Refresh()` does not poll reload
-   *       completion, so feed intervals must cover LSI reload delay).
+   *       completion, so intervals in the standalone refresh phase after growing `RLR`
+   *       and before lowering `PR` must cover the LSI reload delay).
    * @return ErrorCode 操作结果 / Operation result.
    */
   ErrorCode Feed() override;

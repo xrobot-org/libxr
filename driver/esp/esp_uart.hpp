@@ -98,6 +98,11 @@ class ESP32UART : public UART
    * @brief 提交帧格式和波特率配置 / Submit framing and baud configuration.
    * @param config 目标配置 / Requested configuration.
    * @param in_isr 当前是否在中断中 / Whether called in an ISR.
+   * @return `OK` 表示配置已接纳（于传输边界异步生效）；`BUSY` 表示配置槽已被占用；
+   *         `ARG_ERR` 表示参数无效；`STATE_ERR` 表示硬件未初始化。 /
+   *         `OK` if admitted (applied asynchronously at the transfer boundary); `BUSY`
+   *         if the config slot is occupied; `ARG_ERR` for invalid parameters;
+   *         `STATE_ERR` if hardware is uninitialized.
    * @note GDMA 等已有半区结束，FIFO 等队列与硬件空；源时钟频率须保持不变。
    *       GDMA waits for claimed halves; FIFO waits for drain. Keep source clock fixed.
    */

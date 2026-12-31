@@ -24,7 +24,8 @@ class ESP32I2C : public I2C
 {
  public:
   static constexpr int PIN_NO_CHANGE =
-      -1;  ///< 保持引脚不重新映射标记 / Sentinel keeping a pin unchanged.
+      -1;  ///< 兼容保留常量（构造函数不接受此值）/ Compatibility-retained constant (not
+           ///< accepted by constructor).
 
   /**
    * @brief 构造 ESP32I2C 主机驱动实例 / Construct an ESP32I2C master driver instance.

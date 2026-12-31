@@ -38,11 +38,13 @@ inline void ConfigureTimebaseWrapRange(uint64_t max_valid_us,
   TimebaseMaxValidMsStorage() = max_valid_ms;
 }
 
-// 从 32 位 MillisecondTimestamp 重建 64 位 SleepUntil 截止时间；`previous_ms`
-// （`last_waskup_time`）须为过去唤醒时间戳，未来时间戳超出 32 位回绕契约。
-// Reconstruct a 64-bit SleepUntil deadline from a 32-bit MillisecondTimestamp;
-// `previous_ms` (`last_waskup_time`) must be a past wakeup timestamp (future timestamps
-// are outside the 32-bit wrap-around contract).
+// 从 32 位 MillisecondTimestamp 重建 64 位 SleepUntil 截止时间，选取距 `now_ms`
+// 最近且小于 2^32 ms 的过去同余相位（含等于 `now_ms`）；`previous_ms`
+// （`last_wakeup_time`）须为过去唤醒时间戳，未来时间戳超出 32 位回绕契约。
+// Reconstruct a 64-bit SleepUntil deadline from a 32-bit MillisecondTimestamp by
+// selecting the nearest congruent past phase `< 2^32 ms` before (or equal to)
+// `now_ms`; `previous_ms` (`last_wakeup_time`) must be a past wakeup timestamp
+// (future timestamps are outside the 32-bit wrap-around contract).
 constexpr uint64_t ResolveSleepUntilDeadline(uint64_t now_ms, uint32_t previous_ms,
                                              uint32_t interval_ms) noexcept
 {

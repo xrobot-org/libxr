@@ -89,8 +89,9 @@ class Topic::SyncSubscriber
   /**
    * @brief 等待接收数据（单等待者，已有等待者时返回 `BUSY`） / Wait for data (single
    *        waiter; returns `BUSY` if already waiting)
-   * @note 超时边界到达的发布仍由本次 `Wait()` 消费并返回 `OK` / Publish on timeout
-   *       boundary is still claimed by this `Wait()` and returns `OK`
+   * @note 超时边界若发布方先抢占 `WAIT_CLAIMED`，则由本次 `Wait()` 消费并返回 `OK` /
+   *       On a timeout boundary, if the publisher wins the `WAIT_CLAIMED` state race,
+   *       this `Wait()` claims the message and returns `OK`
    */
   ErrorCode Wait(uint32_t timeout = UINT32_MAX)
   {

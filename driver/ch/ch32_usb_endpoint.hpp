@@ -165,15 +165,19 @@ class CH32EndpointOtgFs : public USB::SingleEndpoint
  * word holding TX_LEN/TX_CTRL/RX_CTRL drops IN auto-toggle updates, repaired via
  * RepairLostToggle.
  *
- * @note 寄存器仅在设备 owner 中访问。停止由完成事件、SIE 空闲、STOP_AGE_US 节拍超时、
- *       挂起或总线复位结束；等时 IN 超过 ISO_STOP_TIMEOUT_US (20000 us) 报 TIMEOUT。
- *       等时 IN 发送使能在配置期间保持开启，仅在刚发出一包（toggle 变化，手册 p.347）
- *       后更新 TX_LEN/TX_CTRL/TX_DMA；SOF 中断保持关闭以免改写 INT_ST。
- *       Registers are owner-only. Stops end on completion, SIE idle, STOP_AGE_US tick
- *       aging, suspend, or bus reset; isochronous IN reports TIMEOUT after
- *       ISO_STOP_TIMEOUT_US (20000 us). Isochronous IN TX enable stays on while
- *       configured and updates TX regs only after a packet sends (manual p.347); SOF
- *       interrupt stays disabled so INT_ST is not overwritten.
+ * @note 寄存器仅在设备 owner 中访问。普通端点停止由完成事件、SIE 空闲、STOP_AGE_US
+ *       节拍老化、挂起或总线复位结束（不报 TIMEOUT）；等时 IN 若超过
+ *       ISO_STOP_TIMEOUT_US (20000 us) 未停稳则报 TIMEOUT 并保留槽位至控制器复位，
+ *       SIE 空闲时可撤回已装载包。等时 IN 发送使能在配置期间保持开启，仅在刚发出一包
+ *       （toggle 变化，手册 p.347）后更新 TX_LEN/TX_CTRL/TX_DMA（空闲后首包可能晚一个
+ *       服务区间）；SOF 中断保持关闭以免改写 INT_ST。
+ *       Registers are owner-only. Normal stops retire on completion, SIE idle,
+ *       STOP_AGE_US tick aging, suspend, or bus reset (no TIMEOUT); unsettled iso IN
+ *       stops report TIMEOUT after ISO_STOP_TIMEOUT_US (20000 us) and pin the slot until
+ *       controller reset, retracting a loaded packet when SIE is idle. Iso IN TX enable
+ *       stays on while configured and updates TX regs only after a packet sends (manual
+ *       p.347; first packet after idle may trail by one service interval); SOF IRQ stays
+ *       off so INT_ST is not overwritten.
  */
 class CH32EndpointOtgHs : public USB::SingleEndpoint
 {

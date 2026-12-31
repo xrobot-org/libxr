@@ -9,16 +9,15 @@ namespace LibXR
 /**
  * @brief 将字节流解析成 packet 并发布到已注册 topic 的状态机 / Byte-stream packet
  *        parser that publishes to registered topics
- * @note 依赖注册 topic 的 `payload_size`、`payload_alignment` 与 CRC32 键；wire
- *       payload 须为纯连续值字节存储（无指针、句柄或构造函数不变量），依赖收发端
- *       ABI 与端序一致（有意不强制 `std::is_trivially_copyable_v` 以直接支持固定大小
- *       数值 `Eigen` / `Transform` 类型）。双 CRC 任一失败仅丢弃队首 1 字节；双 CRC
- *       通过但版本/topic/长度不匹配时整包丢弃。
- *       Relies on `payload_size`, `payload_alignment`, and CRC32 key; wire payloads must
- *       use pure contiguous value-byte storage (no pointers, handles, or constructor
- *       invariants) with matching ABI and endianness (`std::is_trivially_copyable_v`
- *       not enforced so fixed-size numeric `Eigen` / `Transform` types work directly).
- *       Drops 1 byte on CRC failure; skips whole packet on version/topic/length mismatch.
+ * @pre wire payload 须为纯连续值字节存储，不含指针、句柄或构造函数建立的内部不变量，
+ *      且收发端目标 ABI 与端序一致（无额外编译期或运行期校验）。
+ *      Wire payloads must use pure contiguous value-byte storage with no pointers,
+ *      handles, or constructor-established internal invariants, with matching target
+ *      ABI and endianness across peers (no extra compile-time or runtime checks).
+ * @note 依赖注册 topic 的 `payload_size`、`payload_alignment` 与 CRC32 键。双 CRC
+ *       任一失败仅丢弃队首 1 字节；双 CRC 通过但版本/topic/长度不匹配时整包丢弃。
+ *       Relies on `payload_size`, `payload_alignment`, and CRC32 key. Drops 1 byte on
+ *       CRC failure; skips whole packet on version/topic/length mismatch.
  */
 class Topic::Server
 {
@@ -54,8 +53,13 @@ class Topic::Server
   size_t ParseData(ConstRawData data);
 
   /**
-   * @brief 回调/ISR 上下文喂入字节流，返回本次发布的包数（须串行无重入） / Feed
-   *        bytes in callback/ISR; returns published count (must be serialized)
+   * @brief 回调/ISR 上下文喂入字节流，返回本次发布的包数 / Feed bytes in
+   *        callback/ISR; returns published packet count
+   * @pre 仅可发布到无互斥量（`multi_publisher = false`）topic；该 topic 的所有发布者
+   *      及同一 `Server` 实例的 `ParseData*` 均须由上层串行化无重入。
+   *      Target topics must be mutex-free (`multi_publisher = false`); all publishers
+   *      of each topic and `ParseData*` calls on one `Server` must be serialized without
+   *      reentry.
    */
   size_t ParseDataFromCallback(ConstRawData data, bool in_isr);
 

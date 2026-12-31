@@ -30,7 +30,10 @@ class HPMDmaManager
 
   /**
    * @brief 确保 `dma_mgr_init()` 仅执行一次 / Ensure `dma_mgr_init()` runs once.
-   * @note 线程安全，不可在 ISR 中调用 / Thread-safe; never call from an ISR.
+   * @note 不可在 ISR 中调用；线程安全依赖 SDK 初始化期间 `MSTATUS.MIE` 保持屏蔽，且
+   *       一次性状态以独立链接镜像为单位。 /
+   *       Never call from an ISR; thread-safety relies on `MSTATUS.MIE` staying
+   *       masked during SDK init, and one-time state is per linked image.
    */
   static void EnsureInitialized();
 };

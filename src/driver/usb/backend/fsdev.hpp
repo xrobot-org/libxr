@@ -635,18 +635,20 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
    *       handled); Dispatch then writes VALID after the owner's pass (RM0008 p.631,
    *       p.1019), so the status packet is never taken mid-pass and its CTR_RX cannot
    *       block the next SETUP.
-   * @note 放行后到状态包被收下前，Dispatch 不让 owner 开始新一轮：其他端点的完成只清 CTR
-   *       并记下，帧起始只清标志并计数；状态包（或 SETUP、总线复位、挂起、唤醒）到达时
-   *       owner 才进来并先处理记下的完成。硬件在每包后已将该端点置 NAK、数据留在 PMA
-   *       （RM0008 p.630），晚处理不丢包。数到 STATUS_WINDOW_SOFS 个帧起始仍无状态包则
-   *       恢复正常处理。期间其他上下文发给 owner 的请求一并推迟。
-   *       From release until the status packet is taken, completions of other endpoints
-   *       are only CTR-cleared and latched, and SOF is only flag-cleared and counted; the
-   *       owner enters on the status packet (or SETUP, bus reset, suspend, wake-up) and
+   * @note 放行后到状态包被收下前，Dispatch 不让 owner 开始新一轮：其他非等时端点的
+   *       完成只清 CTR 并记下，帧起始只清标志并计数；状态包（或等时端点完成、SETUP、
+   *       总线复位、挂起、唤醒）到达时 owner 才进来并先处理记下的完成。硬件在每包后已
+   *       将该端点置 NAK、数据留在 PMA（RM0008 p.630），晚处理不丢包。数到
+   *       STATUS_WINDOW_SOFS 个帧起始仍无状态包则恢复正常处理。期间其他上下文发给 owner
+   *       的请求一并推迟。
+   *       From release until the status packet is taken, completions of other
+   *       non-isochronous endpoints are only CTR-cleared and latched, and SOF is only
+   *       flag-cleared and counted; the owner enters on the status packet (or an
+   *       isochronous endpoint completion, SETUP, bus reset, suspend, wake-up) and
    *       handles the latched completions first. Data stay in the PMA with the endpoint
-   *       NAKed (RM0008 p.630), so nothing is lost. After STATUS_WINDOW_SOFS SOFs without
-   *       a status packet normal handling resumes. Requests to the owner from other
-   *       contexts are postponed meanwhile.
+   *       NAKed (RM0008 p.630), so nothing is lost. After STATUS_WINDOW_SOFS SOFs
+   *       without a status packet normal handling resumes. Requests to the owner from
+   *       other contexts are postponed meanwhile.
    * @note 数据阶段未结束时提前到的状态包得到 NAK；末包数据的 ACK 在总线上丢失时状态包
    *       持续得到 NAK，直到主机放弃后的下一个 SETUP。
    *       A status packet sent before the data stage ended is NAKed; if the ACK of the
@@ -713,9 +715,10 @@ class FSDevDevice : public DeviceService, public FSDevPool, public DeviceCore
    *       （任何写 0 的 EPnR 写）或总线复位时作废。剩余窗口是 CTR_RX 置位到中断处理
    *       该端点之间。平台构造时调用。
    *       Some controllers (CH32V203) write COUNTn_RX 0x3FE for a NAKed OUT packet if
-   *       an IN transaction was ACKed while an earlier OUT packet awaited reading; the
-   *       stay but the length is lost. When enabled, COUNTn_RX is read when the interrupt
-   *       handles the endpoint, before its IN completion, and taking the packet uses it.
+   *       an IN transaction was ACKed while an earlier OUT packet awaited reading;
+   *       the PMA data stays but the length is lost. When enabled, COUNTn_RX is read
+   *       when the interrupt handles the endpoint, before its IN completion, and taking
+   *       the packet uses it.
    *       Void once CTR_RX is cleared (any EPnR write with it 0) or on bus reset. The
    *       remaining window is from CTR_RX set to the interrupt handling the endpoint.
    *       Call at platform construction.

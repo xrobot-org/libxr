@@ -120,10 +120,14 @@ class HPMI2C final : public I2C
    * @param i2c 外设基地址，非空 / Peripheral base address (non-null).
    * @param clock 时钟树名称，BSP 须先配好引脚复用与时钟源 /
    *              Clock name; BSP must configure pinmux and clock source beforehand.
-   * @param dma_buff DMA 暂存缓冲区（启用 DMA 时非空且上限异步读长度；L1C 开启时须按
-   *                 `HPM_L1C_CACHELINE_SIZE` 对齐并独占且不与传输缓冲区重叠）/
+   * @param dma_buff DMA 暂存缓冲区（启用 DMA 时非空且上限异步读长度；须在驱动存续期
+   *                 内有效、独占且不与调用方载荷重叠；启用 L1C 时地址和容量均须按
+   *                 `HPM_L1C_CACHELINE_SIZE` 对齐）/
    *                 DMA staging buffer (non-empty when DMA enabled, caps async RX;
-   *                 `HPM_L1C_CACHELINE_SIZE`-aligned if L1C enabled, exclusive).
+   *                 must remain valid for the driver's lifetime, be exclusively
+   *                 owned, and not overlap caller payloads; both address and
+   *                 capacity must be `HPM_L1C_CACHELINE_SIZE`-aligned when L1C is
+   *                 enabled).
    * @param config 初始配置（仅支持 100 kHz / 400 kHz / 1 MHz）/
    *               Initial config (100 kHz / 400 kHz / 1 MHz only).
    * @param irq_priority PLIC 优先级（>= 1U，如 HPM5300 1..31）；共享 DMA 优先级只升不降
@@ -158,7 +162,11 @@ class HPMI2C final : public I2C
    * @param frame 分段类型 / Frame type.
    * @param check_ack 是否逐字节检查 ACK / Check slave ACK per byte.
    * @param callback 完成回调 / Completion callback.
-   * @param in_isr 是否处于 ISR 上下文 / ISR-context flag.
+   * @param in_isr 是否处于 ISR 上下文（仅透传给回调）/
+   *               ISR-context flag (only forwarded to `callback`).
+   * @note 在调用期间同步执行手动传输；接纳后在返回 `OK` 前调用完成回调。 /
+   *       Runs the manual transfer synchronously during the call; once admitted,
+   *       invokes `callback` before returning `OK`.
    */
   ErrorCode SequenceWrite(uint16_t slave_addr, ConstRawData write_data,
                           SequenceFrame frame, bool check_ack, Callback callback,
@@ -170,7 +178,11 @@ class HPMI2C final : public I2C
    * @param read_data 本段读入缓冲区（非空）/ Destination buffer (size > 0).
    * @param frame 分段类型 / Frame type.
    * @param callback 完成回调 / Completion callback.
-   * @param in_isr 是否处于 ISR 上下文 / ISR-context flag.
+   * @param in_isr 是否处于 ISR 上下文（仅透传给回调）/
+   *               ISR-context flag (only forwarded to `callback`).
+   * @note 在调用期间同步执行手动传输；接纳后在返回 `OK` 前调用完成回调。 /
+   *       Runs the manual transfer synchronously during the call; once admitted,
+   *       invokes `callback` before returning `OK`.
    */
   ErrorCode SequenceRead(uint16_t slave_addr, RawData read_data, SequenceFrame frame,
                          Callback callback, bool in_isr = false);
@@ -181,7 +193,11 @@ class HPMI2C final : public I2C
    * @param data 数据缓冲区 / Data buffer.
    * @param flags HPM 扩展事务标志 / HPM extended transfer flags.
    * @param callback 完成回调 / Completion callback.
-   * @param in_isr 是否处于 ISR 上下文 / ISR-context flag.
+   * @param in_isr 是否处于 ISR 上下文（仅透传给回调）/
+   *               ISR-context flag (only forwarded to `callback`).
+   * @note 在调用期间同步执行手动传输；接纳后在返回 `OK` 前调用完成回调。 /
+   *       Runs the manual transfer synchronously during the call; once admitted,
+   *       invokes `callback` before returning `OK`.
    */
   ErrorCode TransferWithFlags(uint16_t slave_addr, RawData data, uint16_t flags,
                               Callback callback, bool in_isr = false);
@@ -192,7 +208,11 @@ class HPMI2C final : public I2C
    * @param data 写出数据缓冲区 / Data buffer to transmit.
    * @param flags HPM 扩展事务标志（忽略 READ 位）/ Extended flags (READ bit ignored).
    * @param callback 完成回调 / Completion callback.
-   * @param in_isr 是否处于 ISR 上下文 / ISR-context flag.
+   * @param in_isr 是否处于 ISR 上下文（仅透传给回调）/
+   *               ISR-context flag (only forwarded to `callback`).
+   * @note 在调用期间同步执行手动传输；接纳后在返回 `OK` 前调用完成回调。 /
+   *       Runs the manual transfer synchronously during the call; once admitted,
+   *       invokes `callback` before returning `OK`.
    */
   ErrorCode TransferWithFlags(uint16_t slave_addr, ConstRawData data, uint16_t flags,
                               Callback callback, bool in_isr = false);

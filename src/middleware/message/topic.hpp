@@ -93,7 +93,11 @@ class Topic
 
   using TopicHandle = Block*;  ///< topic 状态块句柄 / Topic state-block handle
 
-  /// @brief 带时间戳与 payload 指针的只读消息视图 / Timestamped typed message view
+  /**
+   * @brief 带时间戳与非拥有 `Data*` payload 指针的消息视图（仅在同步回调期间有效） /
+   *        Non-owning timestamped `Data*` message view (valid only during synchronous
+   *        callback)
+   */
   template <typename Data>
   struct MessageView
   {
@@ -281,16 +285,28 @@ class Topic
     PublishTyped(data, timestamp, false, false);
   }
 
-  /// @brief 回调/ISR 上下文发布消息（自动打时间戳） / Publish from callback/ISR (auto
-  /// timestamp)
+  /**
+   * @brief 回调/ISR 上下文发布消息（自动打时间戳） / Publish from callback/ISR (auto
+   *        timestamp)
+   * @pre 仅适用于无互斥量（`multi_publisher = false`）topic，且该 topic
+   *      的所有发布者须由上层串行化。
+   *      Applies only to mutex-free (`multi_publisher = false`) topics; all publishers
+   *      of that topic must be serialized by the caller.
+   */
   template <typename Data>
   void PublishFromCallback(Data& data, bool in_isr)
   {
     PublishTyped(data, NowTimestamp(), true, in_isr);
   }
 
-  /// @brief 回调/ISR 上下文按指定时间戳发布消息 / Publish from callback/ISR with
-  /// timestamp
+  /**
+   * @brief 回调/ISR 上下文按指定时间戳发布消息 / Publish from callback/ISR with
+   *        timestamp
+   * @pre 仅适用于无互斥量（`multi_publisher = false`）topic，且该 topic
+   *      的所有发布者须由上层串行化。
+   *      Applies only to mutex-free (`multi_publisher = false`) topics; all publishers
+   *      of that topic must be serialized by the caller.
+   */
   template <typename Data>
   void PublishFromCallback(Data& data, MicrosecondTimestamp timestamp, bool in_isr)
   {
@@ -314,9 +330,13 @@ class Topic
   }
 
   /**
-   * @brief 打包强类型消息为 packet（自动时间戳；`Data` 须无虚表且布局/端序一致） /
-   *        Pack typed message into packet (auto timestamp; `Data` must be non-polymorphic
-   *        and byte-stable)
+   * @brief 打包强类型消息为 packet（自动时间戳） / Pack typed message into packet (auto
+   *        timestamp)
+   * @pre wire payload 须为纯连续值字节存储，不含指针、句柄或构造函数建立的内部不变量，
+   *      且收发端目标 ABI 与端序一致（无额外编译期或运行期校验）。
+   *      Wire payloads must use pure contiguous value-byte storage with no pointers,
+   *      handles, or constructor-established internal invariants, with matching target
+   *      ABI and endianness across peers (no extra compile-time or runtime checks).
    */
   template <typename Data>
   ErrorCode PackData(const Data& data, PackedData<Data>& packet)
@@ -325,18 +345,25 @@ class Topic
   }
 
   /**
-   * @brief 按指定时间戳打包强类型消息为 packet（`Data` 须无虚表且布局/端序一致） /
-   *        Pack typed message with timestamp (`Data` must be non-polymorphic and
-   *        byte-stable)
+   * @brief 按指定时间戳打包强类型消息为 packet / Pack typed message with timestamp
+   * @pre wire payload 须为纯连续值字节存储，不含指针、句柄或构造函数建立的内部不变量，
+   *      且收发端目标 ABI 与端序一致（无额外编译期或运行期校验）。
+   *      Wire payloads must use pure contiguous value-byte storage with no pointers,
+   *      handles, or constructor-established internal invariants, with matching target
+   *      ABI and endianness across peers (no extra compile-time or runtime checks).
    */
   template <typename Data>
   ErrorCode PackData(const Data& data, PackedData<Data>& packet,
                      MicrosecondTimestamp timestamp);
 
   /**
-   * @brief 打包原始 payload 字节为 packet（自动时间戳；须无虚表且布局/端序一致） /
-   *        Pack raw payload bytes (auto timestamp; must be non-polymorphic and
-   *        byte-stable)
+   * @brief 打包原始 payload 字节为 packet（自动时间戳） / Pack raw payload bytes (auto
+   *        timestamp)
+   * @pre wire payload 须为纯连续值字节存储，不含指针、句柄或构造函数建立的内部不变量，
+   *      且收发端目标 ABI 与端序一致（无额外编译期或运行期校验）。
+   *      Wire payloads must use pure contiguous value-byte storage with no pointers,
+   *      handles, or constructor-established internal invariants, with matching target
+   *      ABI and endianness across peers (no extra compile-time or runtime checks).
    */
   ErrorCode PackRaw(ConstRawData data, RawData packet)
   {
@@ -344,9 +371,13 @@ class Topic
   }
 
   /**
-   * @brief 按指定时间戳打包原始 payload 字节为 packet（须无虚表且布局/端序一致） /
-   *        Pack raw payload bytes with timestamp (must be non-polymorphic and
-   *        byte-stable)
+   * @brief 按指定时间戳打包原始 payload 字节为 packet / Pack raw payload bytes with
+   *        timestamp
+   * @pre wire payload 须为纯连续值字节存储，不含指针、句柄或构造函数建立的内部不变量，
+   *      且收发端目标 ABI 与端序一致（无额外编译期或运行期校验）。
+   *      Wire payloads must use pure contiguous value-byte storage with no pointers,
+   *      handles, or constructor-established internal invariants, with matching target
+   *      ABI and endianness across peers (no extra compile-time or runtime checks).
    */
   ErrorCode PackRaw(ConstRawData data, RawData packet, MicrosecondTimestamp timestamp)
   {

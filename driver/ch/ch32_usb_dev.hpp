@@ -52,8 +52,10 @@ class CH32USBOtgFS : public USB::DeviceService,
    * @param uid 可选序列号后缀（构造期间拷贝）/ Optional serial suffix (copied)
    * @param irq_priority 可选 PFIC 原始 IPRIOR 字节（std::nullopt 保留当前配置）/
    *        Optional raw PFIC IPRIOR byte (std::nullopt keeps BSP priority)
-   * @note 双向同号时共享（IN 块在 OUT+64，各 >=64 B）；单向块 >=128 B；EP0 共用 >=64 B。/
-   *       Shared ep_num requires IN at OUT+64 (>=64 B each); single >=128 B; EP0 >=64 B.
+   * @note 双向同号时共享（IN 块在 OUT+64，各 >=64 B）；单向块 >=128 B；EP0 双向传同一块
+   *       （>=64 B）。/
+   *       Shared ep_num requires IN at OUT+64 (>=64 B each); single >=128 B; both EP0 IN
+   *       and OUT must pass the same memory block (>=64 B).
    */
   CH32USBOtgFS(const std::initializer_list<RawData>& rx_ep_cfgs,
                const std::initializer_list<RawData>& tx_ep_cfgs,

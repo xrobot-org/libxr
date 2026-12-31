@@ -30,19 +30,22 @@ namespace LibXR
  * Register and PMA model match USB::FSDevDevice (CH32FV2x_V3xRM 21.3, p.326-337).
  *
  * @note 中断：同时使能同优先级的 USB_LP_CAN1_RX0 与 USB_HP_CAN1_TX（等时传输不及时
- *       触发 LP，见手册 p.321 勘误；同优先级保证 Dispatch 不重入，并与
- *       ch32_usbcan_shared.cpp 中的 CAN1 共享向量互斥）。
+ *       触发 LP，板测现象与手册 p.321 描述有出入；同优先级保证 Dispatch 不重入，并
+ *       与 ch32_usbcan_shared.cpp 中的 CAN1 共享向量互斥）。
  *       Interrupts: both USB_LP_CAN1_RX0 and USB_HP_CAN1_TX are enabled at equal
- *       priority (isochronous transfers miss timely LP triggers vs manual p.321;
- *       equal priority keeps Dispatch non-reentrant and serialized with CAN1).
- * @note 硬件约束与启用特性：启用 EnableEp0BulkGate / EnableEp0EarlyOut 防止 CONTROL
- *       EP0 忽略 STAT_RX 覆盖多包控制写；关闭数据端点置 NAK 而非 DISABLED 规避 IN
- *       半字损坏；启用 EnableRxCountLatch 防止 IN ACK 导致未读 COUNTn_RX 变为 0x3FE；
- *       SYSCLK 需 >= 96 MHz 以缩短 EP0 SETUP 覆盖窗口。
- *       Hardware constraints: EnableEp0BulkGate / EnableEp0EarlyOut avoid EP0 CONTROL
- *       overwrites; data endpoints close to NAK (not DISABLED) to avoid IN half-word
- *       corruption; EnableRxCountLatch prevents IN ACK corrupting unread COUNTn_RX;
- *       SYSCLK >= 96 MHz is required to bound the EP0 SETUP overwrite window.
+ *       priority (observed on-board behavior differs from manual p.321 for isochronous
+ *       LP triggers; equal priority keeps Dispatch non-reentrant and serialized with
+ *       CAN1).
+ * @note 硬件约束与缓解措施：启用 EnableEp0BulkGate / EnableEp0EarlyOut 缓解 CONTROL
+ *       EP0 忽略 STAT_RX 覆盖多包控制写，关闭数据端点置 NAK 而非 DISABLED 规避 IN
+ *       半字损坏，启用 EnableRxCountLatch 缓解 IN ACK 导致未读 COUNTn_RX 变为 0x3FE
+ *       （EP0 SETUP 覆盖与 OUT 计数锁存两路径在中断读取前仍存在残余窗口）；SYSCLK 需
+ *       >= 96 MHz 以缩短 EP0 SETUP 覆盖窗口。
+ *       Hardware constraints and mitigations: EnableEp0BulkGate / EnableEp0EarlyOut
+ *       mitigate EP0 CONTROL overwrites and EnableRxCountLatch mitigates IN ACK
+ *       corrupting unread COUNTn_RX to 0x3FE (a pre-ISR read window still remains on
+ *       both paths); data endpoints close to NAK (not DISABLED) to avoid IN half-word
+ *       corruption; SYSCLK >= 96 MHz bounds the EP0 SETUP overwrite window.
  * @note PMA 共用 512 B：CAN1 占高 128 B，CAN1+CAN2 占高 256 B（手册 p.322），构造后
  *       禁止再创建 CH32CAN。LIBXR_CH32_USBD_DP_DETACH=1 时断开期间拉低 PA12。
  *       PMA shares 512 B with CAN (CAN1 takes top 128 B, CAN1+CAN2 top 256 B; manual

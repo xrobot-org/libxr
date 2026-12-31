@@ -15,11 +15,12 @@ extern "C"
    * @note G0/G4/L4/L5/WB/WL/U0/U3/U5/WBA/H5 读到硬件上报的双位 ECC 错误单元会触发 NMI
    *       （据 ST AN4894，擦写中断不保证必然触发 ECC，仅读出无错不能证明事务原子性）。在
    *       `NMI_Handler` 中调用本函数可清除单/双位 ECC 标志（H5 并失效 ICACHE）并返回
-   *       `true` 继续执行；无此 NMI 的系列恒返回 `false`。
+   *       `true` 继续执行，返回后应用仍须校验记录完整性；无此 NMI 的系列恒返回 `false`。
    *       On NMI-ECC families, hardware-reported double-bit ECC errors raise NMI
    *       (per ST AN4894, interrupted erase/write is not guaranteed to trigger ECC, so a
    *       clean read alone does not prove atomicity); call in `NMI_Handler` to clear ECC
-   *       flags (and invalidate ICACHE on H5) and resume reading the unit:
+   *       flags (and invalidate ICACHE on H5) and return `true` to resume; application
+   *       code must still validate record integrity after return (`false` if no NMI):
    * @code
    * void NMI_Handler(void)
    * {

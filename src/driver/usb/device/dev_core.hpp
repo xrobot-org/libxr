@@ -37,12 +37,11 @@ namespace LibXR::USB
  * it called have taken effect (state changed, every request called back); only the
  * endpoints' own hardware steps and request starts wait for a stop to end.
  *
- * @note 因此 SET_CONFIGURATION、SET_INTERFACE 的状态阶段可能早于旧绑定端点停稳；总线
- *       串行，停止写入后仍发出的旧包排在状态事务之前，但换主机不保证。
- *       Hence the status stage of SET_CONFIGURATION or SET_INTERFACE may precede the
- *       quiescence of the old binding's endpoints; the bus is serial, so old packets
- *       sent after the stop is written precede the status transaction, which another
- *       host does not guarantee.
+ * @note 因此 SET_CONFIGURATION、SET_INTERFACE 的状态阶段可能早于旧绑定端点停稳；
+ *       旧包与状态事务的先后取决于主机调度。
+ *       Hence the status stage of SET_CONFIGURATION or SET_INTERFACE may complete
+ *       before the old binding's endpoints quiesce; the ordering between old packets
+ *       and the status transaction is determined by host scheduling.
  * @note owner 一轮顺序（DeviceService 定）：ServiceHardware（后端按硬件顺序报告端点
  *       完成、总线事件、SETUP，核心当场处理）；设备事件位，依次 STOP_FAILED_EVENT、
  *       生命周期推进（LIFECYCLE/STOPS_ENDED）、ENABLE_EVENT、SERVICE_EVENT；最后启动

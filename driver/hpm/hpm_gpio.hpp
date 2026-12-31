@@ -31,8 +31,9 @@ class HPMGPIO final : public GPIO
    * @param pin GPIO 引脚号 / GPIO pin index.
    * @param irq 端口 PLIC IRQ 号（无中断需求可留默认）/ Port PLIC IRQ number.
    * @param pad_index IOC PAD 编号（默认自动推导）/ IOC PAD index (auto-resolved).
-   * @param irq_priority PLIC 优先级（>= 1U）；同 port 共享 IRQ 线请传入一致优先级 /
-   *                     PLIC priority (>= 1U); pass matching priority per port.
+   * @param irq_priority PLIC 优先级（`>= 1U` 且不超过目标 PLIC 上界）；同 port 共享 IRQ
+   *                     线请传入一致优先级 / PLIC priority (`>= 1U`, up to target PLIC
+   *                     max priority); pass matching priority per port.
    */
   HPMGPIO(GPIO_Type* gpio, uint32_t port, uint8_t pin, uint32_t irq = INVALID_IRQ,
           uint16_t pad_index = INVALID_PAD_INDEX, uint32_t irq_priority = 1U);

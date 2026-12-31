@@ -365,7 +365,8 @@ class EndPoint : public Object<Scalar>
   /// @brief 设置 6 维误差权重 / Set 6D error weights
   void SetErrorWeight(const Eigen::Matrix<Scalar, 6, 1>& weight) { err_weight_ = weight; }
 
-  /// @brief 设置最大角速度（<0 无限制） / Set max angular velocity (<0 unlimited)
+  /// @brief 设置最大角速度（仅当线/角速度上限均 > 0 时启用限幅） / Set max angular
+  /// velocity (clamped only when both limits > 0)
   void SetMaxAngularVelocity(Scalar velocity) { max_angular_velocity_ = velocity; }
 
   /// @brief 获取位置误差 / Get position error
@@ -380,19 +381,24 @@ class EndPoint : public Object<Scalar>
     return Object<Scalar>::runtime_.target.rotation / target_quat_;
   }
 
-  /// @brief 设置最大线速度（<0 无限制） / Set max linear velocity (<0 unlimited)
+  /// @brief 设置最大线速度（仅当线/角速度上限均 > 0 时启用限幅） / Set max linear
+  /// velocity (clamped only when both limits > 0)
   void SetMaxLineVelocity(Scalar velocity) { max_line_velocity_ = velocity; }
 
   /**
    * @brief 雅可比伪逆迭代求解逆运动学 / Solve inverse kinematics via Jacobian
    *        pseudo-inverse iteration
    * @param dt 时间步长 / Time step
-   * @param max_step 最大迭代步数 / Maximum iteration steps
+   * @param max_step 最大迭代步数（须 > 0 才执行迭代） / Maximum iteration steps
+   *                 (> 0 to iterate)
    * @param max_err 收敛误差阈值 / Convergence error threshold
    * @param step_size 迭代步长系数 / Iteration step size
    * @return 最终加权 6 维误差向量 / Final weighted 6D error vector
-   * @note 首次调用会动态分配雅可比与增量矩阵 / Allocates Jacobian and delta matrices
-   *       on first call
+   * @note 首次调用会动态分配雅可比与增量矩阵；仅当线/角速度上限均 > 0 时限幅，
+   *       且当前实现将最大角/线速度分别乘 `dt` 用于位置/角度步长。
+   *       Allocates Jacobian and delta matrices on first call; clamps only when both
+   *       velocity limits > 0, and cross-applies `max_angular_velocity_ * dt` to
+   *       position and `max_line_velocity_ * dt` to angle.
    */
   Eigen::Matrix<Scalar, 6, 1> CalcBackward(Scalar dt, int max_step = 10,
                                            Scalar max_err = 1e-3, Scalar step_size = 1.0)
@@ -581,8 +587,9 @@ class StartPoint : public Object<Scalar>
   }
 
   /**
-   * @brief 计算系统总质心（总质量为 0 时返回零质量及根节点位置，避免 0/0 NaN） /
-   *        Compute system CoM (returns zero mass at root position if total mass is 0)
+   * @brief 计算系统总质心（总质量 <= 0 时写入零质量及根节点位置，避免 0/0 NaN） /
+   *        Compute system CoM (writes zero mass and root position when total mass
+   *        <= 0)
    */
   void CalcCenterOfMass()
   {

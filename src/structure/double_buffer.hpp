@@ -19,12 +19,21 @@ class DoubleBuffer
   /// @brief 默认构造未初始化的双缓冲 / Default-construct uninitialized double buffer
   DoubleBuffer() = default;
 
-  /// @brief 从连续内存构造两个等长缓冲区 / Construct from one contiguous memory block
+  /**
+   * @brief 从连续内存构造两个等长缓冲区 / Construct from one contiguous memory block
+   * @pre 同 `Init()`（空缓冲允许 `nullptr + 0`） / Same as `Init()` (`nullptr + 0`
+   *      allowed for empty buffer)
+   */
   explicit DoubleBuffer(const LibXR::RawData& raw_data);
 
   /**
    * @brief 绑定连续存储并重置状态（空缓冲允许 `nullptr + 0`） / Bind backing storage
    *        and reset state (`nullptr + 0` allowed for empty buffer)
+   * @pre 非空时 `addr_` 非空且按 `alignof(size_t)` 对齐，`size_` 为
+   *      `2 * alignof(size_t)` 的正整数倍，且底层存储在绑定期间持续有效。
+   *      When non-empty, `addr_` must be non-null and `alignof(size_t)`-aligned,
+   *      `size_` must be a positive multiple of `2 * alignof(size_t)`, and storage
+   *      must remain valid while bound.
    */
   void Init(const LibXR::RawData& raw_data);
 

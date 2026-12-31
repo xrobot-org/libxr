@@ -361,9 +361,13 @@ class DapLinkV2Class : public DeviceClass
    *        timeout_ms == 0, and return TIMEOUT when woken with timeout_ms > 0.
    * @return OK：有可推进的工作；TIMEOUT：超时或仅有被抑制的外部唤醒。
    *         OK: work is actionable; TIMEOUT: timed out or only a suppressed wake.
-   * @note 仅 Step 线程，不可与 Step() 并发。响应暂存池满时，释槽会唤醒本函数。
-   *       Step thread only, never concurrently with Step(). A staging slot release
-   *       wakes it while the staging pool is full.
+   * @note 仅 Step 线程，不可与 Step() 并发。响应暂存池满时，PollUsbWork() 会跳过普通
+   *       命令队列直到暂存响应排空，因此即使有已排队命令，本函数仍可能继续等待，直至
+   *       释槽将其唤醒。
+   *       Step thread only, never concurrently with Step(). Under response-staging
+   *       backpressure, PollUsbWork() skips the normal command queue until staged
+   *       responses drain, so WaitForWork() may keep waiting even with queued commands
+   *       until a staging slot release wakes it.
    */
   ErrorCode WaitForWork(uint32_t timeout_ms, bool consume_wake = false)
   {

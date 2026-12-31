@@ -21,11 +21,14 @@ namespace LibXR
  *       `CAP_NET_ADMIN`）。`vcan`/`vxcan` 仅支持无配置构造（`SetConfig` 返回
  *       `NOT_SUPPORT`）。真实控制器仅支持 bitrate/sample_point 配置（显式位时序与 CAN XL
  *       返回 `NOT_SUPPORT`）；`bitrate == 0` 保留原时序，mode 开关始终写入。
- *       `Open`/`Close`/析构/`SetConfig` 须外部串行，勿在 RX 回调中销毁或调用 `Close`。
+ *       构造/`Close`/析构/`SetConfig` 须外部串行，勿在 RX 回调中销毁或调用 `Close`。
+ *       RX 回调在接收线程执行，传入的栈上帧仅在回调期间有效，回调应尽快返回。
  *       Unconfigured ctor waits for link up; configured ctors apply rtnetlink config
  *       (`CAP_NET_ADMIN`). `vcan`/`vxcan` reject `SetConfig` (`NOT_SUPPORT`). Physical
- *       links support bitrate/sample_point only. Externally serialize lifecycle/config
- *       calls; never destroy or `Close()` from RX callbacks.
+ *       links support bitrate/sample_point only. Externally serialize
+ * ctor/`Close()`/dtor/ `SetConfig()`; never destroy or `Close()` from RX callbacks. RX
+ * callbacks run on the RX thread with a stack frame valid only during the callback and
+ * must return promptly.
  */
 class LinuxCANFD : public FDCAN
 {
