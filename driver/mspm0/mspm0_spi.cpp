@@ -150,7 +150,6 @@ SPI::Prescaler MSPM0SPI::GetMaxPrescaler() const { return SPI::Prescaler::DIV_51
 ErrorCode MSPM0SPI::PollingTransfer(uint8_t* rx, uint32_t rx_len, const uint8_t* tx,
                                     uint32_t tx_len, uint32_t len, bool in_isr)
 {
-  DEV_ASSERT_FROM_CALLBACK(HasValidBufferOverlap({rx, rx_len}, {tx, tx_len}), in_isr);
   const uint32_t POLLING_TIMEOUT_US = in_isr ? 100U : 20000U;
 
   if (len == 0)
@@ -386,6 +385,9 @@ ErrorCode MSPM0SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
     {
       return ErrorCode::SIZE_ERR;
     }
+    DEV_ASSERT_FROM_CALLBACK(
+        HasValidBufferOverlap({rx.addr_, need}, {tx.addr_, read_only ? 0U : need}),
+        in_isr);
   }
   {
     PrimaskGuard guard;

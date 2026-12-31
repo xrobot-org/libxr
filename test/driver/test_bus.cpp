@@ -1019,6 +1019,36 @@ void TestSpiOverlapFatalContract()
         TEST_ASSERT(dev.ReadAndWrite({buf.data(), 4}, {buf.data(), 4}).Ok());
       }));
 
+  // SPIDevice::Transfer with size = 0, disjoint, or same-address internal buffers
+  // must succeed without hitting DEV_ASSERT in any build.
+  {
+    FakeSPI overlap_bus({buf.data(), 8}, {buf.data() + 1, 7});
+    overlap_bus.deferred = false;
+    auto dev = overlap_bus.RegisterDevice();
+    auto guard = MakeSync(dev.Lock, 0ms)();
+    TEST_ASSERT(guard.Error() == ErrorCode::OK);
+    TEST_ASSERT(dev.Transfer(false, 0, {}, guard.GetLock()).Ok());
+    guard.Unlock();
+  }
+  {
+    FakeSPI disjoint_bus({buf.data(), 4}, {buf.data() + 4, 4});
+    disjoint_bus.deferred = false;
+    auto dev = disjoint_bus.RegisterDevice();
+    auto guard = MakeSync(dev.Lock, 0ms)();
+    TEST_ASSERT(guard.Error() == ErrorCode::OK);
+    TEST_ASSERT(dev.Transfer(false, 4, {}, guard.GetLock()).Ok());
+    guard.Unlock();
+  }
+  {
+    FakeSPI same_bus({buf.data(), 4}, {buf.data(), 4});
+    same_bus.deferred = false;
+    auto dev = same_bus.RegisterDevice();
+    auto guard = MakeSync(dev.Lock, 0ms)();
+    TEST_ASSERT(guard.Error() == ErrorCode::OK);
+    TEST_ASSERT(dev.Transfer(false, 4, {}, guard.GetLock()).Ok());
+    guard.Unlock();
+  }
+
 #ifdef LIBXR_DEV_ASSERT_BUILD
   LibXR::TestFatalHook::ExpectHookFatal(
       [&]()
@@ -1035,6 +1065,15 @@ void TestSpiOverlapFatalContract()
         bus.deferred = false;
         auto dev = bus.RegisterDevice();
         (void)dev.ReadAndWrite({buf.data(), 4}, {buf.data() + 2, 4});
+      });
+  LibXR::TestFatalHook::ExpectHookFatal(
+      [&]()
+      {
+        FakeSPI overlap_bus({buf.data(), 8}, {buf.data() + 1, 7});
+        overlap_bus.deferred = false;
+        auto dev = overlap_bus.RegisterDevice();
+        auto guard = MakeSync(dev.Lock, 0ms)();
+        (void)dev.Transfer(false, 4, {}, guard.GetLock());
       });
 #endif
 #endif

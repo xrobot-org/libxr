@@ -4,6 +4,9 @@
  * fd-exhaustion rollback tests.
  */
 
+#if !defined(__cpp_exceptions)
+int main() { return 77; }
+#else
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -868,3 +871,4 @@ int main()
   TestSharedTopicOexclEmfileRollbackInForkedChild();
   return 0;
 }
+#endif

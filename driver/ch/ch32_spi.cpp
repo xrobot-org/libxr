@@ -410,16 +410,17 @@ ErrorCode CH32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
   {
     return ErrorCode::SIZE_ERR;
   }
-  RawData rx = {};
-  RawData tx = {};
-  if (enable_dma_)
+  const bool use_dma = enable_dma_ && (need > dma_enable_min_size_);
+  if (use_dma)
   {
-    rx = GetRxBuffer();
-    tx = GetTxBuffer();
+    const RawData rx = GetRxBuffer();
+    const RawData tx = GetTxBuffer();
     if (rx.size_ < need || tx.size_ < need)
     {
       return ErrorCode::SIZE_ERR;
     }
+    DEV_ASSERT_FROM_CALLBACK(HasValidBufferOverlap({rx.addr_, need}, {tx.addr_, need}),
+                             in_isr);
   }
   {
     Ch32SpiIrqGuard guard;
@@ -439,26 +440,12 @@ ErrorCode CH32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
   }
 
   transfer_second_ = false;
-  if (enable_dma_)
+  if (use_dma)
   {
     PrepareTxBuffer(write_data, static_cast<uint32_t>(need));
-    if (need > dma_enable_min_size_)
-    {
-      read_buff_ = read_data;
-      completion_ = callback;
-      StartDmaDuplex(static_cast<uint32_t>(need));
-      return ErrorCode::OK;
-    }
-    const ErrorCode result =
-        PollingTransfer(static_cast<uint8_t*>(rx.addr_), static_cast<uint32_t>(need),
-                        static_cast<const uint8_t*>(tx.addr_),
-                        static_cast<uint32_t>(need), static_cast<uint32_t>(need), in_isr);
-    if (result == ErrorCode::OK && read_data.size_ && read_data.addr_ != rx.addr_)
-    {
-      Memory::FastCopy(read_data.addr_, rx.addr_, read_data.size_);
-    }
-    busy_ = false;
-    callback.Run(in_isr, result);
+    read_buff_ = read_data;
+    completion_ = callback;
+    StartDmaDuplex(static_cast<uint32_t>(need));
     return ErrorCode::OK;
   }
 
@@ -787,6 +774,8 @@ ErrorCode CH32SPI::Transfer(bool second, size_t size, Callback callback, bool in
   {
     return ErrorCode::SIZE_ERR;
   }
+  DEV_ASSERT_FROM_CALLBACK(HasValidBufferOverlap({rx.addr_, size}, {tx.addr_, size}),
+                           in_isr);
   {
     Ch32SpiIrqGuard guard;
     if (Busy())

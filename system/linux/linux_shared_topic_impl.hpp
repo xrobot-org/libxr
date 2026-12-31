@@ -1937,6 +1937,11 @@ class LinuxSharedTopic : public Topic
     {
       return false;
     }
+    if (fd_st.st_nlink == 0)
+    {
+      errno = ENOENT;
+      return false;
+    }
 
     const int verify_fd = shm_open(shm_name_.c_str(), O_RDONLY, 0600);
     if (verify_fd < 0)

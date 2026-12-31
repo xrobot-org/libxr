@@ -287,13 +287,12 @@ target_include_directories(
                             "${CMAKE_CURRENT_SOURCE_DIR}/support"
 )
 target_compile_features(test_oom_rollback PRIVATE cxx_std_20)
-find_package(Threads REQUIRED)
 target_link_libraries(test_oom_rollback PRIVATE xr Threads::Threads)
 if(LIBXR_SHARED_BUILD)
   set_target_properties(test_oom_rollback PROPERTIES ENABLE_EXPORTS ON)
 endif()
 add_test(NAME test_oom_rollback COMMAND test_oom_rollback)
-set_tests_properties(test_oom_rollback PROPERTIES TIMEOUT 30)
+set_tests_properties(test_oom_rollback PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 
 # LinuxCANFD 自动化测试：需要 CAP_NET_ADMIN，不可用时退出 77 跳过。
 # Automated LinuxCANFD test: exits 77 when CAP_NET_ADMIN/vcan is unavailable.

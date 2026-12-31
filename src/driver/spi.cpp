@@ -83,6 +83,10 @@ AsyncRequest SpiTransferImpl(BusNode* node, bool second, size_t size,
   {
     return AsyncRequest(ErrorCode::SIZE_ERR);
   }
+  DEV_ASSERT_FROM_CALLBACK(
+      SPI::HasValidBufferOverlap({spi.GetRxBuffer(second).addr_, size},
+                                 {spi.GetTxBuffer(second).addr_, size}),
+      in_isr);
   return SPIDevice::SubmitNode(*node, cb, lock, in_isr,
                                [&]
                                {
