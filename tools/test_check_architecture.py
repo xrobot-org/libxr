@@ -62,6 +62,7 @@ class CheckArchitectureTests(unittest.TestCase):
             '#include <stm32f4xx.h>\n'
             '#include "stm32h7xx_ll_rcc.h"\n'
             '#include "ch32v30x.h"\n'
+            '#include "hc32f4xx.h"\n'
             '#include "debug.h"\n'
             '#include "hpm_soc.h"\n'
             '#include "board.h"\n'
@@ -74,6 +75,7 @@ class CheckArchitectureTests(unittest.TestCase):
             {
                 ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "board.h"): 1,
                 ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "ch32v30x.h"): 1,
+                ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "hc32f4xx.h"): 1,
                 ("no-vendor-sdk-in-system", "system/freertos/bad.cpp", "debug.h"): 1,
                 (
                     "no-vendor-sdk-in-system",

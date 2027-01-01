@@ -128,7 +128,7 @@ The implementations and limits of each system are described in
 
 抽象类包括 `GPIO`、`UART`、`SPI`、`I2C`、`CAN`/`FDCAN`、`ADC`、`DAC`、`PWM`、`Flash`、`Watchdog`、
 `PowerManager`、`Timebase`、`WifiClient` 和 `HardwareID`，平台驱动位于 `driver/` 下的 `st`（STM32）、`ch`（CH32）、`esp`（ESP32）、
-`hpm`（HPMicro）、`mspm0`（TI MSPM0）、`linux`、`webots` 和 `webasm`。应用代码以抽象类的引用使用外设，换
+`hpm`（HPMicro）、`mspm0`（TI MSPM0）、`holychip`（Holychip HC32F401）、`linux`、`webots` 和 `webasm`。应用代码以抽象类的引用使用外设，换
 平台时只替换创建对象的那几行。异步读写成员接受可选的 `Callback<ErrorCode>`，返回 `AsyncRequest` 句柄（如
 `uart.Read`、`SPIDevice`、`I2CDevice`）或入队结果（`uart.Write`）。需要阻塞等待时用 `MakeSync` 绑定操作对象；
 带超时的包装对象放在类成员或静态变量中，避免函数超时返回后后台完成的请求访问已销毁的对象。下例在初始化时将
@@ -136,7 +136,7 @@ The implementations and limits of each system are described in
 
 The abstract classes are `GPIO`, `UART`, `SPI`, `I2C`, `CAN`/`FDCAN`, `ADC`, `DAC`, `PWM`, `Flash`,
 `Watchdog`, `PowerManager`, `Timebase`, `WifiClient` and `HardwareID`, and the platform drivers are under `driver/`: `st`
-(STM32), `ch` (CH32), `esp` (ESP32), `hpm` (HPMicro), `mspm0` (TI MSPM0), `linux`, `webots` and
+(STM32), `ch` (CH32), `esp` (ESP32), `hpm` (HPMicro), `mspm0` (TI MSPM0), `holychip` (Holychip HC32F401), `linux`, `webots` and
 `webasm`. Application code uses peripherals through references to the abstract classes, so
 moving to another platform replaces only the lines that create the objects. Async read and write
 members accept an optional `Callback<ErrorCode>` and return an `AsyncRequest` handle (for
