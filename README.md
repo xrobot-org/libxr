@@ -127,22 +127,22 @@ The implementations and limits of each system are described in
 ## 🔌 外设驱动 / Peripheral Drivers
 
 抽象类包括 `GPIO`、`UART`、`SPI`、`I2C`、`CAN`/`FDCAN`、`ADC`、`DAC`、`PWM`、`Flash`、`Watchdog`、
-`PowerManager` 和 `Timebase`，平台驱动位于 `driver/` 下的 `st`（STM32）、`ch`（CH32）、`esp`（ESP32）、
+`PowerManager`、`Timebase`、`WifiClient` 和 `HardwareID`，平台驱动位于 `driver/` 下的 `st`（STM32）、`ch`（CH32）、`esp`（ESP32）、
 `hpm`（HPMicro）、`mspm0`（TI MSPM0）、`linux`、`webots` 和 `webasm`。应用代码以抽象类的引用使用外设，换
 平台时只替换创建对象的那几行。异步读写成员接受可选的 `Callback<ErrorCode>`，返回 `AsyncRequest` 句柄（如
-`uart.Read`、`SPIDevice`、`I2CDevice`）或入队结果（`uart.Write`）。需要阻塞等待时用 `MakeSync` 绑定操作对象，
-并将返回的包装对象保存在成员或静态存储中，使其生命周期覆盖在飞调用与超时后的延迟完成。下例在初始化时将
+`uart.Read`、`SPIDevice`、`I2CDevice`）或入队结果（`uart.Write`）。需要阻塞等待时用 `MakeSync` 绑定操作对象；
+带超时的包装对象放在类成员或静态变量中，避免函数超时返回后后台完成的请求访问已销毁的对象。下例在初始化时将
 `usart1.Write` 绑定为 100 ms 默认超时的阻塞调用：
 
 The abstract classes are `GPIO`, `UART`, `SPI`, `I2C`, `CAN`/`FDCAN`, `ADC`, `DAC`, `PWM`, `Flash`,
-`Watchdog`, `PowerManager` and `Timebase`, and the platform drivers are under `driver/`: `st`
+`Watchdog`, `PowerManager`, `Timebase`, `WifiClient` and `HardwareID`, and the platform drivers are under `driver/`: `st`
 (STM32), `ch` (CH32), `esp` (ESP32), `hpm` (HPMicro), `mspm0` (TI MSPM0), `linux`, `webots` and
 `webasm`. Application code uses peripherals through references to the abstract classes, so
 moving to another platform replaces only the lines that create the objects. Async read and write
 members accept an optional `Callback<ErrorCode>` and return an `AsyncRequest` handle (for
-`uart.Read`, `SPIDevice` and `I2CDevice`) or an admission status (`uart.Write`). Bind an operation
-with `MakeSync` for blocking calls, and keep the returned wrapper in member or static storage so
-it outlives in-flight calls and detached completions after a timeout. The example below binds
+`uart.Read`, `SPIDevice` and `I2CDevice`) or an admission status (`uart.Write`). For blocking calls,
+bind the operation with `MakeSync`; keep a wrapper with a timeout in a member or static variable
+so a request finishing after a timeout does not touch a destroyed object. The example below binds
 `usart1.Write` at initialization with a 100 ms default timeout:
 
 ```cpp
@@ -168,13 +168,13 @@ The peripherals supported on each platform are listed in the
 XRUSB 是 LibXR 的 USB 设备协议栈，位于 `src/driver/usb`。设备类有 CDC-ACM（作为 `LibXR::UART` 使用）、
 HID 键盘、鼠标与手柄、UAC1 麦克风、GS USB（Linux SocketCAN 使用的 CAN/CAN FD 适配器）、DAPLink V2
 （CMSIS-DAP v2 调试器）以及 DFU 运行时与 bootloader，并支持 WebUSB 和 WinUSB MS OS 2.0 描述符。设备控制器
-驱动覆盖 STM32 的 FSDEV、OTG FS 与 OTG HS，ESP32-S3 的 OTG FS，以及 CH32 的 FSDEV、USBFS 与 USBHS。
+驱动覆盖 STM32 的 FSDEV、OTG FS 与 OTG HS，ESP32-S2 / S3 的 OTG FS，CH32 的 FSDEV、USBFS 与 USBHS，以及 HPM 的 USBHS（`HPMUSBDevice`）。
 
 XRUSB is the USB device stack of LibXR, in `src/driver/usb`. The device classes are CDC-ACM
 (used as a `LibXR::UART`), HID keyboard, mouse and gamepad, a UAC1 microphone, GS USB (a CAN/CAN FD
 adapter for Linux SocketCAN), DAPLink V2 (CMSIS-DAP v2 debug probe) and DFU runtime and
 bootloader, with WebUSB and WinUSB MS OS 2.0 descriptors. The device controller drivers cover
-FSDEV, OTG FS and OTG HS on STM32, OTG FS on ESP32-S3, and FSDEV, USBFS and USBHS on CH32.
+FSDEV, OTG FS and OTG HS on STM32, OTG FS on ESP32-S2 / S3, FSDEV, USBFS and USBHS on CH32, and USBHS (`HPMUSBDevice`) on HPM.
 
 设备类与平台的支持情况见 [XRUSB](src/driver/usb/README.md)，用法见
 [XRUSB协议栈](https://xrobot.work/docs/xrusb)。
@@ -237,14 +237,16 @@ Each component is described in [Middleware](https://xrobot.work/en/docs/basic_co
 ## 🧮 数据结构与工具 / Data Structures and Utilities
 
 数据结构包括无锁链表（`LockFreeList`）、红黑树、队列（`SPSCQueue`）、槽池（`SlotPool`）、
-最新值快照（`LatestSnapshot`）、对象池和双缓冲。工具包括 CRC8/16/32/64、周期值、PID 控制器、正逆运动学、位姿与姿态变换（`Position`、`EulerAngle`、
+最新值快照（`LatestSnapshot`）、对象池和双缓冲。工具包括 CRC8/16/32/64、周期值、PID 控制器、低通滤波器（`LPFilter`）、
+扩展卡尔曼滤波器（`EKF`）、椭球拟合（`EllipsoidFit`）、正逆运动学、位姿与姿态变换（`Position`、`EulerAngle`、
 `RotationMatrix`、`Quaternion`）、惯量和浮点编码。核心组件提供 `RawData`、回调、`Pipe`、格式化输出以及
 `ReadPort`/`WritePort` 读写端口。
 
 The data structures are a lock-free list (`LockFreeList`), a red-black tree, an SPSC queue
 (`SPSCQueue`), a slot pool (`SlotPool`), latest-value snapshots (`LatestSnapshot`), object
 pools and double buffers. The utilities are CRC8/16/32/64,
-cyclic values, a PID controller, forward and inverse kinematics, pose and attitude transforms
+cyclic values, a PID controller, a low-pass filter (`LPFilter`), an extended Kalman filter (`EKF`),
+ellipsoid fitting (`EllipsoidFit`), forward and inverse kinematics, pose and attitude transforms
 (`Position`, `EulerAngle`, `RotationMatrix`, `Quaternion`), inertia and float encoding. The
 core provides `RawData`, callbacks, `Pipe`, formatted output and the `ReadPort`/`WritePort` I/O
 ports.
