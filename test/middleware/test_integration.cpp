@@ -8,45 +8,43 @@
 
 namespace
 {
-void TestTerminalDestructorUnbindsStdioStream()
+void TestTerminalStdioLifetimeAndRebind()
 {
-  auto* old_write = LibXR::STDIO::write_;
-  auto* old_mutex = LibXR::STDIO::write_mutex_;
-  auto* old_stream = LibXR::STDIO::write_stream_;
-
+  LibXR::WritePort* old_write = LibXR::STDIO::write_.load(std::memory_order_acquire);
   LibXR::RamFS ramfs;
-  LibXR::Pipe input(64), output(256);
-  LibXR::Mutex mutex;
-  LibXR::STDIO::write_ = &output.GetWritePort();
-  LibXR::STDIO::write_mutex_ = &mutex;
-  LibXR::STDIO::write_stream_ = nullptr;
-
+  LibXR::Pipe input(64), output1(256), output2(256);
+  auto expect_pipe = [](LibXR::Pipe& p, const char* exp, int written)
   {
-    LibXR::Terminal<> t(ramfs, nullptr, &input.GetReadPort(), LibXR::STDIO::write_);
-    TEST_ASSERT(LibXR::STDIO::write_stream_ == &t.write_stream_);
-  }
-  TEST_ASSERT(LibXR::STDIO::write_stream_ == nullptr);
+    const size_t n = std::strlen(exp);
+    char rx[16]{};
+    TEST_ASSERT(written == static_cast<int>(n) && p.GetReadPort().Size() == n &&
+                p.GetReadPort()(LibXR::RawData{rx, n}).SubmitResult() ==
+                    LibXR::ErrorCode::OK &&
+                std::strcmp(rx, exp) == 0);
+  };
 
-  static constexpr char EXP[] = "after_dtor\n";
-  char rx[sizeof(EXP)]{};
-  TEST_ASSERT(LibXR::STDIO::Print<"after_dtor\n">() ==
-                  static_cast<int>(sizeof(EXP) - 1U) &&
-              output.GetReadPort().Size() == sizeof(EXP) - 1U &&
-              output.GetReadPort()(LibXR::RawData{rx, sizeof(EXP) - 1U}).SubmitResult() ==
-                  LibXR::ErrorCode::OK &&
-              std::strcmp(rx, EXP) == 0);
-
-  LibXR::WritePort::Stream ext(&output.GetWritePort());
+  LibXR::STDIO::write_.store(&output1.GetWritePort(), std::memory_order_release);
   {
-    LibXR::Terminal<> t(ramfs, nullptr, &input.GetReadPort(), LibXR::STDIO::write_);
-    LibXR::STDIO::write_stream_ = &ext;
+    LibXR::Terminal<> t(ramfs, nullptr, &input.GetReadPort(), &output1.GetWritePort());
+    TEST_ASSERT(t.write_mutex_ == LibXR::STDIO::EnsureWriteMutex() &&
+                !t.owns_write_mutex_);
   }
-  TEST_ASSERT(LibXR::STDIO::write_stream_ == &ext &&
-              ext.Commit() == LibXR::ErrorCode::OK);
+  expect_pipe(output1, "after_dtor\n", LibXR::STDIO::Print<"after_dtor\n">());
 
-  LibXR::STDIO::write_ = old_write;
-  LibXR::STDIO::write_mutex_ = old_mutex;
-  LibXR::STDIO::write_stream_ = old_stream;
+  // Live Terminal on output1 must not hijack Print() after STDIO::write_ rebinds.
+  {
+    LibXR::Terminal<> t(ramfs, nullptr, &input.GetReadPort(), &output1.GetWritePort());
+    LibXR::STDIO::write_.store(&output2.GetWritePort(), std::memory_order_release);
+    expect_pipe(output2, "rebound\n", LibXR::STDIO::Print<"rebound\n">());
+    TEST_ASSERT(output1.GetReadPort().Size() == 0U);
+  }
+  {
+    LibXR::Terminal<> t(ramfs, nullptr, &input.GetReadPort(), &output1.GetWritePort());
+    TEST_ASSERT(t.write_mutex_ != nullptr &&
+                t.write_mutex_ != LibXR::STDIO::EnsureWriteMutex() &&
+                t.owns_write_mutex_);
+  }
+  LibXR::STDIO::write_.store(old_write, std::memory_order_release);
 }
 }  // namespace
 
@@ -120,5 +118,5 @@ void test_terminal()
                   LibXR::ErrorCode::OK &&
               f.terminal.read_state_.load(std::memory_order_acquire) ==
                   LibXR::Terminal<>::ReadState::DONE);
-  TestTerminalDestructorUnbindsStdioStream();
+  TestTerminalStdioLifetimeAndRebind();
 }

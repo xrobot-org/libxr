@@ -11,7 +11,7 @@ using ReportFun = void (*)(const char* file, uint32_t line);
 
 void PrintFatalError(const char* file, uint32_t line)
 {
-  if (file != nullptr && LibXR::STDIO::write_ && LibXR::STDIO::write_->Writable())
+  if (file != nullptr)
   {
     LibXR::STDIO::Print<"Fatal error at {}:{}\r\n">(file, static_cast<int>(line));
   }

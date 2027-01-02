@@ -19,20 +19,13 @@ namespace power_test
 
 struct ScopedStdioCapture
 {
-  ScopedStdioCapture()
-      : prev_write(LibXR::STDIO::write_),
-        prev_mutex(LibXR::STDIO::write_mutex_),
-        prev_stream(LibXR::STDIO::write_stream_)
+  ScopedStdioCapture() : prev_write(LibXR::STDIO::write_.load(std::memory_order_acquire))
   {
-    LibXR::STDIO::write_ = &pipe.GetWritePort();
-    LibXR::STDIO::write_mutex_ = &mutex;
-    LibXR::STDIO::write_stream_ = nullptr;
+    LibXR::STDIO::write_.store(&pipe.GetWritePort(), std::memory_order_release);
   }
   ~ScopedStdioCapture()
   {
-    LibXR::STDIO::write_ = prev_write;
-    LibXR::STDIO::write_mutex_ = prev_mutex;
-    LibXR::STDIO::write_stream_ = prev_stream;
+    LibXR::STDIO::write_.store(prev_write, std::memory_order_release);
   }
   std::string_view ReadAll()
   {
@@ -47,10 +40,7 @@ struct ScopedStdioCapture
     return std::string_view(buf, avail);
   }
   LibXR::Pipe pipe{128};
-  LibXR::Mutex mutex;
   LibXR::WritePort* prev_write = nullptr;
-  LibXR::Mutex* prev_mutex = nullptr;
-  LibXR::WritePort::Stream* prev_stream = nullptr;
   char buf[128] = {};
 };
 

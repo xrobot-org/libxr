@@ -87,32 +87,29 @@ void DatabaseRawSequential::EraseFlashOrExit(size_t offset, size_t size)
 
 void DatabaseRawSequential::Init()
 {
-  Memory::FastSet(buffer_, 0xFF, max_buffer_size_);
-  FlashInfo* flash_data = reinterpret_cast<FlashInfo*>(buffer_);
-  flash_data->header = FLASH_HEADER;
-  flash_data->key = {0, 0, 0};
-  buffer_[max_buffer_size_ - 1] = CHECKSUM_BYTE;
+  const bool main_valid = IsBlockValid(BlockType::MAIN);
+  const bool backup_valid = IsBlockValid(BlockType::BACKUP);
 
-  if (!IsBlockValid(BlockType::BACKUP))
+  if (main_valid)
   {
-    InitBlock(BlockType::BACKUP);
+    Load();
+    if (!backup_valid)
+    {
+      EraseFlashOrExit(block_size_, block_size_);
+      WriteFlashOrExit(block_size_, {buffer_, max_buffer_size_});
+    }
+    return;
   }
 
-  if (!IsBlockValid(BlockType::MAIN))
+  if (backup_valid && !IsBlockEmpty(BlockType::BACKUP))
   {
-    if (IsBlockEmpty(BlockType::BACKUP))
-    {
-      InitBlock(BlockType::MAIN);
-    }
-    else
-    {
-      ReadFlashOrExit(block_size_, {buffer_, max_buffer_size_});
-      EraseFlashOrExit(0, block_size_);
-      WriteFlashOrExit(0, {buffer_, max_buffer_size_});
-    }
+    ReadFlashOrExit(block_size_, {buffer_, max_buffer_size_});
+    EraseFlashOrExit(0, block_size_);
+    WriteFlashOrExit(0, {buffer_, max_buffer_size_});
+    return;
   }
 
-  Load();
+  Restore();
 }
 
 void DatabaseRawSequential::Save()
@@ -168,18 +165,6 @@ ErrorCode DatabaseRawSequential::Get(Database::KeyBase& key)
   GetKeyData(ans, key.raw_data_);
 
   return ErrorCode::OK;
-}
-
-void DatabaseRawSequential::InitBlock(BlockType block)
-{
-  size_t offset = 0;
-  if (block == BlockType::BACKUP)
-  {
-    offset = block_size_;
-  }
-
-  EraseFlashOrExit(offset, block_size_);
-  WriteFlashOrExit(offset, {buffer_, max_buffer_size_});
 }
 
 /**
@@ -276,9 +261,9 @@ size_t DatabaseRawSequential::GetNextKey(size_t offset)
   return offset + GetKeySize(offset);
 }
 
-size_t DatabaseRawSequential::GetLastKey(BlockType block)
+size_t DatabaseRawSequential::GetLastKey()
 {
-  if (IsBlockEmpty(block))
+  if (IsBlockEmpty(BlockType::MAIN))
   {
     return 0;
   }
@@ -354,7 +339,7 @@ ErrorCode DatabaseRawSequential::AddKey(const char* name, const void* data, size
   }
 
   const uint32_t name_len = static_cast<uint32_t>(name_str_len + 1U);
-  size_t last_key_offset = GetLastKey(BlockType::MAIN);
+  size_t last_key_offset = GetLastKey();
   size_t key_buf_offset =
       last_key_offset ? GetNextKey(last_key_offset) : LibXR::OffsetOf(&FlashInfo::key);
 

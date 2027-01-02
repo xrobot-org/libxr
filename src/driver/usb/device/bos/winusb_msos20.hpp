@@ -487,8 +487,6 @@ class MsOs20BosCapability final : public LibXR::USB::BosCapability
 
       result.handled = true;
       result.in_data = descriptor_set_;  // USB stack truncates by wLength
-      result.write_zlp = false;
-      result.early_read_zlp = true;
       return ErrorCode::OK;
     }
 
@@ -505,8 +503,6 @@ class MsOs20BosCapability final : public LibXR::USB::BosCapability
       // 应答无数据阶段的 Vendor OUT 请求 / Acknowledge no-data Vendor OUT request.
       result.handled = true;
       result.in_data = {nullptr, 0};
-      result.write_zlp = true;
-      result.early_read_zlp = true;
       return ErrorCode::OK;
     }
 

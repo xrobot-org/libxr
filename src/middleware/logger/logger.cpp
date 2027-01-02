@@ -78,8 +78,9 @@ void OnLogMessage([[maybe_unused]] bool in_isr, Topic tp,
 
   DEV_ASSERT_FROM_CALLBACK(log_message.data != nullptr, in_isr);
 
+  auto* write = STDIO::write_.load(std::memory_order_acquire);
   if (LIBXR_LOG_OUTPUT_LEVEL >= static_cast<uint8_t>(log_message.data->level) &&
-      STDIO::write_ && STDIO::write_->Writable())
+      write != nullptr && write->Writable())
   {
     PrintLogToTerminal(*log_message.data, log_message.timestamp);
   }

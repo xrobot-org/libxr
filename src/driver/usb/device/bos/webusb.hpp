@@ -212,8 +212,6 @@ class WebUsbBosCapability final : public LibXR::USB::BosCapability
     result.handled = true;
     result.in_data = {reinterpret_cast<const uint8_t*>(url_descriptor_.addr_),
                       url_descriptor_.size_};
-    result.write_zlp = false;
-    result.early_read_zlp = true;
     return ErrorCode::OK;
   }
 

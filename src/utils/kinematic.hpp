@@ -395,10 +395,11 @@ class EndPoint : public Object<Scalar>
    * @param step_size 迭代步长系数 / Iteration step size
    * @return 最终加权 6 维误差向量 / Final weighted 6D error vector
    * @note 首次调用会动态分配雅可比与增量矩阵；仅当线/角速度上限均 > 0 时限幅，
-   *       且当前实现将最大角/线速度分别乘 `dt` 用于位置/角度步长。
+   *       分别以 `max_line_velocity_ * dt` 与 `max_angular_velocity_ * dt` 限制位置和
+   *       角度步长。
    *       Allocates Jacobian and delta matrices on first call; clamps only when both
-   *       velocity limits > 0, and cross-applies `max_angular_velocity_ * dt` to
-   *       position and `max_line_velocity_ * dt` to angle.
+   *       velocity limits > 0, limiting position by `max_line_velocity_ * dt` and angle
+   *       by `max_angular_velocity_ * dt`.
    */
   Eigen::Matrix<Scalar, 6, 1> CalcBackward(Scalar dt, int max_step = 10,
                                            Scalar max_err = 1e-3, Scalar step_size = 1.0)
@@ -429,8 +430,8 @@ class EndPoint : public Object<Scalar>
     Quaternion<Scalar> target_quat = target_quat_;
     if (max_line_velocity_ > 0 && max_angular_velocity_ > 0)
     {
-      Scalar max_pos_delta = max_angular_velocity_ * dt;
-      Scalar max_angle_delta = max_line_velocity_ * dt;
+      Scalar max_pos_delta = max_line_velocity_ * dt;
+      Scalar max_angle_delta = max_angular_velocity_ * dt;
 
       Position<Scalar> pos_err =
           Position<Scalar>(target_pos_ - this->runtime_.target.translation);
@@ -509,13 +510,6 @@ class EndPoint : public Object<Scalar>
 
         for (int joint_index = 0; joint_index < joint_num_; joint_index++)
         {
-          Eigen::AngleAxis<Scalar> target_angle_axis_delta((*delta_theta_)(joint_index),
-                                                           joint->runtime_.target_axis);
-
-          target_angle_axis_delta =
-              Quaternion<Scalar>(Eigen::Quaternion<Scalar>(target_angle_axis_delta)) /
-              joint->runtime_.target.rotation;
-
           joint->SetTarget(joint->runtime_.target_angle.angle() +
                            (*delta_theta_)(joint_index)*joint->param_.ik_mult);
 

@@ -185,7 +185,6 @@ class DatabaseRawSequential : public Database
   ErrorCode SetKey(const char* name, const void* data, size_t size);
   ErrorCode SetKey(size_t offset, const void* data, size_t size);
   ErrorCode GetKeyData(size_t offset, RawData data);
-  void InitBlock(BlockType block);
   void ReadFlashOrExit(size_t offset, RawData data);
   void WriteFlashOrExit(size_t offset, ConstRawData data);
   void EraseFlashOrExit(size_t offset, size_t size);
@@ -194,7 +193,7 @@ class DatabaseRawSequential : public Database
   bool HasLastKey(size_t offset);
   size_t GetKeySize(size_t offset);
   size_t GetNextKey(size_t offset);
-  size_t GetLastKey(BlockType block);
+  size_t GetLastKey();
   void SetNestKeyExist(size_t offset, bool exist);
   bool KeyDataCompare(size_t offset, const void* data, size_t size);
   bool KeyNameCompare(size_t offset, const char* name);
