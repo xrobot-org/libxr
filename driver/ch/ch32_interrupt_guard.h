@@ -43,3 +43,34 @@ static inline void libxr_ch32_interrupt_restore(uint32_t interrupt_state)
     __asm volatile("csrs 0x800, %0" : : "r"(restore) : "memory");
   }
 }
+
+#ifdef __cplusplus
+#include <atomic>
+
+namespace LibXR
+{
+/// @brief CH32 局部关中断守卫 / CH32 scoped interrupt mask guard.
+class Ch32IrqGuard
+{
+ public:
+  /// @brief 保存并屏蔽中断 / Save and mask interrupts.
+  Ch32IrqGuard() : irq_state_(libxr_ch32_interrupt_save_and_disable())
+  {
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+  }
+
+  /// @brief 恢复原中断使能状态 / Restore prior interrupt enable state.
+  ~Ch32IrqGuard()
+  {
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    libxr_ch32_interrupt_restore(irq_state_);
+  }
+
+  Ch32IrqGuard(const Ch32IrqGuard&) = delete;
+  Ch32IrqGuard& operator=(const Ch32IrqGuard&) = delete;
+
+ private:
+  uint32_t irq_state_;
+};
+}  // namespace LibXR
+#endif

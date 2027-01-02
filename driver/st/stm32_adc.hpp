@@ -1,6 +1,5 @@
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 #include <initializer_list>
 #include <type_traits>
@@ -17,6 +16,7 @@
 #include "adc.hpp"
 #include "libxr_def.hpp"
 #include "libxr_type.hpp"
+#include "mutex.hpp"
 #include "stm32_adc_gpdma.hpp"
 
 namespace LibXR
@@ -295,12 +295,16 @@ class STM32ADC
    * @brief 读取指定通道电压 / Read channel voltage
    *
    * @param channel 通道号 / Channel number
-   * @return float 电压值 / Voltage value
+   * @return float 电压值（非 DMA 模式失败时返回 `0.0f`） / Voltage value (`0.0f` on
+   *         non-DMA conversion error)
+   * @note 非 DMA 模式由内部互斥锁跨通道串行化，仅限任务上下文调用；DMA 模式无锁。 /
+   *       Non-DMA mode serializes channels via an internal mutex (task context only);
+   *       DMA mode is lock-free.
    */
   float ReadChannel(uint8_t channel);
 
  private:
-  alignas(LibXR::CONCURRENCY_ALIGNMENT) std::atomic<uint32_t> locked_ = 0U;
+  LibXR::Mutex mutex_;
   ADC_HandleTypeDef* hadc_;
   const uint8_t NUM_CHANNELS;
   uint8_t filter_size_;

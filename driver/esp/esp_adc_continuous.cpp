@@ -1,4 +1,5 @@
 #include <array>
+#include <cstring>
 
 #include "esp_adc.hpp"
 
@@ -103,6 +104,7 @@ void ESP32ADC::DrainContinuousFrames(uint32_t timeout_ms)
     return;
   }
 
+  uint32_t newly_ready = 0U;
   for (uint8_t i = 0; i < num_channels_; ++i)
   {
     if (counts[i] == 0U)
@@ -111,8 +113,15 @@ void ESP32ADC::DrainContinuousFrames(uint32_t timeout_ms)
     }
 
     const uint16_t raw = static_cast<uint16_t>(sums[i] / counts[i]);
-    latest_values_[i] = RawToVoltage(i, raw);
-    channel_ready_[i] = true;
+    const float voltage = RawToVoltage(i, raw);
+    uint32_t bits = 0U;
+    std::memcpy(&bits, &voltage, sizeof(bits));
+    latest_voltage_bits_[i].store(bits, std::memory_order_release);
+    newly_ready |= (1U << i);
+  }
+  if (newly_ready != 0U)
+  {
+    ready_mask_.fetch_or(newly_ready, std::memory_order_release);
   }
 }
 
@@ -161,9 +170,9 @@ ESP32ADC::ContinuousInitResult ESP32ADC::InitContinuous(uint32_t freq,
     patterns[i].unit = static_cast<uint8_t>(unit_);
     patterns[i].bit_width = static_cast<uint8_t>(bitwidth_);
     ConfigureAnalogPad(channel_ids_[i]);
-    channel_ready_[i] = false;
-    latest_values_[i] = 0.0f;
+    latest_voltage_bits_[i].store(0U, std::memory_order_relaxed);
   }
+  ready_mask_.store(0U, std::memory_order_release);
 
   adc_continuous_config_t config = {};
   config.pattern_num = num_channels_;

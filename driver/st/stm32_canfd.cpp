@@ -6,6 +6,30 @@
 
 using namespace LibXR;
 
+namespace
+{
+uint32_t FdcanNotificationMask(uint32_t rx_fifo_it)
+{
+  uint32_t mask = rx_fifo_it;
+#ifdef FDCAN_IT_ERROR_PASSIVE
+  mask |= FDCAN_IT_ERROR_PASSIVE;
+#endif
+#ifdef FDCAN_IT_ERROR_WARNING
+  mask |= FDCAN_IT_ERROR_WARNING;
+#endif
+#ifdef FDCAN_IT_BUS_OFF
+  mask |= FDCAN_IT_BUS_OFF;
+#endif
+#ifdef FDCAN_IT_TX_FIFO_EMPTY
+  mask |= FDCAN_IT_TX_FIFO_EMPTY;
+#endif
+#ifdef FDCAN_IT_TX_COMPLETE
+  mask |= FDCAN_IT_TX_COMPLETE;
+#endif
+  return mask;
+}
+}  // namespace
+
 STM32CANFD* STM32CANFD::map[STM32_FDCAN_NUMBER] = {nullptr};
 
 stm32_fdcan_id_t STM32_FDCAN_GetID(FDCAN_GlobalTypeDef* addr)
@@ -259,14 +283,9 @@ ErrorCode STM32CANFD::Init(void)
     return ErrorCode::FAILED;
   }
 
-  HAL_FDCAN_ActivateNotification(hcan_, rx_fifo_it | AssignedRxFifoOverrunNotification(),
-                                 0);
-
-  HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_ERROR_PASSIVE, 0);
-  HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_ERROR_WARNING, 0);
-  HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_BUS_OFF, 0);
-  HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_TX_FIFO_EMPTY, 0);
-  HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_TX_COMPLETE, 0xFFFFFFFF);
+  const uint32_t it_mask =
+      FdcanNotificationMask(rx_fifo_it | AssignedRxFifoOverrunNotification());
+  HAL_FDCAN_ActivateNotification(hcan_, it_mask, 0xFFFFFFFFU);
 
   TxService(false);
   return ErrorCode::OK;
@@ -417,26 +436,11 @@ ErrorCode STM32CANFD::SetConfig(const FDCAN::Configuration& cfg)
   (void)dbt;
 #endif  // FDCAN_DBTP_DBRP_Msk
 
-  // 先关通知：只关本驱动用到的这些
-  uint32_t it_mask = 0u;
-
-#ifdef FDCAN_IT_RX_FIFO0_NEW_MESSAGE
-  it_mask |= FDCAN_IT_RX_FIFO0_NEW_MESSAGE;
-#endif
-#ifdef FDCAN_IT_RX_FIFO0_MESSAGE_LOST
-  it_mask |= FDCAN_IT_RX_FIFO0_MESSAGE_LOST;
-#endif
-#ifdef FDCAN_IT_RX_FIFO1_NEW_MESSAGE
-  it_mask |= FDCAN_IT_RX_FIFO1_NEW_MESSAGE;
-#endif
-#ifdef FDCAN_IT_RX_FIFO1_MESSAGE_LOST
-  it_mask |= FDCAN_IT_RX_FIFO1_MESSAGE_LOST;
-#endif
-#ifdef FDCAN_IT_TX_FIFO_EMPTY
-  it_mask |= FDCAN_IT_TX_FIFO_EMPTY;
-#endif
-
-  if (it_mask != 0u)
+  // 先关通知；若 Stop 失败须恢复通知避免 FDCAN 失聪。
+  // Deactivate the Init notification set; restore it if HAL_FDCAN_Stop fails.
+  const uint32_t it_mask = FdcanNotificationMask(AssignedRxFifoNotification() |
+                                                 AssignedRxFifoOverrunNotification());
+  if (it_mask != 0U)
   {
     HAL_FDCAN_DeactivateNotification(hcan_, it_mask);
   }
@@ -444,6 +448,10 @@ ErrorCode STM32CANFD::SetConfig(const FDCAN::Configuration& cfg)
   // 停止 FDCAN，HAL_FDCAN_Stop 已等待 INIT 同步并置位 CCE
   if (HAL_FDCAN_Stop(hcan_) != HAL_OK)
   {
+    if (it_mask != 0U)
+    {
+      HAL_FDCAN_ActivateNotification(hcan_, it_mask, 0xFFFFFFFFU);
+    }
     return ErrorCode::FAILED;
   }
 
@@ -613,13 +621,7 @@ ErrorCode STM32CANFD::SetConfig(const FDCAN::Configuration& cfg)
     return ErrorCode::FAILED;
   }
 
-  HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_ERROR_PASSIVE, 0);
-  HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_ERROR_WARNING, 0);
-  HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_BUS_OFF, 0);
-  HAL_FDCAN_ActivateNotification(
-      hcan_, AssignedRxFifoNotification() | AssignedRxFifoOverrunNotification(), 0);
-  HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_TX_FIFO_EMPTY, 0);
-  HAL_FDCAN_ActivateNotification(hcan_, FDCAN_IT_TX_COMPLETE, 0xFFFFFFFF);
+  HAL_FDCAN_ActivateNotification(hcan_, it_mask, 0xFFFFFFFFU);
 
   TxService(false);
   return ErrorCode::OK;

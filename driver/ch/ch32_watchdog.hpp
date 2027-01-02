@@ -27,6 +27,16 @@ class CH32Watchdog : public Watchdog
   explicit CH32Watchdog(uint32_t timeout_ms = 1000, uint32_t feed_ms = 250,
                         uint32_t lsi_hz = 40000);
 
+  /**
+   * @brief 配置看门狗参数 / Configure watchdog parameters.
+   * @param config 目标超时与喂狗周期配置 / Target timeout and auto-feed configuration.
+   * @note `Start()` 前直接写入硬件；`Start()` 后仅记录挂起配置并由 `Feed()`
+   *       非阻塞分阶段应用，避免阻塞调用方或在自动喂狗线程睡眠期提前触发复位。 /
+   *       Before `Start()`, writes hardware directly; after `Start()`, stages the config
+   *       for non-blocking `Feed()` application so callers do not block and sleeping
+   *       auto-feed threads are not reset prematurely.
+   * @return ErrorCode 操作结果 / Operation result.
+   */
   ErrorCode SetConfig(const Configuration& config) override;
 
   ErrorCode Feed() override;
@@ -36,7 +46,28 @@ class CH32Watchdog : public Watchdog
   ErrorCode Stop() override;
 
  private:
-  uint32_t lsi_hz_;  ///< LSI 频率 / LSI frequency (Hz)
+  struct PendingConfig
+  {
+    uint32_t timeout_ms = 0U;
+    uint32_t feed_ms = 0U;
+    uint16_t reload = 0U;
+    uint8_t prescaler = 0U;
+  };
+
+  enum class SyncStage : uint8_t
+  {
+    IDLE = 0U,
+    RLR_WRITTEN,
+    WAIT_COMMIT
+  };
+
+  uint32_t lsi_hz_;           ///< LSI 频率 / LSI frequency (Hz)
+  uint8_t active_pr_ = 0U;    ///< 当前生效分频编码 / Active prescaler code
+  uint16_t active_rlr_ = 0U;  ///< 当前生效重载值 / Active reload value
+  PendingConfig target_{};
+  bool config_dirty_ = false;
+  bool started_ = false;
+  SyncStage sync_stage_ = SyncStage::IDLE;
 };
 
 }  // namespace LibXR

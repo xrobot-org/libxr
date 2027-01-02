@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -7,6 +8,8 @@
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_def.hpp"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "hal/adc_types.h"
 #include "libxr_def.hpp"
 #include "soc/soc_caps.h"
@@ -109,15 +112,15 @@ class ESP32ADC
    * @brief 读取指定索引通道的电压值 / Read voltage of the channel at the given index.
    * @param idx 通道索引 / Channel index.
    * @return 换算后的电压值（V） / Converted voltage in volts.
-   * @note `ONESHOT` 与 `CONTINUOUS` 模式均仅限任务/线程上下文调用，禁止在 ISR 中调用
-   *       （`adc_continuous_read()` 在首帧就绪前可能阻塞）；在 ESP32-C3 上，ADC1
-   *       连续 DMA 会持有 `ADC_UNIT_1` 硬件锁，ADC2 ONESHOT 与活跃的 ADC1 连续 DMA
-   *       互斥（并发返回 `0.0f`），且受 ESP-IDF C3 ADC2 硬件勘误限制。 /
-   *       Call from task/thread context only in both `ONESHOT` and `CONTINUOUS` modes,
-   *       never from an ISR (`adc_continuous_read()` can block before the first frame).
-   *       On ESP32-C3, active ADC1 continuous DMA holds the `ADC_UNIT_1` lock, so ADC2
-   *       ONESHOT returns `0.0f` while ADC1 DMA runs and remains subject to ESP-IDF
-   *       C3 ADC2 hardware errata.
+   * @note `ONESHOT` 仅限任务上下文调用（ISR 返回 `0.0f`）；`CONTINUOUS` 模式在任务上
+   *       下文加锁排空帧缓冲（首帧就绪前可能阻塞），在 ISR 中无锁读取最近原子缓存值。
+   *       在 ESP32-C3 上，ADC1 连续 DMA 会持有 `ADC_UNIT_1` 硬件锁，ADC2 ONESHOT 与活跃
+   *       的 ADC1 连续 DMA 互斥（并发返回 `0.0f`），且受 ESP-IDF C3 ADC2 硬件勘误限制。
+   * / `ONESHOT` is task-context only (returns `0.0f` in ISR). In `CONTINUOUS` mode, task
+   *       callers drain frames under a mutex (may block before the first frame), while
+   *       ISR callers read the latest atomically cached voltage lock-free. On ESP32-C3,
+   *       active ADC1 continuous DMA holds the `ADC_UNIT_1` lock, so ADC2 ONESHOT returns
+   *       `0.0f` while ADC1 DMA runs and remains subject to ESP-IDF C3 ADC2 errata.
    */
   float ReadChannel(uint8_t idx);
 
@@ -152,8 +155,10 @@ class ESP32ADC
   Channel* channels_ = nullptr;
   adc_channel_t* channel_ids_ = nullptr;
   uint8_t channel_idx_map_[SOC_ADC_MAX_CHANNEL_NUM] = {};
-  bool* channel_ready_ = nullptr;
-  float* latest_values_ = nullptr;
+  std::atomic<uint32_t> ready_mask_{0U};
+  std::atomic<uint32_t>* latest_voltage_bits_ = nullptr;
+  StaticSemaphore_t instance_mutex_buf_{};
+  SemaphoreHandle_t instance_mutex_ = nullptr;
 
   adc_cali_handle_t cali_handles_[SOC_ADC_MAX_CHANNEL_NUM] = {};
 

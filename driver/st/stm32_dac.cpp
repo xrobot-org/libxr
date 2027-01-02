@@ -1,7 +1,5 @@
 #include "stm32_dac.hpp"
 
-#include <algorithm>
-
 #if defined(HAL_DAC_MODULE_ENABLED)
 
 using namespace LibXR;
@@ -10,6 +8,7 @@ STM32DAC::STM32DAC(DAC_HandleTypeDef* hadc, uint32_t channel, float init_voltage
                    float vref)
     : hdac_(hadc), channel_(channel), vref_(vref)
 {
+  ASSERT(vref_ > 0.0f);
 // NOLINTBEGIN
 #if defined(DAC_ALIGN_12B_R)
   align_ = DAC_ALIGN_12B_R;
@@ -28,7 +27,14 @@ STM32DAC::STM32DAC(DAC_HandleTypeDef* hadc, uint32_t channel, float init_voltage
 
 ErrorCode STM32DAC::Write(float voltage)
 {
-  voltage = std::clamp(voltage, 0.0f, vref_);
+  if (!(voltage > 0.0f))
+  {
+    voltage = 0.0f;
+  }
+  else if (voltage > vref_)
+  {
+    voltage = vref_;
+  }
   return HAL_DAC_SetValue(
              hdac_, channel_, align_,
              static_cast<uint16_t>(voltage / vref_ * static_cast<float>(resolution_))) ==

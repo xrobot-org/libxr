@@ -23,27 +23,6 @@ constexpr uint32_t CH32_I2C_ERROR_FLAGS =
      (I2C_FLAG_TIMEOUT & 0xFFFFu) | (I2C_FLAG_SMBALERT & 0xFFFFu));
 constexpr uint32_t MIN_ASYNC_TIMEOUT_MS = 20U;
 
-class Ch32IrqGuard
-{
- public:
-  Ch32IrqGuard() : irq_state_(libxr_ch32_interrupt_save_and_disable())
-  {
-    std::atomic_signal_fence(std::memory_order_acq_rel);
-  }
-
-  ~Ch32IrqGuard()
-  {
-    std::atomic_signal_fence(std::memory_order_acq_rel);
-    libxr_ch32_interrupt_restore(irq_state_);
-  }
-
-  Ch32IrqGuard(const Ch32IrqGuard&) = delete;
-  Ch32IrqGuard& operator=(const Ch32IrqGuard&) = delete;
-
- private:
-  uint32_t irq_state_;
-};
-
 uint32_t ComputeAsyncTimeoutMs(uint32_t wire_bytes, uint32_t scl_hz)
 {
   const uint64_t rate = (scl_hz == 0U) ? 100000ULL : static_cast<uint64_t>(scl_hz);
@@ -325,8 +304,10 @@ void CH32I2C::ArmAsyncWatchdogLocked(uint32_t transfer_gen, uint32_t timeout_ms)
   watchdog_start_ms_ = ReadNowMs();
   if (watchdog_armed_gen_ == 0U)
   {
-    watchdog_armed_gen_ = transfer_gen;
-    (void)async_timeout_cond_.Start(0U, timeout_ms);
+    if (async_timeout_cond_.Start(0U, timeout_ms) == ErrorCode::OK)
+    {
+      watchdog_armed_gen_ = transfer_gen;
+    }
   }
 }
 
@@ -344,7 +325,8 @@ bool CH32I2C::OnTimeoutCheck(void* arg)
     return true;
   }
   Ch32IrqGuard irq_guard;
-  return self->watchdog_running_gen_ != self->watchdog_armed_gen_;
+  return self->watchdog_running_gen_ == 0U ||
+         self->watchdog_running_gen_ != self->watchdog_armed_gen_;
 }
 
 void CH32I2C::OnTimeoutDone(void* arg, ErrorCode result)
@@ -378,8 +360,16 @@ void CH32I2C::OnTimeoutDone(void* arg, ErrorCode result)
       }
       else
       {
-        self->watchdog_armed_gen_ = self->watchdog_running_gen_;
-        (void)self->async_timeout_cond_.Start(0U, self->watchdog_budget_ms_ - elapsed_ms);
+        const uint32_t rem = self->watchdog_budget_ms_ - elapsed_ms;
+        if (self->async_timeout_cond_.Start(0U, rem) == ErrorCode::OK)
+        {
+          self->watchdog_armed_gen_ = self->watchdog_running_gen_;
+        }
+        else
+        {
+          self->watchdog_timeout_gen_ = self->watchdog_running_gen_;
+          pend_irq = true;
+        }
       }
     }
   }
@@ -506,11 +496,7 @@ ErrorCode CH32I2C::StartAsyncTransfer(uint16_t slave_addr, ConstRawData tx_prefi
                                       ConstRawData tx_data, RawData rx_data, bool read,
                                       Callback callback, bool in_isr)
 {
-  // StartAsyncTransfer settles residual STOP->BUSY briefly before arming START
-  // so fast callback reentry does not false-fail BUSY after async STOP.
-  constexpr uint32_t BUSY_SETTLE_TASK_US = 2000U;
-  constexpr uint32_t BUSY_SETTLE_ISR_US = 100U;
-
+  UNUSED(in_isr);
   if (tx_prefix.size_ > UINT16_MAX || tx_data.size_ > UINT16_MAX ||
       tx_data.size_ > (UINT16_MAX - tx_prefix.size_) || rx_data.size_ > UINT16_MAX)
   {
@@ -521,11 +507,17 @@ ErrorCode CH32I2C::StartAsyncTransfer(uint16_t slave_addr, ConstRawData tx_prefi
   {
     return ErrorCode::BUSY;
   }
-
   if (I2C_GetFlagStatus(instance_, I2C_FLAG_BUSY) != RESET)
   {
-    if (!WaitFlag(I2C_FLAG_BUSY, RESET,
-                  in_isr ? BUSY_SETTLE_ISR_US : BUSY_SETTLE_TASK_US))
+    // Wait briefly only for our own in-flight CTLR1.STOP tail (2..15 us); return BUSY
+    // immediately when BUSY is set without STOP (external master or stuck bus).
+    if ((instance_->CTLR1 & I2C_CTLR1_STOP) == 0U)
+    {
+      return ErrorCode::BUSY;
+    }
+    constexpr uint32_t STOP_TAIL_TIMEOUT_US = 50U;
+    if (!WaitFlag(I2C_FLAG_BUSY, RESET, STOP_TAIL_TIMEOUT_US) ||
+        (instance_->CTLR1 & I2C_CTLR1_STOP) != 0U)
     {
       return ErrorCode::BUSY;
     }
@@ -533,7 +525,8 @@ ErrorCode CH32I2C::StartAsyncTransfer(uint16_t slave_addr, ConstRawData tx_prefi
 
   {
     Ch32IrqGuard irq_guard;
-    if (recovering_ || Busy())
+    if (recovering_ || Busy() || (instance_->CTLR1 & I2C_CTLR1_STOP) != 0U ||
+        I2C_GetFlagStatus(instance_, I2C_FLAG_BUSY) != RESET)
     {
       return ErrorCode::BUSY;
     }
@@ -791,25 +784,6 @@ void CH32I2C::ServiceInterrupt(bool from_event)
           notification = completion_;
           finished = true;
           result = (last_err_ != ErrorCode::OK) ? last_err_ : ErrorCode::FAILED;
-          RecoverAfterImmediateFailure(true);
-          return;
-        }
-
-        bool timed_out = false;
-        {
-          Ch32IrqGuard irq_guard;
-          if (watchdog_timeout_gen_ != 0U &&
-              watchdog_timeout_gen_ == watchdog_running_gen_)
-          {
-            DisarmAsyncWatchdogLocked();
-            timed_out = true;
-          }
-        }
-        if (timed_out)
-        {
-          notification = completion_;
-          finished = true;
-          result = ErrorCode::TIMEOUT;
           RecoverAfterImmediateFailure(true);
           return;
         }
@@ -1205,7 +1179,31 @@ void CH32I2C::ServiceInterrupt(bool from_event)
             break;
         }
 
-        if (!finished || result != ErrorCode::OK)
+        // Check watchdog timeout only after switch() so confirmed hardware
+        // completions take precedence with zero duplicated flag logic.
+        if (!finished)
+        {
+          bool timed_out = false;
+          {
+            Ch32IrqGuard irq_guard;
+            if (watchdog_timeout_gen_ != 0U &&
+                watchdog_timeout_gen_ == watchdog_running_gen_)
+            {
+              DisarmAsyncWatchdogLocked();
+              timed_out = true;
+            }
+          }
+          if (timed_out)
+          {
+            notification = completion_;
+            finished = true;
+            result = ErrorCode::TIMEOUT;
+            RecoverAfterImmediateFailure(true);
+          }
+          return;
+        }
+
+        if (result != ErrorCode::OK)
         {
           return;
         }

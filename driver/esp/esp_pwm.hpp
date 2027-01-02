@@ -46,7 +46,7 @@ class ESP32PWM : public PWM
 
   ErrorCode SetDutyCycle(float value) override
   {
-    if (value < 0.0f)
+    if (!(value > 0.0f))
     {
       value = 0.0f;
     }

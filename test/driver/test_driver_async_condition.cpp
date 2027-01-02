@@ -9,6 +9,7 @@
 
 #include "driver_async_condition.hpp"
 #include "test_assert.hpp"
+#include "watchdog.hpp"
 
 namespace
 {
@@ -195,6 +196,24 @@ void TestStartRacesTheTick()
   ticker.join();
   TEST_ASSERT(probe.timeouts.load() == STARTS && busy > 0U);
 }
+void TestWatchdogAutoFeedAtomic()
+{
+  struct ProbeWatchdog : public LibXR::Watchdog
+  {
+    uint32_t feeds = 0U;
+    ErrorCode SetConfig(const Configuration&) override { return ErrorCode::OK; }
+    ErrorCode Feed() override { return (++feeds, ErrorCode::OK); }
+    ErrorCode Start() override { return ErrorCode::OK; }
+    ErrorCode Stop() override { return ErrorCode::OK; }
+  } wdg;
+  static_assert(sizeof(wdg.auto_feed_) == 4U && sizeof(wdg.auto_feed_interval_ms) == 4U);
+  LibXR::Watchdog::TaskFun(&wdg);
+  wdg.auto_feed_.store(1U, std::memory_order_release);
+  LibXR::Watchdog::TaskFun(&wdg);
+  wdg.auto_feed_.store(0U, std::memory_order_release);
+  LibXR::Watchdog::TaskFun(&wdg);
+  TEST_ASSERT(wdg.feeds == 1U);
+}
 }  // namespace
 
 void test_driver_async_condition()
@@ -204,4 +223,5 @@ void test_driver_async_condition()
   TestDoneChainsTheNextCondition();
   TestCoarseTickBounds();
   TestStartRacesTheTick();
+  TestWatchdogAutoFeedAtomic();
 }

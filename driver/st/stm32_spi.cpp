@@ -72,6 +72,75 @@ stm32_spi_id_t STM32_SPI_GetID(SPI_TypeDef* addr)
 
 namespace
 {
+constexpr IRQn_Type SPI_IRQ_MAP[STM32_SPI_NUMBER] = {
+#ifdef SPI1
+#if defined(SPI1_IRQn)
+    SPI1_IRQn,
+#else
+    NonMaskableInt_IRQn,
+#endif
+#endif
+#ifdef SPI2
+#if defined(SPI2_IRQn)
+    SPI2_IRQn,
+#elif defined(SPI2_3_IRQn)
+    SPI2_3_IRQn,
+#else
+    NonMaskableInt_IRQn,
+#endif
+#endif
+#ifdef SPI3
+#if defined(SPI3_IRQn)
+    SPI3_IRQn,
+#elif defined(SPI2_3_IRQn)
+    SPI2_3_IRQn,
+#else
+    NonMaskableInt_IRQn,
+#endif
+#endif
+#ifdef SPI4
+#if defined(SPI4_IRQn)
+    SPI4_IRQn,
+#else
+    NonMaskableInt_IRQn,
+#endif
+#endif
+#ifdef SPI5
+#if defined(SPI5_IRQn)
+    SPI5_IRQn,
+#else
+    NonMaskableInt_IRQn,
+#endif
+#endif
+#ifdef SPI6
+#if defined(SPI6_IRQn)
+    SPI6_IRQn,
+#else
+    NonMaskableInt_IRQn,
+#endif
+#endif
+#ifdef SPI7
+#if defined(SPI7_IRQn)
+    SPI7_IRQn,
+#else
+    NonMaskableInt_IRQn,
+#endif
+#endif
+#ifdef SPI8
+#if defined(SPI8_IRQn)
+    SPI8_IRQn,
+#else
+    NonMaskableInt_IRQn,
+#endif
+#endif
+};
+
+#if defined(SPI_IT_EOT)
+constexpr bool SPI_DMA_NEEDS_IRQ = true;
+#else
+constexpr bool SPI_DMA_NEEDS_IRQ = false;
+#endif
+
 #if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
 constexpr bool IsCacheAlignedSpan(RawData buf)
 {
@@ -563,8 +632,15 @@ ErrorCode STM32SPI::StartTransfer(RawData read_data, ConstRawData write_data, bo
   // Follow size > dma_enable_min_size_ uniformly across task and ISR contexts.
   // Route transfers above threshold through _IT only when required DMA handles are absent
   // so 2-line RX DMA never touches a null hdmatx.
-  const bool use_dma = (size > dma_enable_min_size_) && has_dma;
-  const bool use_it = !use_dma && (size > dma_enable_min_size_);
+  const bool above_threshold = (size > dma_enable_min_size_);
+  const bool use_dma = above_threshold && has_dma;
+  const bool use_it = !use_dma && above_threshold;
+  if (use_it || (use_dma && SPI_DMA_NEEDS_IRQ))
+  {
+    const IRQn_Type spi_irqn =
+        (id_ < STM32_SPI_NUMBER) ? SPI_IRQ_MAP[id_] : NonMaskableInt_IRQn;
+    REQUIRE(spi_irqn != NonMaskableInt_IRQn && NVIC_GetEnableIRQ(spi_irqn) != 0U);
+  }
   if (use_dma && write)
   {
     STM32_CleanDCacheByAddr(tx.addr_, size);

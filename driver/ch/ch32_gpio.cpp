@@ -143,12 +143,14 @@ CH32GPIO::CH32GPIO(GPIO_TypeDef* port, uint16_t pin, GPIO::Direction direction,
 
 ErrorCode CH32GPIO::EnableInterrupt()
 {
+  Ch32IrqGuard irq_guard;
   EXTI->INTENR |= static_cast<uint32_t>(pin_);
   return ErrorCode::OK;
 }
 
 ErrorCode CH32GPIO::DisableInterrupt()
 {
+  Ch32IrqGuard irq_guard;
   EXTI->INTENR &= ~static_cast<uint32_t>(pin_);
   return ErrorCode::OK;
 }
@@ -238,14 +240,17 @@ void CH32GPIO::ConfigureEXTI(EXTITrigger_TypeDef trigger)
 
   ASSERT(port_source != 0xFF);
 
-  RCC_APB2PeriphClockCmd(RCC_APB2Periph_AFIO, ENABLE);
-  GPIO_EXTILineConfig(port_source, pin_source);
+  {
+    Ch32IrqGuard irq_guard;
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_AFIO, ENABLE);
+    GPIO_EXTILineConfig(port_source, pin_source);
 
-  exti.EXTI_Line = 1 << pin_source;
-  exti.EXTI_Mode = EXTI_Mode_Interrupt;
-  exti.EXTI_Trigger = trigger;
-  exti.EXTI_LineCmd = ENABLE;
-  EXTI_Init(&exti);
+    exti.EXTI_Line = 1 << pin_source;
+    exti.EXTI_Mode = EXTI_Mode_Interrupt;
+    exti.EXTI_Trigger = trigger;
+    exti.EXTI_LineCmd = ENABLE;
+    EXTI_Init(&exti);
+  }
 
   if (irq_priority_.has_value())
   {
