@@ -38,16 +38,16 @@ namespace LibXR
  * @class HPMI2C
  * @brief HPM SDK I2C 主机驱动 / HPM SDK based I2C master driver.
  * @note 默认 7-bit 寻址，可通过 `SetAddressMode()` 切换 10-bit；启用 DMA 时通过
- *       `dma_mgr` (`CONFIG_DMA_MGR=1`) 异步传输，否则或超暂存区的多段写回退 FIFO
- *       IRQ；在途看门狗使用 `DriverAsyncCondition`（裸机需先注册节拍源）；缺少
- *       `HPMSOC_HAS_HPMSDK_I2C` / `hpm_i2c_drv.h` 时事务返回 `NOT_SUPPORT`；可强定义
- *       `libxr_hpm_i2c_wait_relax_hook()` 替换默认 `nop` 忙等让出。
+ *       `dma_mgr` (`CONFIG_DMA_MGR=1`) 异步传输，无 DMA 时使用 FIFO 中断，多段写可在
+ *       暂存区内拼接后使用 DMA，暂存区不足时回退到 FIFO 中断；在途看门狗使用
+ *       `DriverAsyncCondition`（裸机需先注册节拍源）；缺少 `HPMSOC_HAS_HPMSDK_I2C` /
+ *       `hpm_i2c_drv.h` 时事务返回 `NOT_SUPPORT`。
  *       Starts in 7-bit mode (`SetAddressMode()` switches to 10-bit). Uses `dma_mgr`
- *       (`CONFIG_DMA_MGR=1`) when enabled, falling back to FIFO IRQ when disabled or
- *       when multi-segment writes exceed staging. In-flight watchdog uses
- *       `DriverAsyncCondition` (bare-metal must register tick source first). Returns
- *       `NOT_SUPPORT` if SDK I2C support is absent. Projects may override
- *       `libxr_hpm_i2c_wait_relax_hook()` to customize busy-wait yielding.
+ *       (`CONFIG_DMA_MGR=1`) when enabled, FIFO IRQ when DMA is disabled, or stages
+ *       multi-segment writes into the staging buffer before falling back to FIFO IRQ
+ *       when the buffer is too small. In-flight watchdog uses `DriverAsyncCondition`
+ *       (bare-metal must register tick source first). Returns `NOT_SUPPORT` if SDK
+ *       I2C support is absent.
  */
 class HPMI2C final : public I2C
 {
@@ -59,37 +59,6 @@ class HPMI2C final : public I2C
     ADDR_10BIT  ///< 10-bit 从地址 / 10-bit slave addressing.
   };
 
-  /// HPM 主机顺序事务分段类型 / HPM master sequential transfer frame type.
-  enum class SequenceFrame : uint8_t
-  {
-    FIRST,  ///< 带 START 和地址阶段 / Includes START and address phase.
-    NEXT,   ///< 中间段，不带 START/STOP / Middle frame without START/STOP.
-    LAST    ///< 末段，带 STOP / Final frame with STOP.
-  };
-
-  /// HPM 主机扩展事务标志 / HPM master extended transfer flags.
-  enum class TransferFlag : uint16_t
-  {
-    NONE = 0,
-#if LIBXR_HPM_I2C_SUPPORTED
-    READ = I2C_RD,
-    ADDR_10BIT = I2C_ADDR_10BIT,
-    NO_START = I2C_NO_START,
-    NO_ADDRESS = I2C_NO_ADDRESS,
-    NO_READ_ACK = I2C_NO_READ_ACK,
-    NO_STOP = I2C_NO_STOP,
-    WRITE_CHECK_ACK = I2C_WRITE_CHECK_ACK
-#else
-    READ = 0x0001U,
-    ADDR_10BIT = 0x0002U,
-    NO_START = 0x0004U,
-    NO_ADDRESS = 0x0008U,
-    NO_READ_ACK = 0x0010U,
-    NO_STOP = 0x0020U,
-    WRITE_CHECK_ACK = 0x0040U
-#endif
-  };
-
   /// HPM I2C 后台事务类型 / HPM I2C asynchronous transfer kind.
   enum class AsyncTransferKind : uint8_t
   {
@@ -98,22 +67,6 @@ class HPMI2C final : public I2C
     WRITE,
     WRITE_READ
   };
-
-  /// HPM I2C 忙等超时策略（微秒，均须非零）/ HPM I2C busy-wait timeout policy (us,
-  /// non-zero).
-  struct WaitPolicy
-  {
-    uint64_t addr_hit_timeout_us;  ///< 地址命中超时 / Address hit timeout (us).
-    uint64_t stop_timeout_us;      ///< STOP 完成超时 / STOP completion timeout (us).
-    uint64_t bus_idle_timeout_us;  ///< 总线空闲超时 / Bus idle timeout (us).
-    uint64_t transfer_timeout_us;  ///< 传输阶段超时 / Transfer stage timeout (us).
-  };
-
-  /// 返回默认忙等超时策略 / Return the default HPM I2C wait policy.
-  static constexpr WaitPolicy DefaultWaitPolicy()
-  {
-    return {500ULL, 1000ULL, 1000ULL, 500000ULL};
-  }
 
   /**
    * @brief 构造 HPM I2C 主机对象 / Construct an HPM I2C master object.
@@ -144,78 +97,8 @@ class HPMI2C final : public I2C
    */
   ErrorCode SetAddressMode(AddressMode mode);
 
-  /// 设置手动阶段与总线恢复的忙等超时策略（字段须非零；常规异步看门狗按线上传输时间
-  /// 向上取整 + 20 ms 计算）/ Set manual-phase and recovery wait policy (all fields
-  /// nonzero; normal async watchdog uses rounded wire time + 20 ms).
-  ErrorCode SetWaitPolicy(WaitPolicy policy);
-
-  /// 获取忙等超时策略 / Get current busy-wait timeout policy.
-  WaitPolicy GetWaitPolicy() const { return wait_policy_; }
-
   /// 获取当前寻址模式 / Get current master addressing mode.
   AddressMode GetAddressMode() const { return address_mode_; }
-
-  /**
-   * @brief 执行顺序写分段 / Execute one sequential write frame.
-   * @param slave_addr 从机地址（不含 R/W）/ Slave address (without R/W bit).
-   * @param write_data 本段写出数据（非空）/ Payload for this frame (size > 0).
-   * @param frame 分段类型 / Frame type.
-   * @param check_ack 是否逐字节检查 ACK / Check slave ACK per byte.
-   * @param callback 完成回调 / Completion callback.
-   * @param in_isr 是否处于 ISR 上下文（仅透传给回调）/
-   *               ISR-context flag (only forwarded to `callback`).
-   * @note 在调用期间同步执行手动传输；接纳后在返回 `OK` 前调用完成回调。 /
-   *       Runs the manual transfer synchronously during the call; once admitted,
-   *       invokes `callback` before returning `OK`.
-   */
-  ErrorCode SequenceWrite(uint16_t slave_addr, ConstRawData write_data,
-                          SequenceFrame frame, bool check_ack, Callback callback,
-                          bool in_isr = false);
-
-  /**
-   * @brief 执行顺序读分段 / Execute one sequential read frame.
-   * @param slave_addr 从机地址（不含 R/W）/ Slave address (without R/W bit).
-   * @param read_data 本段读入缓冲区（非空）/ Destination buffer (size > 0).
-   * @param frame 分段类型 / Frame type.
-   * @param callback 完成回调 / Completion callback.
-   * @param in_isr 是否处于 ISR 上下文（仅透传给回调）/
-   *               ISR-context flag (only forwarded to `callback`).
-   * @note 在调用期间同步执行手动传输；接纳后在返回 `OK` 前调用完成回调。 /
-   *       Runs the manual transfer synchronously during the call; once admitted,
-   *       invokes `callback` before returning `OK`.
-   */
-  ErrorCode SequenceRead(uint16_t slave_addr, RawData read_data, SequenceFrame frame,
-                         Callback callback, bool in_isr = false);
-
-  /**
-   * @brief 执行扩展标志主机事务 / Execute one master transfer with extended SDK flags.
-   * @param slave_addr 从机地址（不含 R/W）/ Slave address (without R/W bit).
-   * @param data 数据缓冲区 / Data buffer.
-   * @param flags HPM 扩展事务标志 / HPM extended transfer flags.
-   * @param callback 完成回调 / Completion callback.
-   * @param in_isr 是否处于 ISR 上下文（仅透传给回调）/
-   *               ISR-context flag (only forwarded to `callback`).
-   * @note 在调用期间同步执行手动传输；接纳后在返回 `OK` 前调用完成回调。 /
-   *       Runs the manual transfer synchronously during the call; once admitted,
-   *       invokes `callback` before returning `OK`.
-   */
-  ErrorCode TransferWithFlags(uint16_t slave_addr, RawData data, uint16_t flags,
-                              Callback callback, bool in_isr = false);
-
-  /**
-   * @brief 执行扩展标志主机写事务 / Execute one master write with extended SDK flags.
-   * @param slave_addr 从机地址（不含 R/W）/ Slave address (without R/W bit).
-   * @param data 写出数据缓冲区 / Data buffer to transmit.
-   * @param flags HPM 扩展事务标志（忽略 READ 位）/ Extended flags (READ bit ignored).
-   * @param callback 完成回调 / Completion callback.
-   * @param in_isr 是否处于 ISR 上下文（仅透传给回调）/
-   *               ISR-context flag (only forwarded to `callback`).
-   * @note 在调用期间同步执行手动传输；接纳后在返回 `OK` 前调用完成回调。 /
-   *       Runs the manual transfer synchronously during the call; once admitted,
-   *       invokes `callback` before returning `OK`.
-   */
-  ErrorCode TransferWithFlags(uint16_t slave_addr, ConstRawData data, uint16_t flags,
-                              Callback callback, bool in_isr = false);
 
   /** @copydoc LibXR::I2C::Read */
   ErrorCode Read(uint16_t slave_addr, RawData read_data, Callback callback,
@@ -256,10 +139,13 @@ class HPMI2C final : public I2C
     bool write_phase = false;
     bool use_dma = false;
     std::atomic<hpm_stat_t> final_status{status_success};  ///< 最终状态 / Final status.
-    std::atomic<uint32_t> should_recover{0U};              ///< 恢复标志 / Recovery flag.
-    std::atomic<uint32_t> dma_done{0U};   ///< DMA 完成标志 / DMA done flag.
-    std::atomic<uint32_t> cmpl_done{0U};  ///< I2C 完成标志 / I2C done flag.
+    std::atomic<uint32_t> state_flags{
+        0U};  ///< 状态位掩码（恢复/DMA完成/I2C完成） / State bitmask.
   };
+
+  static constexpr uint32_t STATE_SHOULD_RECOVER = 1U << 0;
+  static constexpr uint32_t STATE_DMA_DONE = 1U << 1;
+  static constexpr uint32_t STATE_CMPL_DONE = 1U << 2;
 
   /// 异步 DMA/I2C 完成状态机 / Async DMA/I2C completion state helper.
   struct AsyncCompletionStateMachine
@@ -283,21 +169,8 @@ class HPMI2C final : public I2C
   static ErrorCode ResolveMode(uint32_t clock_speed, i2c_mode_t& mode);
 #endif
   static ErrorCode ConvertDmaStatus(hpm_stat_t status);
-#if LIBXR_HPM_I2C_SUPPORTED
-  static i2c_seq_transfer_opt_t ConvertSequenceFrame(SequenceFrame frame);
-#endif
-  uint16_t BuildTransferFlags(uint16_t flags) const;
   static uint16_t GetMaxSlaveAddress(AddressMode mode);
   ErrorCode ValidateSlaveAddress(uint16_t slave_addr) const;
-  ErrorCode ValidateTransferArgs(uint16_t slave_addr, RawData data,
-                                 bool allow_zero_size) const;
-  ErrorCode ValidateTransferArgs(uint16_t slave_addr, ConstRawData data,
-                                 bool allow_zero_size) const;
-  ErrorCode DoSequenceWrite(uint16_t slave_addr, ConstRawData write_data,
-                            SequenceFrame frame, bool check_ack);
-  ErrorCode DoSequenceRead(uint16_t slave_addr, RawData read_data, SequenceFrame frame);
-  ErrorCode DoTransferWithFlags(uint16_t slave_addr, RawData data, uint16_t flags);
-  hpm_stat_t DoManualTransferWithFlags(uint16_t slave_addr, RawData data, uint16_t flags);
   static uint32_t ToSystemAddress(const void* addr);
   ErrorCode StartAsyncReadDma(void* dst, uint32_t size);
   ErrorCode StartAsyncWriteDma(const void* src, uint32_t size);
@@ -367,8 +240,7 @@ class HPMI2C final : public I2C
   clock_name_t clock_;            ///< I2C 源时钟名称 / I2C source clock name.
   uint32_t irq_priority_ = 1U;    ///< PLIC 中断优先级 / PLIC interrupt priority.
   uint32_t source_clock_hz_ = 0;  ///< 缓存源时钟频率 / Cached source clock frequency.
-  Configuration current_config_{100000};          ///< 最近成功配置 / Last valid config.
-  WaitPolicy wait_policy_ = DefaultWaitPolicy();  ///< 忙等超时策略 / Wait policy.
+  Configuration current_config_{100000};  ///< 最近成功配置 / Last valid config.
   AddressMode address_mode_ = AddressMode::ADDR_7BIT;  ///< 寻址模式 / Addressing mode.
   bool configured_ = false;                            ///< 已配置标志 / Configured flag.
   std::atomic<uint32_t> async_busy_{0U};               ///< 后台活动标志 / Async active.

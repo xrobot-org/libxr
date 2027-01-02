@@ -1,7 +1,8 @@
 #include "mspm0_pwm.hpp"
 
-#include <atomic>
 #include <cstdint>
+
+#include "mspm0_interrupt_guard.hpp"
 
 using namespace LibXR;
 
@@ -29,28 +30,6 @@ struct TimerClockCacheEntry
 };
 
 constinit TimerClockCacheEntry timer_clock_cache[MAX_CACHED_TIMERS];
-
-class PrimaskGuard
-{
- public:
-  PrimaskGuard() : primask_(__get_PRIMASK())
-  {
-    __disable_irq();
-    std::atomic_signal_fence(std::memory_order_acq_rel);
-  }
-
-  ~PrimaskGuard()
-  {
-    std::atomic_signal_fence(std::memory_order_acq_rel);
-    __set_PRIMASK(primask_);
-  }
-
-  PrimaskGuard(const PrimaskGuard&) = delete;
-  PrimaskGuard& operator=(const PrimaskGuard&) = delete;
-
- private:
-  uint32_t primask_;
-};
 
 uint32_t LookupTimerSourceClockLocked(GPTIMER_Regs* timer)
 {
@@ -109,9 +88,11 @@ MSPM0PWM::MSPM0PWM(MSPM0PWM::Resources res)
 {
   ASSERT(timer_ != nullptr);
   ASSERT(clock_freq_ > 0);
+  ASSERT(static_cast<uint32_t>(channel_) < 4U);
   CacheRecordResult record_result = CacheRecordResult::OK;
   {
     PrimaskGuard guard;
+    timer_->COMMONREGS.CCPD &= ~(1U << static_cast<uint32_t>(channel_));
     record_result = RecordTimerSourceClockLocked(timer_, clock_freq_, 0U);
   }
   ASSERT(record_result == CacheRecordResult::OK);
@@ -265,12 +246,19 @@ ErrorCode MSPM0PWM::SetConfig(Configuration config)
 
 ErrorCode MSPM0PWM::Enable()
 {
+  PrimaskGuard guard;
+  timer_->COMMONREGS.CCPD |= (1U << static_cast<uint32_t>(channel_));
   DL_Timer_startCounter(timer_);
   return ErrorCode::OK;
 }
 
 ErrorCode MSPM0PWM::Disable()
 {
-  DL_Timer_stopCounter(timer_);
+  PrimaskGuard guard;
+  timer_->COMMONREGS.CCPD &= ~(1U << static_cast<uint32_t>(channel_));
+  if ((timer_->COMMONREGS.CCPD & 0xFU) == 0U)
+  {
+    DL_Timer_stopCounter(timer_);
+  }
   return ErrorCode::OK;
 }
