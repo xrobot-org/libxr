@@ -3,6 +3,7 @@
 #include <emscripten.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "libxr_assert.hpp"
@@ -30,9 +31,10 @@ extern "C"
   // 接收 JavaScript 提供的输入字符串 / Receive an input string from JavaScript.
   void receive_input(const char* js_input)
   {
-    if (LibXR::STDIO::read_ && LibXR::STDIO::read_->Readable())
+    if (auto* read = LibXR::STDIO::read_.load(std::memory_order_acquire);
+        read != nullptr && read->Readable())
     {
-      auto queue = LibXR::STDIO::read_->GetReadQueue(false);
+      auto queue = read->GetReadQueue(false);
       const size_t size = strlen(js_input);
       const size_t accepted = std::min(size, queue.EmptySize());
       if (accepted != 0U)
@@ -97,11 +99,12 @@ void LibXR::PlatformInit()
         });
   };
 
-  LibXR::STDIO::write_ = new LibXR::WritePort(32, WEBASM_STDIO_QUEUE_BYTES);
+  auto* stdio_write = new LibXR::WritePort(32, WEBASM_STDIO_QUEUE_BYTES);
+  *stdio_write = write_fun;
+  LibXR::STDIO::write_.store(stdio_write, std::memory_order_release);
 
-  *LibXR::STDIO::write_ = write_fun;
-
-  LibXR::STDIO::read_ = new LibXR::ReadPort(WEBASM_STDIO_QUEUE_BYTES);
+  LibXR::STDIO::read_.store(new LibXR::ReadPort(WEBASM_STDIO_QUEUE_BYTES),
+                            std::memory_order_release);
 }
 
 void LibXR::Timer::RefreshTimerInIdle()

@@ -54,10 +54,8 @@ std::string ReadPipeText(LibXR::Pipe& pipe)
 void test_logger()
 {
   LibXR::Pipe output(2048);
-  auto* old_write = LibXR::STDIO::write_;
-  auto* old_stream = LibXR::STDIO::write_stream_;
-  LibXR::STDIO::write_ = &output.GetWritePort();
-  LibXR::STDIO::write_stream_ = nullptr;
+  LibXR::WritePort* old_write = LibXR::STDIO::write_.load(std::memory_order_acquire);
+  LibXR::STDIO::write_.store(&output.GetWritePort(), std::memory_order_release);
 
   {
     constexpr uint32_t THREADS = 4U;
@@ -92,8 +90,7 @@ void test_logger()
   LibXR::Logger::Publish<"plain literal">(LibXR::LogLevel::XR_LOG_LEVEL_ERROR,
                                           "logger_test.cpp", 125);
   const auto text = ReadPipeText(output);
-  LibXR::STDIO::write_ = old_write;
-  LibXR::STDIO::write_stream_ = old_stream;
+  LibXR::STDIO::write_.store(old_write, std::memory_order_release);
 
   TEST_ASSERT(
       text.find(

@@ -161,16 +161,16 @@ class Terminal
    * @param read_port 读端口，默认标准输入 / Read port; defaults to standard input.
    * @param write_port 写端口，默认标准输出 / Write port; defaults to standard output.
    * @param mode 换行模式，默认 CRLF / Line ending mode; defaults to CRLF.
-   * @pre 绑定 `STDIO::write_` 时若在任务上下文中将通过 `write_mutex_` 同步发布；在
-   *      调度启动前（如 ThreadX
-   * `tx_application_define()`）不可阻塞加锁时则回退为无锁绑定。 When binding
-   * `STDIO::write_`, publication synchronizes under `write_mutex_` in thread/task context
-   * and falls back without blocking during pre-scheduler initialization (e.g., ThreadX
-   * `tx_application_define()`).
+   * @pre 若 `write_port` 与构造时的 `STDIO::write_` 相同，则复用全局写互斥锁；否则分配
+   *      并独占私有互斥锁，在析构时释放。
+   *      Reuses the global write mutex when `write_port` matches `STDIO::write_` at
+   *      construction time; otherwise allocates and owns a private mutex freed on
+   *      destruction.
    * @note 构造时分配存储 / Allocates storage during construction.
    */
   Terminal(LibXR::RamFS& ramfs, RamFS::Dir* current_dir = nullptr,
-           ReadPort* read_port = STDIO::read_, WritePort* write_port = STDIO::write_,
+           ReadPort* read_port = STDIO::read_.load(std::memory_order_acquire),
+           WritePort* write_port = STDIO::write_.load(std::memory_order_acquire),
            Mode mode = Mode::CRLF)
       : read_state_(ReadState::READY),
         read_cb_(Callback<ErrorCode>::Create(&OnReadComplete, this)),
@@ -187,53 +187,37 @@ class Terminal
     ASSERT(read_port->Readable());
     ASSERT(write_port->Writable());
 
-    if (write_port == STDIO::write_)
+    if (write_port == STDIO::write_.load(std::memory_order_acquire))
     {
       write_mutex_ = STDIO::EnsureWriteMutex();
-      const bool locked = (write_mutex_->Lock() == ErrorCode::OK);
-      STDIO::write_stream_ = &write_stream_;
-      bound_stdio_ = true;
-      if (locked)
-      {
-        write_mutex_->Unlock();
-      }
+      owns_write_mutex_ = false;
     }
     else
     {
       write_mutex_ = new LibXR::Mutex();
+      owns_write_mutex_ = true;
     }
   }
 
   /**
    * @brief 销毁终端 / Destroy the terminal.
    *
-   * 取消挂起读，并在持有写锁且仍绑定时解绑 `STDIO::write_stream_`。
-   * Cancels any pending read and unbinds `STDIO::write_stream_` under the write mutex
-   * when still bound.
+   * 取消挂起读，并仅在持有私有写互斥锁时释放之。
+   * Cancels any pending read and frees `write_mutex_` only when owned privately.
    * @pre 销毁前须停止 `ThreadFun()` / `TaskFun()`，确保没有仍并发访问 `read_state_` 或
-   *      `read_buff_` 的在途读完成过程，且没有外部并发访问本终端或与外部测试重绑
-   *      `STDIO::write_mutex_` 竞争。
+   *      `read_buff_` 的在途读完成过程，且没有外部并发访问本终端。
    *      Stop `ThreadFun()` / `TaskFun()` and ensure no in-flight read completion can
    *      still access `read_state_` or `read_buff_` concurrently, with no concurrent
-   *      terminal access or unsynchronized test rebinding of `STDIO::write_mutex_`,
-   *      before destruction.
+   *      terminal access, before destruction.
    */
   ~Terminal()
   {
     read_req_.Cancel();
-    if (bound_stdio_ && write_mutex_ != nullptr)
+    if (owns_write_mutex_)
     {
-      const bool locked = (write_mutex_->Lock() == ErrorCode::OK);
-      if (STDIO::write_stream_ == &write_stream_)
-      {
-        STDIO::write_stream_ = nullptr;
-        (void)write_stream_.Commit();
-      }
-      if (locked)
-      {
-        write_mutex_->Unlock();
-      }
+      delete write_mutex_;
     }
+    write_mutex_ = nullptr;
   }
 
   /// 读完成方发布、轮询入口读取的状态 / Read completion status used by the polling entry.
@@ -270,8 +254,8 @@ class Terminal
   char linefeed_char_ = '\0';   ///< 上一个换行字符 / Previous line feed character
   bool line_truncated_ =
       false;  ///< 当前输入行丢弃过超长字符 / Characters beyond MAX_LINE_SIZE were dropped
-  bool bound_stdio_ = false;  ///< 构造时是否绑定了全局 STDIO 写流 / Bound global STDIO
-                              ///< write stream at init
+  bool owns_write_mutex_ = false;  ///< 是否独占并在析构时释放 write_mutex_ / Whether
+                                   ///< `write_mutex_` is owned and deleted on dtor
 
   /// 行编辑、显示与历史记录实现 / Line editing, display, and command history.
 #include "display.hpp"

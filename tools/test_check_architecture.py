@@ -323,6 +323,10 @@ class CheckArchitectureTests(unittest.TestCase):
             "int g_\\\nsplit = 0;\n"
             "void f() { g_error_free(); }\n",
         )
+        self.write(
+            "driver/linux/glib_ok.cpp",
+            "void f() { g_error_free(); g_free(nullptr); }\n",
+        )
         self.assertEqual(
             self.keys(),
             {
@@ -331,6 +335,7 @@ class CheckArchitectureTests(unittest.TestCase):
                 ("no-forbidden-naming", "src/core/bad.hpp", "g_global"): 1,
                 ("no-forbidden-naming", "src/core/bad.hpp", "kBadConst"): 1,
                 ("no-forbidden-naming", "src/core/bad.hpp", "kSplitConst"): 1,
+                ("no-forbidden-naming", "test/bad_test.cpp", "g_error_free"): 1,
                 ("no-forbidden-naming", "test/bad_test.cpp", "g_split"): 1,
                 ("no-forbidden-naming", "test/bad_test.cpp", "m_Field"): 1,
                 ("no-forbidden-naming", "test/bad_test.cpp", "m_field"): 1,

@@ -25,13 +25,14 @@ class PID
   /// @brief PID 参数 / PID parameters
   struct Param
   {
-    Scalar k = 1.0;          ///< 全局比例因子 / Global gain
-    Scalar p = 0.0;          ///< 比例项 / Proportional gain
-    Scalar i = 0.0;          ///< 积分项 / Integral gain
-    Scalar d = 0.0;          ///< 微分项 / Derivative gain
-    Scalar i_limit = 0.0;    ///< 积分限幅（0 禁用积分） / Integral limit (0 disables I)
-    Scalar out_limit = 0.0;  ///< 输出限幅 / Output limit
-    bool cycle = false;      ///< 是否处理周期误差 / Whether input is cyclic
+    Scalar k = Scalar(1);  ///< 全局比例因子 / Global gain
+    Scalar p = Scalar(0);  ///< 比例项 / Proportional gain
+    Scalar i = Scalar(0);  ///< 积分项 / Integral gain
+    Scalar d = Scalar(0);  ///< 微分项 / Derivative gain
+    Scalar i_limit =
+        Scalar(0);  ///< 积分限幅（0 禁用积分） / Integral limit (0 disables I)
+    Scalar out_limit = Scalar(0);  ///< 输出限幅 / Output limit
+    bool cycle = false;            ///< 是否处理周期误差 / Whether input is cyclic
   };
 
   /// @brief 构造 PID 控制器并重置状态 / Construct PID controller and reset state
@@ -70,7 +71,7 @@ class PID
     const Scalar output_pd = (e_k * param_.p) - (fb_d_k * param_.d);
 
     // Anti-windup: i_limit == 0 disables I; when saturated, only allow I to unwind
-    if (param_.i > PID_SIGMA && param_.i_limit > PID_SIGMA)
+    if (param_.i > SIGMA && param_.i_limit > SIGMA)
     {
       Scalar i_candidate = i_ + e_k * dt;
 
@@ -80,7 +81,7 @@ class PID
 
         bool accept = true;
 
-        if (param_.out_limit > PID_SIGMA)
+        if (param_.out_limit > SIGMA)
         {
           const Scalar out_before = output_pd + (i_ * param_.i) + feed_forward_;
           const Scalar out_after = output_pd + (i_candidate * param_.i) + feed_forward_;
@@ -115,7 +116,7 @@ class PID
     const Scalar i_out = i_ * param_.i;
 
     Scalar output = output_pd + i_out + feed_forward_;
-    if (std::isfinite(output) && param_.out_limit > PID_SIGMA)
+    if (std::isfinite(output) && param_.out_limit > SIGMA)
     {
       output = std::clamp(output, -param_.out_limit, param_.out_limit);
     }
@@ -151,7 +152,7 @@ class PID
     const Scalar output_pd = (e_k * param_.p) - (fb_d_k * param_.d);
 
     // Anti-windup: i_limit == 0 disables I; when saturated, only allow I to unwind
-    if (param_.i > PID_SIGMA && param_.i_limit > PID_SIGMA)
+    if (param_.i > SIGMA && param_.i_limit > SIGMA)
     {
       Scalar i_candidate = i_ + e_k * dt;
 
@@ -161,7 +162,7 @@ class PID
 
         bool accept = true;
 
-        if (param_.out_limit > PID_SIGMA)
+        if (param_.out_limit > SIGMA)
         {
           const Scalar out_before = output_pd + (i_ * param_.i) + feed_forward_;
           const Scalar out_after = output_pd + (i_candidate * param_.i) + feed_forward_;
@@ -196,7 +197,7 @@ class PID
     const Scalar i_out = i_ * param_.i;
 
     Scalar output = output_pd + i_out + feed_forward_;
-    if (std::isfinite(output) && param_.out_limit > PID_SIGMA)
+    if (std::isfinite(output) && param_.out_limit > SIGMA)
     {
       output = std::clamp(output, -param_.out_limit, param_.out_limit);
     }
@@ -265,13 +266,15 @@ class PID
   Scalar GetFeedForward() const { return feed_forward_; }
 
  private:
-  Param param_;              ///< PID 参数 / PID parameter set
-  Scalar i_ = 0;             ///< 积分状态 / Integral state
-  Scalar last_err_ = 0;      ///< 上次误差 / Last error
-  Scalar last_fb_ = 0;       ///< 上次反馈（未缩放） / Last feedback (raw)
-  Scalar last_der_ = 0;      ///< 上次导数（k 缩放） / Last derivative (scaled by k)
-  Scalar last_out_ = 0;      ///< 上次输出 / Last output
-  Scalar feed_forward_ = 0;  ///< 前馈项 / Feedforward term
+  static constexpr Scalar SIGMA = static_cast<Scalar>(
+      PID_SIGMA);                ///< 当前标量类型下的除零保护阈值 / Epsilon in Scalar.
+  Param param_;                  ///< PID 参数 / PID parameter set
+  Scalar i_ = Scalar(0);         ///< 积分状态 / Integral state
+  Scalar last_err_ = Scalar(0);  ///< 上次误差 / Last error
+  Scalar last_fb_ = Scalar(0);   ///< 上次反馈（未缩放） / Last feedback (raw)
+  Scalar last_der_ = Scalar(0);  ///< 上次导数（k 缩放） / Last derivative (scaled by k)
+  Scalar last_out_ = Scalar(0);  ///< 上次输出 / Last output
+  Scalar feed_forward_ = Scalar(0);  ///< 前馈项 / Feedforward term
 };
 
 }  // namespace LibXR

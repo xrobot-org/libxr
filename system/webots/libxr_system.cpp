@@ -295,11 +295,12 @@ void LibXR::PlatformInit(webots::Robot* robot, uint32_t timer_pri,
 
   (void)LibXR::STDIO::EnsureWriteMutex();
 
-  LibXR::STDIO::write_ = new LibXR::WritePort(32, HOST_STDIO_QUEUE_BYTES);
+  auto* stdio_write = new LibXR::WritePort(32, HOST_STDIO_QUEUE_BYTES);
+  *stdio_write = write_fun;
+  LibXR::STDIO::write_.store(stdio_write, std::memory_order_release);
 
-  *LibXR::STDIO::write_ = write_fun;
-
-  LibXR::STDIO::read_ = new StdioReadPort(HOST_STDIO_QUEUE_BYTES, stdi_space_sem);
+  auto* stdio_read = new StdioReadPort(HOST_STDIO_QUEUE_BYTES, stdi_space_sem);
+  LibXR::STDIO::read_.store(stdio_read, std::memory_order_release);
 
   struct termios tty = {};
   if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &tty) == 0)
@@ -349,11 +350,11 @@ void LibXR::PlatformInit(webots::Robot* robot, uint32_t timer_pri,
       LibXR::max(1LL, std::llround(basic_time_step * 1000000.0 / sim_flow_rate)));
 
   LibXR::Thread stdi_thread, stdo_thread;
-  stdi_thread.Create<LibXR::ReadPort*>(LibXR::STDIO::read_, StdiThread, "STDIO.read_",
-                                       1024, LibXR::Thread::Priority::MEDIUM);
+  stdi_thread.Create<LibXR::ReadPort*>(stdio_read, StdiThread, "STDIO.read_", 1024,
+                                       LibXR::Thread::Priority::MEDIUM);
 
-  stdo_thread.Create<LibXR::WritePort*>(LibXR::STDIO::write_, StdoThread, "STDIO.write_",
-                                        1024, LibXR::Thread::Priority::MEDIUM);
+  stdo_thread.Create<LibXR::WritePort*>(stdio_write, StdoThread, "STDIO.write_", 1024,
+                                        LibXR::Thread::Priority::MEDIUM);
 
   auto webots_timebase_thread_fun = [](void*)
   {

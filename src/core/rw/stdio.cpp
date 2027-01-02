@@ -54,23 +54,20 @@ ErrorCode STDIO::CompiledSink::Write(std::string_view chunk)
 
 LibXR::Mutex* STDIO::EnsureWriteMutex()
 {
-  static_assert(alignof(decltype(write_mutex_)) >=
-                std::atomic_ref<LibXR::Mutex*>::required_alignment);
   auto* const creating =
       reinterpret_cast<LibXR::Mutex*>(static_cast<uintptr_t>(1));  // NOLINT
-  std::atomic_ref<LibXR::Mutex*> mutex_ref(write_mutex_);
 
   for (;;)
   {
-    LibXR::Mutex* mutex = mutex_ref.load(std::memory_order_acquire);
+    LibXR::Mutex* mutex = write_mutex_.load(std::memory_order_acquire);
     if (mutex != nullptr && mutex != creating)
     {
       return mutex;
     }
 
     if (mutex == nullptr &&
-        mutex_ref.compare_exchange_strong(mutex, creating, std::memory_order_acq_rel,
-                                          std::memory_order_acquire))
+        write_mutex_.compare_exchange_strong(mutex, creating, std::memory_order_acq_rel,
+                                             std::memory_order_acquire))
     {
 #if defined(__cpp_exceptions)
       try
@@ -79,13 +76,13 @@ LibXR::Mutex* STDIO::EnsureWriteMutex()
       }
       catch (...)
       {
-        mutex_ref.store(nullptr, std::memory_order_release);
+        write_mutex_.store(nullptr, std::memory_order_release);
         throw;
       }
 #else
       mutex = new LibXR::Mutex();
 #endif
-      mutex_ref.store(mutex, std::memory_order_release);
+      write_mutex_.store(mutex, std::memory_order_release);
       return mutex;
     }
 
@@ -99,7 +96,8 @@ LibXR::Mutex* STDIO::EnsureWriteMutex()
 
 LibXR::Mutex* STDIO::BeginWriteSession()
 {
-  if (!STDIO::write_ || !STDIO::write_->Writable())
+  WritePort* write = write_.load(std::memory_order_acquire);
+  if (write == nullptr || !write->Writable())
   {
     return nullptr;
   }
@@ -113,26 +111,22 @@ LibXR::Mutex* STDIO::BeginWriteSession()
   return mutex;
 }
 
-int STDIO::WriteCompiledToStream(WritePort::Stream& stream, LibXR::Mutex& write_mutex,
-                                 void* context, CompiledWriteFun write_fun)
-{
-  CompiledSink sink(stream);
-  auto ec = write_fun(context, sink);
-  return FinishWriteSession(stream, write_mutex, sink.RetainedSize(), ec);
-}
-
 int STDIO::WriteCompiledSession(LibXR::Mutex& write_mutex, void* context,
                                 CompiledWriteFun write_fun)
 {
   DEV_ASSERT(write_fun != nullptr);
 
-  if (write_stream_ != nullptr)
+  WritePort* write = write_.load(std::memory_order_acquire);
+  if (write == nullptr || !write->Writable())
   {
-    return WriteCompiledToStream(*write_stream_, write_mutex, context, write_fun);
+    write_mutex.Unlock();
+    return -1;
   }
 
-  WritePort::Stream stream(write_);
-  return WriteCompiledToStream(stream, write_mutex, context, write_fun);
+  WritePort::Stream stream(write, {}, false);
+  CompiledSink sink(stream);
+  auto ec = write_fun(context, sink);
+  return FinishWriteSession(stream, write_mutex, sink.RetainedSize(), ec);
 }
 
 int STDIO::FinishWriteSession(WritePort::Stream& stream, LibXR::Mutex& write_mutex,

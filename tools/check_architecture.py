@@ -710,12 +710,21 @@ def tarjan_scc(nodes: set[str], edges: dict[str, set[str]]) -> list[list[str]]:
     return sccs
 
 
+def _is_linux_platform_file(rel_path: str) -> bool:
+    """判断路径是否属于 Linux 宿主平台（允许引用 GLib C API）。
+    Return True if rel_path belongs to the Linux platform (GLib C API scope).
+    """
+    parts = rel_path.split("/")
+    return len(parts) >= 2 and parts[0] in ("driver", "system") and parts[1] == "linux"
+
+
 def _scan_forbidden_naming(
     rel_path: str, raw_code_only: str, findings: list[Finding]
 ) -> None:
     """在合并反斜杠续行后的逻辑行上扫描禁用命名。
     Scan forbidden naming patterns on backslash-continuation-joined logical lines.
     """
+    allow_glib = _is_linux_platform_file(rel_path)
     for lineno, line in join_logical_lines(raw_code_only):
         for m_kcamel in FORBIDDEN_KCAMEL_RE.finditer(line):
             ident = m_kcamel.group(0)
@@ -732,7 +741,7 @@ def _scan_forbidden_naming(
             )
         for m_hung in FORBIDDEN_HUNGARIAN_RE.finditer(line):
             ident = m_hung.group(0)
-            if ident in EXEMPT_VENDOR_HUNGARIAN:
+            if allow_glib and ident in EXEMPT_VENDOR_HUNGARIAN:
                 continue
             findings.append(
                 Finding(

@@ -39,6 +39,21 @@ int main() { return 77; }
 #include "stdio.hpp"
 #include "test_assert.hpp"
 
+namespace LibXR
+{
+struct StdioTestPeer
+{
+  static LibXR::Mutex* LoadMutex() noexcept
+  {
+    return STDIO::write_mutex_.load(std::memory_order_acquire);
+  }
+  static void StoreMutex(LibXR::Mutex* mutex) noexcept
+  {
+    STDIO::write_mutex_.store(mutex, std::memory_order_release);
+  }
+};
+}  // namespace LibXR
+
 namespace LibXR::TestOomHook
 {
 /**
@@ -196,7 +211,7 @@ std::string ReadPipeText(LibXR::Pipe& pipe)
 
 void TestStdioEnsureMutexOomRollback()
 {
-  TEST_ASSERT(LibXR::STDIO::write_mutex_ == nullptr);
+  TEST_ASSERT(LibXR::StdioTestPeer::LoadMutex() == nullptr);
 
   std::atomic<LibXR::Mutex*> waiter_mutex{nullptr};
   std::thread waiter(
@@ -227,11 +242,11 @@ void TestStdioEnsureMutexOomRollback()
   waiter.join();
   LibXR::Mutex* created = waiter_mutex.load(std::memory_order_acquire);
   TEST_ASSERT(created != nullptr);
-  TEST_ASSERT(LibXR::STDIO::write_mutex_ == created);
+  TEST_ASSERT(LibXR::StdioTestPeer::LoadMutex() == created);
   TEST_ASSERT(LibXR::STDIO::EnsureWriteMutex() == created);
 
   delete created;
-  LibXR::STDIO::write_mutex_ = nullptr;
+  LibXR::StdioTestPeer::StoreMutex(nullptr);
 }
 
 void TestLoggerInitOomRollbackInForkedChild(int fail_nth)
@@ -282,8 +297,7 @@ void TestLoggerInitOomRollbackInForkedChild(int fail_nth)
     }
 
     LibXR::Pipe pipe(512);
-    LibXR::STDIO::write_ = &pipe.GetWritePort();
-    LibXR::STDIO::write_stream_ = nullptr;
+    LibXR::STDIO::write_.store(&pipe.GetWritePort(), std::memory_order_release);
     LibXR::Logger::Publish<"oom_recovered_{}">(LibXR::LogLevel::XR_LOG_LEVEL_ERROR,
                                                "logger_oom.cpp", 1U, fail_nth);
     const std::string out = ReadPipeText(pipe);
@@ -350,8 +364,7 @@ void TestLoggerInitOomMultiRetryInForkedChild()
 
     LibXR::Logger::Init();
     LibXR::Pipe pipe(512);
-    LibXR::STDIO::write_ = &pipe.GetWritePort();
-    LibXR::STDIO::write_stream_ = nullptr;
+    LibXR::STDIO::write_.store(&pipe.GetWritePort(), std::memory_order_release);
     LibXR::Logger::Publish<"oom_multi_retry_{}">(LibXR::LogLevel::XR_LOG_LEVEL_ERROR,
                                                  "logger_oom.cpp", 1U, 5);
     const std::string out = ReadPipeText(pipe);

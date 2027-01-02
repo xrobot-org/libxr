@@ -112,4 +112,13 @@ void test_pid()
     TEST_ASSERT(std::isfinite(exp_c) && std::abs(exp_c - double(sp - fb)) > 1.0 &&
                 Near(cyc.Calculate(sp, fb, dt), exp_c) && Near(cyc.LastError(), exp_c));
   }
+
+  {
+    using Pf = LibXR::PID<float>::Param;
+    Pf pf{.k = 1.0f, .p = 2.0f, .i = 0.5f, .d = 0.1f, .i_limit = 1.0f, .out_limit = 5.0f};
+    LibXR::PID<float> pid_f(pf);
+    const float out1 = pid_f.Calculate(1.0f, 0.0f, 0.1f);
+    const float out2 = pid_f.Calculate(1.0f, 0.0f, 10.0f, 0.1f);
+    TEST_ASSERT(std::abs(out1 - 2.05f) < 1e-5f && std::abs(out2 - 1.1f) < 1e-5f);
+  }
 }

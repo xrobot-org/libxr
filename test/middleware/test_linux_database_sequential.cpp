@@ -28,6 +28,29 @@ void TestDatabaseSequentialSaveAndBoundaries()
   }
   TEST_ASSERT(ReopenDatabaseValue(save_path, 0, "seq", true) == 2);
 
+  // 模拟 Save() 写 BACKUP 掉电损坏：MAIN 仍有效，Init() 须保留数据并用 MAIN 重建 BACKUP。
+  // Simulate power loss corrupting BACKUP while MAIN is valid: Init() must keep keys
+  // and rebuild BACKUP from MAIN so a subsequent MAIN failure still recovers.
+  const char* backup_repair_path = tmp.Path("flash_test_seq_backup_repair.bin");
+  {
+    LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash(backup_repair_path, 512, 8, true, true);
+    DatabaseRawSequential db(flash);
+    db.Restore();
+    DatabaseRawSequential::Key<uint32_t> key(db, "keep", 0x12345678U);
+    TEST_ASSERT(key.Set(0xCAFEBABEU) == ErrorCode::OK);
+    // Corrupt BACKUP block only.
+    TEST_ASSERT(flash.Erase(XR_DB_FLASH_SIZE / 2U, 512U) == ErrorCode::OK);
+  }
+  {
+    LinuxBinaryFileFlash<XR_DB_FLASH_SIZE> flash(backup_repair_path, 512, 8, true, true);
+    DatabaseRawSequential db(flash);
+    DatabaseRawSequential::Key<uint32_t> key(db, "keep", 0U);
+    TEST_ASSERT(key.data_ == 0xCAFEBABEU);
+    // Now corrupt MAIN block; repaired BACKUP must recover the key.
+    TEST_ASSERT(flash.Erase(0U, 512U) == ErrorCode::OK);
+  }
+  TEST_ASSERT(ReopenDatabaseValue(backup_repair_path, 0U, "keep", true) == 0xCAFEBABEU);
+
   const char* bound_path = tmp.Path("flash_test_seq_key_name_bounds.bin");
   const std::string max_name(DatabaseRawSequential::MAX_KEY_NAME_LENGTH, 'k');
   const char* utf8 = "\xE4\xB8\xAD\xE6\x96\x87_seq";

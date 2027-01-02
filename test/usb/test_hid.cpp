@@ -284,6 +284,12 @@ void TestInputAndOutput()
                 hw.ep1_in.LastBytes() ==
                     (Bytes{HIDKeyboard::LEFT_SHIFT, 0, 1, 1, 1, 1, 1, 1}));
     InDone(dev, hw.ep1_in);
+    TEST_ASSERT(
+        kbd.PressKey({Key::A, Key::B, Key::C, Key::D, Key::E, Key::F, Key::G, Key::H,
+                      Key::I, Key::J, Key::K, Key::L, Key::M, Key::N, Key::O, Key::P},
+                     HIDKeyboard::RIGHT_CTRL, false) == ErrorCode::OK &&
+        hw.ep1_in.LastBytes() == (Bytes{HIDKeyboard::RIGHT_CTRL, 0, 1, 1, 1, 1, 1, 1}));
+    InDone(dev, hw.ep1_in);
     TEST_ASSERT(kbd.PressKey({Key::Z}) == ErrorCode::OK &&
                 kbd.ReleaseAll() == ErrorCode::OK);
     Drain(dev, hw.ep1_in);
