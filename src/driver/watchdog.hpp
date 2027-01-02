@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #include "libxr_def.hpp"
@@ -84,11 +85,11 @@ class Watchdog
   {
     while (true)
     {
-      if (wdg->auto_feed_)
+      if (wdg->auto_feed_.load(std::memory_order_acquire) != 0U)
       {
         wdg->Feed();
       }
-      LibXR::Thread::Sleep(wdg->auto_feed_interval_ms);
+      LibXR::Thread::Sleep(wdg->auto_feed_interval_ms.load(std::memory_order_acquire));
     }
   }
 
@@ -105,15 +106,16 @@ class Watchdog
    */
   static void TaskFun(Watchdog* wdg)
   {
-    if (wdg->auto_feed_)
+    if (wdg->auto_feed_.load(std::memory_order_acquire) != 0U)
     {
       wdg->Feed();
     }
   }
 
-  uint32_t timeout_ms_ = 3000;            ///< 溢出时间
-  uint32_t auto_feed_interval_ms = 1000;  ///< 自动喂狗间隔
-  bool auto_feed_ = false;                ///< 是否自动喂狗
+  uint32_t timeout_ms_ = 3000;  ///< 溢出时间
+  std::atomic<uint32_t> auto_feed_interval_ms{
+      1000U};  ///< 自动喂狗间隔（毫秒） / Auto-feed interval (ms)
+  std::atomic<uint32_t> auto_feed_{0U};  ///< 是否自动喂狗 / Auto-feed enable flag
 };
 
 }  // namespace LibXR

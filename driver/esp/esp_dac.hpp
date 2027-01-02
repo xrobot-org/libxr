@@ -58,7 +58,7 @@ class ESP32DAC : public DAC
       return ErrorCode::NOT_SUPPORT;
     }
 
-    if (voltage < 0.0f)
+    if (!(voltage > 0.0f))
     {
       voltage = 0.0f;
     }

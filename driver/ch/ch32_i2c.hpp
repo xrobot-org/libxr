@@ -137,6 +137,7 @@ class CH32I2C : public I2C
     IRQ_CHECK = 16U
   };
 
+  // Watchdog timeouts use DriverAsyncCondition.
   enum class AsyncState : uint8_t
   {
     IDLE = 0,

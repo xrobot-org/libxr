@@ -145,7 +145,7 @@ ErrorCode ESP32Watchdog::SetConfig(const Configuration& config)
   }
 
   timeout_ms_ = config.timeout_ms;
-  auto_feed_interval_ms = config.feed_ms;
+  auto_feed_interval_ms.store(config.feed_ms, std::memory_order_release);
 
   ErrorCode ret = InitializeHardware();
   if (ret != ErrorCode::OK)
@@ -188,7 +188,7 @@ ErrorCode ESP32Watchdog::Start()
   wdt_hal_feed(&hal_);
   wdt_hal_write_protect_enable(&hal_);
 
-  auto_feed_ = true;
+  auto_feed_.store(1U, std::memory_order_release);
   started_ = true;
   return ErrorCode::OK;
 }
@@ -204,7 +204,7 @@ ErrorCode ESP32Watchdog::Stop()
   wdt_hal_disable(&hal_);
   wdt_hal_write_protect_enable(&hal_);
 
-  auto_feed_ = false;
+  auto_feed_.store(0U, std::memory_order_release);
   started_ = false;
   return ErrorCode::OK;
 }

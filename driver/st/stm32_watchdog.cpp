@@ -1,5 +1,7 @@
 #include "stm32_watchdog.hpp"
 
+#include <atomic>
+
 #if defined(HAL_IWDG_MODULE_ENABLED)
 
 #include "stm32_primask_guard.hpp"
@@ -75,11 +77,15 @@ ErrorCode STM32Watchdog::SetConfig(const Configuration& config)
     STM32PrimaskGuard guard;
     if (started_)
     {
-      pending_.prescaler = best_pr;
-      pending_.reload = best_rlr;
-      pending_.timeout_ms = config.timeout_ms;
-      pending_.feed_ms = config.feed_ms;
-      ++pending_gen_;
+      target_.prescaler = best_pr;
+      target_.reload = best_rlr;
+      target_.timeout_ms = config.timeout_ms;
+      target_.feed_ms = config.feed_ms;
+      config_dirty_ = true;
+      if (config.feed_ms < auto_feed_interval_ms.load(std::memory_order_relaxed))
+      {
+        auto_feed_interval_ms.store(config.feed_ms, std::memory_order_release);
+      }
       return ErrorCode::OK;
     }
   }
@@ -99,108 +105,74 @@ ErrorCode STM32Watchdog::SetConfig(const Configuration& config)
 #endif
 
   timeout_ms_ = config.timeout_ms;
-  auto_feed_interval_ms = config.feed_ms;
+  auto_feed_interval_ms.store(config.feed_ms, std::memory_order_release);
 
   return ErrorCode::OK;
 }
 
 ErrorCode STM32Watchdog::Feed()
 {
-  const bool sr_busy = (hiwdg_->Instance->SR & IWDG_UPDATE_FLAGS) != 0U;
-
-  if (sync_stage_ != SyncStage::IDLE)
-  {
-    if (HAL_IWDG_Refresh(hiwdg_) != HAL_OK)
-    {
-      return ErrorCode::FAILED;
-    }
-    if (sr_busy)
-    {
-      return ErrorCode::OK;
-    }
-
-    switch (sync_stage_)
-    {
-      case SyncStage::WAIT_RLR:
-        // 本次刷新已在旧 PR 下装载扩大的 RLR；进入写 PR 阶段避免 KR=0x5555 干扰刷新。
-        // This refresh loaded the widened RLR at old_pr; move to writing PR next.
-        sync_stage_ = SyncStage::WRITE_PR;
-        return ErrorCode::OK;
-
-      case SyncStage::WRITE_PR:
-        IWDG_ENABLE_WRITE_ACCESS(hiwdg_);
-        hiwdg_->Instance->PR = syncing_cfg_.prescaler;
-        sync_stage_ = SyncStage::WAIT_COMMIT;
-        return ErrorCode::OK;
-
-      case SyncStage::WAIT_COMMIT:
-      {
-        hiwdg_->Init.Prescaler = syncing_cfg_.prescaler;
-        hiwdg_->Init.Reload = syncing_cfg_.reload;
-        STM32PrimaskGuard guard;
-        timeout_ms_ = syncing_cfg_.timeout_ms;
-        auto_feed_interval_ms = syncing_cfg_.feed_ms;
-        if (applied_gen_ != pending_gen_ && pending_.feed_ms < auto_feed_interval_ms)
-        {
-          auto_feed_interval_ms = pending_.feed_ms;
-        }
-        applied_gen_ = syncing_gen_;
-        sync_stage_ = SyncStage::IDLE;
-        return ErrorCode::OK;
-      }
-
-      default:
-        sync_stage_ = SyncStage::IDLE;
-        return ErrorCode::OK;
-    }
-  }
-
-  PendingConfig snap{};
-  uint32_t snap_gen = 0U;
-  bool has_pending = false;
-  {
-    STM32PrimaskGuard guard;
-    if (applied_gen_ != pending_gen_)
-    {
-      snap = pending_;
-      snap_gen = pending_gen_;
-      has_pending = true;
-    }
-  }
-
-  if (!has_pending || sr_busy)
+  STM32PrimaskGuard guard;
+  if (sync_stage_ == SyncStage::IDLE && !config_dirty_)
   {
     return HAL_IWDG_Refresh(hiwdg_) == HAL_OK ? ErrorCode::OK : ErrorCode::FAILED;
   }
 
-  // 先刷新旧窗口，再按安全顺序写入 RLR/PR，避免同步期内提前复位或阻塞等待 SR。
-  // Refresh the active window first, then apply RLR/PR in safe order without blocking.
+  const uint32_t sr = hiwdg_->Instance->SR;
   if (HAL_IWDG_Refresh(hiwdg_) != HAL_OK)
   {
     return ErrorCode::FAILED;
   }
-
-  IWDG_ENABLE_WRITE_ACCESS(hiwdg_);
-  if (snap.prescaler < hiwdg_->Init.Prescaler && snap.reload > hiwdg_->Init.Reload)
+  if ((sr & IWDG_UPDATE_FLAGS) != 0U)
   {
-    hiwdg_->Instance->RLR = snap.reload;
-    sync_stage_ = SyncStage::WAIT_RLR;
+    return ErrorCode::OK;
+  }
+
+  if (sync_stage_ == SyncStage::RLR_WRITTEN)
+  {
+    // SR 在 Refresh 前已清零，证明扩大的 RLR
+    // 已装入计数器；直接落入后续分频提交或新目标重判。 SR was clear before Refresh(), so
+    // the widened RLR is now loaded in the counter.
+    sync_stage_ = SyncStage::IDLE;
+  }
+
+  if (sync_stage_ == SyncStage::WAIT_COMMIT)
+  {
+    sync_stage_ = SyncStage::IDLE;
+    if (!config_dirty_)
+    {
+      timeout_ms_ = target_.timeout_ms;
+      auto_feed_interval_ms.store(target_.feed_ms, std::memory_order_release);
+      return ErrorCode::OK;
+    }
+  }
+
+  if (target_.prescaler == hiwdg_->Init.Prescaler &&
+      target_.reload == hiwdg_->Init.Reload)
+  {
+    config_dirty_ = false;
+    timeout_ms_ = target_.timeout_ms;
+    auto_feed_interval_ms.store(target_.feed_ms, std::memory_order_release);
+    return ErrorCode::OK;
+  }
+
+  // 先刷新旧窗口，再按安全顺序写入 RLR/PR，避免同步期内提前复位或阻塞等待 SR。
+  // Refresh the active window first, then apply RLR/PR in safe order without blocking.
+  IWDG_ENABLE_WRITE_ACCESS(hiwdg_);
+  if (target_.prescaler < hiwdg_->Init.Prescaler && target_.reload > hiwdg_->Init.Reload)
+  {
+    hiwdg_->Instance->RLR = target_.reload;
+    hiwdg_->Init.Reload = target_.reload;
+    sync_stage_ = SyncStage::RLR_WRITTEN;
   }
   else
   {
-    hiwdg_->Instance->PR = snap.prescaler;
-    hiwdg_->Instance->RLR = snap.reload;
+    hiwdg_->Instance->PR = target_.prescaler;
+    hiwdg_->Instance->RLR = target_.reload;
+    hiwdg_->Init.Prescaler = target_.prescaler;
+    hiwdg_->Init.Reload = target_.reload;
+    config_dirty_ = false;
     sync_stage_ = SyncStage::WAIT_COMMIT;
-  }
-
-  {
-    STM32PrimaskGuard guard;
-    syncing_cfg_ = snap;
-    syncing_gen_ = snap_gen;
-    if (snap.feed_ms < auto_feed_interval_ms)
-    {
-      auto_feed_interval_ms = snap.feed_ms;
-    }
   }
   return ErrorCode::OK;
 }
@@ -211,7 +183,7 @@ ErrorCode STM32Watchdog::Start()
     STM32PrimaskGuard guard;
     if (started_)
     {
-      auto_feed_ = true;
+      auto_feed_.store(1U, std::memory_order_release);
       return ErrorCode::OK;
     }
   }
@@ -224,7 +196,7 @@ ErrorCode STM32Watchdog::Start()
   {
     STM32PrimaskGuard guard;
     started_ = true;
-    auto_feed_ = true;
+    auto_feed_.store(1U, std::memory_order_release);
   }
   return ErrorCode::OK;
 }
@@ -232,7 +204,7 @@ ErrorCode STM32Watchdog::Start()
 ErrorCode STM32Watchdog::Stop()
 {
   /* STM32 IWDG 不支持关闭 */
-  auto_feed_ = false;
+  auto_feed_.store(0U, std::memory_order_release);
   return ErrorCode::NOT_SUPPORT;
 }
 

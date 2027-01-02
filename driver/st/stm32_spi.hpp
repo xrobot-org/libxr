@@ -68,15 +68,17 @@ class STM32SPI : public SPI
    *                            设为 0；轮询超时还要求 SysTick 优先级高于调用方 ISR）。
    *                            缺少本次传输所需的任一 DMA 句柄（如仅配 RX DMA 的两线
    *                            接收）且长度超过该阈值（默认 `> 3 B`）时将进入 HAL
-   *                            `_IT` 中断传输，须使能 SPI NVIC 中断并接入
-   *                            `HAL_SPI_IRQHandler` /
+   *                            `_IT` 中断传输；实际启动 `_IT`（或依赖 EOT 中断的 DMA
+   *                            路径）时通过 `REQUIRE` 校验 SPI NVIC 中断已使能且须接入
+   *                            `HAL_SPI_IRQHandler`。 /
    *                            Min transfer bytes for DMA/IT (set to 0 on low-SCK buses
    *                            for always-async; polling timeouts also require SysTick to
    *                            preempt caller ISRs). Transfers lacking any DMA handle
    *                            required for the transfer (e.g. 2-line RX with RX DMA
    *                            only) above this threshold (`> 3 B` default) enter HAL
-   *                            `_IT` mode and require the SPI NVIC IRQ enabled with
-   *                            `HAL_SPI_IRQHandler` wired.
+   *                            `_IT` mode; when `_IT` (or EOT-dependent DMA) starts,
+   *                            `REQUIRE` checks that the SPI NVIC IRQ is enabled (wire
+   *                            `HAL_SPI_IRQHandler`).
    */
   STM32SPI(SPI_HandleTypeDef* spi_handle, RawData dma_buff_rx, RawData dma_buff_tx,
            uint32_t dma_enable_min_size = 3);

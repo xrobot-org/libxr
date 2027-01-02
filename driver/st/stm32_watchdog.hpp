@@ -79,16 +79,12 @@ class STM32Watchdog : public Watchdog
   enum class SyncStage : uint8_t
   {
     IDLE = 0U,
-    WAIT_RLR,
-    WRITE_PR,
+    RLR_WRITTEN,
     WAIT_COMMIT
   };
 
-  PendingConfig pending_{};
-  PendingConfig syncing_cfg_{};
-  uint32_t pending_gen_ = 0;
-  uint32_t syncing_gen_ = 0;
-  uint32_t applied_gen_ = 0;
+  PendingConfig target_{};
+  bool config_dirty_ = false;
   bool started_ = false;  ///< IWDG 已启动标志 / Whether IWDG has started
   SyncStage sync_stage_ = SyncStage::IDLE;  ///< 非阻塞 PR/RLR 过渡阶段 / Non-blocking
                                             ///< PR/RLR transition stage

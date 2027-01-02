@@ -1,5 +1,7 @@
 #include "esp_adc.hpp"
 
+#include <cstring>
+
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_clk_tree.h"
 #include "esp_private/adc_private.h"
@@ -39,6 +41,8 @@ extern portMUX_TYPE rtc_spinlock;
 
 namespace LibXR
 {
+
+static_assert(SOC_ADC_MAX_CHANNEL_NUM <= 32);
 
 namespace
 {
@@ -167,8 +171,10 @@ ESP32ADC::ESP32ADC(adc_unit_t unit, const adc_channel_t* channels, uint8_t num_c
 
   channels_ = new Channel[num_channels_];
   channel_ids_ = new adc_channel_t[num_channels_];
-  channel_ready_ = new bool[num_channels_];
-  latest_values_ = new float[num_channels_];
+  latest_voltage_bits_ = new std::atomic<uint32_t>[num_channels_];
+  instance_mutex_ = xSemaphoreCreateMutexStatic(&instance_mutex_buf_);
+  REQUIRE(instance_mutex_ != nullptr);
+  ready_mask_.store(0U, std::memory_order_release);
 
   for (uint8_t i = 0; i < SOC_ADC_MAX_CHANNEL_NUM; ++i)
   {
@@ -189,8 +195,7 @@ ESP32ADC::ESP32ADC(adc_unit_t unit, const adc_channel_t* channels, uint8_t num_c
     channels_[i] = Channel(this, i, ch);
     channel_ids_[i] = channels[i];
     channel_idx_map_[ch] = i;
-    channel_ready_[i] = false;
-    latest_values_[i] = 0.0f;
+    latest_voltage_bits_[i].store(0U, std::memory_order_relaxed);
   }
 
 #if defined(CONFIG_IDF_TARGET_ESP32) && CONFIG_IDF_TARGET_ESP32 && \
@@ -251,21 +256,48 @@ float ESP32ADC::ReadChannel(uint8_t idx)
   if (backend_ == Backend::CONTINUOUS_DMA)
   {
 #if SOC_ADC_DIG_CTRL_SUPPORTED && SOC_ADC_DMA_SUPPORTED
-    if (!channel_ready_[idx])
+    if (!xPortInIsrContext())
     {
-      DrainContinuousFrames(continuous_prime_timeout_ms_);
-    }
-    else
-    {
-      DrainContinuousFrames(0U);
+      const uint32_t ch_bit = (1U << idx);
+      if ((ready_mask_.load(std::memory_order_acquire) & ch_bit) == 0U)
+      {
+        if ((instance_mutex_ != nullptr) &&
+            (xSemaphoreTake(instance_mutex_, portMAX_DELAY) == pdTRUE))
+        {
+          if ((ready_mask_.load(std::memory_order_acquire) & ch_bit) == 0U)
+          {
+            DrainContinuousFrames(continuous_prime_timeout_ms_);
+          }
+          else
+          {
+            DrainContinuousFrames(0U);
+          }
+          (void)xSemaphoreGive(instance_mutex_);
+        }
+      }
+      else if ((instance_mutex_ != nullptr) &&
+               (xSemaphoreTake(instance_mutex_, 0) == pdTRUE))
+      {
+        DrainContinuousFrames(0U);
+        (void)xSemaphoreGive(instance_mutex_);
+      }
     }
 #endif
-    return latest_values_[idx];
+    const uint32_t bits = latest_voltage_bits_[idx].load(std::memory_order_acquire);
+    float voltage = 0.0f;
+    std::memcpy(&voltage, &bits, sizeof(voltage));
+    return voltage;
   }
 
   DEV_ASSERT(backend_ == Backend::ONESHOT);
   DEV_ASSERT(oneshot_inited_ && (oneshot_hal_ != nullptr));
-  if (!oneshot_inited_ || (oneshot_hal_ == nullptr))
+  if (xPortInIsrContext() || !oneshot_inited_ || (oneshot_hal_ == nullptr))
+  {
+    return 0.f;
+  }
+
+  if ((instance_mutex_ == nullptr) ||
+      (xSemaphoreTake(instance_mutex_, portMAX_DELAY) != pdTRUE))
   {
     return 0.f;
   }
@@ -274,6 +306,7 @@ float ESP32ADC::ReadChannel(uint8_t idx)
   if ((shared_oneshot_mutex == nullptr) ||
       (xSemaphoreTake(shared_oneshot_mutex, portMAX_DELAY) != pdTRUE))
   {
+    (void)xSemaphoreGive(instance_mutex_);
     return 0.f;
   }
   // Acquire both IDF unit locks in fixed order so native IDF adc_oneshot_read()
@@ -281,12 +314,14 @@ float ESP32ADC::ReadChannel(uint8_t idx)
   if (adc_lock_try_acquire(ADC_UNIT_1) != ESP_OK)
   {
     (void)xSemaphoreGive(shared_oneshot_mutex);
+    (void)xSemaphoreGive(instance_mutex_);
     return 0.f;
   }
   if (adc_lock_try_acquire(ADC_UNIT_2) != ESP_OK)
   {
     (void)adc_lock_release(ADC_UNIT_1);
     (void)xSemaphoreGive(shared_oneshot_mutex);
+    (void)xSemaphoreGive(instance_mutex_);
     return 0.f;
   }
 #else
@@ -294,6 +329,7 @@ float ESP32ADC::ReadChannel(uint8_t idx)
 
   if (lock_err != ESP_OK)
   {
+    (void)xSemaphoreGive(instance_mutex_);
     return 0.f;
   }
 #endif
@@ -361,6 +397,7 @@ float ESP32ADC::ReadChannel(uint8_t idx)
 #else
   const esp_err_t unlock_err = adc_lock_release(unit_);
 #endif
+  (void)xSemaphoreGive(instance_mutex_);
 
   if ((unlock_err != ESP_OK) || !converted)
   {

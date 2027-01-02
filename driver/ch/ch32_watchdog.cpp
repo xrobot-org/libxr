@@ -1,5 +1,6 @@
 #include "ch32_watchdog.hpp"
 
+#include "ch32_interrupt_guard.h"
 #include "timebase.hpp"
 
 using namespace LibXR;
@@ -100,6 +101,23 @@ ErrorCode CH32Watchdog::SetConfig(const Configuration& config)
     return ErrorCode::NOT_SUPPORT;
   }
 
+  {
+    Ch32IrqGuard irq_guard;
+    if (started_)
+    {
+      target_.prescaler = next_prescaler;
+      target_.reload = next_reload;
+      target_.timeout_ms = config.timeout_ms;
+      target_.feed_ms = config.feed_ms;
+      config_dirty_ = true;
+      if (config.feed_ms < auto_feed_interval_ms.load(std::memory_order_relaxed))
+      {
+        auto_feed_interval_ms.store(config.feed_ms, std::memory_order_release);
+      }
+      return ErrorCode::OK;
+    }
+  }
+
   if (!StartLsi())
   {
     return ErrorCode::TIMEOUT;
@@ -117,15 +135,6 @@ ErrorCode CH32Watchdog::SetConfig(const Configuration& config)
   IWDG_SetPrescaler(next_prescaler);
   IWDG_SetReload(next_reload);
   IWDG_WriteAccessCmd(IWDG_WriteAccess_Disable);
-  if (auto_feed_interval_ms == 0U || config.feed_ms < auto_feed_interval_ms)
-  {
-    auto_feed_interval_ms = config.feed_ms;
-  }
-  // 计数器还是旧配置留下的值，新超时要到下一次喂狗才生效；等更新完成后喂一次，让它
-  // 立即生效，否则旧的剩余时间可能比新的喂狗周期短。
-  // The counter still holds what the old configuration left, and the new timeout applies
-  // from the next feed; feed once the update has completed so that it applies at once.
-  // Otherwise the time left could be shorter than the new feed interval.
   if (!WaitWithTimeout(
           []() { return IWDG_GetFlagStatus(IWDG_FLAG_PVU | IWDG_FLAG_RVU) == RESET; },
           IWDG_SYNC_TIMEOUT_US))
@@ -133,32 +142,105 @@ ErrorCode CH32Watchdog::SetConfig(const Configuration& config)
     return ErrorCode::TIMEOUT;
   }
   IWDG_ReloadCounter();
+  active_pr_ = next_prescaler;
+  active_rlr_ = next_reload;
   timeout_ms_ = config.timeout_ms;
-  auto_feed_interval_ms = config.feed_ms;
+  auto_feed_interval_ms.store(config.feed_ms, std::memory_order_release);
   return ErrorCode::OK;
 }
 
 ErrorCode CH32Watchdog::Feed()
 {
+  Ch32IrqGuard irq_guard;
+  if (sync_stage_ == SyncStage::IDLE && !config_dirty_)
+  {
+    IWDG_ReloadCounter();
+    return ErrorCode::OK;
+  }
+  const FlagStatus updating = IWDG_GetFlagStatus(IWDG_FLAG_PVU | IWDG_FLAG_RVU);
   IWDG_ReloadCounter();
+  if (updating != RESET)
+  {
+    return ErrorCode::OK;
+  }
+
+  if (sync_stage_ == SyncStage::RLR_WRITTEN)
+  {
+    // PVU/RVU 在 ReloadCounter 前已清零，证明扩大的 RLDR
+    // 已装入计数器；直接落入后续分频提交或新目标重判。 PVU/RVU were clear before
+    // ReloadCounter(), so the widened RLDR is now loaded.
+    sync_stage_ = SyncStage::IDLE;
+  }
+
+  if (sync_stage_ == SyncStage::WAIT_COMMIT)
+  {
+    sync_stage_ = SyncStage::IDLE;
+    if (!config_dirty_)
+    {
+      timeout_ms_ = target_.timeout_ms;
+      auto_feed_interval_ms.store(target_.feed_ms, std::memory_order_release);
+      return ErrorCode::OK;
+    }
+  }
+
+  if (target_.prescaler == active_pr_ && target_.reload == active_rlr_)
+  {
+    config_dirty_ = false;
+    timeout_ms_ = target_.timeout_ms;
+    auto_feed_interval_ms.store(target_.feed_ms, std::memory_order_release);
+    return ErrorCode::OK;
+  }
+
+  // 先刷新旧窗口再按安全顺序写 RLDR/PSCR；降分频且增大重载时分步切换避免提前复位。
+  // Refresh the active window before updating RLDR/PSCR; split lower-PR + larger-RLDR
+  // transitions to avoid premature resets.
+  IWDG_WriteAccessCmd(IWDG_WriteAccess_Enable);
+  if (target_.prescaler < active_pr_ && target_.reload > active_rlr_)
+  {
+    IWDG_SetReload(target_.reload);
+    active_rlr_ = target_.reload;
+    sync_stage_ = SyncStage::RLR_WRITTEN;
+  }
+  else
+  {
+    IWDG_SetPrescaler(target_.prescaler);
+    IWDG_SetReload(target_.reload);
+    active_pr_ = target_.prescaler;
+    active_rlr_ = target_.reload;
+    config_dirty_ = false;
+    sync_stage_ = SyncStage::WAIT_COMMIT;
+  }
+  IWDG_WriteAccessCmd(IWDG_WriteAccess_Disable);
   return ErrorCode::OK;
 }
 
 ErrorCode CH32Watchdog::Start()
 {
+  {
+    Ch32IrqGuard irq_guard;
+    if (started_)
+    {
+      auto_feed_.store(1U, std::memory_order_release);
+      return ErrorCode::OK;
+    }
+  }
   if (!StartLsi())
   {
     return ErrorCode::TIMEOUT;
   }
   IWDG_ReloadCounter();
   IWDG_Enable();
-  auto_feed_ = true;
+  {
+    Ch32IrqGuard irq_guard;
+    started_ = true;
+    auto_feed_.store(1U, std::memory_order_release);
+  }
   return ErrorCode::OK;
 }
 
 ErrorCode CH32Watchdog::Stop()
 {
   // IWDG 启动后只有复位才能停下。 / Once started, the IWDG stops only on a reset.
-  auto_feed_ = false;
+  auto_feed_.store(0U, std::memory_order_release);
   return ErrorCode::NOT_SUPPORT;
 }

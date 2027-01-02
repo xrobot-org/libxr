@@ -89,15 +89,16 @@ STM32ADC::STM32ADC(ADC_HandleTypeDef* hadc, RawData dma_buff,
                              NUM_CHANNELS * filter_size_, dma_buffer_.size_);
     REQUIRE(adc_dma_result == HAL_OK);
 #else
-    HAL_ADC_Start_DMA(hadc_, reinterpret_cast<uint32_t*>(dma_buffer_.addr_),
-                      NUM_CHANNELS * filter_size_);
+    [[maybe_unused]] const auto adc_dma_result =
+        HAL_ADC_Start_DMA(hadc_, reinterpret_cast<uint32_t*>(dma_buffer_.addr_),
+                          NUM_CHANNELS * filter_size_);
+    REQUIRE(adc_dma_result == HAL_OK);
 #endif
   }
   else
   {
     AssertNbrOfConvEq<H>(hadc_, 1);
     AssertContinuousConvModeDisabled<H>(hadc_);
-    HAL_ADC_Start(hadc_);
   }
 }
 
@@ -212,6 +213,13 @@ float STM32ADC::ReadChannel(uint8_t channel)
   time = ADC_SAMPLETIME_32CYCLES;
 #elif defined(ADC_SAMPLETIME_32CYCLES_5)
   time = ADC_SAMPLETIME_32CYCLES_5;
+#elif defined(ADC_SAMPLETIME_15CYCLES)
+  time = ADC_SAMPLETIME_15CYCLES;
+#elif defined(ADC_SAMPLETIME_12CYCLES_5)
+  time = ADC_SAMPLETIME_12CYCLES_5;
+#elif defined(ADC_SAMPLETIME_13CYCLES_5)
+  time = ADC_SAMPLETIME_13CYCLES_5;
+#else
 #error "Unsupported sample time"
 #endif
 
@@ -232,28 +240,43 @@ float STM32ADC::ReadChannel(uint8_t channel)
   config.SamplingTime = time;
 #endif
 
-  uint32_t expected = 0U;
-
-  // Multiple threads are working on the same adc peripheral
-  // Please use dma mode
-  const bool locked = locked_.compare_exchange_strong(
-      expected, 0xF0F0F0F0U, std::memory_order_acquire, std::memory_order_relaxed);
-  REQUIRE(locked);
-
-  HAL_ADC_ConfigChannel(hadc_, &config);
-
-  uint32_t sum = 0;
-  for (uint8_t i = 0; i < filter_size_; ++i)
+  if (mutex_.Lock() != ErrorCode::OK)
   {
-    HAL_ADC_Start(hadc_);
-    HAL_ADC_PollForConversion(hadc_, 20);
-    buffer[channel + i * NUM_CHANNELS] = HAL_ADC_GetValue(hadc_);
-    sum += buffer[channel + i * NUM_CHANNELS];
+    return 0.0f;
   }
 
-  locked_.store(0, std::memory_order_release);
+  if (HAL_ADC_ConfigChannel(hadc_, &config) != HAL_OK)
+  {
+    mutex_.Unlock();
+    return 0.0f;
+  }
 
-  return ConvertToVoltage(static_cast<float>(sum) / static_cast<float>(filter_size_));
+  uint32_t sum = 0;
+  uint8_t valid_count = 0;
+  for (uint8_t i = 0; i < filter_size_; ++i)
+  {
+    if (HAL_ADC_Start(hadc_) != HAL_OK)
+    {
+      continue;
+    }
+    if (HAL_ADC_PollForConversion(hadc_, 20) == HAL_OK)
+    {
+      const uint16_t raw = static_cast<uint16_t>(HAL_ADC_GetValue(hadc_));
+      buffer[channel + i * NUM_CHANNELS] = raw;
+      sum += raw;
+      ++valid_count;
+    }
+    (void)HAL_ADC_Stop(hadc_);
+  }
+
+  mutex_.Unlock();
+
+  if (valid_count == 0U)
+  {
+    return 0.0f;
+  }
+
+  return ConvertToVoltage(static_cast<float>(sum) / static_cast<float>(valid_count));
 }
 
 float STM32ADC::ConvertToVoltage(float adc_value)

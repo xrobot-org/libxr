@@ -1131,6 +1131,12 @@ STM32I2C::STM32I2C(I2C_HandleTypeDef* hi2c, RawData buff)
   ASSERT(id_ < STM32_I2C_NUMBER);
   REQUIRE(ev_irqn_ != NonMaskableInt_IRQn);
   REQUIRE(NVIC_GetEnableIRQ(ev_irqn_) != 0U);
+  const IRQn_Type er_irqn = ResolveI2CErIrqn(i2c_handle_->Instance);
+  REQUIRE(er_irqn != NonMaskableInt_IRQn);
+  if (er_irqn != ev_irqn_)
+  {
+    REQUIRE(NVIC_GetEnableIRQ(er_irqn) != 0U);
+  }
 #if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
   if (hi2c->hdmarx != nullptr || hi2c->hdmatx != nullptr)
   {
@@ -1187,6 +1193,11 @@ void STM32I2C::OnTimeoutDone(void* arg, ErrorCode ec)
                ErrorCode::OK)
       {
         self->watchdog_armed_gen_ = self->active_gen_;
+      }
+      else
+      {
+        self->watchdog_timeout_gen_ = self->active_gen_;
+        pend_irq = true;
       }
     }
   }
@@ -1367,31 +1378,35 @@ bool STM32I2C::IsControllerBusy() const
   {
     return false;
   }
-  if constexpr (HasClockSpeed<decltype(i2c_handle_)>::value)
+#if defined(I2C_CR1_STOP)
+  // Wait briefly only for our own in-flight CR1.STOP tail (2..15 us); return BUSY
+  // immediately when BUSY is set without STOP (external master or stuck bus).
+  if ((i2c_handle_->Instance->CR1 & I2C_CR1_STOP) == 0U)
   {
-    // I2C v1 HAL invokes completion callbacks immediately after setting CR1.STOP
-    // while SR2.BUSY still takes ~2-11 us to clear on the wire; wait briefly here so
-    // back-to-back callers succeed without falling into HAL's 25 ms BUSY spin.
-    constexpr uint32_t STOP_TAIL_TIMEOUT_US = 50U;
-    constexpr uint32_t MAX_FALLBACK_SPINS = 20000U;
-    const bool has_timebase = Timebase::IsReady();
-    const auto begin =
-        has_timebase ? Timebase::GetMicroseconds() : MicrosecondTimestamp{};
-    for (uint32_t spins = 0U; spins < MAX_FALLBACK_SPINS; ++spins)
-    {
-      if (__HAL_I2C_GET_FLAG(i2c_handle_, I2C_FLAG_BUSY) == RESET)
-      {
-        return false;
-      }
-      if (has_timebase &&
-          (Timebase::GetMicroseconds() - begin).ToMicrosecond() >= STOP_TAIL_TIMEOUT_US)
-      {
-        return true;
-      }
-    }
-    return __HAL_I2C_GET_FLAG(i2c_handle_, I2C_FLAG_BUSY) != RESET;
+    return true;
   }
+  constexpr uint32_t STOP_TAIL_TIMEOUT_US = 50U;
+  constexpr uint32_t MAX_FALLBACK_SPINS = 4000U;
+  const bool has_timebase = Timebase::IsReady();
+  const auto begin = has_timebase ? Timebase::GetMicroseconds() : MicrosecondTimestamp{};
+  for (uint32_t spins = 0U; spins < MAX_FALLBACK_SPINS; ++spins)
+  {
+    if ((i2c_handle_->Instance->CR1 & I2C_CR1_STOP) == 0U &&
+        __HAL_I2C_GET_FLAG(i2c_handle_, I2C_FLAG_BUSY) == RESET)
+    {
+      return false;
+    }
+    if (has_timebase &&
+        (Timebase::GetMicroseconds() - begin).ToMicrosecond() >= STOP_TAIL_TIMEOUT_US)
+    {
+      return true;
+    }
+  }
+  return (i2c_handle_->Instance->CR1 & I2C_CR1_STOP) != 0U ||
+         __HAL_I2C_GET_FLAG(i2c_handle_, I2C_FLAG_BUSY) != RESET;
+#else
   return true;
+#endif
 }
 
 ErrorCode STM32I2C::Read(uint16_t slave_addr, RawData read_data, Callback callback,
@@ -1596,6 +1611,17 @@ void STM32I2C::HandleMasterTxComplete()
       }
       else
       {
+        if (watchdog_armed_gen_ == 0U && active_gen_ != 0U)
+        {
+          const uint32_t elapsed_ms = ReadNowMs() - watchdog_start_ms_;
+          const uint32_t rem = (elapsed_ms < watchdog_budget_ms_)
+                                   ? (watchdog_budget_ms_ - elapsed_ms)
+                                   : 1U;
+          if (watchdog_.Start(0U, rem) == ErrorCode::OK)
+          {
+            watchdog_armed_gen_ = active_gen_;
+          }
+        }
         return;
       }
     }

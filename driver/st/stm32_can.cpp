@@ -6,6 +6,48 @@ using namespace LibXR;
 
 STM32CAN* STM32CAN::map[STM32_CAN_NUMBER] = {nullptr};
 
+namespace
+{
+uint32_t CanNotificationMask(uint32_t fifo)
+{
+  uint32_t mask = 0U;
+#ifdef CAN_IT_RX_FIFO0_MSG_PENDING
+  if (fifo == CAN_RX_FIFO0)
+  {
+    mask |= CAN_IT_RX_FIFO0_MSG_PENDING;
+#ifdef CAN_IT_RX_FIFO0_OVERRUN
+    mask |= CAN_IT_RX_FIFO0_OVERRUN;
+#endif
+  }
+#endif
+#ifdef CAN_IT_RX_FIFO1_MSG_PENDING
+  if (fifo == CAN_RX_FIFO1)
+  {
+    mask |= CAN_IT_RX_FIFO1_MSG_PENDING;
+#ifdef CAN_IT_RX_FIFO1_OVERRUN
+    mask |= CAN_IT_RX_FIFO1_OVERRUN;
+#endif
+  }
+#endif
+#ifdef CAN_IT_ERROR
+  mask |= CAN_IT_ERROR;
+#endif
+#ifdef CAN_IT_BUSOFF
+  mask |= CAN_IT_BUSOFF;
+#endif
+#ifdef CAN_IT_ERROR_PASSIVE
+  mask |= CAN_IT_ERROR_PASSIVE;
+#endif
+#ifdef CAN_IT_ERROR_WARNING
+  mask |= CAN_IT_ERROR_WARNING;
+#endif
+#ifdef CAN_IT_TX_MAILBOX_EMPTY
+  mask |= CAN_IT_TX_MAILBOX_EMPTY;
+#endif
+  return mask;
+}
+}  // namespace
+
 stm32_can_id_t STM32_CAN_GetID(CAN_TypeDef* addr)
 {
   // NOLINTBEGIN
@@ -120,26 +162,11 @@ ErrorCode STM32CAN::Init(void)
     return ErrorCode::FAILED;
   }
 
-  if (fifo_ == CAN_RX_FIFO0)
+  const uint32_t it_mask = CanNotificationMask(fifo_);
+  if (it_mask != 0U)
   {
-    HAL_CAN_ActivateNotification(hcan_, CAN_IT_RX_FIFO0_MSG_PENDING);
-#ifdef CAN_IT_RX_FIFO0_OVERRUN
-    HAL_CAN_ActivateNotification(hcan_, CAN_IT_RX_FIFO0_OVERRUN);
-#endif
+    HAL_CAN_ActivateNotification(hcan_, it_mask);
   }
-  else
-  {
-    HAL_CAN_ActivateNotification(hcan_, CAN_IT_RX_FIFO1_MSG_PENDING);
-#ifdef CAN_IT_RX_FIFO1_OVERRUN
-    HAL_CAN_ActivateNotification(hcan_, CAN_IT_RX_FIFO1_OVERRUN);
-#endif
-  }
-
-  HAL_CAN_ActivateNotification(hcan_, CAN_IT_ERROR);
-  HAL_CAN_ActivateNotification(hcan_, CAN_IT_BUSOFF);
-  HAL_CAN_ActivateNotification(hcan_, CAN_IT_ERROR_PASSIVE);
-  HAL_CAN_ActivateNotification(hcan_, CAN_IT_ERROR_WARNING);
-  HAL_CAN_ActivateNotification(hcan_, CAN_IT_TX_MAILBOX_EMPTY);
 
   TxService(false);
   return ErrorCode::OK;
@@ -216,38 +243,10 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
     }
   }
 
-  // 先关掉与 Init 对应的中断
-  uint32_t it_mask = 0u;
-
-#ifdef CAN_IT_RX_FIFO0_MSG_PENDING
-  if (fifo_ == CAN_RX_FIFO0)
-  {
-    it_mask |= CAN_IT_RX_FIFO0_MSG_PENDING;
-#ifdef CAN_IT_RX_FIFO0_OVERRUN
-    it_mask |= CAN_IT_RX_FIFO0_OVERRUN;
-#endif
-  }
-#endif
-
-#ifdef CAN_IT_RX_FIFO1_MSG_PENDING
-  if (fifo_ == CAN_RX_FIFO1)
-  {
-    it_mask |= CAN_IT_RX_FIFO1_MSG_PENDING;
-#ifdef CAN_IT_RX_FIFO1_OVERRUN
-    it_mask |= CAN_IT_RX_FIFO1_OVERRUN;
-#endif
-  }
-#endif
-
-#ifdef CAN_IT_ERROR
-  it_mask |= CAN_IT_ERROR;
-#endif
-
-#ifdef CAN_IT_TX_MAILBOX_EMPTY
-  it_mask |= CAN_IT_TX_MAILBOX_EMPTY;
-#endif
-
-  if (it_mask != 0u)
+  // 先关掉与 Init 对应的中断；若 Stop 失败须恢复通知避免 CAN 失聪。
+  // Deactivate the Init notification set; restore it if HAL_CAN_Stop fails.
+  const uint32_t it_mask = CanNotificationMask(fifo_);
+  if (it_mask != 0U)
   {
     HAL_CAN_DeactivateNotification(hcan_, it_mask);
   }
@@ -255,6 +254,10 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   // 停止 CAN，进入配置状态
   if (HAL_CAN_Stop(hcan_) != HAL_OK)
   {
+    if (it_mask != 0U)
+    {
+      HAL_CAN_ActivateNotification(hcan_, it_mask);
+    }
     return ErrorCode::FAILED;
   }
 
@@ -375,38 +378,10 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   }
 
   // 按 Init 的方式恢复中断
-  uint32_t it_rx = 0u;
-
-#ifdef CAN_IT_RX_FIFO0_MSG_PENDING
-  if (fifo_ == CAN_RX_FIFO0)
+  if (it_mask != 0U)
   {
-    it_rx = CAN_IT_RX_FIFO0_MSG_PENDING;
-#ifdef CAN_IT_RX_FIFO0_OVERRUN
-    it_rx |= CAN_IT_RX_FIFO0_OVERRUN;
-#endif
+    HAL_CAN_ActivateNotification(hcan_, it_mask);
   }
-#endif
-
-#ifdef CAN_IT_RX_FIFO1_MSG_PENDING
-  if (fifo_ == CAN_RX_FIFO1)
-  {
-    it_rx = CAN_IT_RX_FIFO1_MSG_PENDING;
-#ifdef CAN_IT_RX_FIFO1_OVERRUN
-    it_rx |= CAN_IT_RX_FIFO1_OVERRUN;
-#endif
-  }
-#endif
-
-  if (it_rx != 0u)
-  {
-    HAL_CAN_ActivateNotification(hcan_, it_rx);
-  }
-
-  HAL_CAN_ActivateNotification(hcan_, CAN_IT_ERROR);
-  HAL_CAN_ActivateNotification(hcan_, CAN_IT_BUSOFF);
-  HAL_CAN_ActivateNotification(hcan_, CAN_IT_ERROR_PASSIVE);
-  HAL_CAN_ActivateNotification(hcan_, CAN_IT_ERROR_WARNING);
-  HAL_CAN_ActivateNotification(hcan_, CAN_IT_TX_MAILBOX_EMPTY);
 
   TxService(false);
   return ErrorCode::OK;

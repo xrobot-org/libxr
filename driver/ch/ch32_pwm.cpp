@@ -236,11 +236,11 @@ ErrorCode CH32PWM::SetDutyCycle(float value)
     return ErrorCode::ARG_ERR;
   }
 
-  if (value < 0.0f)
+  if (!(value > 0.0f))
   {
     value = 0.0f;
   }
-  if (value > 1.0f)
+  else if (value > 1.0f)
   {
     value = 1.0f;
   }
@@ -314,14 +314,8 @@ ErrorCode CH32PWM::SetConfig(Configuration cfg)
   // 配置通道为 PWM1，按构造时指定的极性有效；初始脉宽 0
   OcInitForChannel(0);
 
-  // 通过 UG 把预装载推入影子寄存器
+  // 通过 UG 把预装载推入影子寄存器；主输出 MOE 由 Enable() 统一开启。
   TIM_GenerateEvent(tim_, TIM_EventSource_Update);
-
-  // 高级定时器需开启主输出（MOE）
-  if (IsAdvancedTimer(tim_))
-  {
-    TIM_CtrlPWMOutputs(tim_, ENABLE);
-  }
   return ErrorCode::OK;
 }
 
@@ -390,7 +384,8 @@ void CH32PWM::OcInitForChannel(uint32_t pulse)
 {
   TIM_OCInitTypeDef oc{};
   oc.TIM_OCMode = TIM_OCMode_PWM1;
-  oc.TIM_OutputState = TIM_OutputState_Enable;
+  oc.TIM_OutputState = ((tim_->CCER & (1U << channel_)) != 0U) ? TIM_OutputState_Enable
+                                                               : TIM_OutputState_Disable;
   oc.TIM_Pulse = static_cast<uint16_t>(pulse);
   const bool active_high = (polarity_ == Polarity::ACTIVE_HIGH);
   oc.TIM_OCPolarity = active_high ? TIM_OCPolarity_High : TIM_OCPolarity_Low;
@@ -398,7 +393,9 @@ void CH32PWM::OcInitForChannel(uint32_t pulse)
 #if defined(TIM_OCNPolarity_High)
   if (complementary_ && IsAdvancedTimer(tim_))
   {
-    oc.TIM_OutputNState = TIM_OutputNState_Enable;
+    oc.TIM_OutputNState = ((tim_->CCER & (4U << channel_)) != 0U)
+                              ? TIM_OutputNState_Enable
+                              : TIM_OutputNState_Disable;
     oc.TIM_OCNPolarity = active_high ? TIM_OCNPolarity_High : TIM_OCNPolarity_Low;
   }
 #endif
