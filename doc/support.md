@@ -143,6 +143,24 @@ In the table above, `✅` indicates driver support when the specific MCU model i
 | USB-DEVICE | 🚫 |
 | WDG | ❌ |
 
+## Holychip Support
+
+| `Peripheral` | HC32F401B |
+| ------------ | --------- |
+| POWER | ❌ |
+| GPIO | ⚙️ |
+| FLASH | ❌ |
+| UART | ⚙️ |
+| SPI | ❌ |
+| I2C | ❌ |
+| CAN | ⚙️ |
+| CANFD | ❌ |
+| ADC | ❌ |
+| DAC | ❌ |
+| PWM | ❌ |
+| USB-DEVICE | ❌ |
+| WDG | ❌ |
+
 ## Webots and WebAssembly Support
 
 Webots（`LIBXR_DRIVER=webots`）与 WebAssembly（`LIBXR_DRIVER=webasm`）的驱动层只提供 `Timebase`，上表中的外设都没有驱动。

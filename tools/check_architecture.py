@@ -35,6 +35,7 @@ VENDOR_SDK_HEADER_RE = re.compile(
     r"stm32[a-z0-9_]*\.h|"
     r"core_cm[0-9+]+[a-z0-9_]*\.h|"
     r"ch32[a-z0-9_]*\.h|"
+    r"hc32[a-z0-9_]*\.h|"
     r"debug\.h|"
     r"hpm_[a-z0-9_]*\.h|"
     r"board\.h|"
