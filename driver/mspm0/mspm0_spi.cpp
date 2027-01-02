@@ -1,10 +1,10 @@
 #include "mspm0_spi.hpp"
 
-#include <atomic>
 #include <cstring>
 
 #include "libxr_mem.hpp"
 #include "mspm0_dma_shared.hpp"
+#include "mspm0_interrupt_guard.hpp"
 #include "timebase.hpp"
 
 using namespace LibXR;
@@ -23,28 +23,6 @@ constexpr uint32_t MSPM0_SPI_ERROR_INTERRUPT_MASK =
 constexpr uint32_t MSPM0_SPI_IT_ALL_MASK = DL_SPI_INTERRUPT_TX | DL_SPI_INTERRUPT_RX |
                                            DL_SPI_INTERRUPT_IDLE |
                                            MSPM0_SPI_ERROR_INTERRUPT_MASK;
-
-class PrimaskGuard
-{
- public:
-  PrimaskGuard() : primask_(__get_PRIMASK())
-  {
-    __disable_irq();
-    std::atomic_signal_fence(std::memory_order_acq_rel);
-  }
-
-  ~PrimaskGuard()
-  {
-    std::atomic_signal_fence(std::memory_order_acq_rel);
-    __set_PRIMASK(primask_);
-  }
-
-  PrimaskGuard(const PrimaskGuard&) = delete;
-  PrimaskGuard& operator=(const PrimaskGuard&) = delete;
-
- private:
-  uint32_t primask_;
-};
 }  // namespace
 
 MSPM0SPI* MSPM0SPI::instance_map_[MAX_SPI_INSTANCES] = {nullptr};

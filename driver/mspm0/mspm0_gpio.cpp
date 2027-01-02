@@ -1,6 +1,7 @@
 #include "mspm0_gpio.hpp"
 
 #include "mspm0_group1_shared.hpp"
+#include "mspm0_interrupt_guard.hpp"
 
 using namespace LibXR;
 
@@ -121,12 +122,14 @@ void MSPM0GPIO::Write(bool value)
 
 ErrorCode MSPM0GPIO::EnableInterrupt()
 {
+  PrimaskGuard guard;
   DL_GPIO_enableInterrupt(port_, pin_mask_);
   return ErrorCode::OK;
 }
 
 ErrorCode MSPM0GPIO::DisableInterrupt()
 {
+  PrimaskGuard guard;
   DL_GPIO_disableInterrupt(port_, pin_mask_);
   return ErrorCode::OK;
 }
@@ -136,8 +139,11 @@ ErrorCode MSPM0GPIO::SetConfig(Configuration config)
   current_direction_ = config.direction;
 
   DL_GPIO_disableOutput(port_, pin_mask_);
-  DL_GPIO_disableInterrupt(port_, pin_mask_);
-  DL_GPIO_clearInterruptStatus(port_, pin_mask_);
+  {
+    PrimaskGuard guard;
+    DL_GPIO_disableInterrupt(port_, pin_mask_);
+    DL_GPIO_clearInterruptStatus(port_, pin_mask_);
+  }
 
   switch (config.direction)
   {
@@ -231,6 +237,7 @@ ErrorCode MSPM0GPIO::SetConfig(Configuration config)
         uint32_t shift = (pin_idx % 16) * BITS_PER_PIN;
         uint32_t clear_mask = CLEAR_PATTERN << shift;
 
+        PrimaskGuard guard;
         if (pin_idx < 16)
         {
           uint32_t current_polarity = DL_GPIO_getLowerPinsPolarity(port_);
@@ -247,8 +254,11 @@ ErrorCode MSPM0GPIO::SetConfig(Configuration config)
         }
       }
 
-      DL_GPIO_clearInterruptStatus(port_, pin_mask_);
-      DL_GPIO_enableInterrupt(port_, pin_mask_);
+      {
+        PrimaskGuard guard;
+        DL_GPIO_clearInterruptStatus(port_, pin_mask_);
+        DL_GPIO_enableInterrupt(port_, pin_mask_);
+      }
     }
     break;
 
