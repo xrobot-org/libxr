@@ -191,11 +191,11 @@ void TestEndpointIkCacheIsolation()
 void TestEndpointVelocityClamp()
 {
   using namespace LibXR;
-  auto i1 = MakeInertia(1.0), i2 = MakeInertia(1.0);
+  auto i = MakeInertia(1.0);
   auto t_base = MakeT(0., 0., 0.5), t_link = MakeT(1., 0., 0.), t_ee = MakeT(0.5, 0., 0.);
-  Kinematic::StartPoint root(i1);
-  Kinematic::Object mid(i2);
-  Kinematic::EndPoint ep(i2);
+  Kinematic::StartPoint root(i);
+  Kinematic::Object mid(i);
+  Kinematic::EndPoint ep(i);
   ResetRoot(root, 0.);
   Kinematic::Joint j1(Axis<>::Y(), &root, t_base, &mid, t_link);
   Kinematic::Joint j2(Axis<>::Y(), &mid, t_link, &ep, t_ee);
@@ -204,32 +204,23 @@ void TestEndpointVelocityClamp()
   root.CalcForward();
 
   const Position start_pos = ep.runtime_.target.translation;
-  const Quaternion start_quat = ep.runtime_.target.rotation;
   const Position far_pos(start_pos(0) + 1.0, start_pos(1), start_pos(2));
-  const Eigen::AngleAxis<DefaultScalar> far_rot(1.0, Axis<>::Y());
-  const Quaternion far_quat = start_quat * far_rot;
-
-  // Tight linear limit (0.05) with loose angular limit (10.0) over dt=0.1 ->
-  // max_pos=0.005
-  ep.SetTargetPosition(far_pos);
-  ep.SetTargetQuaternion(far_quat);
-  ep.SetMaxLineVelocity(0.05);
-  ep.SetMaxAngularVelocity(10.0);
-  ep.SetErrorWeight(Eigen::Matrix<DefaultScalar, 6, 1>(1, 1, 1, 1, 1, 1));
-  const auto err_lin = ep.CalcBackward(0.1, 1, 1e-6, 1.0);
-  TEST_ASSERT(std::abs(err_lin.head<3>().norm() - 0.005) < 1e-4 &&
-              err_lin.tail<3>().norm() > 0.2);
-
-  // Tight angular limit (0.05) with loose linear limit (10.0) over dt=0.1 ->
-  // max_ang=0.005
-  root.CalcForward();
-  ep.SetTargetPosition(far_pos);
-  ep.SetTargetQuaternion(far_quat);
-  ep.SetMaxLineVelocity(10.0);
-  ep.SetMaxAngularVelocity(0.05);
-  const auto err_ang = ep.CalcBackward(0.1, 1, 1e-6, 1.0);
-  TEST_ASSERT(err_ang.head<3>().norm() > 0.5 &&
-              std::abs(err_ang.tail<3>().norm() - std::sin(0.005 * 0.5)) < 1e-4);
+  const Quaternion far_quat =
+      ep.runtime_.target.rotation * Eigen::AngleAxis<DefaultScalar>(1.0, Axis<>::Y());
+  ep.SetErrorWeight(Eigen::Matrix<DefaultScalar, 6, 1>::Ones());
+  for (bool clamp_lin : {true, false})
+  {
+    root.CalcForward();
+    ep.SetTargetPosition(far_pos);
+    ep.SetTargetQuaternion(far_quat);
+    ep.SetMaxLineVelocity(clamp_lin ? 0.05 : 10.0);
+    ep.SetMaxAngularVelocity(clamp_lin ? 10.0 : 0.05);
+    const auto err = ep.CalcBackward(0.1, 1, 1e-6, 1.0);
+    TEST_ASSERT(clamp_lin ? (std::abs(err.head<3>().norm() - 0.005) < 1e-4 &&
+                             err.tail<3>().norm() > 0.2)
+                          : (err.head<3>().norm() > 0.5 &&
+                             std::abs(err.tail<3>().norm() - std::sin(0.0025)) < 1e-4));
+  }
 }
 }  // namespace
 

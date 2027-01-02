@@ -14,37 +14,18 @@
 #include "stdio.hpp"
 #include "test_assert.hpp"
 
-namespace LibXR
-{
-struct StdioTestPeer
-{
-  static LibXR::Mutex* LoadMutex() noexcept
-  {
-    return STDIO::write_mutex_.load(std::memory_order_acquire);
-  }
-  static void StoreMutex(LibXR::Mutex* mutex) noexcept
-  {
-    STDIO::write_mutex_.store(mutex, std::memory_order_release);
-  }
-};
-}  // namespace LibXR
-
 namespace power_test
 {
 
 struct ScopedStdioCapture
 {
-  ScopedStdioCapture()
-      : prev_write(LibXR::STDIO::write_.load(std::memory_order_acquire)),
-        prev_mutex(LibXR::StdioTestPeer::LoadMutex())
+  ScopedStdioCapture() : prev_write(LibXR::STDIO::write_.load(std::memory_order_acquire))
   {
     LibXR::STDIO::write_.store(&pipe.GetWritePort(), std::memory_order_release);
-    LibXR::StdioTestPeer::StoreMutex(&mutex);
   }
   ~ScopedStdioCapture()
   {
     LibXR::STDIO::write_.store(prev_write, std::memory_order_release);
-    LibXR::StdioTestPeer::StoreMutex(prev_mutex);
   }
   std::string_view ReadAll()
   {
@@ -59,9 +40,7 @@ struct ScopedStdioCapture
     return std::string_view(buf, avail);
   }
   LibXR::Pipe pipe{128};
-  LibXR::Mutex mutex;
   LibXR::WritePort* prev_write = nullptr;
-  LibXR::Mutex* prev_mutex = nullptr;
   char buf[128] = {};
 };
 

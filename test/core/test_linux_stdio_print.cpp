@@ -29,13 +29,13 @@ namespace LibXR
 {
 struct StdioTestPeer
 {
-  static LibXR::Mutex* LoadMutex() noexcept
+  static Mutex* LoadMutex() noexcept
   {
     return STDIO::write_mutex_.load(std::memory_order_acquire);
   }
-  static void StoreMutex(LibXR::Mutex* mutex) noexcept
+  static void StoreMutex(Mutex* m) noexcept
   {
-    STDIO::write_mutex_.store(mutex, std::memory_order_release);
+    STDIO::write_mutex_.store(m, std::memory_order_release);
   }
 };
 }  // namespace LibXR
@@ -78,37 +78,26 @@ void CheckEmptyAndBlankFields()
   LibXR::Mutex mutex;
   const char* blank = "";
 
-  {
-    StdioWriteScope scope(write, &mutex);
-    CheckOrFail(LibXR::STDIO::Print<"">() == 0 && LibXR::STDIO::Print<"{}">(blank) == 0 &&
-                    write.Size() == 0U,
-                "empty direct stdio print unexpected output");
+  StdioWriteScope scope(write, &mutex);
+  CheckOrFail(LibXR::STDIO::Print<"">() == 0 && LibXR::STDIO::Print<"{}">(blank) == 0 &&
+                  LibXR::STDIO::Printf<"">() == 0 &&
+                  LibXR::STDIO::Printf<"%s">(blank) == 0 && write.Size() == 0U,
+              "empty stdio print unexpected output");
 
-    const int written = LibXR::STDIO::Print<"{}a{}b">(blank, blank);
-    char rx[2] = {};
-    CheckOrFail(written == 2 && read(LibXR::RawData{rx, sizeof(rx)}).Ok() &&
-                    std::memcmp(rx, "ab", sizeof(rx)) == 0,
-                "empty field in direct Print discarded following text");
-  }
+  static constexpr char PROBE[] = "!";
+  char probe_rx = '\0';
+  CheckOrFail(write(LibXR::ConstRawData{PROBE, 1U}) == LibXR::ErrorCode::OK &&
+                  read(LibXR::RawData{&probe_rx, 1U}).Ok() && probe_rx == '!',
+              "empty stdio print held producer lock");
 
-  {
-    StdioWriteScope scope(write, &mutex);
-    CheckOrFail(LibXR::STDIO::Printf<"">() == 0 &&
-                    LibXR::STDIO::Printf<"%s">(blank) == 0 && write.Size() == 0U,
-                "empty stdio printf unexpected output");
-
-    static constexpr char PROBE[] = "!";
-    char probe_rx = '\0';
-    CheckOrFail(write(LibXR::ConstRawData{PROBE, 1U}) == LibXR::ErrorCode::OK &&
-                    read(LibXR::RawData{&probe_rx, 1U}).Ok() && probe_rx == '!',
-                "empty stdio printf held producer lock");
-
-    const int written = LibXR::STDIO::Printf<"%sa%sb">(blank, blank);
-    char rx[2] = {};
-    CheckOrFail(written == 2 && read(LibXR::RawData{rx, sizeof(rx)}).Ok() &&
-                    std::memcmp(rx, "ab", sizeof(rx)) == 0,
-                "empty field in Printf discarded following text");
-  }
+  char rx[2] = {};
+  CheckOrFail(LibXR::STDIO::Print<"{}a{}b">(blank, blank) == 2 &&
+                  read(LibXR::RawData{rx, sizeof(rx)}).Ok() &&
+                  std::memcmp(rx, "ab", sizeof(rx)) == 0 &&
+                  LibXR::STDIO::Printf<"%sa%sb">(blank, blank) == 2 &&
+                  read(LibXR::RawData{rx, sizeof(rx)}).Ok() &&
+                  std::memcmp(rx, "ab", sizeof(rx)) == 0,
+              "empty field in Print/Printf discarded following text");
 }
 
 void CheckPrintWrapper(bool use_printf)

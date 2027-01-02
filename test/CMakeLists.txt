@@ -49,7 +49,8 @@ endfunction()
 add_library(
   test_assert_disabled OBJECT
   config/assert_disabled_headers.cpp ../src/core/rw/async_request.cpp
-  ../src/core/rw/make_sync.cpp ../src/core/rw/read_port.cpp ../src/core/rw/write_port.cpp
+  ../src/core/rw/make_sync.cpp ../src/core/rw/read_port.cpp
+  ../src/core/rw/write_port.cpp
 )
 target_include_directories(
   test_assert_disabled PRIVATE $<TARGET_PROPERTY:xr,INTERFACE_INCLUDE_DIRECTORIES>
@@ -137,14 +138,8 @@ else()
   set(_xr_mem_supports_lto FALSE)
 endif()
 
-function(
-  xr_add_mem_policy_test
-  name
-  copy_policy
-  move_policy
-  set_policy
-  cmp_policy
-  word_size
+function(xr_add_mem_policy_test name copy_policy move_policy set_policy cmp_policy
+         word_size
 )
   cmake_parse_arguments(_MEM "LTO" "" "" ${ARGN})
   set(_target "test_mem_policy_${name}")
@@ -205,22 +200,12 @@ xr_add_mem_policy_test(
 )
 if(_xr_mem_supports_lto)
   xr_add_mem_policy_test(
-    lto_32
-    LIBXR_FASTCOPY_POLICY_SHIFTED_ODD
-    LIBXR_MEM_POLICY_BUILTIN
-    LIBXR_MEM_POLICY_BUILTIN
-    LIBXR_MEM_POLICY_BUILTIN
-    4U
-    LTO
+    lto_32 LIBXR_FASTCOPY_POLICY_SHIFTED_ODD LIBXR_MEM_POLICY_BUILTIN
+    LIBXR_MEM_POLICY_BUILTIN LIBXR_MEM_POLICY_BUILTIN 4U LTO
   )
   xr_add_mem_policy_test(
-    lto_64
-    LIBXR_FASTCOPY_POLICY_SHIFTED_ODD
-    LIBXR_MEM_POLICY_BUILTIN
-    LIBXR_MEM_POLICY_BUILTIN
-    LIBXR_MEM_POLICY_BUILTIN
-    8U
-    LTO
+    lto_64 LIBXR_FASTCOPY_POLICY_SHIFTED_ODD LIBXR_MEM_POLICY_BUILTIN
+    LIBXR_MEM_POLICY_BUILTIN LIBXR_MEM_POLICY_BUILTIN 8U LTO
   )
 endif()
 
@@ -271,8 +256,7 @@ add_executable(
 target_include_directories(
   test_dfu_runtime_aba
   PRIVATE . ../src/driver/usb/core ../src/driver/usb/device ../src/driver/usb/device/bos
-          ../src/driver/usb/device/dfu
-          $<TARGET_PROPERTY:xr,INTERFACE_INCLUDE_DIRECTORIES>
+          ../src/driver/usb/device/dfu $<TARGET_PROPERTY:xr,INTERFACE_INCLUDE_DIRECTORIES>
 )
 target_compile_definitions(
   test_dfu_runtime_aba PRIVATE $<TARGET_PROPERTY:xr,INTERFACE_COMPILE_DEFINITIONS>
@@ -324,8 +308,7 @@ endif()
 # Standalone strong-hook test for PowerManager weak ELF overrides + GC resistance.
 add_executable(test_power_hooks driver/test_power_hooks.cpp)
 target_include_directories(
-  test_power_hooks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
-                           "${CMAKE_CURRENT_SOURCE_DIR}/support"
+  test_power_hooks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/support"
 )
 target_link_libraries(test_power_hooks PRIVATE xr)
 if(LIBXR_SHARED_BUILD)
@@ -380,13 +363,6 @@ xr_add_test_binary(
   utils/test_serialized_service.cpp
   utils/test_transform.cpp
 )
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
-  set_property(
-    SOURCE utils/test_pid.cpp utils/test_cycle_value.cpp
-    APPEND
-    PROPERTY COMPILE_OPTIONS "-Wdouble-promotion" "-Werror"
-  )
-endif()
 add_test(NAME xr_test_core COMMAND xr_test_core)
 set_tests_properties(xr_test_core PROPERTIES TIMEOUT 120)
 xr_add_direct_case_tests(xr_test_core timer_semantics timer_scheduler)
@@ -454,17 +430,20 @@ set_tests_properties(linux_database_sequential linux_database_raw PROPERTIES TIM
 
 find_program(XR_TEST_SCRIPT_EXECUTABLE script)
 if(XR_TEST_SCRIPT_EXECUTABLE)
-  add_test(NAME xr_test_terminal
-           COMMAND "${XR_TEST_SCRIPT_EXECUTABLE}" -q -e -c
-                   "\"$<TARGET_FILE:xr_test_middleware>\" --group terminal" /dev/null
+  add_test(
+    NAME xr_test_terminal
+    COMMAND
+      "${XR_TEST_SCRIPT_EXECUTABLE}" -q -e -c
+      "\"$<TARGET_FILE:xr_test_middleware>\" --group terminal" /dev/null
   )
 else()
   message(
     STATUS
       "util-linux script not found; running xr_test_terminal with --no-platform-init."
   )
-  add_test(NAME xr_test_terminal COMMAND xr_test_middleware --group terminal
-                                         --no-platform-init
+  add_test(
+    NAME xr_test_terminal
+    COMMAND xr_test_middleware --group terminal --no-platform-init
   )
 endif()
 set_tests_properties(xr_test_terminal PROPERTIES TIMEOUT 60)

@@ -180,23 +180,14 @@ class Terminal
         write_port_(write_port),
         write_stream_(write_port_, {}, false),
         ramfs_(ramfs),
-        current_dir_(current_dir ? current_dir : &ramfs_.root_)
+        current_dir_(current_dir ? current_dir : &ramfs_.root_),
+        owns_write_mutex_(write_port != STDIO::write_.load(std::memory_order_acquire))
   {
     ASSERT(read_port != nullptr);
     ASSERT(write_port != nullptr);
     ASSERT(read_port->Readable());
     ASSERT(write_port->Writable());
-
-    if (write_port == STDIO::write_.load(std::memory_order_acquire))
-    {
-      write_mutex_ = STDIO::EnsureWriteMutex();
-      owns_write_mutex_ = false;
-    }
-    else
-    {
-      write_mutex_ = new LibXR::Mutex();
-      owns_write_mutex_ = true;
-    }
+    write_mutex_ = owns_write_mutex_ ? new LibXR::Mutex() : STDIO::EnsureWriteMutex();
   }
 
   /**
@@ -254,8 +245,8 @@ class Terminal
   char linefeed_char_ = '\0';   ///< 上一个换行字符 / Previous line feed character
   bool line_truncated_ =
       false;  ///< 当前输入行丢弃过超长字符 / Characters beyond MAX_LINE_SIZE were dropped
-  bool owns_write_mutex_ = false;  ///< 是否独占并在析构时释放 write_mutex_ / Whether
-                                   ///< `write_mutex_` is owned and deleted on dtor
+  const bool owns_write_mutex_;  ///< 是否独占并在析构时释放 write_mutex_ / Whether
+                                 ///< `write_mutex_` is owned and deleted on dtor
 
   /// 行编辑、显示与历史记录实现 / Line editing, display, and command history.
 #include "display.hpp"

@@ -43,13 +43,13 @@ namespace LibXR
 {
 struct StdioTestPeer
 {
-  static LibXR::Mutex* LoadMutex() noexcept
+  static Mutex* LoadMutex() noexcept
   {
     return STDIO::write_mutex_.load(std::memory_order_acquire);
   }
-  static void StoreMutex(LibXR::Mutex* mutex) noexcept
+  static void StoreMutex(Mutex* m) noexcept
   {
-    STDIO::write_mutex_.store(mutex, std::memory_order_release);
+    STDIO::write_mutex_.store(m, std::memory_order_release);
   }
 };
 }  // namespace LibXR
