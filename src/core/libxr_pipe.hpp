@@ -54,16 +54,10 @@ class Pipe
   Pipe(const Pipe&) = delete;
   Pipe& operator=(const Pipe&) = delete;
 
-  /**
-   * @brief 获取读端口 / Get the read endpoint.
-   * @return 管道内部读端口的引用 / Reference to the pipe's read port.
-   */
+  /// 获取读端口 / Get the read endpoint.
   ReadPort& GetReadPort() { return read_port_; }
 
-  /**
-   * @brief 获取写端口 / Get the write endpoint.
-   * @return 管道内部写端口的引用 / Reference to the pipe's write port.
-   */
+  /// 获取写端口 / Get the write endpoint.
   WritePort& GetWritePort() { return write_port_; }
 
  private:

@@ -9,7 +9,6 @@
 #include "libxr_def.hpp"
 #include "libxr_rw.hpp"
 #include "libxr_type.hpp"
-#include "list.hpp"
 #include "queue.hpp"
 #include "semaphore.hpp"
 #include "serialized_service.hpp"
@@ -18,7 +17,7 @@
 #include "timer.hpp"
 #include "webasm_timebase.hpp"
 
-static constexpr size_t webasm_stdio_queue_bytes = 4096;
+static constexpr size_t WEBASM_STDIO_QUEUE_BYTES = 4096;
 
 namespace
 {
@@ -66,7 +65,7 @@ void LibXR::PlatformInit()
             }
 
             const size_t offered = queue.AvailableSize();
-            const size_t accepted = queue.PopWithWriter(
+            [[maybe_unused]] const size_t accepted = queue.PopWithWriter(
                 offered,
                 [](const uint8_t* first, size_t first_size, const uint8_t* second,
                    size_t second_size) -> size_t
@@ -93,16 +92,16 @@ void LibXR::PlatformInit()
                   emit(second, second_size);
                   return first_size + second_size;
                 });
-            DEV_ASSERT(accepted == offered);
+            DEV_ASSERT_FROM_CALLBACK(accepted == offered, owner_in_isr);
           }
         });
   };
 
-  LibXR::STDIO::write_ = new LibXR::WritePort(32, webasm_stdio_queue_bytes);
+  LibXR::STDIO::write_ = new LibXR::WritePort(32, WEBASM_STDIO_QUEUE_BYTES);
 
   *LibXR::STDIO::write_ = write_fun;
 
-  LibXR::STDIO::read_ = new LibXR::ReadPort(webasm_stdio_queue_bytes);
+  LibXR::STDIO::read_ = new LibXR::ReadPort(WEBASM_STDIO_QUEUE_BYTES);
 }
 
 void LibXR::Timer::RefreshTimerInIdle()
@@ -113,13 +112,48 @@ void LibXR::Timer::RefreshTimerInIdle()
     return;
   }
 
+  constexpr uint32_t MAX_CATCHUP_TICKS = 50U;
   static auto last_refresh_time = Timebase::GetMilliseconds();
 
-  while (static_cast<uint32_t>(Timebase::GetMilliseconds() - last_refresh_time) > 0u)
+  const auto now = Timebase::GetMilliseconds();
+  const uint32_t elapsed = static_cast<uint32_t>(now - last_refresh_time);
+  if (elapsed == 0U)
   {
-    in_timer = true;
-    last_refresh_time = (last_refresh_time + 1);
-    Timer::Refresh();
-    in_timer = false;
+    return;
   }
+
+  // 限制单次空闲调用的追赶 tick 数，避免浏览器标签页挂起恢复后回调风暴阻塞事件循环；
+  // 超出部分累加进各启用任务的 count_ 并饱和到 cycle_ - 1：未到期任务保留准确进度，
+  // 已到期任务在尾部首个 tick 补发一次并丢弃多余跨周期余量（不保持原始相位）。
+  // Cap catch-up ticks per idle call to avoid callback storms after tab suspension;
+  // fold skipped elapsed ms into each enabled task's count_ saturated at cycle_ - 1 so
+  // non-due tasks keep exact progress and overdue tasks fire once without keeping excess
+  // remainder phase.
+  in_timer = true;
+  const uint32_t ticks_to_process = std::min(elapsed, MAX_CATCHUP_TICKS);
+  if (elapsed > MAX_CATCHUP_TICKS)
+  {
+    const uint32_t skipped = elapsed - MAX_CATCHUP_TICKS;
+    for (ControlBlock* pos = head_.load(std::memory_order_acquire);
+         pos != &tail_sentinel_; pos = pos->next_.load(std::memory_order_acquire))
+    {
+      if (!pos->enable_ || pos->cycle_ == 0U)
+      {
+        continue;
+      }
+      const uint64_t advanced = static_cast<uint64_t>(pos->count_) + skipped;
+      pos->count_ = (advanced >= pos->cycle_) ? (pos->cycle_ - 1U)
+                                              : static_cast<uint32_t>(advanced);
+    }
+    last_refresh_time =
+        MillisecondTimestamp(static_cast<uint32_t>(now) - MAX_CATCHUP_TICKS);
+  }
+
+  for (uint32_t i = 0U; i < ticks_to_process; ++i)
+  {
+    last_refresh_time =
+        MillisecondTimestamp(static_cast<uint32_t>(last_refresh_time) + 1U);
+    Timer::Refresh();
+  }
+  in_timer = false;
 }

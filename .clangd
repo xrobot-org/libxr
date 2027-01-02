@@ -67,9 +67,11 @@ Diagnostics:
       readability-identifier-naming.EnumCase: CamelCase
       readability-identifier-naming.EnumConstantCase: UPPER_CASE
       readability-identifier-naming.MacroDefinitionCase: UPPER_CASE
-      readability-identifier-naming.ConstantCase: UPPER_CASE
+      readability-identifier-naming.ConstexprVariableCase: UPPER_CASE
+      readability-identifier-naming.GlobalConstantCase: UPPER_CASE
+      readability-identifier-naming.LocalConstantCase: lower_case
       readability-identifier-naming.ClassCase: CamelCase
       readability-identifier-naming.StructCase  : CamelCase
-      readability-identifier-naming.FunctionCase: lower_case
+      readability-identifier-naming.FunctionCase: CamelCase
       readability-identifier-naming.ClassMethodCase: CamelCase
       readability-identifier-naming.MethodCase: CamelCase

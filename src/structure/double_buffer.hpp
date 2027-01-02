@@ -10,178 +10,76 @@
 namespace LibXR
 {
 /**
- * @class DoubleBuffer
- * @brief 双缓冲区管理类 / Double buffer manager class
- *
- * 该类用于在嵌入式场景中管理双缓冲传输结构，支持主动缓冲、备用缓冲切换与填充。
- * 用于实现无缝 DMA 或 USB 数据流水线发送，提高吞吐效率。
- * This class provides double-buffer control for efficient pipelined transmission
- * such as USB or DMA streaming.
+ * @brief 双缓冲区管理（DMA/USB 流水线发送） / Double buffer manager (DMA/USB
+ *        pipelined TX)
  */
 class DoubleBuffer
 {
  public:
-  /**
-   * @brief 默认构造一个未初始化的双缓冲对象
-   *        Constructs one uninitialized double buffer object
-   */
+  /// @brief 默认构造未初始化的双缓冲 / Default-construct uninitialized double buffer
   DoubleBuffer() = default;
 
   /**
-   * @brief 构造函数，使用连续内存构造两个缓冲区
-   *        Constructs a double buffer using one continuous memory block
-   *
-   * @param raw_data 连续内存区，大小必须为两个缓冲区之和 / The raw memory to be split
+   * @brief 从连续内存构造两个等长缓冲区 / Construct from one contiguous memory block
+   * @pre 同 `Init()`（空缓冲允许 `nullptr + 0`） / Same as `Init()` (`nullptr + 0`
+   *      allowed for empty buffer)
    */
   explicit DoubleBuffer(const LibXR::RawData& raw_data);
 
   /**
-   * @brief 绑定连续 backing storage 并重置双缓冲状态
-   *        Binds continuous backing storage and resets double-buffer state
-   *
-   * @param raw_data 连续内存区，大小必须满足双缓冲对半切分约束；空双缓冲允许
-   *                 传入 `nullptr + 0`
-   *                 Continuous memory block satisfying the half-split contract;
-   *                 an empty double buffer may be initialized with `nullptr + 0`
+   * @brief 绑定连续存储并重置状态（空缓冲允许 `nullptr + 0`） / Bind backing storage
+   *        and reset state (`nullptr + 0` allowed for empty buffer)
+   * @pre 非空时 `addr_` 非空且按 `alignof(size_t)` 对齐，`size_` 为
+   *      `2 * alignof(size_t)` 的正整数倍，且底层存储在绑定期间持续有效。
+   *      When non-empty, `addr_` must be non-null and `alignof(size_t)`-aligned,
+   *      `size_` must be a positive multiple of `2 * alignof(size_t)`, and storage
+   *      must remain valid while bound.
    */
   void Init(const LibXR::RawData& raw_data);
 
-  /**
-   * @brief 重置 active/pending 状态，但保留已绑定的 backing storage
-   *        Resets active/pending state while keeping bound backing storage
-   */
+  /// @brief 重置 active/pending 状态，保留已绑定存储 / Reset state, keep backing
   void Reset();
 
-  /**
-   * @brief 获取当前正在使用的缓冲区指针
-   *        Returns the currently active buffer
-   *
-   * @return 指向活动缓冲区的指针 / Pointer to the active buffer
-   */
+  /// @brief 获取当前活动缓冲区指针 / Get active buffer pointer
   uint8_t* ActiveBuffer() const;
 
-  /**
-   * @brief 获取备用缓冲区的指针
-   *        Returns the pending (inactive) buffer
-   *
-   * @return 指向备用缓冲区的指针 / Pointer to the pending buffer
-   */
+  /// @brief 获取备用缓冲区指针 / Get pending buffer pointer
   uint8_t* PendingBuffer() const;
 
-  /**
-   * @brief 获取指定编号缓冲区的指针
-   *        Returns the pointer of the specified block
-   *
-   * @param block 缓冲区编号，只允许 0 或 1 / Buffer block index, only 0 or 1
-   * @return 指向指定缓冲区的指针 / Pointer to the requested buffer block
-   */
+  /// @brief 获取指定块 (0 或 1) 缓冲区指针 / Get pointer to block 0 or 1
   uint8_t* Buffer(int block) const;
 
-  /**
-   * @brief 获取每个缓冲区的大小（单位：字节）
-   *        Gets the size of each buffer in bytes
-   *
-   * @return 缓冲区大小 / Size of each buffer
-   */
+  /// @brief 获取单个缓冲区字节数 / Get size of each buffer in bytes
   size_t Size() const;
 
-  /**
-   * @brief 切换到备用缓冲区（若其有效）
-   *        Switches to the pending buffer if it's valid
-   *
-   * @note 如果 pending 缓冲区未准备好，则不执行切换。
-   *       No switch is performed if no pending data is ready.
-   */
+  /// @brief 若 pending 有效则切换到备用缓冲区 / Switch to pending buffer if valid
   void Switch();
 
-  /**
-   * @brief 判断是否有待切换的缓冲区
-   *        Checks whether a pending buffer is ready
-   *
-   * @return 若有数据待切换返回 true，否则返回 false / True if pending buffer is valid
-   */
+  /// @brief 是否有待切换的 pending 数据 / Whether pending buffer is valid
   bool HasPending() const;
 
-  /**
-   * @brief 向备用缓冲区写入数据（不可重入）
-   *        Fills the pending buffer with data (non-reentrant)
-   *
-   * @param data 数据源指针 / Pointer to the source data
-   * @param len 数据长度（字节） / Data length in bytes
-   * @return 写入成功返回 true，失败（如已占用或溢出）返回 false
-   *         Returns true on success, false if buffer already pending or overflow
-   */
-  bool FillPending(const uint8_t* data, size_t len);
-
-  /**
-   * @brief 向当前使用的缓冲区直接写入数据
-   *        Fills the active buffer directly
-   *
-   * @param data 数据源指针 / Source data pointer
-   * @param len 数据长度 / Length to write
-   * @return 成功返回 true，失败（超出大小）返回 false
-   *         True on success, false if length exceeds buffer size
-   */
-  bool FillActive(const uint8_t* data, size_t len);
-
-  /**
-   * @brief 手动启用 pending 状态
-   *        Manually sets the pending state to true
-   *
-   * 通常与 FillActive() 配合使用，表示下次发送使用 FillActive 写入的缓冲。
-   */
+  /// @brief 手动标记 pending 有效 / Manually mark pending buffer as ready
   void EnablePending();
 
-  /**
-   * @brief 获取 pending 缓冲区中准备好的数据长度
-   *        Gets the size of valid data in pending buffer
-   *
-   * @return 准备好的长度 / Valid pending buffer data length
-   */
+  /// @brief 获取 pending 缓冲区有效字节数 / Get valid pending length
   size_t GetPendingLength() const;
 
-  /**
-   * @brief 获取当前活动缓冲区中准备好的数据长度
-   *        Gets the size of valid data in active buffer
-   *
-   * @return 准备好的长度 / Valid active buffer data length
-   */
+  /// @brief 获取 active 缓冲区有效字节数 / Get valid active length
   size_t GetActiveLength() const { return active_len_; }
 
-  /**
-   * @brief 设置备用缓冲区的数据长度
-   *        Sets the size of the pending buffer
-   *
-   * @param length 数据长度（字节） / Data length in bytes
-   */
+  /// @brief 设置 pending 缓冲区有效字节数 / Set pending buffer length
   void SetPendingLength(size_t length) { pending_len_ = length; }
 
-  /**
-   * @brief 设置当前活动缓冲区的数据长度
-   *        Sets the size of the active buffer
-   *
-   * @param length 数据长度（字节） / Data length in bytes
-   */
+  /// @brief 设置 active 缓冲区有效字节数 / Set active buffer length
   void SetActiveLength(size_t length) { active_len_ = length; }
 
-  /**
-   * @brief 翻转当前活动缓冲区编号
-   *        Flips the current active block index
-   */
+  /// @brief 翻转活动块编号 / Flip active block index
   void FlipActiveBlock() { active_ ^= 1; }
 
-  /**
-   * @brief 获取当前活动缓冲区编号
-   *        Returns the current active block index
-   */
+  /// @brief 获取当前活动块编号 / Get active block index
   int ActiveBlock() const { return active_; }
 
-  /**
-   * @brief 设置当前活动缓冲区
-   *        Sets the active buffer
-   *
-   * @param block true 表示使用第二个缓冲区，false 表示使用第一个缓冲区
-   */
+  /// @brief 设置活动块（true: 1, false: 0） / Set active block (true: 1, false: 0)
   void SetActiveBlock(bool block) { active_ = block ? 1 : 0; }
 
  private:

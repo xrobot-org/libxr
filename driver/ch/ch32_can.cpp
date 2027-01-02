@@ -1,5 +1,6 @@
 #include "ch32_can.hpp"
 
+#include "ch32_interrupt_guard.h"
 #include "ch32_usbcan_shared.hpp"
 
 using namespace LibXR;
@@ -7,7 +8,7 @@ using namespace LibXR;
 CH32CAN* CH32CAN::map[CH32_CAN_NUMBER] = {nullptr};
 
 #if defined(CAN1) && defined(RCC_APB1Periph_USB)
-static void can1_rx0_thunk()
+static void Can1Rx0Thunk()
 {
   if (auto* can = LibXR::CH32CAN::map[CH32_CAN1])
   {
@@ -15,7 +16,7 @@ static void can1_rx0_thunk()
   }
 }
 
-static void can1_tx_thunk()
+static void Can1TxThunk()
 {
   if (auto* can = LibXR::CH32CAN::map[CH32_CAN1])
   {
@@ -24,7 +25,7 @@ static void can1_tx_thunk()
 }
 #endif
 
-static inline uint8_t ch32_can_mode_macro(const CAN::Mode& m)
+static inline uint8_t Ch32CanModeMacro(const CAN::Mode& m)
 {
   if (m.loopback && m.listen_only)
   {
@@ -41,7 +42,18 @@ static inline uint8_t ch32_can_mode_macro(const CAN::Mode& m)
   return CAN_Mode_Normal;
 }
 
-static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo)
+static inline void Ch32CanEnableIrqLine(IRQn_Type irqn,
+                                        std::optional<uint8_t> irq_priority)
+{
+  if (irq_priority.has_value())
+  {
+    NVIC_SetPriority(irqn, *irq_priority);
+  }
+  NVIC_EnableIRQ(irqn);
+}
+
+static inline void Ch32CanEnableNvic(ch32_can_id_t id, uint8_t fifo,
+                                     std::optional<uint8_t> irq_priority)
 {
   // TX 中断线。
   // TX interrupt line.
@@ -49,13 +61,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo)
   {
 #if defined(CAN1)
     case CH32_CAN1:
-      NVIC_EnableIRQ(USB_HP_CAN1_TX_IRQn);
+      Ch32CanEnableIrqLine(USB_HP_CAN1_TX_IRQn, irq_priority);
       break;
 #endif
 
 #if LIBXR_CH32_HAS_CAN2
     case CH32_CAN2:
-      NVIC_EnableIRQ(CAN2_TX_IRQn);
+      Ch32CanEnableIrqLine(CAN2_TX_IRQn, irq_priority);
       break;
 #endif
     default:
@@ -70,13 +82,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo)
     {
 #if defined(CAN1)
       case CH32_CAN1:
-        NVIC_EnableIRQ(USB_LP_CAN1_RX0_IRQn);
+        Ch32CanEnableIrqLine(USB_LP_CAN1_RX0_IRQn, irq_priority);
         break;
 #endif
 
 #if LIBXR_CH32_HAS_CAN2
       case CH32_CAN2:
-        NVIC_EnableIRQ(CAN2_RX0_IRQn);
+        Ch32CanEnableIrqLine(CAN2_RX0_IRQn, irq_priority);
         break;
 #endif
       default:
@@ -89,13 +101,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo)
     {
 #if defined(CAN1)
       case CH32_CAN1:
-        NVIC_EnableIRQ(CAN1_RX1_IRQn);
+        Ch32CanEnableIrqLine(CAN1_RX1_IRQn, irq_priority);
         break;
 #endif
 
 #if LIBXR_CH32_HAS_CAN2
       case CH32_CAN2:
-        NVIC_EnableIRQ(CAN2_RX1_IRQn);
+        Ch32CanEnableIrqLine(CAN2_RX1_IRQn, irq_priority);
         break;
 #endif
 
@@ -110,13 +122,13 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo)
   {
 #if defined(CAN1)
     case CH32_CAN1:
-      NVIC_EnableIRQ(CAN1_SCE_IRQn);
+      Ch32CanEnableIrqLine(CAN1_SCE_IRQn, irq_priority);
       break;
 #endif
 
 #if LIBXR_CH32_HAS_CAN2
     case CH32_CAN2:
-      NVIC_EnableIRQ(CAN2_SCE_IRQn);
+      Ch32CanEnableIrqLine(CAN2_SCE_IRQn, irq_priority);
       break;
 #endif
 
@@ -125,14 +137,20 @@ static inline void ch32_can_enable_nvic(ch32_can_id_t id, uint8_t fifo)
   }
 }
 
-CH32CAN::CH32CAN(ch32_can_id_t id, uint32_t queue_size)
-    : CAN(), instance_(CH32_CAN_GetInstanceID(id)), id_(id), tx_queue_(queue_size)
+CH32CAN::CH32CAN(ch32_can_id_t id, uint32_t queue_size,
+                 std::optional<uint8_t> irq_priority)
+    : CAN(),
+      instance_(CH32_CAN_GetInstanceID(id)),
+      id_(id),
+      irq_priority_(irq_priority),
+      tx_queue_(queue_size)
 {
   if constexpr (LibXR::CH32UsbCanShared::usb_can_share_enabled())
   {
     // 端点地址在 Stop 后仍有效，不能在分配 PMA 后扩大 CAN 过滤器占用。
     // Endpoint addresses survive Stop; reserve CAN filters before allocating PMA.
-    ASSERT(!LibXR::CH32UsbCanShared::usb_pma_configured.load(std::memory_order_acquire));
+    REQUIRE(LibXR::CH32UsbCanShared::usb_pma_configured.load(std::memory_order_acquire) ==
+            0U);
   }
 
 #if LIBXR_CH32_HAS_CAN2
@@ -210,21 +228,36 @@ ErrorCode CH32CAN::Init()
 #if defined(CAN1) && defined(RCC_APB1Periph_USB)
     if (id_ == CH32_CAN1)
     {
-      LibXR::CH32UsbCanShared::register_can1_rx0(&can1_rx0_thunk);
-      LibXR::CH32UsbCanShared::register_can1_tx(&can1_tx_thunk);
-      LibXR::CH32UsbCanShared::can1_inited.store(true, std::memory_order_release);
+      LibXR::CH32UsbCanShared::register_can1_rx0(&Can1Rx0Thunk);
+      LibXR::CH32UsbCanShared::register_can1_tx(&Can1TxThunk);
+      LibXR::CH32UsbCanShared::can1_inited.store(1U, std::memory_order_release);
     }
 #if LIBXR_CH32_HAS_CAN2
     else if (id_ == CH32_CAN2)
     {
-      LibXR::CH32UsbCanShared::can2_inited.store(true, std::memory_order_release);
+      LibXR::CH32UsbCanShared::can2_inited.store(1U, std::memory_order_release);
     }
 #endif
 #endif
   }
 
+  // 清空初始化阶段残留的硬件 RX 溢出标志，再使能运行期中断。
+  // Clear stale initialization RX overrun residue before enabling runtime IRQs.
+#ifdef CAN_FLAG_FOV0
+  if (fifo_ == 0u)
+  {
+    CAN_ClearFlag(instance_, CAN_FLAG_FOV0);
+  }
+#endif
+#ifdef CAN_FLAG_FOV1
+  if (fifo_ == 1u)
+  {
+    CAN_ClearFlag(instance_, CAN_FLAG_FOV1);
+  }
+#endif
+
   EnableIRQs();
-  ch32_can_enable_nvic(id_, fifo_);
+  Ch32CanEnableNvic(id_, fifo_, irq_priority_);
 
   return ErrorCode::OK;
 }
@@ -237,12 +270,18 @@ void CH32CAN::DisableIRQs()
   if (fifo_ == 0u)
   {
     it |= CAN_IT_FMP0;
+#ifdef CAN_IT_FOV0
+    it |= CAN_IT_FOV0;
+#endif
   }
 #endif
 #ifdef CAN_IT_FMP1
   if (fifo_ == 1u)
   {
     it |= CAN_IT_FMP1;
+#ifdef CAN_IT_FOV1
+    it |= CAN_IT_FOV1;
+#endif
   }
 #endif
 
@@ -280,12 +319,18 @@ void CH32CAN::EnableIRQs()
   if (fifo_ == 0u)
   {
     it |= CAN_IT_FMP0;
+#ifdef CAN_IT_FOV0
+    it |= CAN_IT_FOV0;
+#endif
   }
 #endif
 #ifdef CAN_IT_FMP1
   if (fifo_ == 1u)
   {
     it |= CAN_IT_FMP1;
+#ifdef CAN_IT_FOV1
+    it |= CAN_IT_FOV1;
+#endif
   }
 #endif
 
@@ -336,8 +381,7 @@ void CH32CAN::EnableIRQs()
   }
 }
 
-static inline bool fill_keep_zero_from_cache(CAN::BitTiming& dst,
-                                             const CAN::BitTiming& cache)
+static inline bool FillKeepZeroFromCache(CAN::BitTiming& dst, const CAN::BitTiming& cache)
 {
   auto keep = [&](uint32_t& field, uint32_t cached) -> bool
   {
@@ -361,83 +405,19 @@ static inline bool fill_keep_zero_from_cache(CAN::BitTiming& dst,
   return ok;
 }
 
-ErrorCode CH32CAN::SetConfig(const CAN::Configuration& cfg_in)
+static inline void FillCh32CanInit(const CAN::Configuration& cfg, CAN_InitTypeDef& init)
 {
-  if (instance_ == nullptr)
-  {
-    return ErrorCode::ARG_ERR;
-  }
-
-  // 保证所有返回路径都会恢复 IRQ 状态。
-  // Ensure IRQ state restoration on all return paths.
-  struct IrqGuard
-  {
-    CH32CAN* self;
-    explicit IrqGuard(CH32CAN* s) : self(s) { self->DisableIRQs(); }
-    ~IrqGuard() { self->EnableIRQs(); }
-  } guard(this);
-
-  ErrorCode ec = ErrorCode::OK;
-  bool entered_init = false;
-
-  // 构造实际使用的时序参数；为 0 的字段复用缓存配置。
-  // Build effective timing values; zero fields reuse cached configuration.
-  CAN::Configuration cfg = cfg_in;
-
-  if (!fill_keep_zero_from_cache(cfg.bit_timing, cfg_cache_.bit_timing))
-  {
-    return ErrorCode::ARG_ERR;
-  }
-
-  // 校验 bxCAN 时序约束。
-  // Validate bxCAN timing constraints.
   const CAN::BitTiming& bt = cfg.bit_timing;
+  const uint32_t bs1 = bt.prop_seg + bt.phase_seg1;
 
-  // BRP: 1..1024.
-  if (bt.brp < 1u || bt.brp > 1024u)
-  {
-    return ErrorCode::ARG_ERR;
-  }
-
-  // BS1 = PROP_SEG + PHASE_SEG1: 1..16.
-  const uint32_t BS1 = bt.prop_seg + bt.phase_seg1;
-  if (BS1 < 1u || BS1 > 16u)
-  {
-    return ErrorCode::ARG_ERR;
-  }
-
-  // BS2: 1..8.
-  if (bt.phase_seg2 < 1u || bt.phase_seg2 > 8u)
-  {
-    return ErrorCode::ARG_ERR;
-  }
-
-  // SJW: 1..4 and SJW <= BS2.
-  if (bt.sjw < 1u || bt.sjw > 4u || bt.sjw > bt.phase_seg2)
-  {
-    return ErrorCode::ARG_ERR;
-  }
-
-  // 进入初始化模式。
-  // Enter initialization mode.
-  if (CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Initialization) ==
-      CAN_ModeStatus_Failed)
-  {
-    return ErrorCode::FAILED;
-  }
-  entered_init = true;
-
-  // 填充并应用初始化结构体。
-  // Apply the initialization structure.
-  CAN_InitTypeDef init;
   std::memset(&init, 0, sizeof(init));
   CAN_StructInit(&init);
 
   init.CAN_Prescaler = static_cast<uint16_t>(bt.brp);
-  init.CAN_Mode = ch32_can_mode_macro(cfg.mode);
+  init.CAN_Mode = Ch32CanModeMacro(cfg.mode);
 
   init.CAN_SJW = static_cast<uint8_t>(bt.sjw - 1u);
-  init.CAN_BS1 = static_cast<uint8_t>(BS1 - 1u);
+  init.CAN_BS1 = static_cast<uint8_t>(bs1 - 1u);
   init.CAN_BS2 = static_cast<uint8_t>(bt.phase_seg2 - 1u);
 
   // 工作模式映射。
@@ -451,32 +431,122 @@ ErrorCode CH32CAN::SetConfig(const CAN::Configuration& cfg_in)
   init.CAN_AWUM = DISABLE;  // auto wake-up
   init.CAN_RFLM = DISABLE;  // FIFO not locked
   init.CAN_TXFP = ENABLE;   // prioritize by TX request order
+}
 
-  if (CAN_Init(instance_, &init) != CAN_InitStatus_Success)
+ErrorCode CH32CAN::SetConfig(const CAN::Configuration& cfg_in)
+{
+  if (instance_ == nullptr)
   {
-    ec = ErrorCode::FAILED;
+    return ErrorCode::ARG_ERR;
   }
-  else
+
+  ErrorCode ec = ErrorCode::OK;
+  bool kick_tx = false;
   {
-    if (CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Normal) ==
-        CAN_ModeStatus_Failed)
+    // 保证所有返回路径都会恢复 IRQ 状态。
+    // Ensure IRQ state restoration on all return paths.
+    struct IrqGuard
     {
-      ec = ErrorCode::FAILED;
+      CH32CAN* self;
+      explicit IrqGuard(CH32CAN* s) : self(s) { self->DisableIRQs(); }
+      ~IrqGuard() { self->EnableIRQs(); }
+    } guard(this);
+
+    // 构造实际使用的时序参数；为 0 的字段复用缓存配置。
+    // Build effective timing values; zero fields reuse cached configuration.
+    CAN::Configuration cfg = cfg_in;
+    const bool has_valid_cache = (cfg_cache_.bit_timing.brp != 0u);
+
+    bool args_valid = FillKeepZeroFromCache(cfg.bit_timing, cfg_cache_.bit_timing);
+    const CAN::BitTiming& bt = cfg.bit_timing;
+
+    // 校验 bxCAN 时序约束（先防无符号加法回绕，再保持基线参数与错误语义）。
+    // Validate bxCAN timing constraints (overflow-safe before summing).
+    if (args_valid)
+    {
+      if (bt.brp < 1u || bt.brp > 1024u || bt.prop_seg > 16u ||
+          bt.phase_seg1 > 16u - bt.prop_seg || bt.prop_seg + bt.phase_seg1 < 1u ||
+          bt.phase_seg2 < 1u || bt.phase_seg2 > 8u || bt.sjw < 1u || bt.sjw > 4u ||
+          bt.sjw > bt.phase_seg2)
+      {
+        args_valid = false;
+      }
+    }
+
+    if (!args_valid)
+    {
+      ec = ErrorCode::ARG_ERR;
     }
     else
     {
-      // 仅在配置成功后更新缓存。
-      // Update the cache only on successful configuration.
-      cfg_cache_ = cfg;
-      ec = ErrorCode::OK;
+      // 进入重配流程前关闭软件发送门控，阻止高优先级上下文在停机/重配窗口写邮箱。
+      // Close the TX gate before reconfiguring so concurrent contexts cannot load
+      // mailboxes during Init/reconfig windows.
+      controller_normal_.store(0U, std::memory_order_release);
+
+      // 进入初始化模式（若超时，WCH SDK 已置位 INRQ，不得启动发送）。
+      // Enter initialization mode (on timeout WCH SDK leaves INRQ set; do not kick TX).
+      if (CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Initialization) ==
+          CAN_ModeStatus_Failed)
+      {
+        ec = ErrorCode::FAILED;
+      }
+      else
+      {
+        CAN_InitTypeDef init;
+        FillCh32CanInit(cfg, init);
+
+        if (CAN_Init(instance_, &init) == CAN_InitStatus_Success)
+        {
+          // CAN_Init 已将新配置写入硬件寄存器；若首次或重试切回 Normal 成功，
+          // 硬件已按新配置生效，同步更新 cfg_cache_ 并返回 OK。
+          // Hardware registers now hold cfg; if entering Normal succeeds (initial or
+          // retry), commit cfg_cache_ and report OK to keep cache/HW in sync.
+          if (CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Normal) ==
+                  CAN_ModeStatus_Success ||
+              CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Normal) ==
+                  CAN_ModeStatus_Success)
+          {
+            cfg_cache_ = cfg;
+            kick_tx = true;
+            ec = ErrorCode::OK;
+          }
+          else
+          {
+            ec = ErrorCode::FAILED;
+          }
+        }
+        else
+        {
+          ec = ErrorCode::FAILED;
+          // WCH CAN_Init 在退出 INAK 超时前已改写 CTLR/BTIMR；仅当用既有 cfg_cache_
+          // 成功回滚并重新切回 Normal 后才恢复发送，避免按新波特率发包且缓存失步。
+          // WCH CAN_Init overwrites CTLR/BTIMR before timing out; roll back to cfg_cache_
+          // before re-entering Normal and kicking TX.
+          if (has_valid_cache)
+          {
+            CAN_InitTypeDef rollback_init;
+            FillCh32CanInit(cfg_cache_, rollback_init);
+            if (CAN_Init(instance_, &rollback_init) == CAN_InitStatus_Success &&
+                CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Normal) ==
+                    CAN_ModeStatus_Success)
+            {
+              kick_tx = true;
+            }
+          }
+        }
+      }
     }
   }
 
-  // 如果进入 init 模式后配置失败，则请求回到 normal 模式。
-  // If configuration fails after entering init mode, request normal mode.
-  if (ec != ErrorCode::OK && entered_init)
+  // 仅当本次停机重配或失败恢复已确认切回 Normal 模式时，在恢复 IRQ 后打开门控并触发
+  // TxService() 续发挂起帧；ARG_ERR 与进入 Init 失败路径不附加额外发送动作。
+  // Re-open the TX gate and kick TxService() after IRQ restore only when this call
+  // confirmed transition back to Normal mode.
+  if (kick_tx)
   {
-    (void)CAN_OperatingModeRequest(instance_, CAN_OperatingMode_Normal);
+    controller_normal_.store(1U, std::memory_order_release);
+    TxService(false);
   }
 
   return ec;
@@ -505,67 +575,52 @@ inline void CH32CAN::BuildTxMsg(const ClassicPack& p, CanTxMsg& m)
   std::memcpy(m.Data, p.data, 8);
 }
 
-void CH32CAN::TxService()
+void CH32CAN::TxService(bool in_isr)
 {
   if (instance_ == nullptr)
   {
     return;
   }
 
-  tx_pend_.store(1u, std::memory_order_release);
+  constexpr uint32_t TX_EVENT = 1U;
 
-  uint32_t expected = 0u;
-  if (!tx_lock_.compare_exchange_strong(expected, 1u, std::memory_order_acquire,
-                                        std::memory_order_relaxed))
-  {
-    return;
-  }
-
-  constexpr uint32_t TME_MASK = (CAN_TSTATR_TME0 | CAN_TSTATR_TME1 | CAN_TSTATR_TME2);
-
-  for (;;)
-  {
-    tx_pend_.store(0u, std::memory_order_release);
-
-    while ((instance_->TSTATR & TME_MASK) != 0u)
-    {
-      ClassicPack p{};
-      if (tx_retry_valid_)
+  tx_service_.Invoke(
+      TX_EVENT, in_isr,
+      [this](uint32_t, bool)
       {
-        p = tx_retry_pack_;
-      }
-      else if (tx_queue_.Get(p) != ErrorCode::OK)
-      {
-        break;
-      }
+        constexpr uint32_t TME_MASK =
+            (CAN_TSTATR_TME0 | CAN_TSTATR_TME1 | CAN_TSTATR_TME2);
+        constexpr uint32_t CTLR_NOT_NORMAL = (CAN_CTLR_INRQ | CAN_CTLR_SLEEP);
+        constexpr uint32_t STATR_NOT_NORMAL = (CAN_STATR_INAK | CAN_STATR_SLAK);
 
-      BuildTxMsg(p, tx_msg_);
+        while (controller_normal_.load(std::memory_order_acquire) != 0U &&
+               (instance_->CTLR & CTLR_NOT_NORMAL) == 0u &&
+               (instance_->STATR & STATR_NOT_NORMAL) == 0u &&
+               (instance_->TSTATR & TME_MASK) != 0u)
+        {
+          ClassicPack p{};
+          if (tx_retry_valid_)
+          {
+            p = tx_retry_pack_;
+          }
+          else if (tx_queue_.Get(p) != ErrorCode::OK)
+          {
+            break;
+          }
 
-      uint8_t mb = CAN_Transmit(instance_, &tx_msg_);
-      if (mb == CAN_TxStatus_NoMailBox)
-      {
-        tx_retry_pack_ = p;
-        tx_retry_valid_ = true;
-        break;
-      }
+          BuildTxMsg(p, tx_msg_);
 
-      tx_retry_valid_ = false;
-    }
+          uint8_t mb = CAN_Transmit(instance_, &tx_msg_);
+          if (mb == CAN_TxStatus_NoMailBox)
+          {
+            tx_retry_pack_ = p;
+            tx_retry_valid_ = true;
+            break;
+          }
 
-    tx_lock_.store(0u, std::memory_order_release);
-
-    if (tx_pend_.load(std::memory_order_acquire) == 0u)
-    {
-      return;
-    }
-
-    expected = 0u;
-    if (!tx_lock_.compare_exchange_strong(expected, 1u, std::memory_order_acquire,
-                                          std::memory_order_relaxed))
-    {
-      return;
-    }
-  }
+          tx_retry_valid_ = false;
+        }
+      });
 }
 
 ErrorCode CH32CAN::AddMessage(const ClassicPack& pack)
@@ -580,7 +635,7 @@ ErrorCode CH32CAN::AddMessage(const ClassicPack& pack)
     return ErrorCode::FULL;
   }
 
-  TxService();
+  TxService(false);
   return ErrorCode::OK;
 }
 
@@ -595,10 +650,10 @@ void CH32CAN::ProcessTxInterrupt()
   if (CAN_GetITStatus(instance_, CAN_IT_TME) != RESET)
   {
     CAN_ClearITPendingBit(instance_, CAN_IT_TME);
-    TxService();
+    TxService(true);
   }
 #else
-  TxService();
+  TxService(true);
 #endif
 }
 
@@ -607,6 +662,30 @@ void CH32CAN::ProcessRxInterrupt()
   if (instance_ == nullptr)
   {
     return;
+  }
+
+  bool rx_overrun = false;
+#ifdef CAN_FLAG_FOV0
+  if (fifo_ == 0u && CAN_GetFlagStatus(instance_, CAN_FLAG_FOV0) != RESET)
+  {
+    CAN_ClearFlag(instance_, CAN_FLAG_FOV0);
+    rx_overrun = true;
+  }
+#endif
+#ifdef CAN_FLAG_FOV1
+  if (fifo_ == 1u && CAN_GetFlagStatus(instance_, CAN_FLAG_FOV1) != RESET)
+  {
+    CAN_ClearFlag(instance_, CAN_FLAG_FOV1);
+    rx_overrun = true;
+  }
+#endif
+  if (rx_overrun)
+  {
+    ClassicPack overrun_pack{};
+    overrun_pack.type = Type::ERROR;
+    overrun_pack.dlc = 0u;
+    overrun_pack.id = static_cast<uint32_t>(CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN);
+    OnMessage(overrun_pack, true);
   }
 
   // 先排空 RX FIFO，再确认 RX 挂起标志。
@@ -774,7 +853,7 @@ ErrorCode CH32CAN::GetErrorState(CAN::ErrorState& state) const
 
 #if defined(CAN1)
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN1_TX_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN1_TX_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN1_TX_IRQHandler(void)
 {
@@ -785,8 +864,7 @@ extern "C" void CAN1_TX_IRQHandler(void)
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN1_RX1_IRQHandler(void)
-    __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN1_RX1_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN1_RX1_IRQHandler(void)
 {
@@ -797,8 +875,7 @@ extern "C" void CAN1_RX1_IRQHandler(void)
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN1_SCE_IRQHandler(void)
-    __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN1_SCE_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN1_SCE_IRQHandler(void)
 {
@@ -811,7 +888,7 @@ extern "C" void CAN1_SCE_IRQHandler(void)
 
 #if LIBXR_CH32_HAS_CAN2
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN2_TX_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN2_TX_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN2_TX_IRQHandler(void)
 {
@@ -822,8 +899,7 @@ extern "C" void CAN2_TX_IRQHandler(void)
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN2_RX0_IRQHandler(void)
-    __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN2_RX0_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN2_RX0_IRQHandler(void)
 {
@@ -834,8 +910,7 @@ extern "C" void CAN2_RX0_IRQHandler(void)
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN2_RX1_IRQHandler(void)
-    __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN2_RX1_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN2_RX1_IRQHandler(void)
 {
@@ -846,8 +921,7 @@ extern "C" void CAN2_RX1_IRQHandler(void)
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void CAN2_SCE_IRQHandler(void)
-    __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void CAN2_SCE_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void CAN2_SCE_IRQHandler(void)
 {

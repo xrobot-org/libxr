@@ -29,28 +29,9 @@ struct Topic::PackedDataHeader
   uint8_t version;              ///< 包协议版本 / Packet protocol version.
   uint8_t pack_header_crc8;     ///< 头部 CRC8 / Header CRC8.
 
-  /**
-   * @brief 设置数据区长度 / Set the payload length
-   * @param len 数据区长度 / Payload length
-   */
   void SetDataLen(uint32_t len);
-
-  /**
-   * @brief 获取数据区长度 / Get the payload length
-   * @return 数据区长度 / Returns the payload length
-   */
   uint32_t GetDataLen() const;
-
-  /**
-   * @brief 设置报文时间戳 / Set the packet timestamp
-   * @param timestamp 报文时间戳 / Packet timestamp
-   */
   void SetTimestamp(MicrosecondTimestamp timestamp);
-
-  /**
-   * @brief 获取报文时间戳 / Get the packet timestamp
-   * @return 报文时间戳 / Returns the packet timestamp
-   */
   MicrosecondTimestamp GetTimestamp() const;
 };
 
@@ -68,8 +49,12 @@ static_assert(offsetof(Topic::PackedDataHeader, pack_header_crc8) == 15);
  * @tparam Data payload 类型 / Payload type
  *
  * @note 这里暴露的是 packet 字节布局，不承诺 `raw.data_` 自身具备 `Data` 的自然对齐。
- *       This exposes packet byte layout only; it does not promise that
- *       `raw.data_` itself satisfies the natural alignment of `Data`.
+ *       wire payload 须为纯连续值字节存储，不含指针、句柄或构造函数建立的内部不变量，
+ *       并依赖收发端目标 ABI 与端序一致（无额外编译期或运行期校验）。
+ *       Exposes packet byte layout without guaranteeing natural alignment of `raw.data_`.
+ *       Wire payloads must use pure contiguous value-byte storage with no pointers,
+ *       handles, or constructor-established internal invariants, with matching target
+ *       ABI and endianness across peers (no extra compile-time or runtime checks).
  */
 template <typename Data>
 class Topic::PackedData
@@ -103,9 +88,11 @@ LIBXR_PACKED_END
  * @brief 按当前 topic 的名字和类型契约把一条消息打包成 packet / Pack one message into
  *        one packet using the current topic name and type contract
  * @tparam Data payload 类型 / Payload type
- * @param data 待打包 payload / Payload to pack
- * @param packet 输出 packet / Output packed message
- * @param timestamp 要写入包头的时间戳 / Timestamp to store into the packet header
+ * @pre wire payload 须为纯连续值字节存储，不含指针、句柄或构造函数建立的内部不变量，
+ *      且收发端目标 ABI 与端序一致（无额外编译期或运行期校验）。
+ *      Wire payloads must use pure contiguous value-byte storage with no pointers,
+ *      handles, or constructor-established internal invariants, with matching target
+ *      ABI and endianness across peers (no extra compile-time or runtime checks).
  * @return 操作结果错误码 / Error code
  */
 template <typename Data>
@@ -114,10 +101,10 @@ ErrorCode Topic::PackData(const Data& data, PackedData<Data>& packet,
 {
   CheckTopicPayload<Data>();
   ASSERT(block_ != nullptr);
-  ASSERT(block_->data_.payload_type_id == TypeID::GetID<Data>());
-  ASSERT(block_->data_.payload_size == sizeof(Data));
+  ASSERT(block_->payload_type_id == TypeID::GetID<Data>());
+  ASSERT(block_->payload_size == sizeof(Data));
 
-  PackBytes(block_->data_.crc32, RawData(packet), timestamp, ConstRawData(data));
+  PackBytes(block_->crc32, RawData(packet), timestamp, ConstRawData(data));
   return ErrorCode::OK;
 }
 }  // namespace LibXR

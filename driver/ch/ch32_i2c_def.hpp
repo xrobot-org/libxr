@@ -1,6 +1,8 @@
 #pragma once
 
-#include "libxr.hpp"
+#include <cstdint>
+
+#include "libxr_def.hpp"
 #include DEF2STR(LIBXR_CH32_CONFIG_FILE)
 
 /**
@@ -71,6 +73,15 @@ static constexpr uint32_t CH32_I2C_RX_DMA_IT_MAP[] = {
 #endif
 #if defined(I2C2)
     DMA1_IT_TC5,
+#endif
+};
+
+static constexpr IRQn_Type CH32_I2C_EV_IRQ_MAP[] = {
+#if defined(I2C1)
+    I2C1_EV_IRQn,
+#endif
+#if defined(I2C2)
+    I2C2_EV_IRQn,
 #endif
 };
 

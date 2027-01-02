@@ -8,24 +8,14 @@
 
 namespace LibXR::Print
 {
-/**
- * @brief 作为 printf 格式源的结构化字符串字面量包装 / Structural literal wrapper used as
- * the NTTP source for printf formats
- */
+/// @brief 作为 printf 格式源的结构化字符串字面量包装 / Structural literal NTTP
+/// wrapper for printf formats
 template <size_t N>
 struct Text
 {
-  /**
-   * @brief 含结尾零字节的字面量字节序列 / Literal bytes including the terminating zero
-   * byte
-   */
-  char data[N]{};
+  char data[N]{};  ///< 含结尾 `\0` 的字面量字节 / Literal bytes including trailing `\0`
 
-  /**
-   * @brief 将字符串字面量复制到结构化 NTTP 对象中 / Copy the string literal into the
-   * structural NTTP object
-   * @param text 原始字符串字面量 / Source string literal
-   */
+  /// @brief 从字符串字面量构造 / Construct from string literal
   constexpr Text(const char (&text)[N])
   {
     for (size_t i = 0; i < N; ++i)
@@ -34,19 +24,9 @@ struct Text
     }
   }
 
-  /**
-   * @brief 返回不含结尾零字节的格式串长度 / Return the format length without the
-   * terminating zero byte
-   * @return 不含结尾零字节的字面量长度 / Returns the literal size without the trailing
-   * zero byte
-   */
+  /// @brief 返回不含结尾 `\0` 的长度 / Return length excluding trailing `\0`
   [[nodiscard]] constexpr size_t Size() const { return N - 1; }
-  /**
-   * @brief 返回含结尾零字节的字面量指针 / Return the literal bytes including the
-   * terminating zero byte
-   * @return 指向含结尾零字节的字面量字节序列 / Returns a pointer to the literal bytes
-   * including the trailing zero byte
-   */
+  /// @brief 返回含结尾 `\0` 的字面量指针 / Return pointer to literal bytes
   [[nodiscard]] constexpr const char* Data() const { return data; }
 };
 
@@ -63,15 +43,16 @@ class Printf
    */
   enum class Length : uint8_t
   {
-    Default,     ///< 无长度修饰符 / no length modifier
-    Char,        ///< char 长度修饰 / hh
-    Short,       ///< short 长度修饰 / h
-    Long,        ///< long 长度修饰 / l
-    LongLong,    ///< long long 长度修饰 / ll
-    IntMax,      ///< intmax_t 长度修饰 / j
-    Size,        ///< size_t 长度修饰 / z
-    PtrDiff,     ///< ptrdiff_t 长度修饰 / t
-    LongDouble,  ///< long double 长度修饰 / L
+    DEFAULT,      ///< 无长度修饰符 / no length modifier
+    CHAR,         ///< char 长度修饰 / hh
+    SHORT,        ///< short 长度修饰 / h
+    LONG,         ///< long 长度修饰 / l
+    LONG_LONG,    ///< long long 长度修饰 / ll
+    INTMAX,       ///< intmax_t 长度修饰 / j
+    SIZE,         ///< size_t 长度修饰 / z
+    PTR_DIFF,     ///< ptrdiff_t 长度修饰 / t
+    LONG_DOUBLE,  ///< long double 长度修饰 / L
+
   };
 
   /**
@@ -80,32 +61,34 @@ class Printf
    */
   enum class Error : uint8_t
   {
-    None,                         ///< 成功 / success
-    NumberOverflow,               ///< 宽度或精度字面量超出字段范围
-                                  ///< width / precision literal does not fit in its field
-    FloatPrecisionLimitExceeded,  ///< 浮点精度超出当前配置的前端上限
-                                  ///< float precision exceeds the configured frontend
-                                  ///< limit
-    UnexpectedEnd,                ///< 格式串在转换项中途结束
-                                  ///< format string ended in the middle of one conversion
-    EmbeddedNul,                  ///< 格式串字面量内部包含嵌入式 NUL 字节
-                                  ///< format literal contains an embedded NUL byte
-    MixedIndexing,                ///< 混用了位置参数与顺序参数
-                                  ///< positional and sequential arguments were mixed
-    PositionalArgumentDisabled,   ///< 位置参数 n$ 索引已被配置关闭
-                                  ///< positional n$ indexing is disabled by configuration
-    DynamicField,          ///< 不支持 * 宽度或精度 / * width / precision is not supported
-    InvalidArgumentIndex,  ///< 位置参数索引非法 / positional argument index is invalid
-    InvalidSpecifier,      ///< 转换说明符无效或被禁用
-                           ///< unsupported or disabled conversion specifier
-    InvalidLength,         ///< 长度修饰符与转换说明不兼容
-                           ///< length modifier is incompatible with the conversion
-    ConflictingArgument,   ///< 同一位置参数被不兼容的规则重复使用
+    NONE,             ///< 成功 / success
+    NUMBER_OVERFLOW,  ///< 宽度或精度字面量超出字段范围
+                      ///< width / precision literal does not fit in its field
+    FLOAT_PRECISION_LIMIT_EXCEEDED,  ///< 浮点精度超出当前配置的前端上限
+                                     ///< float precision exceeds the configured frontend
+                                     ///< limit
+    UNEXPECTED_END,                  ///< 格式串在转换项中途结束
+                     ///< format string ended in the middle of one conversion
+    EMBEDDED_NUL,                  ///< 格式串字面量内部包含嵌入式 NUL 字节
+                                   ///< format literal contains an embedded NUL byte
+    MIXED_INDEXING,                ///< 混用了位置参数与顺序参数
+                                   ///< positional and sequential arguments were mixed
+    POSITIONAL_ARGUMENT_DISABLED,  ///< 位置参数 n$ 索引已被配置关闭
+                                   ///< positional n$ indexing is disabled by
+                                   ///< configuration
+    DYNAMIC_FIELD,  ///< 不支持 * 宽度或精度 / * width / precision is not supported
+    INVALID_ARGUMENT_INDEX,  ///< 位置参数索引非法 / positional argument index is invalid
+    INVALID_SPECIFIER,       ///< 转换说明符无效或被禁用
+                             ///< unsupported or disabled conversion specifier
+    INVALID_LENGTH,          ///< 长度修饰符与转换说明不兼容
+                             ///< length modifier is incompatible with the conversion
+    CONFLICTING_ARGUMENT,    ///< 同一位置参数被不兼容的规则重复使用
                            ///< one positional argument was reused with incompatible rules
-    TextOffsetOverflow,    ///< 文本池偏移超出 uint16_t
+    TEXT_OFFSET_OVERFLOW,  ///< 文本池偏移超出 uint16_t
                            ///< referenced text offset no longer fits in uint16_t
-    TextSizeOverflow,      ///< 文本长度超出 uint16_t
+    TEXT_SIZE_OVERFLOW,    ///< 文本长度超出 uint16_t
                            ///< referenced text size no longer fits in uint16_t
+
   };
 
   template <Text Source>
@@ -114,26 +97,16 @@ class Printf
   template <Text Source>
   struct Compiled;
 
-  /**
-   * @brief 在编译期解析并校验 printf 格式串 / Parse and validate a printf format at
-   * compile time
-   * @tparam Source printf 风格格式串字面量 / Printf-style format literal
-   * @return 编译后的 printf 格式对象 / Returns the compiled printf format object
-   */
+  /// @brief 编译期解析并校验 printf 格式串 / Parse and validate printf format at
+  /// compile time
   template <Text Source>
   [[nodiscard]] static consteval Compiled<Source> Build()
   {
     return {};
   }
 
-  /**
-   * @brief 判断 `Args...` 是否与启用的转换项精确匹配 / Return whether `Args...` exactly
-   * match the enabled conversions
-   * @tparam Source printf 风格格式串字面量 / Printf-style format literal
-   * @tparam Args 待检查的 C++ 实参类型列表 / C++ argument types to test
-   * @return 完全匹配返回 `true`，否则返回 `false` / Returns `true` when the enabled
-   * conversions match `Args...` exactly, otherwise `false`
-   */
+  /// @brief 判断 `Args...` 是否与启用的转换项匹配 / Check whether `Args...` match
+  /// enabled conversions
   template <Text Source, typename... Args>
   [[nodiscard]] static consteval bool Matches()
   {
@@ -145,46 +118,51 @@ class Printf
 #include "printf/printf_frontend_detail.hpp"
 namespace LibXR::Print
 {
+/**
+ * @brief 编译期校验并降级后的 printf 格式对象 / Compile-time validated and lowered printf
+ *        format object
+ * @tparam Source printf 风格格式串字面量 / Printf-style format literal
+ */
 template <Text Source>
 struct Printf::Compiled
 {
  private:
   using Frontend = typename Printf::template Compiler<Source>;
-  inline static constexpr auto source_analysis = Detail::PrintfCompile::Analyze<Source>();
-  inline static constexpr auto result = FormatCompiler<Frontend>::Compile();
+  inline static constexpr auto SOURCE_ANALYSIS = Detail::PrintfCompile::Analyze<Source>();
+  inline static constexpr auto RESULT = FormatCompiler<Frontend>::Compile();
 
-  static_assert(result.compile_error != Printf::Error::NumberOverflow,
+  static_assert(RESULT.compile_error != Printf::Error::NUMBER_OVERFLOW,
                 "LibXR::Print::Printf: numeric field is too large");
   static_assert(
-      result.compile_error != Printf::Error::FloatPrecisionLimitExceeded,
+      RESULT.compile_error != Printf::Error::FLOAT_PRECISION_LIMIT_EXCEEDED,
       "LibXR::Print::Printf: float precision exceeds the configured print limit");
-  static_assert(result.compile_error != Printf::Error::UnexpectedEnd,
+  static_assert(RESULT.compile_error != Printf::Error::UNEXPECTED_END,
                 "LibXR::Print::Printf: unexpected end of format string");
   static_assert(
-      result.compile_error != Printf::Error::EmbeddedNul,
+      RESULT.compile_error != Printf::Error::EMBEDDED_NUL,
       "LibXR::Print::Printf: embedded NUL bytes are not supported in the format literal");
   static_assert(
-      result.compile_error != Printf::Error::MixedIndexing,
+      RESULT.compile_error != Printf::Error::MIXED_INDEXING,
       "LibXR::Print::Printf: positional and sequential arguments cannot be mixed");
-  static_assert(result.compile_error != Printf::Error::PositionalArgumentDisabled,
+  static_assert(RESULT.compile_error != Printf::Error::POSITIONAL_ARGUMENT_DISABLED,
                 "LibXR::Print::Printf: positional argument indexing is disabled in the "
                 "current profile");
-  static_assert(result.compile_error != Printf::Error::DynamicField,
+  static_assert(RESULT.compile_error != Printf::Error::DYNAMIC_FIELD,
                 "LibXR::Print::Printf: dynamic width and precision are not supported");
-  static_assert(result.compile_error != Printf::Error::InvalidArgumentIndex,
+  static_assert(RESULT.compile_error != Printf::Error::INVALID_ARGUMENT_INDEX,
                 "LibXR::Print::Printf: invalid positional argument index");
-  static_assert(result.compile_error != Printf::Error::InvalidSpecifier,
+  static_assert(RESULT.compile_error != Printf::Error::INVALID_SPECIFIER,
                 "LibXR::Print::Printf: invalid format specifier");
-  static_assert(result.compile_error != Printf::Error::InvalidLength,
+  static_assert(RESULT.compile_error != Printf::Error::INVALID_LENGTH,
                 "LibXR::Print::Printf: invalid length modifier");
-  static_assert(result.compile_error != Printf::Error::ConflictingArgument,
+  static_assert(RESULT.compile_error != Printf::Error::CONFLICTING_ARGUMENT,
                 "LibXR::Print::Printf: one positional argument is reused with "
                 "incompatible conversions");
-  static_assert(result.compile_error != Printf::Error::TextOffsetOverflow,
+  static_assert(RESULT.compile_error != Printf::Error::TEXT_OFFSET_OVERFLOW,
                 "LibXR::Print::Printf: text pool offset is too large");
-  static_assert(result.compile_error != Printf::Error::TextSizeOverflow,
+  static_assert(RESULT.compile_error != Printf::Error::TEXT_SIZE_OVERFLOW,
                 "LibXR::Print::Printf: text span is too large");
-  static_assert(source_analysis.error != Printf::Error::ConflictingArgument,
+  static_assert(SOURCE_ANALYSIS.error != Printf::Error::CONFLICTING_ARGUMENT,
                 "LibXR::Print::Printf: one positional argument is reused with "
                 "incompatible conversions");
 
@@ -193,24 +171,24 @@ struct Printf::Compiled
    * @brief 返回运行期 writer 最终会执行的字节流 / Returns the final byte stream that
    * the runtime writer will execute.
    */
-  inline static constexpr auto codes = result.codes;
+  inline static constexpr auto codes = RESULT.codes;
   /**
    * @brief 返回当前格式需要哪些 writer 分支的编译期摘要 / Returns the compile-time
    * summary of which writer branches this format needs.
    */
-  inline static constexpr FormatProfile profile = result.profile;
+  inline static constexpr FormatProfile profile = RESULT.profile;
 
   /**
    * @brief 返回运行期参数打包时要按字段顺序读取的参数列表 / Returns the field-ordered
    * argument list the runtime packer will follow.
    */
-  [[nodiscard]] static constexpr auto ArgumentList() { return result.arg_info; }
+  [[nodiscard]] static constexpr auto ArgumentList() { return RESULT.arg_info; }
 
   /**
    * @brief 返回每个字段对应的是第几个源参数 / Returns, for each field, which source
    * argument index it refers to.
    */
-  [[nodiscard]] static constexpr auto ArgumentOrder() { return source_analysis.order; }
+  [[nodiscard]] static constexpr auto ArgumentOrder() { return SOURCE_ANALYSIS.order; }
 
   /**
    * @brief 返回仅供编译期类型匹配使用的源参数列表 / Returns the source-argument list
@@ -218,7 +196,7 @@ struct Printf::Compiled
    */
   [[nodiscard]] static constexpr auto SourceArgumentList()
   {
-    return source_analysis.args;
+    return SOURCE_ANALYSIS.args;
   }
 
   /**

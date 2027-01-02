@@ -1,21 +1,9 @@
 #pragma once
 
-/**
- * @brief 定点精度浮点格式化辅助函数 / Fixed-precision float formatting helpers
- */
+// 定点精度浮点格式化辅助 / Fixed-precision float formatting helpers
 
-/**
- * @brief 将一个通用定点浮点结果写入局部文本缓冲区 / Formats one generic fixed-point float
- * payload into the local text buffer.
- * @tparam Float 浮点类型 / Float type
- * @param value 浮点绝对值 / Float magnitude
- * @param precision 请求的小数精度 / Requested fractional precision
- * @param alternate 是否启用备用格式 / Whether alternate form is enabled
- * @param out 目标文本缓冲区 / Destination text buffer
- * @param out_size 输出文本长度 / Output text size
- * @return 成功返回 `true`，否则返回 `false` / Returns `true` on success, otherwise
- * `false`
- */
+// 将通用定点浮点结果写入局部文本缓冲区 / Format generic fixed-point float into local
+// buffer
 template <typename Float>
 bool Writer::FormatFixedText(Float value, uint8_t precision, bool alternate, char* out,
                              size_t& out_size)
@@ -33,7 +21,7 @@ bool Writer::FormatFixedText(Float value, uint8_t precision, bool alternate, cha
   out_size = 0;
   for (int pos = start_pos; pos >= 0; --pos)
   {
-    if (!AppendBufferChar(out, float_buffer_capacity, out_size,
+    if (!AppendBufferChar(out, FLOAT_BUFFER_CAPACITY, out_size,
                           static_cast<char>('0' + ExtractDigit(rounded, scale))))
     {
       return false;
@@ -43,7 +31,7 @@ bool Writer::FormatFixedText(Float value, uint8_t precision, bool alternate, cha
 
   if (precision != 0 || alternate)
   {
-    if (!AppendBufferChar(out, float_buffer_capacity, out_size, '.'))
+    if (!AppendBufferChar(out, FLOAT_BUFFER_CAPACITY, out_size, '.'))
     {
       return false;
     }
@@ -51,7 +39,7 @@ bool Writer::FormatFixedText(Float value, uint8_t precision, bool alternate, cha
 
   for (uint8_t i = 0; i < precision; ++i)
   {
-    if (!AppendBufferChar(out, float_buffer_capacity, out_size,
+    if (!AppendBufferChar(out, FLOAT_BUFFER_CAPACITY, out_size,
                           static_cast<char>('0' + ExtractDigit(rounded, scale))))
     {
       return false;

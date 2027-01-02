@@ -11,8 +11,6 @@
 
 #include "libxr_rw.hpp"
 #include "ramfs.hpp"
-#include "semaphore.hpp"
-#include "stack.hpp"
 
 namespace LibXR
 {
@@ -25,7 +23,9 @@ namespace LibXR
  *         Maximum input line length in characters. Further characters are neither
  *         echoed nor stored; on Enter a truncation notice is printed and the kept part
  *         is executed as usual.
- * @tparam MAX_ARG_NUMBER 最大参数数量 / Maximum argument count.
+ * @tparam MAX_ARG_NUMBER 保留输入行允许的最大参数数量（含命令名）；超限拒绝执行。
+ *         Maximum argument count for the kept line (including the command name);
+ *         excess arguments reject the command.
  * @tparam MAX_HISTORY_NUMBER 最大历史记录数量 / Maximum history entry count.
  */
 template <size_t READ_BUFF_SIZE = 32, size_t MAX_LINE_SIZE = READ_BUFF_SIZE,
@@ -33,6 +33,9 @@ template <size_t READ_BUFF_SIZE = 32, size_t MAX_LINE_SIZE = READ_BUFF_SIZE,
 class Terminal
 {
  private:
+  static_assert(MAX_ARG_NUMBER > 0, "Terminal requires MAX_ARG_NUMBER > 0");
+  static_assert(MAX_HISTORY_NUMBER > 0, "Terminal requires MAX_HISTORY_NUMBER > 0");
+
   /**
    * @brief 单条历史命令存储 / Storage for one command history entry.
    */
@@ -78,6 +81,39 @@ class Terminal
     return nullptr;
   }
 
+  /**
+   * @brief 按当前可用空间分块写入终端输出 / Write terminal output in available chunks.
+   * @param data 待写出的字节视图 / Byte view to emit.
+   * @note 填满空闲空间时立即提交批次；若空间为零则释放空批次写入权后退出，不自旋等待。
+   *       Submits immediately whenever a batch fills available space; releases empty
+   *       producer ownership and exits without spinning when space is zero.
+   */
+  void WriteOutput(ConstRawData data)
+  {
+    const auto* next = static_cast<const uint8_t*>(data.addr_);
+    size_t remaining = data.size_;
+    while (remaining != 0U && write_stream_.Acquire() == ErrorCode::OK)
+    {
+      const size_t space = write_stream_.EmptySize();
+      const size_t count = remaining < space ? remaining : space;
+      if (count == 0U)
+      {
+        (void)write_stream_.Commit();
+        break;
+      }
+      if (write_stream_.Write(ConstRawData(next, count)) != ErrorCode::OK)
+      {
+        break;
+      }
+      next += count;
+      remaining -= count;
+      if (count == space && write_stream_.Commit() != ErrorCode::OK)
+      {
+        break;
+      }
+    }
+  }
+
  public:
   /**
    * @brief 终端换行模式 / Terminal line ending mode.
@@ -90,29 +126,61 @@ class Terminal
   };
 
   /**
-   * @brief 初始化终端的文件系统和读写端口
-   *        / Initialize the terminal filesystem and ports.
+   * @brief 轮询读状态 / Polling read completion state.
+   */
+  enum class ReadState : uint32_t
+  {
+    READY = 0U,    ///< 尚未发起读请求 / No read request has been started yet.
+    RUNNING = 1U,  ///< 读请求在途 / A read request is in flight.
+    DONE = 2U,     ///< 读请求成功完成 / The read request completed successfully.
+    ERROR = 3U     ///< 读请求失败、被拒绝或已取消 / Read failed, rejected, or cancelled.
+  };
+
+  /**
+   * @brief 异步读完成回调 / Async read completion callback.
+   *
+   * 将异步读完成结果发布到 `read_state_`。
+   * Publishes the async read completion outcome to `read_state_`.
+   * @param self 终端实例 / Terminal instance.
+   * @param result 读操作完成结果 / Read completion result.
+   */
+  static void OnReadComplete(bool, Terminal* self, ErrorCode result) noexcept
+  {
+    self->read_state_.store(
+        (result == ErrorCode::OK) ? ReadState::DONE : ReadState::ERROR,
+        std::memory_order_release);
+  }
+
+  /**
+   * @brief 初始化终端 / Initialize the terminal.
+   *
+   * 初始化终端的文件系统和读写端口。
+   * Initializes the terminal filesystem and read/write ports.
    * @param ramfs 关联的文件系统 / Associated filesystem.
    * @param current_dir 当前目录，默认根目录 / Current directory; defaults to the root.
    * @param read_port 读端口，默认标准输入 / Read port; defaults to standard input.
    * @param write_port 写端口，默认标准输出 / Write port; defaults to standard output.
-   * @param MODE 换行模式，默认 CRLF / Line ending mode; defaults to CRLF.
+   * @param mode 换行模式，默认 CRLF / Line ending mode; defaults to CRLF.
+   * @pre 绑定 `STDIO::write_` 时若在任务上下文中将通过 `write_mutex_` 同步发布；在
+   *      调度启动前（如 ThreadX
+   * `tx_application_define()`）不可阻塞加锁时则回退为无锁绑定。 When binding
+   * `STDIO::write_`, publication synchronizes under `write_mutex_` in thread/task context
+   * and falls back without blocking during pre-scheduler initialization (e.g., ThreadX
+   * `tx_application_define()`).
    * @note 构造时分配存储 / Allocates storage during construction.
    */
   Terminal(LibXR::RamFS& ramfs, RamFS::Dir* current_dir = nullptr,
            ReadPort* read_port = STDIO::read_, WritePort* write_port = STDIO::write_,
-           Mode MODE = Mode::CRLF)
-      : read_status_(ReadOperation::OperationPollingStatus::READY),
-        write_status_(WriteOperation::OperationPollingStatus::READY),
-        MODE(MODE),
-        write_op_(write_status_),
+           Mode mode = Mode::CRLF)
+      : read_state_(ReadState::READY),
+        read_cb_(Callback<ErrorCode>::Create(&OnReadComplete, this)),
+        read_req_{},
+        mode_(mode),
         read_port_(read_port),
         write_port_(write_port),
-        write_stream_(write_port_, write_op_),
+        write_stream_(write_port_, {}, false),
         ramfs_(ramfs),
-        current_dir_(current_dir ? current_dir : &ramfs_.root_),
-        input_line_(MAX_LINE_SIZE + 1),
-        history_(MAX_HISTORY_NUMBER)
+        current_dir_(current_dir ? current_dir : &ramfs_.root_)
   {
     ASSERT(read_port != nullptr);
     ASSERT(write_port != nullptr);
@@ -121,13 +189,14 @@ class Terminal
 
     if (write_port == STDIO::write_)
     {
-      if (STDIO::write_mutex_ == nullptr)
-      {
-        STDIO::write_mutex_ = new LibXR::Mutex();
-      }
-
-      write_mutex_ = STDIO::write_mutex_;
+      write_mutex_ = STDIO::EnsureWriteMutex();
+      const bool locked = (write_mutex_->Lock() == ErrorCode::OK);
       STDIO::write_stream_ = &write_stream_;
+      bound_stdio_ = true;
+      if (locked)
+      {
+        write_mutex_->Unlock();
+      }
     }
     else
     {
@@ -135,13 +204,44 @@ class Terminal
     }
   }
 
-  /// 读完成方发布、轮询入口读取的状态 / Read completion status used by the polling entry.
-  std::atomic<ReadOperation::OperationPollingStatus> read_status_;
-  /// 写完成方发布的轮询状态 / Polling status published by write completion.
-  std::atomic<WriteOperation::OperationPollingStatus> write_status_;
+  /**
+   * @brief 销毁终端 / Destroy the terminal.
+   *
+   * 取消挂起读，并在持有写锁且仍绑定时解绑 `STDIO::write_stream_`。
+   * Cancels any pending read and unbinds `STDIO::write_stream_` under the write mutex
+   * when still bound.
+   * @pre 销毁前须停止 `ThreadFun()` / `TaskFun()`，确保没有仍并发访问 `read_state_` 或
+   *      `read_buff_` 的在途读完成过程，且没有外部并发访问本终端或与外部测试重绑
+   *      `STDIO::write_mutex_` 竞争。
+   *      Stop `ThreadFun()` / `TaskFun()` and ensure no in-flight read completion can
+   *      still access `read_state_` or `read_buff_` concurrently, with no concurrent
+   *      terminal access or unsynchronized test rebinding of `STDIO::write_mutex_`,
+   *      before destruction.
+   */
+  ~Terminal()
+  {
+    read_req_.Cancel();
+    if (bound_stdio_ && write_mutex_ != nullptr)
+    {
+      const bool locked = (write_mutex_->Lock() == ErrorCode::OK);
+      if (STDIO::write_stream_ == &write_stream_)
+      {
+        STDIO::write_stream_ = nullptr;
+        (void)write_stream_.Commit();
+      }
+      if (locked)
+      {
+        write_mutex_->Unlock();
+      }
+    }
+  }
 
-  const Mode MODE;                  ///< 终端换行模式 / Terminal line feed mode
-  WriteOperation write_op_;         ///< 终端写操作 / Terminal write operation
+  /// 读完成方发布、轮询入口读取的状态 / Read completion status used by the polling entry.
+  std::atomic<ReadState> read_state_{ReadState::READY};
+  Callback<ErrorCode> read_cb_;  ///< 异步读完成回调 / Async read completion callback.
+  AsyncRequest read_req_{};      ///< 当前挂起的异步读句柄 / Current async read handle.
+
+  const Mode mode_;                 ///< 终端换行模式 / Terminal line feed mode
   ReadPort* read_port_;             ///< 读取端口 / Read port
   WritePort* write_port_;           ///< 写入端口 / Write port
   WritePort::Stream write_stream_;  ///< 写入流 / Write stream
@@ -153,38 +253,36 @@ class Terminal
 
   size_t request_read_size_ =
       0;  ///< 本轮计划读取的字节数 / Byte count requested for the current read attempt.
-  RamFS::Dir* current_dir_;        ///< 当前目录 / Current directory
-  uint8_t flag_ansi_ = 0;          ///< ANSI 控制字符状态 / ANSI control character state
-  int offset_ = 0;                 ///< 光标偏移 / Cursor offset
-  Stack<char> input_line_;         ///< 输入行缓冲区 / Input line buffer
+  RamFS::Dir* current_dir_;  ///< 当前目录 / Current directory
+  uint8_t flag_ansi_ = 0;    ///< ANSI 控制字符状态 / ANSI control character state
+  int offset_ = 0;           ///< 光标偏移 / Cursor offset
+  std::array<char, MAX_LINE_SIZE + 1>
+      input_line_{};               ///< 输入行缓冲区 / Input line buffer
+  size_t input_len_ = 0;           ///< 当前输入行有效字符数 / Current input line length
   char* arg_tab_[MAX_ARG_NUMBER];  ///< 命令参数列表 / Command argument list
   size_t arg_number_ = 0;          ///< 参数数量 / Number of arguments
-  Queue<HistoryLine> history_;     ///< 历史命令 / History of commands
-  int history_index_ = -1;         ///< 当前历史索引 / Current history index
-  bool linefeed_flag_ = false;     ///< CRLF 抑制标志 / CRLF suppression flag
-  char linefeed_char_ = '\0';      ///< 上一个换行字符 / Previous line feed character
+  std::array<HistoryLine, MAX_HISTORY_NUMBER>
+      history_{};                   ///< 历史命令环形缓冲区 / Command history ring buffer
+  size_t history_write_index_ = 0;  ///< 下一条历史命令写入槽位 / Next history write slot
+  size_t history_count_ = 0;    ///< 当前已保存的历史命令数 / Stored history entry count
+  int history_index_ = -1;      ///< 当前历史索引 / Current history index
+  bool linefeed_flag_ = false;  ///< CRLF 抑制标志 / CRLF suppression flag
+  char linefeed_char_ = '\0';   ///< 上一个换行字符 / Previous line feed character
   bool line_truncated_ =
       false;  ///< 当前输入行丢弃过超长字符 / Characters beyond MAX_LINE_SIZE were dropped
+  bool bound_stdio_ = false;  ///< 构造时是否绑定了全局 STDIO 写流 / Bound global STDIO
+                              ///< write stream at init
 
-  /**
-   * @brief 行编辑、显示与历史记录实现 / Line editing, display, and command history.
-   */
+  /// 行编辑、显示与历史记录实现 / Line editing, display, and command history.
 #include "display.hpp"
 
-  /**
-   * @brief 路径解析、命令执行与补全实现
-   *        / Path parsing, command execution, and completion.
-   */
+  /// 路径解析、命令执行与补全实现 / Path parsing, command execution, and completion.
 #include "command.hpp"
 
-  /**
-   * @brief 输入与控制字符解析实现 / Input and control-character parsing.
-   */
+  /// 输入与控制字符解析实现 / Input and control-character parsing.
 #include "input.hpp"
 
-  /**
-   * @brief 线程与轮询入口实现 / Thread and polling entry point implementations.
-   */
+  /// 线程与轮询入口实现 / Thread and polling entry point implementations.
 #include "driver.hpp"
 };
 

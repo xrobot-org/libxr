@@ -1,17 +1,134 @@
 #pragma once
 
-#include "double_buffer.hpp"
-#include "libxr.hpp"
+#include <cstdint>
+
+#include "async_request.hpp"
+#include "bus.hpp"
+#include "gpio.hpp"
+#include "libxr_type.hpp"
+#include "make_sync.hpp"
 
 namespace LibXR
 {
 
+class SPIDevice;
+
+namespace Detail
+{
+inline bool IsValidSpiBufferOverlap(RawData read_data, ConstRawData write_data) noexcept
+{
+  if (read_data.addr_ == nullptr || write_data.addr_ == nullptr ||
+      read_data.size_ == 0U || write_data.size_ == 0U ||
+      read_data.addr_ == write_data.addr_)
+  {
+    return true;
+  }
+  const uintptr_t rx_begin = reinterpret_cast<uintptr_t>(read_data.addr_);
+  const uintptr_t tx_begin = reinterpret_cast<uintptr_t>(write_data.addr_);
+  const uintptr_t rx_end = (read_data.size_ > UINTPTR_MAX - rx_begin)
+                               ? UINTPTR_MAX
+                               : (rx_begin + read_data.size_);
+  const uintptr_t tx_end = (write_data.size_ > UINTPTR_MAX - tx_begin)
+                               ? UINTPTR_MAX
+                               : (tx_begin + write_data.size_);
+  return (rx_end <= tx_begin) || (tx_end <= rx_begin);
+}
+
+AsyncRequest SpiReadAndWriteImpl(BusNode* node, RawData rx, ConstRawData tx,
+                                 Callback<ErrorCode> cb, BusLock* lock, bool in_isr);
+AsyncRequest SpiTransferImpl(BusNode* node, bool second, size_t size,
+                             Callback<ErrorCode> cb, BusLock* lock, bool in_isr);
+
+/** @brief SPI 设备只读异步操作句柄 / Async read-only operation handle for SPIDevice. */
+struct SpiReadOp
+{
+  using SyncArgs = OpInputs<RawData>;   ///< 同步必选参数 / Required sync args.
+  using SyncOpts = OpInputs<BusLock*>;  ///< 同步可选参数 / Optional sync args.
+
+  /** @brief 绑定节点构造只读句柄 / Construct read-only handle bound to a bus node. */
+  explicit constexpr SpiReadOp(BusNode* node = nullptr) noexcept : node_(node) {}
+
+  /** @brief 调度只读传输，自动 CS / Schedule read-only transfer with automatic CS. */
+  AsyncRequest operator()(RawData rx, Callback<ErrorCode> cb = {},
+                          BusLock* lock = nullptr, bool in_isr = false) const
+  {
+    return SpiReadAndWriteImpl(node_, rx, {}, cb, lock, in_isr);
+  }
+
+ private:
+  BusNode* node_ = nullptr;  ///< 关联总线节点 / Bound bus node.
+};
+
+/** @brief SPI 设备只写异步操作句柄 / Async write-only operation handle for SPIDevice. */
+struct SpiWriteOp
+{
+  using SyncArgs = OpInputs<ConstRawData>;  ///< 同步必选参数 / Required sync args.
+  using SyncOpts = OpInputs<BusLock*>;      ///< 同步可选参数 / Optional sync args.
+
+  /** @brief 绑定节点构造只写句柄 / Construct write-only handle bound to a bus node. */
+  explicit constexpr SpiWriteOp(BusNode* node = nullptr) noexcept : node_(node) {}
+
+  /** @brief 调度只写传输，自动 CS / Schedule write-only transfer with automatic CS. */
+  AsyncRequest operator()(ConstRawData tx, Callback<ErrorCode> cb = {},
+                          BusLock* lock = nullptr, bool in_isr = false) const
+  {
+    return SpiReadAndWriteImpl(node_, {}, tx, cb, lock, in_isr);
+  }
+
+ private:
+  BusNode* node_ = nullptr;  ///< 关联总线节点 / Bound bus node.
+};
+
+/** @brief SPI 设备全双工异步操作句柄 / Async full-duplex operation handle. */
+struct SpiReadAndWriteOp
+{
+  /// 同步必选参数 / Required sync args.
+  using SyncArgs = OpInputs<RawData, ConstRawData>;
+  using SyncOpts = OpInputs<BusLock*>;  ///< 同步可选参数 / Optional sync args.
+
+  /** @brief 绑定节点构造全双工句柄 / Construct full-duplex handle bound to a bus node. */
+  explicit constexpr SpiReadAndWriteOp(BusNode* node = nullptr) noexcept : node_(node) {}
+
+  /** @brief 调度全双工传输，自动 CS / Schedule full-duplex transfer with automatic CS. */
+  AsyncRequest operator()(RawData rx, ConstRawData tx, Callback<ErrorCode> cb = {},
+                          BusLock* lock = nullptr, bool in_isr = false) const
+  {
+    DEV_ASSERT_FROM_CALLBACK(IsValidSpiBufferOverlap(rx, tx), in_isr);
+    return SpiReadAndWriteImpl(node_, rx, tx, cb, lock, in_isr);
+  }
+
+ private:
+  BusNode* node_ = nullptr;  ///< 关联总线节点 / Bound bus node.
+};
+
+/** @brief SPI 设备共享槽异步操作句柄 / Async shared-slot operation handle. */
+struct SpiTransferOp
+{
+  using SyncArgs = OpInputs<bool, size_t>;  ///< 同步必选参数 / Required sync args.
+  using SyncOpts = OpInputs<BusLock*>;      ///< 同步可选参数 / Optional sync args.
+
+  /** @brief 绑定节点构造共享槽句柄 / Construct shared-slot handle bound to a bus node. */
+  explicit constexpr SpiTransferOp(BusNode* node = nullptr) noexcept : node_(node) {}
+
+  /** @brief 持锁使用共享槽，自动 CS / Use a shared slot under lock, with automatic CS. */
+  AsyncRequest operator()(bool second, size_t size, Callback<ErrorCode> cb = {},
+                          BusLock* lock = nullptr, bool in_isr = false) const
+  {
+    return SpiTransferImpl(node_, second, size, cb, lock, in_isr);
+  }
+
+ private:
+  BusNode* node_ = nullptr;  ///< 关联总线节点 / Bound bus node.
+};
+}  // namespace Detail
+
 /**
- * @class SPI
- * @brief 串行外设接口（SPI）抽象类。
- *        Abstract class for Serial Peripheral Interface (SPI).
+ * @brief SPI 物理传输与设备注册 / SPI physical transfers and device registration.
+ * @note 原始 API 要求调用方独占空闲总线。普通设备请求通过 SPIDevice 调度。
+ *       Raw APIs require caller-owned, idle hardware. Schedule ordinary requests
+ *       through SPIDevice. Shared slot addresses never rotate automatically.
  */
-class SPI
+class SPI : public Bus
 {
  public:
   /**
@@ -34,6 +151,7 @@ class SPI
     EDGE_2 = 1   ///< 在第二个时钟边沿采样数据 / Data sampled on the second clock edge.
   };
 
+  /** @brief SPI 时钟预分频系数 / SPI clock prescaler factor. */
   enum class Prescaler : uint8_t
   {
     DIV_1 = 0,       ///< 分频系数为 1 / Division factor is 1.
@@ -57,12 +175,6 @@ class SPI
   };
 
   /**
-   * @typedef OperationRW
-   * @brief 定义读写操作类型的别名 / Defines an alias for the read/write operation type.
-   */
-  using OperationRW = WriteOperation;
-
-  /**
    * @brief 将分频系数转换为除数 / Converts a prescaler to a divisor.
    * @param prescaler 分频系数 / Prescaler.
    * @return 除数 / Divisor.
@@ -73,8 +185,8 @@ class SPI
     {
       return 0u;
     }
-    const uint8_t ORD = static_cast<uint8_t>(prescaler);
-    return (ORD <= 30) ? (1u << ORD) : 0u;
+    const uint8_t ord = static_cast<uint8_t>(prescaler);
+    return (ord <= 30) ? (1u << ord) : 0u;
   }
 
   /**
@@ -91,70 +203,71 @@ class SPI
     bool double_buffer = false;  ///< 是否使用双缓冲区 / Whether to use double buffer.
   };
 
-  /**
-   * @struct ReadWriteInfo
-   * @brief 存储 SPI 读写操作信息的结构体。
-   * Structure for storing SPI read/write operation information.
+  /** @brief 物理 SPI 传输完成回调类型 / Completion callback type for raw SPI transfers.
    */
-  struct ReadWriteInfo
-  {
-    RawData read_data;        ///< 读取的数据缓冲区 / Buffer for storing read data.
-    ConstRawData write_data;  ///< 待写入的数据缓冲区 / Buffer for data to be written.
-    OperationRW op;           ///< 读写操作类型 / Type of read/write operation.
-  };
+  using Callback = LibXR::Callback<ErrorCode>;
 
-  /**
-   * @brief 构造函数 / Constructor.
-   * @param rx_buffer 存储接收数据的缓冲区 / Buffer to store received data.
-   * @param tx_buffer 存储发送数据的缓冲区 / Buffer to store data to be sent.
-   */
-  SPI(RawData rx_buffer, RawData tx_buffer)
-      : rx_buffer_(rx_buffer),
-        tx_buffer_(tx_buffer),
-        double_buffer_rx_(rx_buffer),
-        double_buffer_tx_(tx_buffer)
+  /** @brief 借用物理 RX/TX 存储 / Borrow physical RX/TX storage. */
+  SPI(RawData rx_buffer, RawData tx_buffer) : rx_buffer_(rx_buffer), tx_buffer_(tx_buffer)
   {
   }
 
   /**
-   * @brief 进行 SPI 读写操作 / Performs SPI read and write operations.
-   * @param read_data 存储读取数据的缓冲区 / Buffer to store the read data.
-   * @param write_data 需要写入的数据缓冲区 / Buffer containing the data to be written.
-   * @param op 读写操作类型 / Type of read/write operation.
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 操作结果的错误码 / Error code indicating the result of the operation.
+   * @brief 初始化期注册设备 / Register a device at initialization.
+   * @param select 可选片选 GPIO / Optional select GPIO.
+   * @param select_level 有效电平，默认低 / Active level, low by default.
+   */
+  SPIDevice RegisterDevice(GPIO* select = nullptr, bool select_level = false);
+
+  /**
+   * @brief 原始物理传输 / Raw physical transfer.
+   * @pre 调用者独占且无其它物理事务；借用 buffer 到回调，不自动控制 CS。
+   *      `read_data` 与 `write_data` 禁止部分重叠；允许同址原地传输
+   *      （`read_data.addr_ == write_data.addr_`）。
+   *      Caller owns an idle bus. Borrow buffers through completion; no automatic CS.
+   *      Partial overlap between `read_data` and `write_data` is forbidden; exact
+   *      same-address in-place transfer (`read_data.addr_ == write_data.addr_`) is
+   *      supported.
+   * @return 非 OK 不接纳且无回调；OK 恰好一次回调，可先于返回。
+   *         Non-OK rejects without callback; OK completes exactly once, possibly inline.
    */
   virtual ErrorCode ReadAndWrite(RawData read_data, ConstRawData write_data,
-                                 OperationRW& op, bool in_isr = false) = 0;
+                                 Callback callback, bool in_isr = false) = 0;
 
   /**
-   * @brief 进行 SPI 读取操作 / Performs SPI read operation.
-   * @param read_data 存储读取数据的缓冲区 / Buffer to store the read data.
-   * @param op 读写操作类型 / Type of read/write operation.
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 操作结果的错误码 / Error code indicating the result of the operation.
+   * @brief 检查 SPI RX/TX 缓冲区是否满足非部分重叠契约 / Check SPI RX/TX overlap
+   *        contract.
+   * @param read_data RX 缓冲区 / RX buffer.
+   * @param write_data TX 缓冲区 / TX buffer.
+   * @return 不相交、任一为空或 `read_data.addr_ == write_data.addr_` 返回 true；
+   *         存在部分重叠返回 false。
+   *         Returns true when disjoint, empty, or identical base address; false on
+   *         partial overlap.
    */
-  virtual ErrorCode Read(RawData read_data, OperationRW& op, bool in_isr = false)
+  static bool HasValidBufferOverlap(RawData read_data, ConstRawData write_data) noexcept
   {
-    return ReadAndWrite(read_data, ConstRawData(nullptr, 0), op, in_isr);
+    return Detail::IsValidSpiBufferOverlap(read_data, write_data);
   }
-
-  /**
-   * @brief 进行 SPI 写入操作 / Performs SPI write operation.
-   * @param write_data 需要写入的数据缓冲区 / Buffer containing the data to be written.
-   * @param op 读写操作类型 / Type of read/write operation.
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 操作结果的错误码 / Error code indicating the result of the operation.
-   */
-  virtual ErrorCode Write(ConstRawData write_data, OperationRW& op, bool in_isr = false)
+  /** @brief 原始只读传输 / Raw read-only SPI transfer. */
+  virtual ErrorCode Read(RawData data, Callback callback, bool in_isr = false)
   {
-    return ReadAndWrite(RawData(nullptr, 0), write_data, op, in_isr);
+    return ReadAndWrite(data, {}, callback, in_isr);
+  }
+  /** @brief 原始只写传输 / Raw write-only SPI transfer. */
+  virtual ErrorCode Write(ConstRawData data, Callback callback, bool in_isr = false)
+  {
+    return ReadAndWrite({}, data, callback, in_isr);
   }
 
   /**
    * @brief 设置 SPI 配置参数 / Sets SPI configuration parameters.
    * @param config 需要应用的 SPI 配置 / The SPI configuration to apply.
    * @return 操作结果的错误码 / Error code indicating the result of the operation.
+   * @note 配置作用于整条物理 SPI 总线。异构从设备需持 `BusLock`、确认物理空闲、
+   *       在后端允许的上下文调用 `SetConfig()` 并在释放锁前按需恢复。
+   *       Applies to the whole physical SPI bus; heterogeneous slaves must hold
+   *       `BusLock`, ensure an idle bus, call `SetConfig()` in a backend-permitted
+   *       context, and restore before unlocking.
    */
   virtual ErrorCode SetConfig(Configuration config) = 0;
 
@@ -164,6 +277,12 @@ class SPI
    * The maximum clock speed of the SPI device (in Hz).
    */
   virtual uint32_t GetMaxBusSpeed() const = 0;
+
+  /**
+   * @brief 获取 SPI 设备的最小分频系数 / Gets the minimum prescaler of the SPI device.
+   * @return SPI 设备的最小分频系数 / The minimum prescaler of the SPI device.
+   */
+  virtual Prescaler GetMinPrescaler() const { return Prescaler::DIV_1; }
 
   /**
    * @brief 获取 SPI 设备的最大分频系数 / Gets the maximum prescaler of the SPI device.
@@ -178,13 +297,13 @@ class SPI
    */
   uint32_t GetBusSpeed() const
   {
-    const uint32_t DIV = PrescalerToDiv(config_.prescaler);
-    const uint32_t SRC = GetMaxBusSpeed();
-    if (DIV == 0u || SRC == 0u)
+    const uint32_t div = PrescalerToDiv(config_.prescaler);
+    const uint32_t src = GetMaxBusSpeed();
+    if (div == 0u || src == 0u)
     {
       return 0u;
     }
-    return SRC / DIV;
+    return src / div;
   }
 
   /**
@@ -199,8 +318,8 @@ class SPI
   Prescaler CalcPrescaler(uint32_t target_max_bus_speed, uint32_t target_min_bus_speed,
                           bool increase)
   {
-    const uint32_t SRC = GetMaxBusSpeed();
-    if (SRC == 0u)
+    const uint32_t src = GetMaxBusSpeed();
+    if (src == 0u)
     {
       return Prescaler::UNKNOWN;
     }
@@ -213,23 +332,27 @@ class SPI
       target_max_bus_speed = t;
     }
 
-    const uint8_t MAX_IDX = static_cast<uint8_t>(GetMaxPrescaler());
+    const Prescaler p_fastest = GetMinPrescaler();
+    const uint8_t min_idx = static_cast<uint8_t>(p_fastest);
+    const uint8_t max_idx = static_cast<uint8_t>(GetMaxPrescaler());
 
-    ASSERT(MAX_IDX != static_cast<uint8_t>(Prescaler::UNKNOWN));
+    ASSERT(min_idx != static_cast<uint8_t>(Prescaler::UNKNOWN));
+    ASSERT(max_idx != static_cast<uint8_t>(Prescaler::UNKNOWN));
+    ASSERT(min_idx <= max_idx);
 
     auto fits = [&](Prescaler p) -> bool
     {
-      const uint32_t DIV = PrescalerToDiv(p);
-      if (DIV == 0u)
+      const uint32_t div = PrescalerToDiv(p);
+      if (div == 0u)
       {
         return false;
       }
-      const uint32_t F = SRC / DIV;
-      if (target_max_bus_speed && F > target_max_bus_speed)
+      const uint32_t f = src / div;
+      if (target_max_bus_speed && f > target_max_bus_speed)
       {
         return false;
       }
-      if (target_min_bus_speed && F < target_min_bus_speed)
+      if (target_min_bus_speed && f < target_min_bus_speed)
       {
         return false;
       }
@@ -238,7 +361,7 @@ class SPI
 
     if (increase)
     {
-      for (uint8_t i = 0; i <= MAX_IDX; ++i)
+      for (uint8_t i = min_idx; i <= max_idx; ++i)
       {
         Prescaler p = static_cast<Prescaler>(i);
         if (fits(p))
@@ -249,7 +372,7 @@ class SPI
     }
     else
     {
-      for (int i = static_cast<int>(MAX_IDX); i >= 0; --i)
+      for (int i = static_cast<int>(max_idx); i >= static_cast<int>(min_idx); --i)
       {
         Prescaler p = static_cast<Prescaler>(i);
         if (fits(p))
@@ -259,140 +382,72 @@ class SPI
       }
     }
 
-    const uint32_t F_FASTEST = SRC / PrescalerToDiv(Prescaler::DIV_1);
-    const Prescaler P_SLOWEST = static_cast<Prescaler>(MAX_IDX);
-    const uint32_t F_SLOWEST = SRC / PrescalerToDiv(P_SLOWEST);
+    const uint32_t f_fastest = src / PrescalerToDiv(p_fastest);
+    const Prescaler p_slowest = static_cast<Prescaler>(max_idx);
+    const uint32_t f_slowest = src / PrescalerToDiv(p_slowest);
 
-    if (target_min_bus_speed && F_FASTEST < target_min_bus_speed)
+    if (target_min_bus_speed && f_fastest < target_min_bus_speed)
     {
-      return Prescaler::DIV_1;
+      return p_fastest;
     }
-    if (target_max_bus_speed && F_SLOWEST > target_max_bus_speed)
+    if (target_max_bus_speed && f_slowest > target_max_bus_speed)
     {
-      return P_SLOWEST;
+      return p_slowest;
     }
 
     if (increase)
     {
-      for (uint8_t i = 0; i <= MAX_IDX; ++i)
+      for (uint8_t i = min_idx; i <= max_idx; ++i)
       {
         Prescaler p = static_cast<Prescaler>(i);
-        const uint32_t F = SRC / PrescalerToDiv(p);
-        if (!target_max_bus_speed || F <= target_max_bus_speed)
+        const uint32_t f = src / PrescalerToDiv(p);
+        if (!target_max_bus_speed || f <= target_max_bus_speed)
         {
           return p;
         }
       }
-      return P_SLOWEST;
+      return p_slowest;
     }
     else
     {
-      for (int i = static_cast<int>(MAX_IDX); i >= 0; --i)
+      for (int i = static_cast<int>(max_idx); i >= static_cast<int>(min_idx); --i)
       {
         Prescaler p = static_cast<Prescaler>(i);
-        const uint32_t F = SRC / PrescalerToDiv(p);
-        if (!target_min_bus_speed || F >= target_min_bus_speed)
+        const uint32_t f = src / PrescalerToDiv(p);
+        if (!target_min_bus_speed || f >= target_min_bus_speed)
         {
           return p;
         }
       }
-      return Prescaler::DIV_1;
+      return p_fastest;
     }
   }
 
   /**
-   * @brief 获取接收数据的缓冲区 / Gets the buffer for storing received data.
-   * @return 接收数据的缓冲区 / The buffer for storing received data.
+   * @brief 取得显式 RX 槽 / Get an explicit RX slot.
+   * @pre 已独占 Bus；second 仅在双缓冲有效，不得访问硬件正在写的槽。
+   *      Hold ownership; second requires double buffering. Do not access a slot
+   *      while hardware writes it. Addresses never rotate automatically.
    */
-  RawData GetRxBuffer()
-  {
-    if (IsDoubleBuffer())
-    {
-      return {double_buffer_rx_.ActiveBuffer(), double_buffer_rx_.Size()};
-    }
-    else
-    {
-      return rx_buffer_;
-    }
-  }
+  RawData GetRxBuffer(bool second = false) { return BufferSlot(rx_buffer_, second); }
+  /** @brief 取得显式 TX 槽；不可修改在用槽 / Get a TX slot; never modify an active slot.
+   */
+  RawData GetTxBuffer(bool second = false) { return BufferSlot(tx_buffer_, second); }
 
   /**
-   * @brief 获取发送数据的缓冲区 / Gets the buffer for storing data to be sent.
-   * @return 发送数据的缓冲区 / The buffer for storing data to be sent.
+   * @brief 使用显式共享槽传输 / Transfer using an explicit shared slot.
+   * @pre 已持有 Bus；保持权限和数据直到回调，调用方负责 CS。当前选中的内部 RX 与
+   *      TX 槽在 `[0, size)` 区间内禁止部分重叠（允许不相交或同址）。
+   *      Hold bus ownership and storage through callback; caller manages CS. Active
+   *      internal RX and TX buffers over `[0, size)` must not partially overlap
+   *      (disjoint or exact same-address allowed).
    */
-  RawData GetTxBuffer()
-  {
-    if (IsDoubleBuffer())
-    {
-      return {double_buffer_tx_.ActiveBuffer(), double_buffer_tx_.Size()};
-    }
-    else
-    {
-      return tx_buffer_;
-    }
-  }
-
-  /**
-   * @brief 切换缓冲区 / Switches the buffer.
-   */
-  void SwitchBuffer()
-  {
-    if (IsDoubleBuffer())
-    {
-      double_buffer_rx_.Switch();
-      double_buffer_tx_.Switch();
-    }
-  }
-
-  /**
-   * @brief 设置缓冲区的有效数据长度 / Sets the length of valid data in the buffer.
-   */
-  void SetActiveLength(size_t len) { double_buffer_tx_.SetActiveLength(len); }
-
-  /**
-   * @brief 获取缓冲区的有效数据长度 / Gets the length of valid data in the buffer.
-   */
-  size_t GetActiveLength() const { return double_buffer_tx_.GetActiveLength(); }
-
-  /**
-   * @brief 进行一次SPI传输（使用当前缓冲区数据，零拷贝，支持双缓冲）。
-   *        Performs a SPI transfer (zero-copy, supports double buffering).
-   * @param size 需要传输的数据大小 / The size of the data to be transferred.
-   * @param op 读写操作类型 / Type of read/write operation.
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 操作结果的错误码 / Error code indicating the result of the operation.
-   */
-  virtual ErrorCode Transfer(size_t size, OperationRW& op, bool in_isr = false) = 0;
-
-  /**
-   * @brief 向 SPI 设备的寄存器写入数据。
-   *        Writes data to a specific register of the SPI device.
-   *
-   * @param reg 寄存器地址 / Register address.
-   * @param write_data 写入的数据缓冲区 / Buffer containing data to write.
-   * @param op 操作类型（同步/异步） / Operation mode (sync/async).
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 操作结果的错误码 / Error code indicating success or failure.
-   */
-  virtual ErrorCode MemWrite(uint16_t reg, ConstRawData write_data, OperationRW& op,
+  virtual ErrorCode Transfer(bool second, size_t size, Callback callback,
                              bool in_isr = false) = 0;
 
   /**
-   * @brief 从 SPI 设备的寄存器读取数据。
-   *        Reads data from a specific register of the SPI device.
-   *
-   * @param reg 寄存器地址 / Register address.
-   * @param read_data 读取的数据缓冲区 / Buffer to store read data.
-   * @param op 操作类型（同步/异步） / Operation mode (sync/async).
-   * @param in_isr 是否在中断中进行操作 / Whether the operation is performed in an ISR.
-   * @return 操作结果的错误码 / Error code indicating success or failure.
-   */
-  virtual ErrorCode MemRead(uint16_t reg, RawData read_data, OperationRW& op,
-                            bool in_isr = false) = 0;
-
-  /**
-   * @brief 获取 SPI 配置参数 / Gets the SPI configuration parameters.
-   * @return SPI 配置参数 / The SPI configuration parameters.
+   * @brief 获取 SPI 配置参数。Gets the SPI configuration parameters.
+   * @return SPI 配置参数。The SPI configuration parameters.
    */
   inline Configuration& GetConfig() { return config_; }
 
@@ -404,10 +459,120 @@ class SPI
    */
   inline bool IsDoubleBuffer() const { return config_.double_buffer; }
 
+ protected:
+  /**
+   * @brief 校验 SPI 配置是否与缓冲区布局兼容 / Validate config against buffer layout.
+   * @param config 待校验配置 / Configuration to validate.
+   * @return 兼容返回 OK，双缓冲下存在奇数长度缓冲区返回 SIZE_ERR
+   *         ErrorCode::OK if valid, ErrorCode::SIZE_ERR if double buffering is
+   *         requested with an odd-sized buffer.
+   */
+  ErrorCode ValidateConfig(const Configuration& config) const
+  {
+    if (config.double_buffer &&
+        (((rx_buffer_.size_ % 2U) != 0U) || ((tx_buffer_.size_ % 2U) != 0U)))
+    {
+      return ErrorCode::SIZE_ERR;
+    }
+    return ErrorCode::OK;
+  }
+
  private:
-  Configuration config_;
-  RawData rx_buffer_, tx_buffer_;
-  DoubleBuffer double_buffer_rx_, double_buffer_tx_;
+  Configuration config_{};
+  RawData rx_buffer_{}, tx_buffer_{};
+  RawData BufferSlot(RawData storage, bool second) const
+  {
+    if ((second && !IsDoubleBuffer()) || (IsDoubleBuffer() && (storage.size_ % 2U)))
+    {
+      ASSERT(false);
+      return {};
+    }
+    const size_t size = storage.size_ / (IsDoubleBuffer() ? 2U : 1U);
+    return {storage.addr_ == nullptr
+                ? nullptr
+                : static_cast<uint8_t*>(storage.addr_) + (second ? size : 0U),
+            size};
+  }
+};
+
+/**
+ * @brief 共享 SPI 的设备句柄 / Device handle on a shared SPI bus.
+ * @note 设备层直接借用事务中由调用方提供的缓冲区（`Transfer()` 使用总线共享槽），并
+ *       在事务结束前保持借用；全双工 `ReadAndWrite` 禁止 RX 与 TX 缓冲存在部分重叠，
+ *       仅允许不相交或 `rx.addr_ == tx.addr_` 同址原地传输。若传入空回调，返回
+ *       `Ok()` 仅代表已接纳请求，调用方须确保 TX 缓冲（如静态只读存储）不被修改、
+ *       RX 缓冲可写且在物理传输结束前保持存活（不同于内部队列拷贝型通道如
+ *       `WritePort`）。可通过 `MakeSync(dev.Read, timeout)` 等适配为同步调用，超时
+ *       仅限排队期，开始后须等实际终结；跨设备配置切换须持 `BusLock` 手动调
+ *       `GetBus().SetConfig()` 并恢复。
+ *       Caller-provided buffers passed to transfers are borrowed directly zero-copy
+ *       through completion (`Transfer()` uses the shared bus slots). Full-duplex
+ *       `ReadAndWrite` forbids partial overlap between RX and TX buffers, allowing
+ *       disjoint ranges or exact same-address in-place transfer
+ *       (`rx.addr_ == tx.addr_`). With an empty callback, `Ok()` only means admitted;
+ *       callers must keep TX buffers (e.g., static read-only storage) unmodified and
+ *       RX buffers writable and alive through physical end (unlike queue-copying channels
+ *       such as `WritePort`). Operations can be adapted via `MakeSync` (e.g.,
+ *       `MakeSync(dev.Read, timeout)`); timeouts bound pending admission only.
+ *       Heterogeneous per-device `Configuration` changes must be performed and
+ *       restored manually under `BusLock`.
+ */
+class SPIDevice : public BusDevice
+{
+ public:
+  Fixed<Detail::SpiReadOp> Read;    ///< 只读异步操作句柄 / Async read-only handle.
+  Fixed<Detail::SpiWriteOp> Write;  ///< 只写异步操作句柄 / Async write-only handle.
+  Fixed<Detail::SpiReadAndWriteOp>
+      ReadAndWrite;                       ///< 全双工异步操作句柄 / Full-duplex handle.
+  Fixed<Detail::SpiTransferOp> Transfer;  ///< 共享槽异步操作句柄 / Shared-slot handle.
+
+  /** @brief 复制 SPI 设备句柄 / Copy SPI device handle. */
+  SPIDevice(const SPIDevice&) = default;
+  SPIDevice& operator=(const SPIDevice&) = delete;
+
+  /**
+   * @brief 持锁断言并保持片选 / Assert and hold CS at active level under lock.
+   * @note 无 GPIO 返回 NOT_SUPPORT。`Select` 与 `Deselect` 具有相同校验边界：无权限返回
+   *       `ARG_ERR`；总线存在 Bus 管理的在途事务、或本节点处于 `PREPARING`/带
+   *       `PERMISSION` 排队中返回 `BUSY`（同节点挂起普通无锁请求不阻塞）。直接调用底层
+   *       `SPI::Transfer` 会绕过 Bus 状态跟踪，调用方须等裸传输完成后再 `Deselect` 或
+   *       `Unlock`。
+   *       Returns NOT_SUPPORT without GPIO. `Select` and `Deselect` share the same
+   *       validation: returns `ARG_ERR` if unowned, and `BUSY` for Bus-managed active
+   *       transfers or pending `PERMISSION` requests on this node (ordinary unpermitted
+   *       queued requests do not block). Raw `SPI::Transfer` bypasses Bus state and must
+   *       finish before `Deselect`/`Unlock`.
+   */
+  ErrorCode Select(BusLock* lock);
+  /**
+   * @brief 持锁撤销手动片选 / Deassert manual CS and restore automatic CS under lock.
+   * @note 无 GPIO 返回 NOT_SUPPORT。若未调用 `Deselect(lock)` 直接 `lock->Unlock()`，
+   *       解锁流程会保持片选有效直至所有 Bus 管理的已接纳持锁事务及在途传输结束，
+   *       并在总线置为 `FREE` 和调度下一设备前自动撤销片选。
+   *       Returns NOT_SUPPORT without GPIO. If `lock->Unlock()` is called while
+   *       asserted, CS stays asserted until any Bus-managed admitted locked or
+   *       in-flight transfer completes, and is automatically deasserted before the bus
+   *       becomes `FREE` or schedules other devices.
+   */
+  ErrorCode Deselect(BusLock* lock);
+  /** @brief 获取底层 SPI 总线引用 / Get the underlying SPI bus reference. */
+  SPI& GetBus() const { return static_cast<SPI&>(GetNode()->bus_); }
+
+ private:
+  friend class SPI;
+  friend AsyncRequest Detail::SpiReadAndWriteImpl(Detail::BusNode*, RawData, ConstRawData,
+                                                  SPI::Callback, BusLock*, bool);
+  friend AsyncRequest Detail::SpiTransferImpl(Detail::BusNode*, bool, size_t,
+                                              SPI::Callback, BusLock*, bool);
+
+  explicit SPIDevice(Detail::BusNode& node)
+      : BusDevice(node),
+        Read(Detail::SpiReadOp{&node}),
+        Write(Detail::SpiWriteOp{&node}),
+        ReadAndWrite(Detail::SpiReadAndWriteOp{&node}),
+        Transfer(Detail::SpiTransferOp{&node})
+  {
+  }
 };
 
 }  // namespace LibXR

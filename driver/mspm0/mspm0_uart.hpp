@@ -47,16 +47,16 @@ class MSPM0UARTReadPort : public ReadPort
  * copying into a free TX half; DMA completion only releases that half. Configuration
  * waits for the active transfer and UART idle boundary.
  *
- * @pre BSP 串行初始化实例并独占分配 DMA 通道；共享 DMA 中断由 BSP 开启，优先级与
- *      UART 中断相同（1）。对象及借用缓冲区在运行期间须保持有效。
+ * @pre BSP 串行初始化实例并独占分配 DMA 通道；共享 DMA 中断由 BSP 以非零优先级（低于
+ *      SysTick 时基 0）开启。对象及借用缓冲区在运行期间须保持有效。
  *      The BSP initializes instances serially, reserves distinct DMA channels, and
- *      enables the shared DMA interrupt at the UART interrupt priority (1).
- *      Keep the object and borrowed buffers valid throughout operation.
- * @note 构造时由驱动设置 UART 中断源，并把 UART 中断设为优先级 1；SysConfig 中该实例
- *       的中断和优先级设置会被覆盖。
- *       The constructor sets the UART interrupt sources and the UART interrupt priority
- *       (1), replacing the interrupt and priority settings SysConfig made for the
- *       instance.
+ *      enables the shared DMA interrupt at a non-zero priority (below SysTick timebase
+ *      priority 0). Keep the object and borrowed buffers valid throughout operation.
+ * @note 构造时由驱动设置 UART 中断源，并按 `irq_priority`（默认 1，低于 SysTick 时基 0）
+ *       设置 UART 中断优先级；SysConfig 中该实例的中断和优先级设置会被覆盖。
+ *       The constructor sets the UART interrupt sources and sets the UART interrupt
+ *       priority to `irq_priority` (default 1, below SysTick timebase priority 0),
+ *       replacing the interrupt and priority settings SysConfig made for the instance.
  * @note 软件接收队列满时，Main 保留 FIFO 字节，Extend 丢弃放不下的 DMA 尾部。
  *       硬件仍持续接收；没有流控时不保证无限输入不丢失。
  *       On a full software queue, Main retains FIFO bytes and Extend drops excess DMA
@@ -115,12 +115,17 @@ class MSPM0UART : public UART
    * @param rx_queue_capacity 软件接收队列字节容量，必须大于零 / Positive RX queue
    * capacity.
    * @param config 初始串口配置 / Initial UART configuration.
+   * @param irq_priority UART 中断优先级（默认 `1U`；必须 `>= 1U` 且
+   *                     `< (1U << __NVIC_PRIO_BITS)`，低于时基优先级 `0`） /
+   *                     UART interrupt priority (default `1U`; must be `>= 1U` and
+   *                     `< (1U << __NVIC_PRIO_BITS)`, below timebase priority `0`).
    * @note WritePort 字节容量为 N；配置错误和资源冲突在构造时检查。
    *       WritePort byte capacity is N; checks configuration and resource conflicts.
    */
   MSPM0UART(Resources res, RawData tx_dma_storage, RawData rx_dma_storage,
             uint32_t tx_queue_size = 5U, uint32_t rx_queue_capacity = 128U,
-            UART::Configuration config = {115200, UART::Parity::NO_PARITY, 8U, 1U});
+            UART::Configuration config = {115200, UART::Parity::NO_PARITY, 8U, 1U},
+            uint32_t irq_priority = 1U);
 
   /**
    * @brief 提交串口配置 / Submit a UART configuration.
@@ -159,8 +164,10 @@ class MSPM0UART : public UART
   /// 查询是否使用接收半传输通知 / Check RX half-transfer notification use.
   [[nodiscard]] bool RxHalfInterruptEnabled() const { return res_.rx_half_interrupt; }
 
-  MSPM0UARTReadPort _read_port;  // NOLINT(readability-identifier-naming)
-  WritePort _write_port;         // NOLINT(readability-identifier-naming)
+  MSPM0UARTReadPort _read_port;  ///< UART 接收端口实现 / UART receive port instance.
+                                 ///< NOLINT(readability-identifier-naming)
+  WritePort _write_port;         ///< UART 发送端口实现 / UART transmit port instance.
+                                 ///< NOLINT(readability-identifier-naming)
 
   /// 根据 UART 中断号取得实例编号 / Resolve an instance index from its UART IRQ.
   static constexpr uint8_t ResolveIndex(IRQn_Type irqn)
@@ -233,6 +240,8 @@ class MSPM0UART : public UART
   static constexpr uint32_t RX_TIMEOUT_INTERRUPT_MASK =
       DL_UART_INTERRUPT_RX_TIMEOUT_ERROR;
   static constexpr uint32_t RX_GAP_INTERRUPT_MASK = DL_UART_INTERRUPT_LINC0_MATCH;
+  static constexpr uint32_t RX_ACTIVITY_INTERRUPT_MASK = DL_UART_INTERRUPT_RXD_NEG_EDGE;
+  static constexpr uint32_t RX_LIN_OVERFLOW_MASK = DL_UART_INTERRUPT_LIN_COUNTER_OVERFLOW;
   static constexpr uint32_t TX_DONE_INTERRUPT_MASK = DL_UART_INTERRUPT_DMA_DONE_TX;
   static constexpr uint32_t EOT_INTERRUPT_MASK = DL_UART_INTERRUPT_EOT_DONE;
 
@@ -250,6 +259,13 @@ class MSPM0UART : public UART
   void HandleExtendRx(bool in_isr);
   /// 通知接收空间释放 / Notify RX space release.
   void NotifyReadSpace(bool in_isr);
+  /// 原子开启 UART 中断掩码 / Atomically enable UART interrupt masks.
+  void EnableUartInterrupt(uint32_t mask);
+  /// 原子关闭 UART 中断掩码 / Atomically disable UART interrupt masks.
+  void DisableUartInterrupt(uint32_t mask);
+  /// 从突发间隔中断退回空闲起始位检测 / Disarm gap compare and return to idle RX edge
+  /// detection.
+  void DisarmRxGapToActivity();
   /// 确认 UART 中断快照并发布进展 / Acknowledge UART status and publish progress.
   void HandleUartInterrupt();
   /// 发布接收 DMA 进展 / Publish RX DMA progress.
@@ -283,6 +299,11 @@ class MSPM0UART : public UART
 
   /// 获取接收 DMA 环容量 / Get RX DMA ring capacity.
   [[nodiscard]] size_t RxCapacity() const { return rx_dma_storage_.size_; }
+  /// 读取当前配置的 LIN 间隔比较阈值 / Read configured LIN gap compare threshold.
+  [[nodiscard]] uint16_t RxGapCompare() const
+  {
+    return static_cast<uint16_t>(res_.instance->LINC0 & UART_LINC0_DATA_MASK);
+  }
 
   /// 生成 DMA 完成中断掩码 / Build a DMA completion mask.
   static uint32_t DmaCompleteMask(uint8_t channel)

@@ -14,8 +14,15 @@ class CH32PWM : public PWM
  public:
   /**
    * @brief 构造 PWM 对象 / Construct PWM object
+   * @param tim 定时器外设指针 / Timer peripheral instance.
+   * @param channel 定时器通道 / Timer channel.
+   * @param polarity 输出有效电平极性 / Output active-level polarity.
+   * @param gpio 输出引脚端口 / Output GPIO port.
+   * @param pin 输出引脚掩码 / Output GPIO pin mask.
+   * @param pin_remap 可选引脚重映射 / Optional pin remap configuration.
+   * @param complementary 是否启用互补输出 / Whether to enable complementary output.
    */
-  CH32PWM(TIM_TypeDef* tim, uint16_t channel, bool active_high, GPIO_TypeDef* gpio,
+  CH32PWM(TIM_TypeDef* tim, uint16_t channel, Polarity polarity, GPIO_TypeDef* gpio,
           uint16_t pin, uint32_t pin_remap = 0, bool complementary = false);
 
   ErrorCode SetDutyCycle(float value) override;
@@ -26,7 +33,7 @@ class CH32PWM : public PWM
  private:
   TIM_TypeDef* tim_;
   uint16_t channel_;
-  bool active_high_;
+  Polarity polarity_;
   bool complementary_;
 
   GPIO_TypeDef* gpio_;

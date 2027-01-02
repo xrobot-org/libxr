@@ -3,18 +3,22 @@
 #include <cstring>
 
 #include "libxr_assert.hpp"
-#include "mutex.hpp"
 
 namespace LibXR
 {
 /**
- * @brief 红黑树实现，支持泛型键和值，并提供线程安全操作
- *        Red-Black Tree implementation supporting generic keys and values with
- * thread-safe operations.
+ * @brief 侵入式红黑树实现，支持泛型键和值（零堆分配，不自带内部锁）
+ *        Intrusive Red-Black Tree supporting generic keys and values (zero heap
+ *        allocation, without internal locking).
  *
  * 该类实现了自平衡二叉查找树（红黑树），以提供高效的插入、删除和查找操作。
+ * 节点存储由调用方持有；若跨线程或任务/中断共享同一树实例，调用方须在外层
+ * 自行串行化（如互斥量、单执行者或关中断保护）。
  * This class implements a self-balancing binary search tree (Red-Black Tree)
- * to provide efficient insert, delete, and search operations.
+ * to provide efficient insert, delete, and search operations. Node storage is
+ * caller-owned; when sharing one tree across threads or task/ISR contexts,
+ * callers must synchronize access externally (e.g., outer mutex, single-owner
+ * context, or IRQ guard).
  *
  * @tparam Key 用作节点键的类型 / Type used as node key.
  */
@@ -22,104 +26,90 @@ template <typename Key>
 class RBTree
 {
  public:
-  /**
-   * @brief 定义红黑树节点的颜色 / Enumeration for node colors in Red-Black Tree.
-   */
+  /// @brief 红黑树节点颜色 / Red-Black Tree node color
   enum class RbtColor : uint8_t
   {
-    RED,   ///< 红色节点 / Red node.
-    BLACK  ///< 黑色节点 / Black node.
+    RED,   ///< 红色节点 / Red node
+    BLACK  ///< 黑色节点 / Black node
   };
 
-  /**
-   * @brief 红黑树的基本节点结构 / Base node structure of the Red-Black Tree.
-   */
+  /// @brief 侵入式红黑树基础节点 / Intrusive Red-Black Tree base node
   class BaseNode
   {
    public:
-    Key key;                     ///< 节点键值 / Key associated with the node.
-    RbtColor color;              ///< 节点颜色 / Color of the node.
-    BaseNode* left = nullptr;    ///< 左子节点 / Left child node.
-    BaseNode* right = nullptr;   ///< 右子节点 / Right child node.
-    BaseNode* parent = nullptr;  ///< 父节点 / Parent node.
-    size_t size;                 ///< 节点大小 / Size of the node.
+    Key key;                     ///< 节点键 / Node key
+    RbtColor color;              ///< 节点颜色 / Node color
+    BaseNode* left = nullptr;    ///< 左子节点 / Left child
+    BaseNode* right = nullptr;   ///< 右子节点 / Right child
+    BaseNode* parent = nullptr;  ///< 父节点 / Parent
+    size_t size;                 ///< 节点数据大小 / Payload size
 
    protected:
-    /**
-     * @brief 基本节点构造函数 / Constructor for BaseNode.
-     * @param size 节点数据大小 / Size of the node's data.
-     */
+    /// @brief 构造基础节点 / Construct `BaseNode`
     explicit BaseNode(size_t size) : size(size) {}
   };
 
   /**
-   * @brief 红黑树的泛型数据节点，继承自 `BaseNode`
-   *        Generic data node for Red-Black Tree, inheriting from `BaseNode`.
-   *
-   * @tparam Data 存储的数据类型 / Type of data stored in the node.
+   * @brief 侵入式泛型数据节点 / Intrusive generic data node
+   * @tparam Data 存储数据类型 / Stored data type
    */
   template <typename Data>
   class Node : public BaseNode
   {
    public:
-    /**
-     * @brief 默认构造函数，初始化数据为空
-     *        Default constructor initializing an empty node.
-     */
+    /// @brief 默认构造空节点 / Default-construct empty node
     Node() : BaseNode(sizeof(Data)), data_{} {}
 
-    /**
-     * @brief 使用指定数据构造节点
-     *        Constructor initializing a node with the given data.
-     * @param data 要存储的数据 / Data to store in the node.
-     */
+    /// @brief 按值构造节点 / Construct node with data
     explicit Node(const Data& data) : BaseNode(sizeof(Data)), data_(data) {}
 
-    /**
-     * @brief 通过参数列表构造节点 / Constructor initializing a node using arguments list.
-     * @tparam Args 参数类型 / Types of arguments for data initialization.
-     * @param args 数据构造参数 / Arguments used for constructing the data.
-     */
+    /// @brief 按参数构造节点 / Construct node with arguments
     template <typename... Args>
     explicit Node(Args... args) : BaseNode(sizeof(Data)), data_{args...}
     {
     }
 
+    /// @brief 隐式转换为数据引用 / Convert to data reference
     operator Data&() { return data_; }
+
+    /// @brief 赋值数据 / Assign data
     Node& operator=(const Data& data)
     {
       data_ = data;
       return *this;
     }
+
+    /// @brief 成员访问 / Member access
     Data* operator->() { return &data_; }
+
+    /// @brief 只读成员访问 / Const member access
     const Data* operator->() const { return &data_; }
+
+    /// @brief 解引用 / Dereference
     Data& operator*() { return data_; }
 
-    Data data_;  ///< 存储的数据 / Stored data.
+    Data data_;  ///< 存储的数据 / Stored data
   };
 
-  /**
-   * @brief 构造函数，初始化红黑树 / Constructor initializing the Red-Black Tree.
-   * @param compare_fun 比较函数指针，用于键值比较 / Comparison function pointer for key
-   * comparison.
-   */
+  /// @brief 构造红黑树并指定键比较函数 / Construct RBTree with key comparator
   explicit RBTree(int (*compare_fun)(const Key&, const Key&)) : compare_fun_(compare_fun)
   {
     ASSERT(compare_fun_);
   }
 
   /**
-   * @brief 搜索红黑树中的节点 / Search for a node in the Red-Black Tree.
-   * @tparam Data 存储的数据类型 / Type of data stored in the node.
-   * @tparam LimitMode 结构大小检查模式 / Size limit check mode.
-   * @param key 要搜索的键 / Key to search for.
-   * @return 指向找到的节点的指针，如果未找到返回 `nullptr`
-   *         Pointer to the found node, or `nullptr` if not found.
+   * @brief 按键搜索节点 / Search node by key
+   * @tparam Data 目标载荷类型（须与插入时的 `Node<Data>` 动态类型一致） / Target
+   *         payload type (must match inserted `Node<Data>` dynamic type)
+   * @tparam LimitMode 尺寸检查模式（仅 `LIBXR_DEBUG_BUILD` 下通过 `ASSERT` 校验） /
+   *         Size check mode (checked via `ASSERT` only when `LIBXR_DEBUG_BUILD` is ON)
+   * @return 命中返回节点指针，否则返回 `nullptr` / Found node pointer, or `nullptr`
+   * @note 无 RTTI 向下转型，传入不匹配的 `Data` 类型属未定义行为 / Downcasts without
+   *       RTTI; mismatched `Data` type is undefined behavior
    */
   template <typename Data, SizeLimitMode LimitMode = SizeLimitMode::MORE>
   Node<Data>* Search(const Key& key)
   {
-    mutex_.Lock();
     Node<Data>* result = nullptr;
     if (root_)
     {
@@ -128,7 +118,6 @@ class RBTree
         result = ToDerivedType<Data, LimitMode>(found);
       }
     }
-    mutex_.Unlock();
     return result;
   }
 
@@ -138,8 +127,6 @@ class RBTree
    */
   void Delete(BaseNode& node)
   {
-    mutex_.Lock();
-
     BaseNode *child = nullptr, *parent = nullptr;
     RbtColor color = RbtColor::BLACK;
 
@@ -196,7 +183,6 @@ class RBTree
       {
         RbtreeDeleteFixup(child, parent);
       }
-      mutex_.Unlock();
       return;
     }
 
@@ -222,7 +208,6 @@ class RBTree
     {
       RbtreeDeleteFixup(child, parent);
     }
-    mutex_.Unlock();
   }
 
   /**
@@ -234,14 +219,12 @@ class RBTree
   template <typename KeyType>
   void Insert(BaseNode& node, KeyType&& key)
   {
-    mutex_.Lock();
     node.left = nullptr;
     node.right = nullptr;
     node.parent = nullptr;
     node.color = RbtColor::RED;
     node.key = std::forward<KeyType>(key);
     RbtreeInsert(node);
-    mutex_.Unlock();
   }
 
   /**
@@ -250,10 +233,8 @@ class RBTree
    */
   uint32_t GetNum()
   {
-    mutex_.Lock();
     uint32_t count = 0;
     RbtreeGetNum(root_, &count);
-    mutex_.Unlock();
     return count;
   }
 
@@ -262,18 +243,14 @@ class RBTree
    * user-defined function).
    * @tparam Data 存储的数据类型 / Type of data stored in the node.
    * @tparam Func 用户定义的操作函数 / User-defined function to apply.
-   * @tparam LimitMode 结构大小检查模式 / Size limit check mode.
    * @param func 作用于每个节点的函数 / Function applied to each node.
    * @return 操作结果，成功返回 `ErrorCode::OK`
    *         Operation result: `ErrorCode::OK` on success.
    */
-  template <typename Data, typename Func, SizeLimitMode LimitMode = SizeLimitMode::MORE>
+  template <typename Data, typename Func>
   ErrorCode Foreach(Func func)
   {
-    mutex_.Lock();
-    ErrorCode result = RbtreeForeachStart<Data>(root_, func);
-    mutex_.Unlock();
-    return result;
+    return RbtreeForeach<Data>(root_, func);
   }
 
   /**
@@ -286,7 +263,6 @@ class RBTree
   template <typename Data>
   Node<Data>* ForeachDisc(Node<Data>* node)
   {
-    mutex_.Lock();
     Node<Data>* result = nullptr;
     if (!node)
     {
@@ -319,13 +295,11 @@ class RBTree
         result = static_cast<Node<Data>*>(node->parent);
       }
     }
-    mutex_.Unlock();
     return result;
   }
 
  private:
   BaseNode* root_ = nullptr;  ///< 红黑树的根节点 / Root node of the Red-Black Tree.
-  LibXR::Mutex mutex_;        ///< 互斥锁，确保线程安全 / Mutex for thread-safety.
   int (*compare_fun_)(const Key&,
                       const Key&);  ///< 键值比较函数 / Function for key comparison.
 
@@ -557,30 +531,6 @@ class RBTree
     {
       node->color = RbtColor::BLACK;
     }
-  }
-
-  template <typename Data, typename Func>
-  ErrorCode RbtreeForeachStart(BaseNode* node, Func func)
-  {
-    if (!node)
-    {
-      return ErrorCode::OK;
-    }
-
-    if (ErrorCode code =
-            RbtreeForeach<Data, Func>(reinterpret_cast<Node<Data>*>(node->left), func);
-        code != ErrorCode::OK)
-    {
-      return code;
-    }
-
-    if (ErrorCode code = func(*reinterpret_cast<Node<Data>*>(node));
-        code != ErrorCode::OK)
-    {
-      return code;
-    }
-
-    return RbtreeForeach<Data, Func>(reinterpret_cast<Node<Data>*>(node->right), func);
   }
 
   template <typename Data, typename Func>

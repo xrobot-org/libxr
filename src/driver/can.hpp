@@ -1,7 +1,10 @@
 #pragma once
 
-#include "libxr.hpp"
-#include "message.hpp"
+#include <cstdint>
+
+#include "libxr_cb.hpp"
+#include "libxr_def.hpp"
+#include "lockfree_list.hpp"
 
 namespace LibXR
 {
@@ -156,7 +159,8 @@ class CAN
     CAN_ERROR_ID_BIT0 = CAN_ERROR_ID_PREFIX + 8,
     CAN_ERROR_ID_BIT1 = CAN_ERROR_ID_PREFIX + 9,
     CAN_ERROR_ID_CRC = CAN_ERROR_ID_PREFIX + 10,
-    CAN_ERROR_ID_OTHER = CAN_ERROR_ID_PREFIX + 11
+    CAN_ERROR_ID_OTHER = CAN_ERROR_ID_PREFIX + 11,
+    CAN_ERROR_ID_RX_OVERRUN = CAN_ERROR_ID_PREFIX + 12  ///< 接收溢出 / RX FIFO overrun.
   };
 
   /// 将 ErrorID 转为 id / Convert ErrorID to ClassicPack::id.
@@ -214,6 +218,16 @@ class CAN
    * @param mode 过滤器模式 / Filter mode.
    * @param start_id_mask 起始 ID 或掩码 / Start ID or mask.
    * @param end_id_mask 结束 ID 或匹配值 / End ID or match value.
+   * @note 当后端与中断配置保证同一 CAN 实例的数据帧接收路径不发生嵌套抢占或并发分发时，
+   *       单条数据帧注册回调串行执行；错误帧的执行上下文（如 MCU 后端的独立错误中断或
+   *       Linux SocketCAN 的共用接收线程）由具体后端决定。若同一回调对象被复用在多条
+   *       注册或错误路径上，调用方须自行保证其并发安全。
+   *       Data-frame callbacks for a single registration execute serially only when the
+   *       backend and IRQ configuration prevent nested or concurrent RX dispatch on that
+   *       CAN instance. Error-frame execution context (for example, a dedicated error IRQ
+   *       on MCU backends or a shared RX thread on Linux SocketCAN) is backend-defined;
+   *       reusing one callback object across registrations or error paths requires
+   *       caller-side synchronization.
    */
   void Register(Callback cb, Type type, FilterMode mode = FilterMode::ID_RANGE,
                 uint32_t start_id_mask = 0, uint32_t end_id_mask = UINT32_MAX);
@@ -222,6 +236,13 @@ class CAN
    * @brief 添加经典 CAN 消息 / Add classic CAN message.
    * @param pack 经典 CAN 帧 / Classic CAN frame.
    * @return ErrorCode 操作结果 / Error code.
+   * @note 同一调用序列连续成功提交的同一帧类型（经典帧之间）按提交顺序发出，
+   *       不在驱动发送侧按 CAN ID 重排；跨并发生产者的交错顺序及经典帧与 FD 帧
+   *       混发顺序由后端决定。 /
+   *       Frames of the same type (among classic frames) submitted sequentially by the
+   *       same caller context are transmitted in submission order without CAN-ID
+   *       reordering on the driver TX path; interleaving across concurrent producers or
+   *       between classic and FD frames is backend-defined.
    */
   virtual ErrorCode AddMessage(const ClassicPack& pack) = 0;
 
@@ -355,6 +376,16 @@ class FDCAN : public CAN
    * @param mode 过滤器模式 / Filter mode.
    * @param start_id_mask 起始 ID 或掩码 / Start ID or mask.
    * @param end_id_mask 结束 ID 或匹配值 / End ID or match value.
+   * @note 当后端与中断配置保证同一 FDCAN 实例的数据帧接收路径不发生嵌套抢占或并发分发时，
+   *       单条数据帧注册回调串行执行；错误帧的执行上下文（如 MCU 后端的独立错误中断或
+   *       Linux SocketCAN 的共用接收线程）由具体后端决定。若同一回调对象被复用在多条
+   *       注册或错误路径上，调用方须自行保证其并发安全。
+   *       Data-frame callbacks for a single registration execute serially only when the
+   *       backend and IRQ configuration prevent nested or concurrent RX dispatch on that
+   *       FDCAN instance. Error-frame execution context (for example, a dedicated error
+   *       IRQ on MCU backends or a shared RX thread on Linux SocketCAN) is
+   * backend-defined; reusing one callback object across registrations or error paths
+   * requires caller-side synchronization.
    */
   void Register(CallbackFD cb, Type type, FilterMode mode = FilterMode::ID_RANGE,
                 uint32_t start_id_mask = 0, uint32_t end_id_mask = UINT32_MAX);
@@ -363,6 +394,13 @@ class FDCAN : public CAN
    * @brief 添加 FD CAN 消息 / Add FD CAN message.
    * @param pack FD CAN 帧 / FD CAN frame.
    * @return ErrorCode 操作结果 / Error code.
+   * @note 同一调用序列连续成功提交的同一帧类型（FD 帧之间）按提交顺序发出，
+   *       不在驱动发送侧按 CAN ID 重排；跨并发生产者的交错顺序及经典帧与 FD 帧
+   *       混发顺序由后端决定。 /
+   *       Frames of the same type (among FD frames) submitted sequentially by the same
+   *       caller context are transmitted in submission order without CAN-ID reordering
+   *       on the driver TX path; interleaving across concurrent producers or between
+   *       classic and FD frames is backend-defined.
    */
   virtual ErrorCode AddMessage(const FDPack& pack) = 0;
 

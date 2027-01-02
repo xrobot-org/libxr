@@ -1,98 +1,39 @@
-# 系统手动测试 / Manual system tests
+# 系统手动测试 / Manual System Tests
 
-这些测试通过 LibXR 公共 API 检查实际系统，由用户选择调用，不进入 CI 的自动运行清单。测试需要支持并发任务的系统；不适用于 `Thread::Create` 同步执行的裸机后端。
+本目录提供在目标 RTOS 上运行的并发原语与定时器测试，不适用于 `Thread::Create` 同步执行的裸机后端。
 
-These tests use LibXR public APIs on the target system. The user selects and calls them; CI does not run them. They require concurrent tasks and do not support the bare-metal backend whose `Thread::Create` runs synchronously.
+This directory provides concurrency and timer tests for target RTOS backends. It does not support bare-metal backends where `Thread::Create` runs synchronously.
 
-## 使用方法 / Usage
+## 调用前提与示例 / Preconditions and Usage
 
-先完成系统初始化，再从普通任务中调用测试。需要协作任务的测试借用用户提供的 `ASync&`，要求它处于 `READY`，测试期间不被其他代码使用。测试不会创建辅助线程，也不会调用 `Join`；返回前会确认任务已经完成。
+先完成系统初始化，再从普通任务上下文调用；`TestThread`、`TestSemaphore` 与 `TestMutex` 各创建一个辅助线程并在 RTOS 上保持休眠不回收，因此每项测试只应调用一次，可通过增大 `iterations` 延长压测。`TimerTest` 对象须保持地址不变至系统复位，且 `Run()` 仅调用一次。
 
-Initialize the system, then call the tests from a normal task. Tests that need a cooperating task borrow a caller-provided `ASync&`. It must be `READY` and reserved for the test until it returns. Tests neither create helper threads nor call `Join`; they confirm job completion before returning.
-
-把 `test/` 和本目录加入应用的头文件搜索路径，例如：
-
-Add `test/` and this directory to the application's include paths, for example:
-
-```cmake
-target_include_directories(app PRIVATE
-  path/to/libxr/test
-  path/to/libxr/test/manual/system
-)
-```
+Initialize the system before calling from normal task context. `TestThread`, `TestSemaphore`, and `TestMutex` each spawn one helper thread that remains parked on RTOS without reclamation, so invoke each once and increase `iterations` for longer runs. Keep `TimerTest` at a stable address until reset and call `Run()` once.
 
 ```cpp
-#include "async/test_async.hpp"
 #include "mutex/test_mutex.hpp"
 #include "semaphore/test_semaphore.hpp"
 #include "thread/test_thread.hpp"
 #include "timer/test_timer.hpp"
 
-// 由应用任务调用，传入已经初始化且空闲的 ASync。
-// Call from an application task with an initialized, idle ASync.
-void RunSystemTests(LibXR::ASync& worker)
+void RunSystemTests()
 {
-  constexpr uint32_t tick_ms = 1;  // 根据实际调度 tick 设置 / Set for the actual scheduler tick.
-  LibXR::Test::TestThread(worker, tick_ms);
-  LibXR::Test::TestSemaphore(worker, tick_ms);
-  LibXR::Test::TestMutex(worker);
-  LibXR::Test::TestASync(worker);
+  constexpr uint32_t tick_ms = 1;       // 按调度 tick 毫秒数向上取整 / Scheduler tick in ms.
+  constexpr size_t stack_depth = 2048;  // 字节，ESP32/Linux 可设为 4096 / Bytes; 4096 on ESP32/Linux.
+  LibXR::Test::TestThread(tick_ms, stack_depth);
+  LibXR::Test::TestSemaphore(tick_ms, stack_depth);
+  LibXR::Test::TestMutex(stack_depth);
 
-  // Timer 没有删除已注册任务的接口；对象须保留到复位，只运行一次。
-  // Registered Timer tasks cannot be removed; retain this object until reset and run once.
   static LibXR::Test::TimerTest timer_test;
   timer_test.Run();
 }
 ```
 
-`worker` 必须是另一个任务中的 ASync，不能从它自己的回调里调用这些测试。前四项可以重复执行。Timer 测试对象的地址必须保持不变，每个对象的 `Run()` 只能调用一次。
+## 检查项目与预期结果 / Checks and Expected Behavior
 
-`worker` must run in another task; do not call these tests from its own callback. The first four tests can be repeated. Each Timer test object must stay at a stable address and its `Run()` may be called only once.
-
-## 检查内容 / Checks
-
-| 入口 / Entry | 检查内容 / Checks |
-| --- | --- |
-| `TestThread` | 连续变化延时并推进同一周期计划 / Vary delays and advance one continuous schedule |
-| `TestSemaphore` | 交替成批通知和边收边发，检查丢失与多余通知 / Alternate buffered and overlapping batches; check missing or extra notifications |
-| `TestMutex` | 反复争用同一把锁，共享计数每轮增加两次，临界区不能重叠 / Repeated contention, two counter updates per round and no overlapping critical sections |
-| `TestASync` | 交替两个入口与快慢任务，核对每次执行序号 / Alternate submission entries and gated/fast jobs; check every execution sequence |
-| `TimerTest::Run` | 连续执行指定次数后停止，检查进度和多余回调 / Run the requested count, check progress, then stop and watch for extra calls |
-
-延时测试的 `tick_ms` 是调度 tick 的毫秒数，向上取整：例如 1000 Hz 填 1，100 Hz 填 10。测试允许 tick 边界和整数毫秒读数造成的误差。默认每次等待的上限为 1000 ms，可用 `timeout_ms` 调整；Thread 和 Semaphore 要求至少留出 16 个 tick。
-
-For delay tests, `tick_ms` is the scheduler tick period rounded up to milliseconds: use 1 for 1000 Hz or 10 for 100 Hz. Checks allow for tick boundaries and integer millisecond sampling. The default deadline for each wait is 1000 ms, adjusted with `timeout_ms`; Thread and Semaphore require room for at least 16 ticks.
-
-## 调整压测轮数 / Set the run length
-
-默认 Thread 运行 100 轮，Semaphore、Mutex、ASync 各运行 1000 轮，Timer 运行 1000 次回调。最后一个参数控制次数，填 1 可做快速检查。可以把上面的调用改为：
-
-Thread defaults to 100 rounds; Semaphore, Mutex and ASync to 1000 rounds; Timer to 1000 callbacks. The last argument sets the count. Use 1 for a quick check. For longer runs, replace the calls above with:
-
-```cpp
-LibXR::Test::TestThread(worker, tick_ms, 1000, 100);
-LibXR::Test::TestSemaphore(worker, tick_ms, 1000, 10000);
-LibXR::Test::TestMutex(worker, 1000, 10000);
-LibXR::Test::TestASync(worker, 1000, 10000);
-timer_test.Run(10, 1000, 1000);
-```
-
-循环复用同一批对象和回调，不在每一轮重新创建资源。增加轮数就能延长测试，无需在外层反复构造并调用测试。
-
-The loops reuse the same objects and callbacks rather than creating resources each round. Increase the count to run longer instead of repeatedly constructing and invoking the tests.
-
-超时限制一次等待或一次进度检查，不限制整段压测的总时长。检查失败仍立即停止，不通过重试掩盖失败。Mutex 的轮数上限为 `UINT32_MAX / 2`，以便核对两方更新的总数。
-
-Timeouts apply to individual waits or progress checks, not the duration of the whole run. A failed check still stops immediately, without retrying away the failure. Mutex rounds are limited to `UINT32_MAX / 2` so the total number of updates can be checked.
-
-Timer 每次回调都会报告进度，达到次数后自行停止，再观察四个周期。它始终只注册一个测试任务，不修改其他定时任务或全局配置。默认周期 10 ms、1000 次回调，运行约需十秒，具体受调度影响。
-
-Timer reports progress on every callback, stops at the requested count and observes four more periods. It registers only one test task and leaves other timers and global settings alone. At the default 10 ms period and 1000 callbacks, expect roughly ten seconds, depending on scheduling.
-
-这些测试增加两个执行上下文之间的重复交接与争用，不代表覆盖所有调度交错。
-
-These tests increase repeated handoffs and contention between two execution contexts; they do not cover every possible interleaving.
-
-所有检查使用共享的 `test/test_assert.hpp`，失败立即打印位置并停止。当前仅检查任务上下文；`PostFromCallback(false)` 和 `AssignJobFromCallback(..., false)` 不代表真实中断测试。
-
-All checks use the shared `test/test_assert.hpp` and stop immediately with the failure location. This set tests task context only; calls with `in_isr=false` do not establish real-interrupt behavior.
+| 入口 / Entry | 检查内容 / Checks | 预期结果 / Expected Behavior |
+| --- | --- | --- |
+| `TestThread` | 变长 `Sleep` 与连续周期 `SleepUntil` / Variable `Sleep` and periodic `SleepUntil` | 耗时与唤醒时间戳满足 tick 容差，正常返回 / Elapsed time and wakeups satisfy tick tolerances |
+| `TestSemaphore` | 超时、回调发帖与交错批量通知 / Timeout, callback post, and interleaved batches | 无丢通知或多余唤醒，正常返回 / Zero lost or spurious wakeups |
+| `TestMutex` | `TryLock` 互斥争用与双线程共享计数 / `TryLock` contention and shared counter | 无临界区重叠，共享计数准确递增 / Zero critical-section overlap; exact count |
+| `TimerTest::Run` | 周期触发与回调内自停 / Periodic firing and self-stop inside callback | 精确触发 `callbacks` 次，停止后 4 个周期内无额外回调 / Exact `callbacks` fires; quiet after stop |

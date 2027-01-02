@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <type_traits>
@@ -7,7 +8,6 @@
 
 #include "libxr_assert.hpp"
 #include "libxr_type.hpp"
-#include "rbt.hpp"
 
 namespace LibXR
 {
@@ -45,11 +45,6 @@ class RamFS
 
  private:
   /**
-   * @brief RamFS 目录索引树类型 / Directory index tree type used by RamFS
-   */
-  using Tree = RBTree<const char*>;
-
-  /**
    * @brief 文件内部存储形态 / Internal storage kind of one file node
    */
   enum class FileType : uint8_t
@@ -58,15 +53,6 @@ class RamFS
     READ_WRITE,  ///< 可写外部数据映射 / Read-write external-data view
     EXEC,        ///< 可执行命令入口 / Executable command entry
   };
-
-  /**
-   * @brief RamFS 名称比较函数 / Name comparator used by RamFS trees
-   * @param a 左侧名称 / Left name
-   * @param b 右侧名称 / Right name
-   * @return 比较结果，遵循 `strcmp()` 语义 / Comparison result following `strcmp()`
-   *         semantics
-   */
-  static int CompareStr(const char* const& a, const char* const& b);
 
  public:
   /**

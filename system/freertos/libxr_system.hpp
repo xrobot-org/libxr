@@ -22,19 +22,15 @@ static_assert(sizeof(TickType_t) >= sizeof(uint32_t),
 extern uint32_t libxr_freertos_timebase_tick_offset;
 
 /**
- * @brief  平台初始化函数
- *         Platform initialization function
- * @param  timer_pri  定时器任务的优先级（默认值 2）
- *                    Timer task priority (default: 2)
- * @param  timer_stack_depth  定时器任务的栈深度（默认值 512）
- *                            Timer task stack depth (default: 512)
- *
- * @details
- * 该函数用于初始化 FreeRTOS 相关资源，如定时器任务。
- * 它设置定时器任务的优先级 `timer_pri` 和栈深度 `timer_stack_depth`。
- *
- * This function initializes FreeRTOS-related resources, such as the timer task.
- * It sets the timer task priority (`timer_pri`) and stack depth (`timer_stack_depth`).
+ * @brief FreeRTOS 平台初始化 / FreeRTOS platform initialization.
+ * @param timer_pri 定时器任务优先级 / Timer task priority.
+ * @param timer_stack_depth 定时器任务栈深度 / Timer task stack depth.
+ * @note 非 ESP 平台通过 `--wrap=xTaskIncrementTick` 驱动 `DriverAsyncCondition`；
+ *       ESP-IDF 由 `PlatformInit()` 挂接 CPU 0 tick 钩子，且须配置
+ *       `CONFIG_FREERTOS_HZ=1000`（默认 100 Hz 会触发 1 kHz `static_assert` 失败）。
+ *       Non-ESP targets drive `DriverAsyncCondition` via `--wrap=xTaskIncrementTick`;
+ *       ESP-IDF attaches a CPU 0 tick hook in `PlatformInit()` and requires
+ *       `CONFIG_FREERTOS_HZ=1000` (the 100 Hz default fails the 1 kHz `static_assert`).
  */
 void PlatformInit(uint32_t timer_pri = 2,
                   uint32_t timer_stack_depth = 512);  // NOLINT

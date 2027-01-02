@@ -3,20 +3,31 @@
 #include <cstdint>
 
 #include "ch32_can_caps.hpp"
+#include "shared_resource.hpp"
 
 namespace LibXR::CH32UsbCanShared
 {
 /**
  * @brief USB/CAN 共享中断与资源状态 / Shared USB/CAN IRQ and resource state
+ *
+ * 内部共享中断包装层，采用永久登记语义：不支持空指针注销或覆盖已有不同回调。
+ * Internal shared-IRQ wrapper using permanent registration: null-pointer unregistration
+ * and overwriting with a different handler/context are disallowed; unused legacy
+ * `register_usb_irq` has been removed.
  */
-using IrqFn = void (*)();
+using IrqTable = SharedIrqTable<2U>;
+using IrqFn = IrqTable::Handler;
 
-inline std::atomic_bool usb_inited{false};
-inline std::atomic_bool can1_inited{false};
-inline std::atomic_bool can2_inited{false};
+/// 共享向量固定槽位：无论初始化先后，USB 始终在 CAN1 之前分发 /
+/// Fixed dispatch slots: USB always runs before CAN1 regardless of init order.
+inline constexpr uint32_t USB_IRQ_SLOT = 0U;
+inline constexpr uint32_t CAN1_IRQ_SLOT = 1U;
+
+inline std::atomic<uint32_t> can1_inited{0U};
+inline std::atomic<uint32_t> can2_inited{0U};
 // 端点对象在 Stop/Start 后仍保留 PMA 地址；分配后不能再增加 CAN 占用。
 // Endpoint objects retain their PMA addresses across Stop/Start.
-inline std::atomic_bool usb_pma_configured{false};
+inline std::atomic<uint32_t> usb_pma_configured{0U};
 
 static constexpr uint16_t USBD_PMA_BYTES_SOLO = 512;
 static constexpr uint16_t USBD_PMA_BYTES_WITHCAN = 384;
@@ -42,7 +53,6 @@ inline constexpr bool K_HAS_CAN2 = true;
 inline constexpr bool K_HAS_CAN2 = false;
 #endif
 
-inline constexpr bool K_SINGLE_CAN1 = K_HAS_CAN1 && !K_HAS_CAN2;
 // CAN1 在双 CAN 器件上仍使用 USB 命名的共享中断向量。
 // CAN1 uses the USB-named IRQ vectors even on dual-CAN devices.
 inline constexpr bool K_USB_CAN_IRQ_SHARE = K_HAS_USB_DEV_FS && K_HAS_CAN1;
@@ -64,32 +74,22 @@ inline uint16_t usb_pma_limit_bytes()
   // CAN2 uses the upper filter banks, including when no CAN1 object was created.
   if constexpr (K_HAS_CAN2)
   {
-    if (can2_inited.load(std::memory_order_acquire))
+    if (can2_inited.load(std::memory_order_acquire) != 0U)
     {
       return USBD_PMA_BYTES_WITHCAN2;
     }
   }
-  return can1_inited.load(std::memory_order_acquire) ? USBD_PMA_BYTES_WITHCAN
-                                                     : USBD_PMA_BYTES_SOLO;
+  return can1_inited.load(std::memory_order_acquire) != 0U ? USBD_PMA_BYTES_WITHCAN
+                                                           : USBD_PMA_BYTES_SOLO;
 }
 
-inline std::atomic<IrqFn> usb_irq_cb{nullptr};
-inline std::atomic<IrqFn> can1_rx0_cb{nullptr};
-inline std::atomic<IrqFn> can1_tx_cb{nullptr};
+constinit inline IrqTable lp_rx0_irq_table{};
+constinit inline IrqTable hp_tx_irq_table{};
 
 // 非内联注册使静态库链接必须带入共享 ISR 所在的目标文件。
 // Out-of-line registration retains the shared ISR object when linking libxr.a.
-void register_usb_irq(IrqFn fn);
+void register_usb_lp_irq(IrqFn fn);
+void register_usb_hp_irq(IrqFn fn);
 void register_can1_rx0(IrqFn fn);
 void register_can1_tx(IrqFn fn);
-
-inline bool can1_active()
-{
-  if constexpr (!K_USB_CAN_IRQ_SHARE)
-  {
-    return false;
-  }
-  return (can1_rx0_cb.load(std::memory_order_acquire) != nullptr) ||
-         (can1_tx_cb.load(std::memory_order_acquire) != nullptr);
-}
 }  // namespace LibXR::CH32UsbCanShared

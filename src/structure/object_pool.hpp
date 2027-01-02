@@ -12,35 +12,23 @@
 namespace LibXR
 {
 /**
- * @class ObjectPool
- * @brief 带引用计数的固定槽对象池 / Fixed-slot object pool with reference counting.
+ * @brief 带引用计数的固定槽对象池 / Fixed-slot object pool with reference counting
  *
- * 写独占、读共享：`Acquire` 得到只能移动的可写 `Handle`；写完后移动为可复制的只读
- * `ConstHandle` 分发，最后一个引用释放时槽位回到空闲栈。槽内对象随池构造、随池析构，
- * 释放时不析构也不清空，下一个申请方自行写入。运行期操作不分配内存。每槽引用数不得
- * 超过 UINT32_MAX。
+ * 写独占、读共享：`Acquire` 得到只能移动的可写 `Handle`，写完后移动为可复制的只读
+ * `ConstHandle` 分发，最后一个引用释放时归还槽位。槽内对象随池构造与析构，释放时不
+ * 析构也不清空，运行期无动态分配，每槽引用数上限 `UINT32_MAX`。
+ * 同一池同一时刻仅允许一个申请方（禁止重叠/重入）；释放可并发于任意线程或 ISR
+ * （需 32 位原子 CAS）；构造与析构须在静止状态下于非 ISR 执行，池与外部存储须长于所有
+ * 句柄存活。
  *
- * One writer, shared readers: `Acquire` yields a move-only writable `Handle`; after
- * writing, move it into a copyable read-only `ConstHandle` to distribute the slot.
- * The final release returns the slot to the free stack. Payloads are constructed and
- * destroyed with the pool; release neither destroys nor clears them, so the next
- * acquirer writes its own data. Runtime operations allocate no memory. Each slot
- * must have at most UINT32_MAX references.
+ * One writer, shared readers: `Acquire` yields a move-only writable `Handle`; moving it
+ * into copyable `ConstHandle` shares read access, and the final release returns the
+ * slot. Payloads live with the pool (never destroyed/cleared on release), with zero
+ * runtime allocation and up to `UINT32_MAX` refs/slot. Single acquirer at a time (no
+ * overlap/reentry); releases are concurrent/ISR-safe (needs 32-bit CAS); construct and
+ * destroy quiescently outside ISR; pool and external slots must outlive all handles.
  *
- * 同一池同一时刻只能有一个申请方：申请不得重叠或重入，调试构建会检查。释放可以在
- * 任意线程或 ISR 中并发进行，且不会失败。不同句柄对象可以并发使用，同一句柄对象的
- * 并发访问须由调用方同步。构造和析构须在静止状态下进行，不能在 ISR 中执行；池及
- * 外部槽存储必须比全部句柄活得更久。ISR 使用要求目标平台提供 32 位原子 CAS。
- *
- * Only one acquirer may use a pool at a time: acquisitions must not overlap or
- * reenter, and debug builds check this. Releases may run concurrently from any
- * thread or ISR and cannot fail. Distinct handle objects may be used concurrently;
- * concurrent access to one handle object requires caller synchronization.
- * Construction and destruction require quiescence outside ISR. The pool and any
- * external slot storage must outlive all handles. ISR use requires 32-bit atomic CAS
- * on the target.
- *
- * @tparam Data 槽内对象类型 / Slot object type.
+ * @tparam Data 槽内对象类型 / Slot object type
  */
 template <typename Data>
 class ObjectPool
@@ -343,7 +331,9 @@ class ObjectPool
    */
   ~ObjectPool()
   {
+#ifdef LIBXR_DEBUG_BUILD
     ASSERT(EmptySize() == slot_count_);
+#endif
 
     if (owns_slots_)
     {
@@ -373,8 +363,9 @@ class ObjectPool
     // Overlapping acquisitions cause ABA on the free stack and hand one slot to two
     // acquirers.
     uint32_t idle = 0U;
-    ASSERT(acquiring_.compare_exchange_strong(idle, 1U, std::memory_order_acquire,
-                                              std::memory_order_relaxed));
+    const bool acquired = acquiring_.compare_exchange_strong(
+        idle, 1U, std::memory_order_acquire, std::memory_order_relaxed);
+    ASSERT(acquired);
 #endif
 
     IndexType index = 0;
@@ -393,45 +384,26 @@ class ObjectPool
     return ec;
   }
 
-  /**
-   * @brief 返回空闲槽位数 / Return the number of free slots.
-   * @return 空闲槽位数；有并发申请或释放时为近似值，只用于监控。
-   *         Free slot count; approximate during concurrent acquire or release, for
-   *         monitoring only.
-   */
+  /// @brief 返回空闲槽位数（并发下为近似值） / Return free slot count (approximate
+  /// under concurrency)
   [[nodiscard]] size_t EmptySize() const
   {
     return free_count_.load(std::memory_order_relaxed);
   }
 
-  /**
-   * @brief 返回槽位总数 / Return the total number of slots.
-   * @return 槽位总数 / Total slot count.
-   */
+  /// @brief 返回槽位总数 / Return total slot count
   [[nodiscard]] size_t Size() const { return slot_count_; }
 
-  /**
-   * @brief 按槽位索引直接访问对象，不检查所有权。
-   *        Access an object by slot index without ownership checks.
-   * @param index 槽位索引 / Slot index.
-   * @return 槽内对象的引用 / Reference to the slot object.
-   * @note 只用于调试或调用方已确知槽位状态的场景。
-   *       Intended for debugging or when the caller already knows the slot state.
-   */
+  /// @brief 按索引直接访问对象（不做所有权检查，仅调试或已知状态用） / Direct unchecked
+  /// access by index (debug or known-state only)
   [[nodiscard]] Data& UnsafeAt(size_t index)
   {
     ASSERT(index < slot_count_);
     return slots_[index].data_;
   }
 
-  /**
-   * @brief 按槽位索引只读访问对象，不检查所有权。
-   *        Read-only access by slot index without ownership checks.
-   * @param index 槽位索引 / Slot index.
-   * @return 槽内对象的常量引用 / Const reference to the slot object.
-   * @note 只用于调试或调用方已确知槽位状态的场景。
-   *       Intended for debugging or when the caller already knows the slot state.
-   */
+  /// @brief 按索引只读直接访问对象（不做所有权检查） / Direct unchecked const access
+  /// by index
   [[nodiscard]] const Data& UnsafeAt(size_t index) const
   {
     ASSERT(index < slot_count_);

@@ -1,130 +1,75 @@
-/**
- * @brief `RamFS` 的目录节点片段 / Directory-node fragment of `RamFS`
- */
-/**
- * @class Dir
- * @brief 目录节点，管理直属子节点 / Directory node that owns a child namespace
- */
+/// @brief 目录节点（无锁单向头插链管理直属子节点） / Directory node (lock-free
+/// prepend-only child list)
 class Dir : public FsNode
 {
  public:
-  /**
-   * @brief 添加直属文件节点 / Add a direct child file node
-   * @param file 文件节点 / File node
-   */
+  ~Dir() = default;
+
+  /// @brief 挂接直属文件（独占单次挂接，同目录重名禁止） / Attach file (single-attach,
+  /// unique sibling name)
   void Add(File& file) { AddNode(file); }
 
   /**
-   * @brief 添加直属目录节点 / Add a direct child directory node
-   * @param dir 目录节点 / Directory node
+   * @brief 挂接直属目录（独占单次挂接、无环、重名禁止；裸 `Dir*` 读 `..` 前须与
+   *        `Add` 建立 happens-before） / Attach dir (single-attach, acyclic, unique
+   *        name; raw `Dir*` readers must synchronize before reading `..`)
    */
   void Add(Dir& dir) { AddNode(dir); }
 
-  /**
-   * @brief 添加直属自定义节点 / Add a direct child custom node
-   * @param custom 自定义节点 / Custom node
-   */
+  /// @brief 挂接直属自定义节点（独占单次挂接，同目录重名禁止） / Attach custom node
+  /// (single-attach, unique sibling name)
   void Add(Custom& custom) { AddNode(custom); }
 
-  /**
-   * @brief 查找直属子节点 / Find a direct child node
-   * @param name 节点名称 / Node name
-   * @return 子节点指针；未找到返回 nullptr / Child node pointer, or nullptr
-   */
+  /// @brief 查找直属子节点 / Find direct child node
   FsNode* FindNode(const char* name);
 
-  /**
-   * @brief 查找直属文件 / Find a direct child file
-   * @param name 文件名 / File name
-   * @return 文件指针；未找到返回 nullptr / File pointer, or nullptr
-   */
+  /// @brief 查找直属文件 / Find direct child file
   File* FindFile(const char* name);
 
-  /**
-   * @brief 递归查找文件 / Find a file recursively
-   * @param name 文件名 / File name
-   * @return 文件指针；未找到返回 nullptr / File pointer, or nullptr
-   */
+  /// @brief 递归查找文件 / Find file recursively
   File* FindFileRev(const char* name);
 
-  /**
-   * @brief 查找直属目录，支持 "." 和 ".." / Find a direct child directory,
-   * supporting "." and ".."
-   * @param name 目录名 / Directory name
-   * @return 目录指针；未找到返回 nullptr / Directory pointer, or nullptr
-   */
+  /// @brief 查找直属目录（支持 "." 和 ".."） / Find direct child dir ("." / "..")
   Dir* FindDir(const char* name);
 
-  /**
-   * @brief 递归查找目录，支持 "." 和 ".." / Find a directory recursively,
-   * supporting "." and ".."
-   * @param name 目录名 / Directory name
-   * @return 目录指针；未找到返回 nullptr / Directory pointer, or nullptr
-   */
+  /// @brief 递归查找目录（支持 "." 和 ".."） / Find dir recursively ("." / "..")
   Dir* FindDirRev(const char* name);
 
-  /**
-   * @brief 查找直属自定义节点 / Find a direct child custom node
-   * @param name 节点名称 / Node name
-   * @return 自定义节点指针；未找到返回 nullptr / Custom node pointer, or nullptr
-   */
+  /// @brief 查找直属自定义节点 / Find direct child custom node
   Custom* FindCustom(const char* name);
 
-  /**
-   * @brief 递归查找自定义节点 / Find a custom node recursively
-   * @param name 节点名称 / Node name
-   * @return 自定义节点指针；未找到返回 nullptr / Custom node pointer, or nullptr
-   */
+  /// @brief 递归查找自定义节点 / Find custom node recursively
   Custom* FindCustomRev(const char* name);
 
   /**
-   * @brief 遍历直属子节点 / Iterate over direct child nodes
-   * @tparam Func 回调类型 / Callback type
-   * @param func 回调函数，返回非 OK 时停止遍历 / Callback; non-OK stops iteration
-   * @return 遍历结果 / Iteration result
+   * @brief 按单次快照无锁遍历直属子节点（头插逆序；析构前须停止并发访问） /
+   *        Lock-free snapshot iteration over direct children (prepend order; quiesce
+   *        before teardown)
+   * @note 跨子树重名时 `Find*Rev` 命中顺序未指定 / Cross-subtree `Find*Rev` order on
+   *       duplicate names is unspecified
    */
   template <typename Func>
   ErrorCode Foreach(Func func)
   {
-    return rbt_.Foreach<FsNode*>([&](Tree::Node<FsNode*>& node)
-                                 { return func(*node.data_); });
+    for (FsNode* pos = head_.load(std::memory_order_acquire); pos != nullptr;
+         pos = pos->next_.load(std::memory_order_acquire))
+    {
+      if (ErrorCode res = func(*pos); res != ErrorCode::OK)
+      {
+        return res;
+      }
+    }
+    return ErrorCode::OK;
   }
 
  private:
-  /**
-   * @brief 构造一个空目录壳 / Construct one empty directory shell
-   */
   Dir();
-
-  /**
-   * @brief 构造一个具名目录壳 / Construct one named directory shell
-   * @param name 目录名称 / Directory name
-   */
   explicit Dir(const char* name);
-
-  /**
-   * @brief 把一个节点挂到当前目录下 / Attach one node under the current directory
-   * @param node 待挂接节点 / Node to attach
-   */
   void AddNode(FsNode& node);
-
-  /**
-   * @brief 在当前目录按类型查找直属节点 / Find one direct child node of a given type
-   * @param name 节点名称 / Node name
-   * @param type 目标节点类型 / Desired node type
-   * @return 找到的节点；未找到返回 nullptr / Matching node, or nullptr
-   */
   FsNode* FindNodeByType(const char* name, FsNodeType type);
-
-  /**
-   * @brief 递归查找指定类型节点 / Find one node of a given type recursively
-   * @param name 节点名称 / Node name
-   * @param type 目标节点类型 / Desired node type
-   * @return 找到的节点；未找到返回 nullptr / Matching node, or nullptr
-   */
   FsNode* FindNodeRevByType(const char* name, FsNodeType type);
 
-  Tree rbt_;  ///< 当前目录直属子节点的名称索引树 / Name index tree of direct child nodes.
+  std::atomic<FsNode*> head_{nullptr};  ///< 直属子节点无锁头插链头 / Child list head
 
   friend class RamFS;
 };

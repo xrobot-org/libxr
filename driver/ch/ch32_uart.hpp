@@ -1,14 +1,17 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 
-#include "libxr.hpp"
+#include "libxr_def.hpp"
 #include DEF2STR(LIBXR_CH32_CONFIG_FILE)
 
 #include "ch32_uart_def.hpp"
 #include "double_buffer.hpp"
-#include "libxr_def.hpp"
 #include "libxr_rw.hpp"
+#include "libxr_type.hpp"
 #include "serialized_service.hpp"
 #include "uart.hpp"
 
@@ -45,11 +48,24 @@ class CH32UART : public UART
    * @param tx_queue_size 写请求队列容量，启用发送时须大于零 / Positive TX request
    * capacity.
    * @param config 初始串口配置 / Initial UART configuration.
+   * @param irq_priority 可选 PFIC 原始 `IPRIOR` 编码字节（非逻辑等级；有效位主要在
+   *                     `[7:5]`，抢占/子优先级划分取决于芯片与嵌套配置），用于 UART 与
+   *                     已启用 DMA 中断线；留空（`std::nullopt`）保持 BSP 当前配置。 /
+   *                     Optional raw PFIC `IPRIOR` byte (not an unshifted level;
+   *                     effective bits are mainly `[7:5]`, split per chip/nesting
+   *                     config) for UART and enabled DMA IRQs; `std::nullopt` keeps BSP
+   *                     settings.
+   * @param rx_queue_size 接收软件队列字节容量；默认 0 取 `dma_rx.size_`，启用接收且无流控
+   *                      连续高速输入时建议大于 `dma_rx.size_` / RX software queue byte
+   *                      capacity; 0 defaults to `dma_rx.size_`, and a value larger than
+   *                      `dma_rx.size_` is recommended for sustained high-rate RX without
+   *                      flow control.
    */
   CH32UART(ch32_uart_id_t id, RawData dma_rx, RawData dma_tx, GPIO_TypeDef* tx_gpio_port,
            uint16_t tx_gpio_pin, GPIO_TypeDef* rx_gpio_port, uint16_t rx_gpio_pin,
            uint32_t pin_remap = 0, uint32_t tx_queue_size = 5,
-           UART::Configuration config = {115200, UART::Parity::NO_PARITY, 8, 1});
+           UART::Configuration config = {115200, UART::Parity::NO_PARITY, 8, 1},
+           std::optional<uint8_t> irq_priority = std::nullopt, size_t rx_queue_size = 0);
 
   /**
    * @brief 提交串口配置请求 / Submit a UART configuration request.
@@ -74,8 +90,8 @@ class CH32UART : public UART
   /// 处理接收空闲和发送完成中断 / Handle RX idle and TX complete interrupts.
   void UartIRQHandler();
 
-  ch32_uart_id_t id_;
-  uint16_t uart_mode_;
+  ch32_uart_id_t id_;   ///< UART 实例编号 / UART instance ID.
+  uint16_t uart_mode_;  ///< USART 收发使能标志 / USART TX/RX mode flags.
 
   /// 接收字节队列与读请求 / RX byte queue and read requests.
   ReadPort _read_port;
@@ -90,14 +106,15 @@ class CH32UART : public UART
   /// 上次已处理的 DMA 接收位置 / Last processed RX DMA position.
   size_t last_rx_pos_ = 0;
 
-  USART_TypeDef* instance_;
-  DMA_Channel_TypeDef* dma_rx_channel_;
-  DMA_Channel_TypeDef* dma_tx_channel_;
+  USART_TypeDef* instance_;  ///< USART 外设寄存器基址 / USART peripheral registers.
+  DMA_Channel_TypeDef* dma_rx_channel_;  ///< RX DMA 通道 / RX DMA channel.
+  DMA_Channel_TypeDef* dma_tx_channel_;  ///< TX DMA 通道 / TX DMA channel.
 
   /// 发送半区是否在使用，仅后端处理器访问 / TX half in use; service-only access.
-  Flag::Plain tx_busy_;
+  bool tx_busy_ = false;
 
-  static CH32UART* map_[CH32_UART_NUMBER];
+  static CH32UART* map_[CH32_UART_NUMBER];  ///< 按 UART 实例 ID 索引的实例表 / Driver
+                                            ///< instance lookup table indexed by UART ID.
 
  private:
   /// 待应用配置的发布阶段 / Pending configuration publication phase.
@@ -114,6 +131,8 @@ class CH32UART : public UART
   static constexpr uint32_t TX_EVENT_TC = 1U << 3U;
   static constexpr uint32_t TX_EVENT_RX_WORK = 1U << 4U;
 
+  /// 串行投递收发与配置服务事件 / Dispatch serialized RX, TX, and config events.
+  LIBXR_NOINLINE void InvokeService(uint32_t events, bool in_isr);
   /// 串行处理收发和配置通知 / Serialize RX, TX, and configuration progress.
   void HandleTxService(uint32_t events, bool in_isr);
   /// 填充空闲发送半区并启动 DMA / Fill available TX halves and start DMA.
@@ -123,7 +142,7 @@ class CH32UART : public UART
   /// 启动当前半区发送 / Start transmitting the active half.
   void StartTxDma(bool in_isr);
   /// 应用已验证配置 / Apply validated configuration.
-  void ApplyConfig(UART::Configuration config);
+  void ApplyConfig(UART::Configuration config, bool in_isr);
   /// 在发送空闲边界尝试应用配置 / Try applying configuration at the TX idle boundary.
   void TryApplyConfig(bool in_isr);
   /// 复制可容纳的接收前缀，更新游标后发布 / Copy fitting RX bytes, advance, then publish.

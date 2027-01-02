@@ -7,230 +7,148 @@
 namespace LibXR
 {
 
-using DefaultScalar = LIBXR_DEFAULT_SCALAR;
+using DefaultScalar = LIBXR_DEFAULT_SCALAR;  ///< 默认标量类型 / Default scalar type.
 
 /**
- * @brief 角度循环处理类，用于处理周期性角度计算。
- *        A cyclic angle handling class for periodic angle calculations.
- *
- * 该类用于处理 0 到 2π 之间的角度运算，确保角度始终保持在合法范围内，
- * 并提供加减运算和类型转换功能。
- * This class handles angle calculations within the range of 0 to 2π,
- * ensuring values stay within valid limits and supporting addition, subtraction, and type
- * conversion operations.
- *
- * @tparam Scalar 角度的存储类型，默认为 `DefaultScalar`。
- *                The storage type for angles, default is `DefaultScalar`.
+ * @brief `[0, 2π)` 周期角度封装 / Cyclic angle wrapper in `[0, 2π)`
+ * @tparam Scalar 数值类型 / Numeric type
  */
 template <typename Scalar = DefaultScalar>
 class CycleValue
 {
  public:
-  /**
-   * @brief 赋值运算符重载。
-   *        Overloaded assignment operator.
-   *
-   * 赋值运算符默认使用编译器生成的实现。
-   * The assignment operator uses the default compiler-generated implementation.
-   *
-   * @return 返回赋值后的 `CycleValue` 对象。
-   *         Returns the assigned `CycleValue` object.
-   */
+  /// @brief 拷贝赋值 / Copy assignment
   CycleValue& operator=(const CycleValue&) = default;
 
-  /**
-   * @brief 计算角度值并归一化到 0 到 2π 之间。
-   *        Computes and normalizes the angle value within the range of 0 to 2π.
-   *
-   * @param value 输入角度值。
-   *              The input angle value.
-   * @return 归一化后的角度值。
-   *         The normalized angle value.
-   */
+  /// @brief 将角度归一化到 `[0, 2π)` / Normalize angle into `[0, 2π)`
   static constexpr Scalar Calculate(Scalar value)
   {
-    value = std::fmod(value, LibXR::TWO_PI);
+    value = std::fmod(value, SCALAR_TWO_PI);
     if (value < 0)
     {
-      value += LibXR::TWO_PI;
+      value += SCALAR_TWO_PI;
     }
     return value;
   }
 
-  /**
-   * @brief 使用给定值初始化 `CycleValue`。
-   *        Initializes `CycleValue` with a given value.
-   *
-   * @param value 需要存储的角度值。
-   *              The angle value to be stored.
-   */
+  /// @brief 按给定角度构造并归一化 / Construct and normalize from angle
   CycleValue(const Scalar& value) : value_(Calculate(value)) {}
 
-  /**
-   * @brief 拷贝构造函数，确保角度值在合法范围内。
-   *        Copy constructor ensuring the angle value remains within valid limits.
-   *
-   * @param value 另一个 `CycleValue` 对象。
-   *              Another `CycleValue` object.
-   */
+  /// @brief 拷贝构造并确保范围合法 / Copy-construct and clamp into `[0, 2π)`
   CycleValue(const CycleValue& value) : value_(value.value_)
   {
-    while (value_ >= LibXR::TWO_PI)
+    while (value_ >= SCALAR_TWO_PI)
     {
-      value_ -= LibXR::TWO_PI;
+      value_ -= SCALAR_TWO_PI;
     }
 
     while (value_ < 0)
     {
-      value_ += LibXR::TWO_PI;
+      value_ += SCALAR_TWO_PI;
     }
   }
 
-  /**
-   * @brief 默认构造函数，初始化为 0。
-   *        Default constructor initializing the angle to 0.
-   */
+  /// @brief 默认构造为 0 / Default-construct to 0
   CycleValue() : value_(0.0f) {}
 
-  /**
-   * @brief 加法运算符重载。
-   *        Overloaded addition operator.
-   *
-   * @param value 需要加上的角度值。
-   *              The angle value to be added.
-   * @return 返回新的 `CycleValue` 对象。
-   *         Returns a new `CycleValue` object.
-   */
+  /// @brief 加上标量角度 / Add scalar angle
   CycleValue operator+(const Scalar& value) const { return CycleValue(value + value_); }
 
+  /// @brief 加上另一周期角度 / Add another `CycleValue`
   CycleValue operator+(const CycleValue& value) const
   {
     return CycleValue(value.value_ + value_);
   }
 
-  /**
-   * @brief 复合加法运算符重载。
-   *        Overloaded compound addition operator.
-   *
-   * @param value 需要加上的角度值。
-   *              The angle value to be added.
-   * @return 返回自身的引用。
-   *         Returns a reference to itself.
-   */
+  /// @brief 原地加标量角度 / Compound-add scalar angle
   CycleValue& operator+=(const Scalar& value)
   {
     value_ = Calculate(value + value_);
     return *this;
   }
 
+  /// @brief 原地加另一周期角度 / Compound-add another `CycleValue`
   CycleValue& operator+=(const CycleValue& value)
   {
     Scalar ans = value.value_ + value_;
-    while (ans >= LibXR::TWO_PI)
+    while (ans >= SCALAR_TWO_PI)
     {
-      ans -= LibXR::TWO_PI;
+      ans -= SCALAR_TWO_PI;
     }
 
     while (ans < 0)
     {
-      ans += LibXR::TWO_PI;
+      ans += SCALAR_TWO_PI;
     }
 
     value_ = ans;
     return *this;
   }
 
-  /**
-   * @brief 减法运算符重载，计算角度差值并归一化到 `-π` 到 `π` 之间。
-   *        Overloaded subtraction operator, computing the angle difference and
-   * normalizing it to `-π` to `π`.
-   *
-   * @param raw_value 需要减去的角度值。
-   *                  The angle value to be subtracted.
-   * @return 归一化后的角度差值。
-   *         The normalized angle difference.
-   */
+  /// @brief 计算到标量角度的有向差值 `[-π, π)` / Signed difference to scalar in `[-π, π)`
   Scalar operator-(const Scalar& raw_value) const
   {
     Scalar value = Calculate(raw_value);
     Scalar ans = value_ - value;
-    while (ans >= LibXR::PI)
+    while (ans >= SCALAR_PI)
     {
-      ans -= LibXR::TWO_PI;
+      ans -= SCALAR_TWO_PI;
     }
 
-    while (ans < -LibXR::PI)
+    while (ans < -SCALAR_PI)
     {
-      ans += LibXR::TWO_PI;
+      ans += SCALAR_TWO_PI;
     }
 
     return ans;
   }
 
+  /// @brief 计算到另一周期角度的有向差值 `[-π, π)` / Signed difference in `[-π, π)`
   Scalar operator-(const CycleValue& value) const
   {
     Scalar ans = value_ - value.value_;
-    while (ans >= LibXR::PI)
+    while (ans >= SCALAR_PI)
     {
-      ans -= LibXR::TWO_PI;
+      ans -= SCALAR_TWO_PI;
     }
 
-    while (ans < -LibXR::PI)
+    while (ans < -SCALAR_PI)
     {
-      ans += LibXR::TWO_PI;
+      ans += SCALAR_TWO_PI;
     }
 
     return ans;
   }
 
-  /**
-   * @brief 复合减法运算符重载。
-   *        Overloaded compound subtraction operator.
-   *
-   * @param value 需要减去的角度值。
-   *              The angle value to be subtracted.
-   * @return 返回自身的引用。
-   *         Returns a reference to itself.
-   */
+  /// @brief 原地减标量角度 / Compound-subtract scalar angle
   CycleValue& operator-=(const Scalar& value)
   {
     value_ = Calculate(value_ - value);
     return *this;
   }
 
+  /// @brief 原地减另一周期角度 / Compound-subtract another `CycleValue`
   CycleValue& operator-=(const CycleValue& value)
   {
     Scalar ans = value_ - value.value_;
-    while (ans >= LibXR::TWO_PI)
+    while (ans >= SCALAR_TWO_PI)
     {
-      ans -= LibXR::TWO_PI;
+      ans -= SCALAR_TWO_PI;
     }
 
     while (ans < 0)
     {
-      ans += LibXR::TWO_PI;
+      ans += SCALAR_TWO_PI;
     }
 
     value_ = ans;
     return *this;
   }
 
-  /**
-   * @brief 取反运算符重载，将角度转换到 `2π - value_`。
-   *        Overloaded negation operator, converting the angle to `2π - value_`.
-   *
-   * @return 返回取反后的 `CycleValue`。
-   *         Returns the negated `CycleValue`.
-   */
-  CycleValue operator-() const { return CycleValue(LibXR::TWO_PI - value_); }
+  /// @brief 取补角 `2π - value_` / Negate to `2π - value_`
+  CycleValue operator-() const { return CycleValue(SCALAR_TWO_PI - value_); }
 
-  /**
-   * @brief 类型转换操作符，将 `CycleValue` 转换为 `Scalar`。
-   *        Type conversion operator to convert `CycleValue` to `Scalar`.
-   *
-   * @return 以 `Scalar` 形式返回角度值。
-   *         Returns the angle value as `Scalar`.
-   */
+  /// @brief 隐式转换为标量 / Convert to scalar
   operator Scalar() const { return this->value_; }
 
   /**
@@ -258,6 +176,11 @@ class CycleValue
   Scalar Value() const { return value_; }
 
  private:
+  // 常量按 Scalar 取值，float 实例不会被提升为 double 运算。
+  // Constants in Scalar, so a float instance is not promoted to double arithmetic.
+  static constexpr Scalar SCALAR_PI = static_cast<Scalar>(LibXR::PI);
+  static constexpr Scalar SCALAR_TWO_PI = static_cast<Scalar>(LibXR::TWO_PI);
+
   Scalar value_;  ///< 存储的角度值 / The stored angle value.
 };
 

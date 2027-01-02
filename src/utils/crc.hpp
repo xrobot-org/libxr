@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -8,80 +10,49 @@
 
 namespace LibXR
 {
+namespace Detail
+{
 /**
- * @class CRC8
- * @brief 8 位循环冗余校验（CRC-8）计算类 / CRC-8 checksum computation class
- *
- * 该类实现了 CRC-8 校验算法，支持计算和验证数据的 CRC8 校验码。
- * This class implements the CRC-8 checksum algorithm, supporting computation and
- * verification.
+ * @brief 编译期生成 256 项反射 CRC 查找表（存于只读段，无运行期初始化竞争） /
+ *        Compile-time 256-entry reflected CRC table (read-only data, race-free)
  */
+template <typename T, T POLY>
+constexpr std::array<T, 256> GenerateReflectedCrcTable()
+{
+  std::array<T, 256> table{};
+  for (size_t i = 0; i < table.size(); ++i)
+  {
+    T crc = static_cast<T>(i);
+    for (int j = 0; j < 8; ++j)
+    {
+      crc = (crc & 1U) ? static_cast<T>((crc >> 1U) ^ POLY) : static_cast<T>(crc >> 1U);
+    }
+    table[i] = crc;
+  }
+  return table;
+}
+}  // namespace Detail
+
+/// @brief CRC-8 校验计算与验证 / CRC-8 checksum calculation and verification
 class CRC8
 {
  private:
-  static const uint8_t INIT = 0xFF;  ///< CRC8 初始值 / CRC8 initial value
+  static const uint8_t INIT = 0xFF;  ///< 初始值 / Initial value
 
  public:
-  static inline uint8_t tab_[256];  ///< CRC8 查找表 / CRC8 lookup table
-  static inline bool inited_ =
-      false;  ///< 查找表是否已初始化 / Whether the lookup table is initialized
+  /// @brief 编译期生成的 CRC8 查找表 / Compile-time CRC8 lookup table
+  static constexpr std::array<uint8_t, 256> TABLE =
+      Detail::GenerateReflectedCrcTable<uint8_t, 0x8C>();
 
   CRC8() {}
 
-  /**
-   * @brief 生成 CRC8 查找表 / Generates the CRC8 lookup table
-   */
-  static void GenerateTable()
-  {
-    uint8_t crc = 0;
-
-    for (int i = 0; i < 256; i++)
-    {
-      tab_[i] = i;
-    }
-
-    for (int i = 0; i < 256; i++)
-    {
-      for (int j = 7; j >= 0; j--)
-      {
-        crc = tab_[i] & 0x01;
-
-        if (crc)
-        {
-          tab_[i] = tab_[i] >> 1;
-          tab_[i] ^= 0x8c;
-        }
-        else
-        {
-          tab_[i] = tab_[i] >> 1;
-        }
-      }
-    }
-    inited_ = true;
-  }
-
-  /**
-   * @brief 计算数据的 CRC8 校验码 / Computes the CRC8 checksum for the given data
-   * @param raw 输入数据指针 / Pointer to input data
-   * @param len 数据长度 / Length of the data
-   * @return 计算得到的 CRC8 值 / Computed CRC8 value
-   */
+  /// @brief 计算 CRC8 校验码 / Compute CRC8 checksum
   static uint8_t Calculate(const void* raw, size_t len);
 
-  /**
-   * @brief 验证数据的 CRC8 校验码 / Verifies the CRC8 checksum of the given data
-   * @param raw 输入数据指针 / Pointer to input data
-   * @param len 数据长度 / Length of the data
-   * @return 校验成功返回 `true`，否则返回 `false` /
-   *         Returns `true` if the checksum is valid, otherwise returns `false`
-   */
+  /// @brief 验证末尾附带 CRC8 的数据 / Verify trailing CRC8 checksum
   static bool Verify(const void* raw, size_t len)
   {
     const uint8_t* buf = reinterpret_cast<const uint8_t*>(raw);
-    if (!inited_)
-    {
-      GenerateTable();
-    }
 
     if (len < 2)
     {
@@ -92,72 +63,26 @@ class CRC8
   }
 };
 
-/**
- * @class CRC16
- * @brief 16 位循环冗余校验（CRC-16）计算类 / CRC-16 checksum computation class
- *
- * 该类实现了 CRC-16 校验算法，支持计算和验证数据的 CRC16 校验码。
- * This class implements the CRC-16 checksum algorithm, supporting computation and
- * verification.
- */
+/// @brief CRC-16 校验计算与验证 / CRC-16 checksum calculation and verification
 class CRC16
 {
  private:
-  static const uint16_t INIT = 0xFFFF;  ///< CRC16 初始值 / CRC16 initial value
+  static const uint16_t INIT = 0xFFFF;  ///< 初始值 / Initial value
 
  public:
-  static inline uint16_t tab_[256];  ///< CRC16 查找表 / CRC16 lookup table
-  static inline bool inited_ =
-      false;  ///< 查找表是否已初始化 / Whether the lookup table is initialized
+  /// @brief 编译期生成的 CRC16 查找表 / Compile-time CRC16 lookup table
+  static constexpr std::array<uint16_t, 256> TABLE =
+      Detail::GenerateReflectedCrcTable<uint16_t, 0x8408>();
+
   CRC16() {}
 
-  /**
-   * @brief 生成 CRC16 查找表 / Generates the CRC16 lookup table
-   */
-  static void GenerateTable()
-  {
-    uint16_t crc = 0;
-    for (int i = 0; i < 256; ++i)
-    {
-      crc = i;
-      for (int j = 0; j < 8; ++j)
-      {
-        if (crc & 1)
-        {
-          crc = (crc >> 1) ^ 0x8408;
-        }
-        else
-        {
-          crc >>= 1;
-        }
-      }
-      tab_[i] = crc;
-    }
-    inited_ = true;
-  }
-
-  /**
-   * @brief 计算数据的 CRC16 校验码 / Computes the CRC16 checksum for the given data
-   * @param raw 输入数据指针 / Pointer to input data
-   * @param len 数据长度 / Length of the data
-   * @return 计算得到的 CRC16 值 / Computed CRC16 value
-   */
+  /// @brief 计算 CRC16 校验码 / Compute CRC16 checksum
   static uint16_t Calculate(const void* raw, size_t len);
 
-  /**
-   * @brief 验证数据的 CRC16 校验码 / Verifies the CRC16 checksum of the given data
-   * @param raw 输入数据指针 / Pointer to input data
-   * @param len 数据长度 / Length of the data
-   * @return 校验成功返回 `true`，否则返回 `false` /
-   *         Returns `true` if the checksum is valid, otherwise returns `false`
-   */
+  /// @brief 验证末尾附带 CRC16 的数据 / Verify trailing CRC16 checksum
   static bool Verify(const void* raw, size_t len)
   {
     const uint8_t* buf = reinterpret_cast<const uint8_t*>(raw);
-    if (!inited_)
-    {
-      GenerateTable();
-    }
 
     if (len < 2)
     {
@@ -172,73 +97,26 @@ class CRC16
   }
 };
 
-/**
- * @class CRC32
- * @brief 32 位循环冗余校验（CRC-32）计算类 / CRC-32 checksum computation class
- *
- * 该类实现了 CRC-32 校验算法，支持计算和验证数据的 CRC32 校验码。
- * This class implements the CRC-32 checksum algorithm, supporting computation and
- * verification.
- */
+/// @brief CRC-32 校验计算与验证 / CRC-32 checksum calculation and verification
 class CRC32
 {
  private:
-  static const uint32_t INIT = 0xFFFFFFFF;  ///< CRC32 初始值 / CRC32 initial value
+  static const uint32_t INIT = 0xFFFFFFFF;  ///< 初始值 / Initial value
 
  public:
-  static inline uint32_t tab_[256];  ///< CRC32 查找表 / CRC32 lookup table
-  static inline bool inited_ =
-      false;  ///< 查找表是否已初始化 / Whether the lookup table is initialized
+  /// @brief 编译期生成的 CRC32 查找表 / Compile-time CRC32 lookup table
+  static constexpr std::array<uint32_t, 256> TABLE =
+      Detail::GenerateReflectedCrcTable<uint32_t, 0xEDB88320U>();
 
   CRC32() {}
 
-  /**
-   * @brief 生成 CRC32 查找表 / Generates the CRC32 lookup table
-   */
-  static void GenerateTable()
-  {
-    uint32_t crc = 0;
-    for (int i = 0; i < 256; ++i)
-    {
-      crc = i;
-      for (int j = 0; j < 8; ++j)
-      {
-        if (crc & 1)
-        {
-          crc = (crc >> 1) ^ 0xEDB88320;
-        }
-        else
-        {
-          crc >>= 1;
-        }
-      }
-      tab_[i] = crc;
-    }
-    inited_ = true;
-  }
-
-  /**
-   * @brief 计算数据的 CRC32 校验码 / Computes the CRC32 checksum for the given data
-   * @param raw 输入数据指针 / Pointer to input data
-   * @param len 数据长度 / Length of the data
-   * @return 计算得到的 CRC32 值 / Computed CRC32 value
-   */
+  /// @brief 计算 CRC32 校验码 / Compute CRC32 checksum
   static uint32_t Calculate(const void* raw, size_t len);
 
-  /**
-   * @brief 验证数据的 CRC32 校验码 / Verifies the CRC32 checksum of the given data
-   * @param raw 输入数据指针 / Pointer to input data
-   * @param len 数据长度 / Length of the data
-   * @return 校验成功返回 `true`，否则返回 `false` /
-   *         Returns `true` if the checksum is valid, otherwise returns `false`
-   */
+  /// @brief 验证末尾附带 CRC32 的数据 / Verify trailing CRC32 checksum
   static bool Verify(const void* raw, size_t len)
   {
     const uint8_t* buf = reinterpret_cast<const uint8_t*>(raw);
-    if (!inited_)
-    {
-      GenerateTable();
-    }
 
     if (len < sizeof(uint32_t))
     {
@@ -253,58 +131,20 @@ class CRC32
   }
 };
 
-/**
- * @class CRC64
- * @brief 64 位循环冗余校验（CRC-64）计算类 / CRC-64 checksum computation class
- *
- * 该类实现了 CRC-64 校验算法，支持计算数据的 64 位校验值。
- * This class implements the CRC-64 checksum algorithm and supports computing
- * 64-bit checksums for input data.
- */
+/// @brief CRC-64 校验计算 / CRC-64 checksum calculation
 class CRC64
 {
  private:
-  static const uint64_t INIT =
-      0xFFFFFFFFFFFFFFFFULL;  ///< CRC64 初始值 / CRC64 initial value
+  static const uint64_t INIT = 0xFFFFFFFFFFFFFFFFULL;  ///< 初始值 / Initial value
 
  public:
-  static inline uint64_t tab_[256];  ///< CRC64 查找表 / CRC64 lookup table
-  static inline bool inited_ =
-      false;  ///< 查找表是否已初始化 / Whether the lookup table is initialized
+  /// @brief 编译期生成的 CRC64 查找表 / Compile-time CRC64 lookup table
+  static constexpr std::array<uint64_t, 256> TABLE =
+      Detail::GenerateReflectedCrcTable<uint64_t, 0xC96C5795D7870F42ULL>();
 
   CRC64() {}
 
-  /**
-   * @brief 生成 CRC64 查找表 / Generates the CRC64 lookup table
-   */
-  static void GenerateTable()
-  {
-    uint64_t crc = 0;
-    for (int i = 0; i < 256; ++i)
-    {
-      crc = static_cast<uint64_t>(i);
-      for (int j = 0; j < 8; ++j)
-      {
-        if (crc & 1ULL)
-        {
-          crc = (crc >> 1U) ^ 0xC96C5795D7870F42ULL;
-        }
-        else
-        {
-          crc >>= 1U;
-        }
-      }
-      tab_[i] = crc;
-    }
-    inited_ = true;
-  }
-
-  /**
-   * @brief 计算数据的 CRC64 校验码 / Computes the CRC64 checksum for the given data
-   * @param raw 输入数据指针 / Pointer to input data
-   * @param len 数据长度 / Length of the data
-   * @return 计算得到的 CRC64 值 / Computed CRC64 value
-   */
+  /// @brief 计算 CRC64 校验码 / Compute CRC64 checksum
   static uint64_t Calculate(const void* raw, size_t len);
 };
 }  // namespace LibXR

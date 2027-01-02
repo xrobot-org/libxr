@@ -33,7 +33,7 @@ class Thread
    * @brief  默认构造函数，初始化空线程对象
    *         Default constructor initializing an empty thread object
    */
-  Thread() {};
+  constexpr Thread() noexcept = default;
 
   /**
    * @brief  通过线程句柄创建线程对象
@@ -103,6 +103,9 @@ class Thread
    *         Puts the thread to sleep until a specified time
    * @param  last_wakeup_time 上次唤醒时间 / Last wake-up time
    * @param  time_to_sleep 休眠时长（毫秒） / Sleep duration in milliseconds
+   * @pre `last_wakeup_time` 须为过去的唤醒时间戳，未来时间戳超出 32 位回绕契约。 /
+   *      `last_wakeup_time` must be a past wakeup timestamp; future timestamps are
+   *      outside the 32-bit wrap-around contract.
    */
   static void SleepUntil(MillisecondTimestamp& last_wakeup_time, uint32_t time_to_sleep);
 
@@ -120,7 +123,7 @@ class Thread
   operator libxr_thread_handle() { return thread_handle_; }
 
  private:
-  libxr_thread_handle thread_handle_ = 0;  ///< 线程句柄 / Thread handle
+  libxr_thread_handle thread_handle_{};  ///< 线程句柄 / Thread handle
 };
 
 }  // namespace LibXR

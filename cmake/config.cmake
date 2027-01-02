@@ -1,3 +1,5 @@
+include(${CMAKE_CURRENT_LIST_DIR}/keep_out_of_lto.cmake)
+
 # Detect system
 # Preserve user-provided cache variables and normalize them only for internal use.
 set(_xr_system "")
@@ -43,14 +45,20 @@ if(NOT _xr_system)
   message(FATAL_ERROR "No system selected.")
 endif()
 
+# LIBXR_SINGLE_CORE 默认跟随目标系统：用户未显式设置时，每次配置都按当前 _xr_system 重新计算
+# （linux/webots/windows 关闭，其余开启），作为普通变量不写入缓存，防止同一构建目录切换后端时
+# 沿用上一次缓存；用 -DLIBXR_SINGLE_CORE=ON/OFF 显式设置后则保持用户的值。
+# LIBXR_SINGLE_CORE defaults to the active system: when unset, recompute on every configure
+# without writing to cache so switching backends in one build directory does not inherit
+# stale cache; explicit -DLIBXR_SINGLE_CORE=ON/OFF overrides and remains cached.
 if(NOT DEFINED LIBXR_SINGLE_CORE)
-  if(_xr_system STREQUAL "linux" OR _xr_system STREQUAL "webots" OR
-     _xr_system STREQUAL "windows")
-    set(LIBXR_SINGLE_CORE OFF CACHE BOOL
-        "Use single-core concurrency alignment policy")
+  if(_xr_system STREQUAL "linux"
+     OR _xr_system STREQUAL "webots"
+     OR _xr_system STREQUAL "windows"
+  )
+    set(LIBXR_SINGLE_CORE OFF)
   else()
-    set(LIBXR_SINGLE_CORE ON CACHE BOOL
-        "Use single-core concurrency alignment policy")
+    set(LIBXR_SINGLE_CORE ON)
   endif()
 endif()
 
@@ -69,6 +77,54 @@ endif()
 include(${CMAKE_CURRENT_LIST_DIR}/../system/${_xr_system}/CMakeLists.txt)
 
 message(STATUS "Platform: ${_xr_system}")
+
+if(NOT DEFINED LIBXR_FASTCOPY_POLICY OR "${LIBXR_FASTCOPY_POLICY}" STREQUAL "")
+  set(_xr_fastcopy_policy "SHIFTED_ODD")
+else()
+  string(TOUPPER "${LIBXR_FASTCOPY_POLICY}" _xr_fastcopy_policy)
+endif()
+
+if(NOT _xr_fastcopy_policy STREQUAL "SHIFTED_ODD" AND
+   NOT _xr_fastcopy_policy STREQUAL "SHIFTED_ALL" AND
+   NOT _xr_fastcopy_policy STREQUAL "STD_LIBC" AND
+   NOT _xr_fastcopy_policy STREQUAL "UNALIGNED_WORD")
+  message(
+    FATAL_ERROR
+      "Unsupported LIBXR_FASTCOPY_POLICY: ${LIBXR_FASTCOPY_POLICY} "
+      "(expected SHIFTED_ODD, SHIFTED_ALL, STD_LIBC, or UNALIGNED_WORD)."
+  )
+endif()
+
+foreach(_xr_mem_key FASTMOVE FASTSET FASTCMP)
+  set(_xr_mem_var "LIBXR_${_xr_mem_key}_POLICY")
+  if(NOT DEFINED ${_xr_mem_var} OR "${${_xr_mem_var}}" STREQUAL "")
+    set(_xr_${_xr_mem_key}_policy "BUILTIN")
+  else()
+    string(TOUPPER "${${_xr_mem_var}}" _xr_${_xr_mem_key}_policy)
+  endif()
+
+  if(NOT _xr_${_xr_mem_key}_policy STREQUAL "BUILTIN" AND
+     NOT _xr_${_xr_mem_key}_policy STREQUAL "STD_LIBC")
+    message(
+      FATAL_ERROR
+        "Unsupported ${_xr_mem_var}: ${${_xr_mem_var}} "
+        "(expected BUILTIN or STD_LIBC)."
+    )
+  endif()
+endforeach()
+
+message(
+  STATUS
+    "Memory policies: copy=${_xr_fastcopy_policy}, move=${_xr_FASTMOVE_policy}, "
+    "set=${_xr_FASTSET_policy}, cmp=${_xr_FASTCMP_policy}"
+)
+target_compile_definitions(
+  ${PROJECT_NAME}
+  PRIVATE LIBXR_FASTCOPY_POLICY=LIBXR_FASTCOPY_POLICY_${_xr_fastcopy_policy}
+          LIBXR_FASTMOVE_POLICY=LIBXR_MEM_POLICY_${_xr_FASTMOVE_policy}
+          LIBXR_FASTSET_POLICY=LIBXR_MEM_POLICY_${_xr_FASTSET_policy}
+          LIBXR_FASTCMP_POLICY=LIBXR_MEM_POLICY_${_xr_FASTCMP_policy}
+)
 
 if(NOT DEFINED LIBXR_DEFAULT_SCALAR)
   set(LIBXR_DEFAULT_SCALAR double)

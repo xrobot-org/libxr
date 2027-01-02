@@ -39,116 +39,78 @@ template <size_t N>
 template <typename T>
 concept StdStringOrView = std::is_same_v<std::remove_cvref_t<T>, std::string> ||
                           std::is_same_v<std::remove_cvref_t<T>, std::string_view>;
+
+/**
+ * @brief 显式禁止隐式转为 `RawData` / `ConstRawData` 的自描述值类型（例如
+ * `HardwareID`）。 Value types (such as `HardwareID`) that opt out of implicit `RawData`
+ * / `ConstRawData` construction so callers must call `.Data()`.
+ */
+template <typename T>
+concept NonRawViewable =
+    requires { typename std::remove_cvref_t<T>::LibXRDisableRawView; };
 }  // namespace Detail
 
 /**
- * @brief 可写原始数据视图 / Mutable raw data view
- *
- * @note 该类型不拥有数据，仅保存起始地址和字节数。调用方需要保证被引用对象在视图使用期间
- *       保持有效且可写。
- *       / This type does not own the data. It only stores the start address and
- *       byte count. The caller must keep the referenced object alive and writable
- *       while the view is in use.
+ * @brief 可写原始数据视图（不拥有数据，调用方须保证被引用对象在使用期间有效可写） /
+ *        Non-owning mutable raw data view (caller keeps pointee alive and writable)
  */
 class RawData
 {
  public:
-  /**
-   * @brief 使用指定地址和大小构造 `RawData` 对象。
-   *        Constructs a `RawData` object with the specified address and size.
-   *
-   * @param addr 数据的起始地址。
-   *             The starting address of the data.
-   * @param size 数据的大小（字节）。
-   *             The size of the data (in bytes).
-   */
+  /// @brief 按地址与字节数构造 / Construct from address and byte size
   RawData(void* addr, size_t size) : addr_(addr), size_(size) {}
 
-  /**
-   * @brief 默认构造函数，初始化为空数据。
-   *        Default constructor initializing to empty data.
-   */
+  /// @brief 默认构造为空视图 / Default-construct empty view
   RawData() = default;
 
-  /**
-   * @brief 从可写对象构造视图，大小为 `sizeof(DataType)` / Construct a view from a
-   *        writable object; the size is `sizeof(DataType)`
-   * @tparam DataType 对象类型，不能是 `std::string` 或 `std::string_view` / Object type;
-   *         must not be `std::string` or `std::string_view`
-   * @param data 被引用对象 / Referenced object
-   */
+  /// @brief 从可写对象构造视图（大小为 `sizeof(DataType)`） / Construct from writable
+  /// object (`sizeof(DataType)`)
   template <typename DataType>
     requires(!std::is_const_v<DataType> &&
+             !std::is_pointer_v<std::remove_cvref_t<DataType>> &&
+             !std::is_null_pointer_v<std::remove_cvref_t<DataType>> &&
              !std::is_same_v<std::remove_cvref_t<DataType>, RawData> &&
-             !Detail::StdStringOrView<DataType>)
+             !Detail::StdStringOrView<DataType> && !Detail::NonRawViewable<DataType>)
   RawData(DataType& data) : addr_(&data), size_(sizeof(DataType))
   {
   }
 
-  /**
-   * @brief 禁止 `std::string` 隐式转换为 `RawData`；文本视图须显式写 `RawData(text)`。
-   *        Implicit conversion from `std::string` is deleted; write `RawData(text)` for
-   *        a text view.
-   */
+  /// @brief 禁止 `std::string` 隐式转换，请显式使用 `RawData(text)` / Deleted; use
+  /// `RawData(text)`
   template <typename Text>
     requires(std::is_same_v<Text, std::string>)
   RawData(Text&) = delete;  // 用 RawData(text) / Use RawData(text)
 
-  /**
-   * @brief 拷贝构造函数。
-   *        Copy constructor.
-   *
-   * @param data 另一个 `RawData` 对象。
-   *             Another `RawData` object.
-   */
+  /// @brief 禁止标记了 `LibXRDisableRawView` 的类型隐式转换 / Disallow opt-out types
+  template <typename T>
+    requires(Detail::NonRawViewable<T>)
+  RawData(T&) = delete;
+
+  /// @brief 拷贝构造 / Copy constructor
   RawData(const RawData& data) = default;
 
-  /**
-   * @brief 从 `char *` 指针构造 `RawData`，数据大小为字符串长度（不含 `\0`）。
-   *        Constructs `RawData` from a `char *` pointer,
-   *        with size set to the string length (excluding `\0`).
-   *
-   * @param data C 风格字符串指针。
-   *             A C-style string pointer.
-   */
+  /// @brief 从 `char*` 构造（不含 `\0`；空视图请用 `RawData{nullptr, 0}`） / Construct
+  /// from `char*` (excluding `\0`; use `RawData{nullptr, 0}` for empty)
   template <typename CharPtr>
     requires(std::is_same_v<std::remove_cvref_t<CharPtr>, char*>)
   RawData(CharPtr&& data) : addr_(data), size_(data != nullptr ? std::strlen(data) : 0)
   {
   }
 
-  /**
-   * @brief 从可写字符数组构造文本视图 / Construct a text view from a writable char array
-   * @tparam N 数组长度 / Array length
-   * @param data 被引用字符数组 / Referenced char array
-   *
-   * @note 若数组最后一个字符恰为 `\\0`，则仅裁掉这一个尾随终止符；否则保留整个数组长度。
-   *       / If the last array element is `\\0`, only that trailing terminator is
-   *       trimmed; otherwise the full array extent is kept.
-   */
+  /// @brief 从可写字符数组构造（仅裁掉末尾单个 `\0`） / Construct from char array
+  /// (trims at most one trailing `\0`)
   template <size_t N>
   RawData(char (&data)[N]) : addr_(data), size_(Detail::TrailingNulTrimmedArraySize(data))
   {
   }
 
-  /**
-   * @brief 从可写字符串构造文本视图 / Construct a text view from a writable string
-   * @param data 被引用字符串 / Referenced string
-   */
+  /// @brief 从可写 `std::string` 显式构造 / Explicit construct from `std::string`
   explicit RawData(std::string& data)
       : addr_(data.empty() ? nullptr : data.data()), size_(data.size())
   {
   }
 
-  /**
-   * @brief 赋值运算符重载。
-   *        Overloaded assignment operator.
-   *
-   * @param data 另一个 `RawData` 对象。
-   *             Another `RawData` object.
-   * @return 返回赋值后的 `RawData` 对象引用。
-   *         Returns a reference to the assigned `RawData` object.
-   */
+  /// @brief 拷贝赋值 / Copy assignment
   RawData& operator=(const RawData& data) = default;
 
   void* addr_ = nullptr;  ///< 数据起始地址 / Data start address
@@ -156,89 +118,51 @@ class RawData
 };
 
 /**
- * @brief 只读原始数据视图 / Immutable raw data view
- *
- * @note 该类型不拥有数据，仅保存起始地址和字节数。调用方需要保证被引用对象在视图使用期间
- *       保持有效。
- *       / This type does not own the data. It only stores the start address and
- *       byte count. The caller must keep the referenced object alive while the
- *       view is in use.
+ * @brief 只读原始数据视图（不拥有数据，调用方须保证被引用对象在使用期间有效） /
+ *        Non-owning read-only raw data view (caller keeps pointee alive)
  */
 class ConstRawData
 {
  public:
-  /**
-   * @brief 使用指定地址和大小构造 `ConstRawData` 对象。
-   *        Constructs a `ConstRawData` object with the specified address and size.
-   *
-   * @param addr 数据的起始地址。
-   *             The starting address of the data.
-   * @param size 数据的大小（字节）。
-   *             The size of the data (in bytes).
-   */
+  /// @brief 按地址与字节数构造 / Construct from address and byte size
   ConstRawData(const void* addr, size_t size) : addr_(addr), size_(size) {}
 
-  /**
-   * @brief 默认构造函数，初始化为空数据。
-   *        Default constructor initializing to empty data.
-   */
+  /// @brief 默认构造为空视图 / Default-construct empty view
   ConstRawData() = default;
 
-  /**
-   * @brief 从任意对象构造只读视图，大小为 `sizeof(DataType)` / Construct a read-only
-   *        view from any object; the size is `sizeof(DataType)`
-   * @tparam DataType 对象类型，不能是指针、`std::string` 或 `std::string_view` / Object
-   *         type; must not be a pointer, `std::string` or `std::string_view`
-   * @param data 被引用对象 / Referenced object
-   */
+  /// @brief 从对象构造只读视图（大小为 `sizeof(DataType)`） / Construct from object
+  /// (`sizeof(DataType)`)
   template <typename DataType>
     requires(!std::is_pointer_v<std::remove_cvref_t<DataType>> &&
+             !std::is_null_pointer_v<std::remove_cvref_t<DataType>> &&
              !std::is_same_v<std::remove_cvref_t<DataType>, ConstRawData> &&
              !std::is_same_v<std::remove_cvref_t<DataType>, RawData> &&
-             !Detail::StdStringOrView<DataType>)
+             !Detail::StdStringOrView<DataType> && !Detail::NonRawViewable<DataType>)
   ConstRawData(const DataType& data)
       : addr_(reinterpret_cast<const DataType*>(&data)), size_(sizeof(DataType))
   {
   }
 
-  /**
-   * @brief 禁止 `std::string` / `std::string_view` 隐式转换为 `ConstRawData`；文本视图须
-   *        显式写 `ConstRawData(text)`。
-   *        Implicit conversion from `std::string` / `std::string_view` is deleted; write
-   *        `ConstRawData(text)` for a text view.
-   */
+  /// @brief 禁止 `std::string`/`string_view` 隐式转换，请显式使用 `ConstRawData(text)`
+  ///        / Deleted; use `ConstRawData(text)`
   template <typename Text>
     requires(Detail::StdStringOrView<Text>)
   ConstRawData(const Text&) = delete;  // 用 ConstRawData(text) / Use ConstRawData(text)
 
-  /**
-   * @brief 拷贝构造函数。
-   *        Copy constructor.
-   *
-   * @param data 另一个 `ConstRawData` 对象。
-   *             Another `ConstRawData` object.
-   */
+  /// @brief 禁止标记了 `LibXRDisableRawView` 的类型隐式转换，请调用 `.Data()` /
+  ///        Disallow opt-out types; call `.Data()` explicitly
+  template <typename T>
+    requires(Detail::NonRawViewable<T>)
+  ConstRawData(const T&) = delete;
+
+  /// @brief 拷贝构造 / Copy constructor
   ConstRawData(const ConstRawData& data) = default;
 
-  /**
-   * @brief 从 `RawData` 构造 `ConstRawData`，数据地址和大小保持不变。
-   *        Constructs `ConstRawData` from `RawData`,
-   *        keeping the same data address and size.
-   *
-   * @param data `RawData` 对象。
-   *             A `RawData` object.
-   */
+  /// @brief 从 `RawData` 构造 / Construct from `RawData`
   ConstRawData(const RawData& data) : addr_(data.addr_), size_(data.size_) {}
 
-  /**
-   * @brief 从 `char*` / `const char*` 文本指针构造
-   * `ConstRawData`，数据大小为字符串长度（不含 `\0`）。
-   * Constructs `ConstRawData` from a `char*` / `const char*` text pointer, with size set
-   * to the string length (excluding `\0`).
-   *
-   * @param data C 风格字符串指针。
-   *             A C-style string pointer.
-   */
+  /// @brief 从 C 字符串指针构造（不含 `\0`；空视图请用 `ConstRawData{nullptr, 0}`） /
+  ///        Construct from C string (excluding `\0`; use `ConstRawData{nullptr, 0}`)
   template <typename CharPtr>
     requires(std::is_pointer_v<std::remove_cvref_t<CharPtr>> &&
              std::is_same_v<
@@ -251,34 +175,20 @@ class ConstRawData
   {
   }
 
-  /**
-   * @brief 从只读字符串构造文本视图 / Construct a text view from a read-only string
-   * @param data 被引用字符串 / Referenced string
-   */
+  /// @brief 从 `std::string` 显式构造 / Explicit construct from `std::string`
   explicit ConstRawData(const std::string& data)
       : addr_(data.empty() ? nullptr : data.data()), size_(data.size())
   {
   }
 
-  /**
-   * @brief 从字符串视图构造文本视图 / Construct a text view from a string view
-   * @param data 被引用字符串视图 / Referenced string view
-   */
+  /// @brief 从 `std::string_view` 显式构造 / Explicit construct from `std::string_view`
   explicit ConstRawData(std::string_view data)
       : addr_(data.empty() ? nullptr : data.data()), size_(data.size())
   {
   }
 
-  /**
-   * @brief 从字符数组构造 `ConstRawData`；若最后一个字符是 `\\0`，仅忽略这一尾随终止符。
-   *        Constructs `ConstRawData` from a character array; if the last element
-   *        is `\\0`, only that trailing terminator is ignored.
-   *
-   * @tparam N 数组大小。
-   *           The array size.
-   * @param data 需要存储的字符数组。
-   *             The character array to be stored.
-   */
+  /// @brief 从字符数组构造（仅裁掉末尾单个 `\0`） / Construct from char array (trims
+  /// at most one trailing `\0`)
   template <size_t N>
   ConstRawData(char (&data)[N])
       : addr_(reinterpret_cast<const void*>(data)),
@@ -286,6 +196,8 @@ class ConstRawData
   {
   }
 
+  /// @brief 从常量字符数组构造（仅裁掉末尾单个 `\0`） / Construct from const char
+  /// array (trims at most one trailing `\0`)
   template <size_t N>
   ConstRawData(const char (&data)[N])
       : addr_(reinterpret_cast<const void*>(data)),
@@ -314,7 +226,8 @@ class ConstRawData
 class TypeID
 {
  public:
-  using ID = const void*;
+  using ID = const void*;  ///< 类型唯一标识符指针类型 / Type alias for the unique type ID
+                           ///< pointer.
 
   /**
    * @brief 获取类型的唯一标识符 / Get a unique identifier for type `T`

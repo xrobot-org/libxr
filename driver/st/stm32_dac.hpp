@@ -1,3 +1,5 @@
+#pragma once
+
 #include "main.h"
 
 #if defined(HAL_DAC_MODULE_ENABLED)

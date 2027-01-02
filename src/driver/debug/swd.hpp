@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #include "libxr_def.hpp"
@@ -110,7 +111,38 @@ class Swd
   ErrorCode TransferWithRetry(const SwdProtocol::Request& req,
                               SwdProtocol::Response& resp)
   {
+    return TransferWithRetryAbortable(req, resp, nullptr, 0u);
+  }
+
+  /**
+   * @brief 带中止轮询的 SWD 重试传输封装（WAIT 重试 + IdleCycles 插入）。
+   *        Abort-pollable SWD transfer wrapper with retry (WAIT retry + IdleCycles).
+   *
+   * @param req 请求包 / Request.
+   * @param resp 响应包 / Response.
+   * @param abort_state 可选原子中止状态字；非空时用 `abort_mask` 轮询中止请求 / Optional
+   *                    atomic abort state polled with `abort_mask`.
+   * @param abort_mask `abort_state` 中表示中止的位掩码 / Bitmask indicating abort in
+   *                   `abort_state`.
+   * @return ErrorCode 操作结果（传输流程级） / Error code (flow-level).
+   */
+  ErrorCode TransferWithRetryAbortable(const SwdProtocol::Request& req,
+                                       SwdProtocol::Response& resp,
+                                       const std::atomic<uint32_t>* abort_state,
+                                       uint32_t abort_mask)
+  {
     ResetResponse(resp);
+    auto abort_requested = [&]() -> bool
+    {
+      return abort_state != nullptr &&
+             (abort_state->load(std::memory_order_acquire) & abort_mask) != 0u;
+    };
+
+    if (abort_requested())
+    {
+      resp.ack = SwdProtocol::Ack::WAIT;
+      return ErrorCode::OK;
+    }
 
     uint32_t retries = 0;
 
@@ -131,11 +163,8 @@ class Swd
         IdleClocks(policy_.idle_cycles);
       }
 
-      if (resp.ack != SwdProtocol::Ack::WAIT)
-      {
-        break;
-      }
-      if (retries >= policy_.wait_retry)
+      if (resp.ack != SwdProtocol::Ack::WAIT || retries >= policy_.wait_retry ||
+          abort_requested())
       {
         break;
       }
@@ -147,7 +176,8 @@ class Swd
       InvalidateSelectCache();
     }
 
-    if (resp.ack == SwdProtocol::Ack::FAULT && policy_.clear_sticky_on_fault)
+    if (resp.ack == SwdProtocol::Ack::FAULT && policy_.clear_sticky_on_fault &&
+        !abort_requested())
     {
       (void)ClearStickyErrors();
     }
@@ -169,11 +199,11 @@ class Swd
   ErrorCode DpRead(SwdProtocol::DpReadReg reg, uint32_t& val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC = Transfer(SwdProtocol::make_dp_read_req(reg), resp);
-    if (EC != ErrorCode::OK)
+    const ErrorCode ec = Transfer(SwdProtocol::MakeDpReadRequest(reg), resp);
+    if (ec != ErrorCode::OK)
     {
       ack = SwdProtocol::Ack::PROTOCOL;
-      return EC;
+      return ec;
     }
 
     ack = resp.ack;
@@ -197,11 +227,11 @@ class Swd
   ErrorCode DpWrite(SwdProtocol::DpWriteReg reg, uint32_t val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC = Transfer(SwdProtocol::make_dp_write_req(reg, val), resp);
-    if (EC != ErrorCode::OK)
+    const ErrorCode ec = Transfer(SwdProtocol::MakeDpWriteRequest(reg, val), resp);
+    if (ec != ErrorCode::OK)
     {
       ack = SwdProtocol::Ack::PROTOCOL;
-      return EC;
+      return ec;
     }
 
     ack = resp.ack;
@@ -218,12 +248,12 @@ class Swd
   ErrorCode DpReadTxn(SwdProtocol::DpReadReg reg, uint32_t& val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC = TransferWithRetry(SwdProtocol::make_dp_read_req(reg), resp);
+    const ErrorCode ec = TransferWithRetry(SwdProtocol::MakeDpReadRequest(reg), resp);
     ack = resp.ack;
 
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
 
     if (resp.ack != SwdProtocol::Ack::OK || !resp.parity_ok)
@@ -245,13 +275,13 @@ class Swd
   ErrorCode DpWriteTxn(SwdProtocol::DpWriteReg reg, uint32_t val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC =
-        TransferWithRetry(SwdProtocol::make_dp_write_req(reg, val), resp);
+    const ErrorCode ec =
+        TransferWithRetry(SwdProtocol::MakeDpWriteRequest(reg, val), resp);
     ack = resp.ack;
 
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
 
     return (resp.ack == SwdProtocol::Ack::OK) ? ErrorCode::OK : ErrorCode::FAILED;
@@ -274,12 +304,12 @@ class Swd
   ErrorCode ApReadTxn(uint8_t addr2b, uint32_t& val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC = TransferWithRetry(SwdProtocol::make_ap_read_req(addr2b), resp);
+    const ErrorCode ec = TransferWithRetry(SwdProtocol::MakeApReadRequest(addr2b), resp);
     ack = resp.ack;
 
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
     if (resp.ack != SwdProtocol::Ack::OK)
     {
@@ -306,12 +336,12 @@ class Swd
   ErrorCode ApReadPostedTxn(uint8_t addr2b, uint32_t& posted_val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC = TransferWithRetry(SwdProtocol::make_ap_read_req(addr2b), resp);
+    const ErrorCode ec = TransferWithRetry(SwdProtocol::MakeApReadRequest(addr2b), resp);
     ack = resp.ack;
 
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
     if (resp.ack != SwdProtocol::Ack::OK || !resp.parity_ok)
     {
@@ -343,13 +373,13 @@ class Swd
   ErrorCode ApWriteTxn(uint8_t addr2b, uint32_t val, SwdProtocol::Ack& ack)
   {
     SwdProtocol::Response resp;
-    const ErrorCode EC =
-        TransferWithRetry(SwdProtocol::make_ap_write_req(addr2b, val), resp);
+    const ErrorCode ec =
+        TransferWithRetry(SwdProtocol::MakeApWriteRequest(addr2b, val), resp);
     ack = resp.ack;
 
-    if (EC != ErrorCode::OK)
+    if (ec != ErrorCode::OK)
     {
-      return EC;
+      return ec;
     }
 
     return (resp.ack == SwdProtocol::Ack::OK) ? ErrorCode::OK : ErrorCode::FAILED;
@@ -407,15 +437,16 @@ class Swd
       return ErrorCode::OK;
     }
 
-    const ErrorCode EC = DpWriteTxn(SwdProtocol::DpWriteReg::SELECT, select, ack);
-    if (EC == ErrorCode::OK && ack == SwdProtocol::Ack::OK)
+    const ErrorCode ec = DpWriteTxn(SwdProtocol::DpWriteReg::SELECT, select, ack);
+    if (ec == ErrorCode::OK && ack == SwdProtocol::Ack::OK)
     {
       select_cache_ = select;
       select_valid_ = true;
     }
-    return EC;
+    return ec;
   }
 
+ public:
   /**
    * @brief 失效 SELECT 缓存 / Invalidate SELECT cache.
    */
@@ -425,7 +456,6 @@ class Swd
     select_cache_ = 0u;
   }
 
- public:
   /**
    * @brief 构造函数 / Constructor.
    */
@@ -437,12 +467,24 @@ class Swd
    */
   virtual void IdleClocks(uint32_t cycles) = 0;
 
-  // 输出：在 SWDIO 上按 LSB-first 输出 data，并产生 SWCLK 脉冲。
-  // cycles: 位数（例如 1..256）；data_lsb_first 长度 >= (cycles+7)/8
+  /**
+   * @brief 在 SWDIO 上按 LSB-first 输出指定位数并产生 SWCLK 脉冲
+   *        Write bits LSB-first on SWDIO and generate SWCLK pulses.
+   * @param cycles 传输位数（例如 1..256） / Number of bit cycles (e.g. 1..256).
+   * @param data_lsb_first 输入数据缓冲区（长度至少 `(cycles+7)/8`）
+   *        / Input data buffer (length >= `(cycles+7)/8`).
+   * @return 操作结果错误码 / Error code indicating status.
+   */
   virtual ErrorCode SeqWriteBits(uint32_t cycles, const uint8_t* data_lsb_first) = 0;
 
-  // 输入：产生 SWCLK 脉冲并采样 SWDIO，按 LSB-first 写入 out_lsb_first。
-  // out_lsb_first 长度 >= (cycles+7)/8
+  /**
+   * @brief 产生 SWCLK 脉冲并采样 SWDIO，按 LSB-first 写入输出缓冲区
+   *        Generate SWCLK pulses and sample SWDIO into out_lsb_first.
+   * @param cycles 采样位数 / Number of bit cycles.
+   * @param out_lsb_first 输出缓冲区（长度至少 `(cycles+7)/8`）
+   *        / Output buffer (length >= `(cycles+7)/8`).
+   * @return 操作结果错误码 / Error code indicating status.
+   */
   virtual ErrorCode SeqReadBits(uint32_t cycles, uint8_t* out_lsb_first) = 0;
 
  private:
@@ -464,10 +506,10 @@ class Swd
   ErrorCode ClearStickyErrors()
   {
     SwdProtocol::Ack ack = SwdProtocol::Ack::NO_ACK;
-    const uint32_t FLAGS =
+    const uint32_t flags =
         SwdProtocol::DP_ABORT_STKCMPCLR | SwdProtocol::DP_ABORT_STKERRCLR |
         SwdProtocol::DP_ABORT_WDERRCLR | SwdProtocol::DP_ABORT_ORUNERRCLR;
-    return DpWrite(SwdProtocol::DpWriteReg::ABORT, FLAGS, ack);
+    return DpWrite(SwdProtocol::DpWriteReg::ABORT, flags, ack);
   }
 
  private:

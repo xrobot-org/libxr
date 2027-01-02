@@ -22,10 +22,13 @@ void Thread::Sleep(uint32_t milliseconds)
 
 void Thread::SleepUntil(MillisecondTimestamp& last_wakeup_time, uint32_t time_to_sleep)
 {
-  last_wakeup_time = last_wakeup_time + time_to_sleep;
+  const uint64_t deadline_ms = Detail::ResolveSleepUntilDeadline(
+      MonotonicTime::ElapsedMilliseconds(libxr_linux_start_time_spec), last_wakeup_time,
+      time_to_sleep);
+  last_wakeup_time = MillisecondTimestamp(static_cast<uint32_t>(deadline_ms));
 
   const timespec ts =
-      MonotonicTime::AddMilliseconds(libxr_linux_start_time_spec, last_wakeup_time);
+      MonotonicTime::AddMilliseconds(libxr_linux_start_time_spec, deadline_ms);
 
   while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR)
   {

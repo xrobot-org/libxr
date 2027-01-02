@@ -34,14 +34,20 @@ LIBXR_PACKED_BEGIN
  */
 struct WebUsbPlatformCapability
 {
-  uint8_t bLength = 0x18u;
-  uint8_t bDescriptorType = 0x10u;
-  uint8_t bDevCapabilityType = 0x05u;
-  uint8_t bReserved = 0x00u;
-  uint8_t PlatformCapabilityUUID[16] = {};
-  uint16_t bcdVersion = 0x0100u;
-  uint8_t bVendorCode = WEBUSB_VENDOR_CODE_DEFAULT;
-  uint8_t iLandingPage = 0u;
+  uint8_t bLength = 0x18u;  ///< 描述符总长度（24 字节） / Descriptor length (24 bytes).
+  uint8_t bDescriptorType =
+      0x10u;  ///< 设备能力描述符类型（0x10） / Device capability descriptor type (0x10).
+  uint8_t bDevCapabilityType =
+      0x05u;                  ///< 平台能力类型（0x05） / Platform capability type (0x05).
+  uint8_t bReserved = 0x00u;  ///< 保留字段（0x00） / Reserved field (0x00).
+  uint8_t PlatformCapabilityUUID[16] =
+      {};  ///< WebUSB 平台能力 UUID / WebUSB platform capability UUID.
+  uint16_t bcdVersion =
+      0x0100u;  ///< WebUSB 规范版本（1.00） / WebUSB specification version (1.00).
+  uint8_t bVendorCode = WEBUSB_VENDOR_CODE_DEFAULT;  ///< GET_URL Vendor 请求码 / Vendor
+                                                     ///< request code for GET_URL.
+  uint8_t iLandingPage = 0u;  ///< 着陆页 URL 描述符索引（0 表示禁用） / Landing page
+                              ///< descriptor index (0 if disabled).
 };
 LIBXR_PACKED_END
 
@@ -85,8 +91,11 @@ class WebUsbBosCapability final : public LibXR::USB::BosCapability
   bool Enabled() const { return enabled_; }
 
   /**
-   * @brief 更新 GET_URL 使用的 vendor code
-   *        Update the vendor code used by GET_URL.
+   * @brief 更新 GET_URL 使用的 vendor code / Update GET_URL vendor code
+   * @note 必须在 DeviceCore::Init() 之前，或在无 BOS/GET_URL 控制传输在途时在设备
+   *       owner 内调用。
+   *       Must be called before DeviceCore::Init(), or inside the device owner with no
+   *       BOS or GET_URL control transfer in flight.
    */
   void SetVendorCode(uint8_t vendor_code)
   {
@@ -95,12 +104,14 @@ class WebUsbBosCapability final : public LibXR::USB::BosCapability
   }
 
   /**
-   * @brief 解析并缓存 landing page URL
-   *        Parse and cache the landing-page URL.
-   *
-   * 仅接受 `http://` / `https://` 前缀；空字符串表示禁用 WebUSB。
-   * Only `http://` / `https://` prefixes are accepted; an empty string disables
-   * WebUSB.
+   * @brief 解析并缓存 landing page URL / Parse and cache the landing-page URL
+   * @note 仅接受 `http://` / `https://` 前缀，空串禁用；须在 DeviceCore::Init() 前或在
+   *       无 BOS/GET_URL 传输在途时于设备 owner 内调用（应答视图借用至 IN 完成）。初始
+   *       禁用但后续运行期启用的能力，必须已在构造时通过 GetBosCapability() 登记。
+   *       Accepts `http://`/`https://` or empty/null to disable; call before Init() or
+   *       in the device owner with no BOS/GET_URL transfer in flight. A capability
+   *       initialized disabled and enabled later must already be registered via
+   *       GetBosCapability() at construction.
    */
   bool SetLandingPageUrl(const char* landing_page_url)
   {
@@ -122,8 +133,8 @@ class WebUsbBosCapability final : public LibXR::USB::BosCapability
       return false;
     }
 
-    const size_t URL_BODY_LEN = std::strlen(url_body);
-    if (URL_BODY_LEN == 0u || URL_BODY_LEN > 252u)
+    const size_t url_body_len = std::strlen(url_body);
+    if (url_body_len == 0u || url_body_len > 252u)
     {
       // URL descriptor 的总长度由 1 字节表示，且包含前 3 字节头部。
       // The URL descriptor length is stored in one byte and includes the
@@ -133,12 +144,12 @@ class WebUsbBosCapability final : public LibXR::USB::BosCapability
       return false;
     }
 
-    url_descriptor_storage_[0] = static_cast<uint8_t>(URL_BODY_LEN + 3u);
+    url_descriptor_storage_[0] = static_cast<uint8_t>(url_body_len + 3u);
     url_descriptor_storage_[1] = WEBUSB_URL_DESCRIPTOR_TYPE;
     url_descriptor_storage_[2] = scheme;
-    LibXR::Memory::FastCopy(url_descriptor_storage_ + 3u, url_body, URL_BODY_LEN);
+    LibXR::Memory::FastCopy(url_descriptor_storage_ + 3u, url_body, url_body_len);
 
-    url_descriptor_.size_ = URL_BODY_LEN + 3u;
+    url_descriptor_.size_ = url_body_len + 3u;
     enabled_ = true;
     platform_cap_.iLandingPage = WEBUSB_LANDING_PAGE_INDEX;
     return true;
@@ -156,6 +167,9 @@ class WebUsbBosCapability final : public LibXR::USB::BosCapability
     return {reinterpret_cast<const uint8_t*>(&platform_cap_), sizeof(platform_cap_)};
   }
 
+  /// 返回 WebUSB 能力描述符最大字节数 / Return maximum WebUSB capability bytes
+  size_t GetMaxCapabilityDescriptorSize() const override { return sizeof(platform_cap_); }
+
   /**
    * @brief 处理 WebUSB GET_URL vendor request
    *        Handle the WebUSB GET_URL vendor request.
@@ -172,17 +186,17 @@ class WebUsbBosCapability final : public LibXR::USB::BosCapability
       return ErrorCode::ARG_ERR;
     }
 
-    const uint8_t BM = setup->bmRequestType;
+    const uint8_t bm = setup->bmRequestType;
 
-    if ((BM & 0x60u) != 0x40u)
+    if ((bm & 0x60u) != 0x40u)
     {
       return ErrorCode::NOT_SUPPORT;
     }
-    if ((BM & 0x1Fu) != 0x00u)
+    if ((bm & 0x1Fu) != 0x00u)
     {
       return ErrorCode::NOT_SUPPORT;
     }
-    if ((BM & 0x80u) == 0u)
+    if ((bm & 0x80u) == 0u)
     {
       return ErrorCode::NOT_SUPPORT;
     }

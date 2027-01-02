@@ -7,12 +7,6 @@
 
 using namespace LibXR;
 
-/**
- * @brief GPIO 对象映射表 / GPIO object dispatch map.
- *
- * 按端口和引脚保存对象指针，供中断入口快速找到具体实例并触发回调。
- * Stores instance pointers by port/pin so IRQ entry can dispatch callbacks quickly.
- */
 HPMGPIO* HPMGPIO::map[HPMGPIO::PORT_COUNT][HPMGPIO::PIN_COUNT] = {};
 GPIO_Type* HPMGPIO::port_controller_map[HPMGPIO::PORT_COUNT] = {};
 HPMGPIO::PortIrqRouteState HPMGPIO::port_irq_route_map[HPMGPIO::PORT_COUNT] = {};
@@ -20,7 +14,7 @@ HPMGPIO::PortIrqRouteState HPMGPIO::port_irq_route_map[HPMGPIO::PORT_COUNT] = {}
 namespace
 {
 // Serialize shared per-port IRQ routing updates against task/ISR races on the local core.
-std::atomic_flag g_hpm_gpio_irq_route_lock = ATOMIC_FLAG_INIT;
+std::atomic<uint32_t> hpm_gpio_irq_route_lock{0U};
 
 bool HPM_GPIO_IsFastController(GPIO_Type* gpio)
 {
@@ -38,14 +32,14 @@ class HPMGPIOIrqRouteGuard
   HPMGPIOIrqRouteGuard()
       : irq_state_(disable_global_irq(CSR_MSTATUS_MIE_MASK) & CSR_MSTATUS_MIE_MASK)
   {
-    while (g_hpm_gpio_irq_route_lock.test_and_set(std::memory_order_acquire))
+    while (hpm_gpio_irq_route_lock.exchange(1U, std::memory_order_acquire) != 0U)
     {
     }
   }
 
   ~HPMGPIOIrqRouteGuard()
   {
-    g_hpm_gpio_irq_route_lock.clear(std::memory_order_release);
+    hpm_gpio_irq_route_lock.store(0U, std::memory_order_release);
     restore_global_irq(irq_state_);
   }
 
@@ -57,16 +51,6 @@ class HPMGPIOIrqRouteGuard
 };
 }  // namespace
 
-/**
- * @brief 将 PAD 复用切换为 GPIO 功能 / Route PAD mux to GPIO function.
- * @param gpio GPIO 控制器基地址 / GPIO controller base address.
- * @param port GPIO 端口号 / GPIO port index.
- * @param pad_index IOC PAD 编号 / IOC PAD index.
- * @param enable_loopback 是否使能 IOC loopback / Whether to enable IOC loopback.
- *
- * 仅处理 GPIO 复用，不涉及外设复用配置。
- * Only GPIO muxing is handled here; peripheral alternate-function setup is not included.
- */
 static inline void HPM_GPIO_ConfigMuxToGPIO(GPIO_Type* gpio, uint32_t port,
                                             uint16_t pad_index,
                                             bool enable_loopback = true)
@@ -90,19 +74,20 @@ static inline void HPM_GPIO_ConfigMuxToGPIO(GPIO_Type* gpio, uint32_t port,
 #endif
 }
 
-/**
- * @brief 构造 HPM GPIO 对象并注册到中断映射表 /
- * Construct HPM GPIO object and register into interrupt map.
- */
 HPMGPIO::HPMGPIO(GPIO_Type* gpio, uint32_t port, uint8_t pin, uint32_t irq,
-                 uint16_t pad_index)
+                 uint16_t pad_index, uint32_t irq_priority)
     : gpio_(gpio),
       port_(port),
       pin_(pin),
       irq_(irq),
       pad_index_(pad_index == INVALID_PAD_INDEX ? ResolvePadIndex(gpio, port, pin)
-                                                : pad_index)
+                                                : pad_index),
+      irq_priority_(irq_priority)
 {
+  REQUIRE(irq_priority_ >= 1U);
+#if defined(HPM_PLIC) && defined(PLIC_INFO_MAX_PRIORITY_GET)
+  REQUIRE(irq_priority_ <= PLIC_INFO_MAX_PRIORITY_GET(HPM_PLIC->INFO));
+#endif
   if (port_ < PORT_COUNT && pin_ < PIN_COUNT && !HPM_GPIO_IsFastController(gpio_))
   {
     map[port_][pin_] = this;
@@ -113,19 +98,6 @@ HPMGPIO::HPMGPIO(GPIO_Type* gpio, uint32_t port, uint8_t pin, uint32_t irq,
   }
 }
 
-/**
- * @brief 使能当前引脚中断 / Enable interrupt for current pin.
- *
- * 对于共享同一 port IRQ 的多个 pin：
- * - `gpio_enable_pin_interrupt()` 始终按 pin 开事件；
- * - PLIC 路由只在该 port 首次进入“已使能”状态时打开一次。
- * - FGPIO 没有 GPIO 中断能力，按完整 SDK GPIO 示例的约束返回 NOT_SUPPORT。
- * For multiple pins sharing one port IRQ:
- * - `gpio_enable_pin_interrupt()` always operates per pin;
- * - PLIC routing is enabled only once when the first pin on that port becomes active.
- * - FGPIO has no GPIO interrupt capability and returns NOT_SUPPORT according to the
- *   full SDK GPIO sample constraint.
- */
 ErrorCode HPMGPIO::EnableInterrupt()
 {
   if (irq_ == INVALID_IRQ || port_ >= PORT_COUNT || pin_ >= PIN_COUNT)
@@ -156,7 +128,7 @@ ErrorCode HPMGPIO::EnableInterrupt()
   {
     route.controller = gpio_;
     route.irq = irq_;
-    intc_m_enable_irq_with_priority(irq_, 1);
+    intc_m_enable_irq_with_priority(irq_, irq_priority_);
   }
 
   ++route.enabled_pin_count;
@@ -164,17 +136,6 @@ ErrorCode HPMGPIO::EnableInterrupt()
   return ErrorCode::OK;
 }
 
-/**
- * @brief 失能当前引脚中断 / Disable interrupt for current pin.
- *
- * 先关闭当前 pin 的 GPIO 事件；
- * 仅当该 port 最后一个已使能 pin 被释放时，才关闭共享的 PLIC 路由。
- * FGPIO 没有 GPIO 中断能力，按完整 SDK GPIO 示例的约束返回 NOT_SUPPORT。
- * Disable the current pin's GPIO event first; the shared PLIC route is disabled only
- * after the last enabled pin on the same port is released.
- * FGPIO has no GPIO interrupt capability and returns NOT_SUPPORT according to the
- * full SDK GPIO sample constraint.
- */
 ErrorCode HPMGPIO::DisableInterrupt()
 {
   if (irq_ == INVALID_IRQ || port_ >= PORT_COUNT || pin_ >= PIN_COUNT)
@@ -220,17 +181,6 @@ ErrorCode HPMGPIO::DisableInterrupt()
   return ErrorCode::OK;
 }
 
-/**
- * @brief 配置 GPIO 方向、中断模式与上下拉 / Configure GPIO direction, interrupt mode, and
- * pull.
- *
- * 与 STM32 HAL 的常见用法对齐：
- * - `Direction` 对应 GPIO 模式（输入/输出/中断边沿）
- * - `Pull` 对应上拉/下拉配置
- * Aligned with common STM32 HAL usage:
- * - `Direction` maps to GPIO mode (input/output/IRQ edge)
- * - `Pull` maps to pull-up / pull-down configuration
- */
 ErrorCode HPMGPIO::SetConfig(Configuration config)
 {
   if (port_ >= PORT_COUNT || pin_ >= PIN_COUNT)
@@ -330,16 +280,6 @@ ErrorCode HPMGPIO::SetConfig(Configuration config)
   return ErrorCode::OK;
 }
 
-/**
- * @brief 将引脚切换为模拟高阻 / Put current pin into analog high-impedance mode.
- *
- * 用途：
- * - 该引脚仅作为外部网络连接点，不希望其数字输入/上下拉影响外部 PWM 信号；
- * - 例如 PB10 外部跳线到 PA10 时，PA10 需保持高阻避免“分流”。
- * Usage:
- * - Keep this pin from loading an externally driven signal (PWM/analog net);
- * - Example: PB10 externally jumpered to PA10, PA10 should stay high-Z.
- */
 ErrorCode HPMGPIO::SetAnalogHighImpedance()
 {
   if (port_ >= PORT_COUNT || pin_ >= PIN_COUNT)
@@ -376,20 +316,6 @@ ErrorCode HPMGPIO::SetAnalogHighImpedance()
   return ErrorCode::OK;
 }
 
-/**
- * @brief 扫描并分发指定端口的 GPIO 中断 / Scan and dispatch GPIO IRQ callbacks for one
- * port.
- * @param port GPIO 端口号 / GPIO port index.
- *
- * 建议在板级 IRQHandler 中仅调用一次该函数：
- * - 读取端口中断标志；
- * - 逐 pin 清标志；
- * - 触发对应对象的 LibXR 回调。
- * Recommended to call once from board IRQ handler:
- * - read port IRQ flags;
- * - clear flag per asserted pin;
- * - run corresponding LibXR callback.
- */
 void HPMGPIO::CheckInterrupt(uint32_t port)
 {
   if (port >= PORT_COUNT)
@@ -424,9 +350,6 @@ void HPMGPIO::CheckInterrupt(uint32_t port)
   }
 }
 
-/**
- * @brief 推导指定 GPIO 对应的 IOC PAD 编号 / Resolve IOC PAD index for a GPIO pin.
- */
 uint16_t HPMGPIO::ResolvePadIndex(GPIO_Type* gpio, uint32_t port, uint8_t pin)
 {
   if (gpio != HPM_GPIO0 && !HPM_GPIO_IsFastController(gpio))
@@ -457,10 +380,6 @@ uint16_t HPMGPIO::ResolvePadIndex(GPIO_Type* gpio, uint32_t port, uint8_t pin)
   }
 }
 
-/**
- * @brief GPIO 中断分发的 C 封装入口 / C wrapper entry for GPIO interrupt dispatch.
- * @param port GPIO 端口号 / GPIO port index.
- */
 extern "C" void libxr_hpm_gpio_check_interrupt(uint32_t port)
 {
   HPMGPIO::CheckInterrupt(port);

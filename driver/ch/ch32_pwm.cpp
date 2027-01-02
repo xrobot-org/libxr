@@ -1,14 +1,16 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-type-cstyle-cast,performance-no-int-to-ptr)
 #include "ch32_pwm.hpp"
 
+#include <algorithm>
+
 namespace LibXR
 {
 
-CH32PWM::CH32PWM(TIM_TypeDef* tim, uint16_t channel, bool active_high, GPIO_TypeDef* gpio,
-                 uint16_t pin, uint32_t pin_remap, bool complementary)
+CH32PWM::CH32PWM(TIM_TypeDef* tim, uint16_t channel, Polarity polarity,
+                 GPIO_TypeDef* gpio, uint16_t pin, uint32_t pin_remap, bool complementary)
     : tim_(tim),
       channel_(channel),
-      active_high_(active_high),
+      polarity_(polarity),
       complementary_(complementary),
       gpio_(gpio),
       pin_(pin),
@@ -73,26 +75,39 @@ uint32_t CH32PWM::GetTimerClockHz(TIM_TypeDef* t)
 
 void CH32PWM::EnableGPIOClock(GPIO_TypeDef* gpio)
 {
+#if defined(GPIOA)
   if (gpio == GPIOA)
   {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+    return;
   }
-  else if (gpio == GPIOB)
+#endif
+#if defined(GPIOB)
+  if (gpio == GPIOB)
   {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
+    return;
   }
-  else if (gpio == GPIOC)
+#endif
+#if defined(GPIOC)
+  if (gpio == GPIOC)
   {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOC, ENABLE);
+    return;
   }
-  else if (gpio == GPIOD)
+#endif
+#if defined(GPIOD)
+  if (gpio == GPIOD)
   {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOD, ENABLE);
-#if defined(GPIOE)
+    return;
   }
-  else if (gpio == GPIOE)
+#endif
+#if defined(GPIOE)
+  if (gpio == GPIOE)
   {
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOE, ENABLE);
+    return;
   }
 #endif
 }
@@ -271,7 +286,8 @@ ErrorCode CH32PWM::SetConfig(Configuration cfg)
     {
       break;
     }
-    if (ARR <= 0x10000u)
+    // 100% 占空比时 CCR 等于周期拍数，SPL 只接受 16 位比较值。
+    if (ARR <= 0xFFFFu)
     {
       best_psc = psc;
       best_arr = ARR;  // 写寄存器时用 (arr-1)
@@ -279,7 +295,7 @@ ErrorCode CH32PWM::SetConfig(Configuration cfg)
       break;
     }
   }
-  if (!found || best_arr == 0u)
+  if (!found || best_arr < 2u)
   {
     return ErrorCode::INIT_ERR;
   }
@@ -295,7 +311,7 @@ ErrorCode CH32PWM::SetConfig(Configuration cfg)
   // 开启 ARR 预装载
   TIM_ARRPreloadConfig(tim_, ENABLE);
 
-  // 配置通道为 PWM1，高电平有效；初始脉宽 0
+  // 配置通道为 PWM1，按构造时指定的极性有效；初始脉宽 0
   OcInitForChannel(0);
 
   // 通过 UG 把预装载推入影子寄存器
@@ -376,13 +392,14 @@ void CH32PWM::OcInitForChannel(uint32_t pulse)
   oc.TIM_OCMode = TIM_OCMode_PWM1;
   oc.TIM_OutputState = TIM_OutputState_Enable;
   oc.TIM_Pulse = static_cast<uint16_t>(pulse);
-  oc.TIM_OCPolarity = active_high_ ? TIM_OCPolarity_High : TIM_OCPolarity_Low;
+  const bool active_high = (polarity_ == Polarity::ACTIVE_HIGH);
+  oc.TIM_OCPolarity = active_high ? TIM_OCPolarity_High : TIM_OCPolarity_Low;
 
 #if defined(TIM_OCNPolarity_High)
   if (complementary_ && IsAdvancedTimer(tim_))
   {
     oc.TIM_OutputNState = TIM_OutputNState_Enable;
-    oc.TIM_OCNPolarity = active_high_ ? TIM_OCNPolarity_High : TIM_OCNPolarity_Low;
+    oc.TIM_OCNPolarity = active_high ? TIM_OCNPolarity_High : TIM_OCNPolarity_Low;
   }
 #endif
 
@@ -430,7 +447,7 @@ void CH32PWM::EnableChannel(bool en)
       break;
   }
 #else
-    (void)en;
+  (void)en;
 #endif
 }
 

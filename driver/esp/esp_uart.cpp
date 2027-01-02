@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 #include "esp_attr.h"
 #include "esp_clk_tree.h"
@@ -56,18 +57,18 @@ bool IsBaudrateRepresentable(uint32_t baudrate, uint32_t source_clock_hz)
 #if defined(UART_SCLK_DIV_NUM_V) || defined(PCR_UART0_SCLK_DIV_NUM_V) || \
     defined(HP_SYS_CLKRST_REG_UART0_SCLK_DIV_NUM_V)
 #if defined(UART_SCLK_DIV_NUM_V)
-  constexpr uint32_t max_source_divider = UART_SCLK_DIV_NUM_V + 1U;
+  constexpr uint32_t MAX_SOURCE_DIVIDER = UART_SCLK_DIV_NUM_V + 1U;
 #elif defined(PCR_UART0_SCLK_DIV_NUM_V)
-  constexpr uint32_t max_source_divider = PCR_UART0_SCLK_DIV_NUM_V + 1U;
+  constexpr uint32_t MAX_SOURCE_DIVIDER = PCR_UART0_SCLK_DIV_NUM_V + 1U;
 #else
-  constexpr uint32_t max_source_divider = HP_SYS_CLKRST_REG_UART0_SCLK_DIV_NUM_V + 1U;
+  constexpr uint32_t MAX_SOURCE_DIVIDER = HP_SYS_CLKRST_REG_UART0_SCLK_DIV_NUM_V + 1U;
 #endif
 
   const uint64_t max_uart_divider = UART_CLKDIV_V;
   const uint64_t denominator = max_uart_divider * baudrate;
   const uint64_t source_divider =
       (static_cast<uint64_t>(source_clock_hz) + denominator - 1U) / denominator;
-  if ((source_divider == 0U) || (source_divider > max_source_divider))
+  if ((source_divider == 0U) || (source_divider > MAX_SOURCE_DIVIDER))
   {
     return false;
   }
@@ -108,6 +109,12 @@ void ESP32UARTReadPort::OnReadQueueSpaceAvailable(bool in_isr)
 uint8_t* ESP32UART::AllocateTxStorage(size_t size)
 {
   void* aligned = heap_caps_aligned_alloc(
+      64, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+  if (aligned != nullptr)
+  {
+    return static_cast<uint8_t*>(aligned);
+  }
+  aligned = heap_caps_aligned_alloc(
       4, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
   if (aligned != nullptr)
   {
@@ -247,17 +254,16 @@ ErrorCode ESP32UART::SetConfig(UART::Configuration config, bool in_isr)
     return ErrorCode::ARG_ERR;
   }
 
-  uint8_t expected = static_cast<uint8_t>(ConfigState::EMPTY);
-  if (!config_state_.compare_exchange_strong(
-          expected, static_cast<uint8_t>(ConfigState::RESERVED),
-          std::memory_order_acq_rel, std::memory_order_acquire))
+  ConfigState expected = ConfigState::EMPTY;
+  if (!config_state_.compare_exchange_strong(expected, ConfigState::RESERVED,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire))
   {
     return ErrorCode::BUSY;
   }
 
   requested_config_ = config;
-  config_state_.store(static_cast<uint8_t>(ConfigState::PUBLISHED),
-                      std::memory_order_release);
+  config_state_.store(ConfigState::PUBLISHED, std::memory_order_release);
   service_.Invoke(EVENT_CONFIG, in_isr, [this](uint32_t events, bool owner_isr)
                   { ServiceEvents(events, owner_isr); });
   return ErrorCode::OK;
@@ -334,13 +340,12 @@ void IRAM_ATTR ESP32UART::DisableAndClearUartInterrupt(uint32_t mask)
 
 bool IRAM_ATTR ESP32UART::TryApplyPublishedConfig(bool in_isr)
 {
-  if (config_state_.load(std::memory_order_acquire) !=
-      static_cast<uint8_t>(ConfigState::PUBLISHED))
+  if (config_state_.load(std::memory_order_acquire) != ConfigState::PUBLISHED)
   {
     return false;
   }
 
-  bool tx_idle = !tx_busy_.IsSet() && !tx_active_valid_
+  bool tx_idle = !tx_busy_ && !tx_active_valid_
 #if SOC_GDMA_SUPPORTED && SOC_UHCI_SUPPORTED
                  && !tx_dma_buffer_.HasPending()
 #endif
@@ -383,8 +388,7 @@ bool IRAM_ATTR ESP32UART::TryApplyPublishedConfig(bool in_isr)
   [[maybe_unused]] const auto apply_config_result = ApplyConfig(requested_config_);
   REQUIRE_FROM_CALLBACK(apply_config_result == ErrorCode::OK, in_isr);
   config_ = requested_config_;
-  config_state_.store(static_cast<uint8_t>(ConfigState::EMPTY),
-                      std::memory_order_release);
+  config_state_.store(ConfigState::EMPTY, std::memory_order_release);
 #if SOC_GDMA_SUPPORTED && SOC_UHCI_SUPPORTED
   if (dma_backend_enabled_)
   {
@@ -674,10 +678,10 @@ ErrorCode IRAM_ATTR ESP32UART::TryStartTx(bool in_isr)
 #if SOC_GDMA_SUPPORTED && SOC_UHCI_SUPPORTED
   if (dma_backend_enabled_)
   {
-    if (!tx_busy_.IsSet())
+    if (!tx_busy_)
     {
-      if (!tx_active_valid_ && config_state_.load(std::memory_order_acquire) !=
-                                   static_cast<uint8_t>(ConfigState::EMPTY))
+      if (!tx_active_valid_ &&
+          config_state_.load(std::memory_order_acquire) != ConfigState::EMPTY)
       {
         return ErrorCode::PENDING;
       }
@@ -690,9 +694,8 @@ ErrorCode IRAM_ATTR ESP32UART::TryStartTx(bool in_isr)
         return ErrorCode::PENDING;
       }
     }
-    if (tx_busy_.IsSet() && !tx_dma_buffer_.HasPending() &&
-        config_state_.load(std::memory_order_acquire) ==
-            static_cast<uint8_t>(ConfigState::EMPTY))
+    if (tx_busy_ && !tx_dma_buffer_.HasPending() &&
+        config_state_.load(std::memory_order_acquire) == ConfigState::EMPTY)
     {
       (void)LoadPendingTxFromQueue(in_isr);
     }
@@ -802,7 +805,7 @@ bool IRAM_ATTR ESP32UART::StartActiveTransfer(bool)
     return false;
   }
 
-  if (tx_busy_.TestAndSet())
+  if (std::exchange(tx_busy_, true))
   {
     return true;
   }
@@ -815,7 +818,7 @@ bool IRAM_ATTR ESP32UART::StartActiveTransfer(bool)
       return true;
     }
 
-    tx_busy_.Clear();
+    tx_busy_ = false;
     return false;
   }
 #endif
@@ -855,7 +858,7 @@ void IRAM_ATTR ESP32UART::PushRxBytes(const uint8_t* data, size_t size, bool in_
 // Release finished transfer storage and advance halves without completing again.
 void IRAM_ATTR ESP32UART::OnTxTransferDone(bool in_isr, ErrorCode result)
 {
-  tx_busy_.Clear();
+  tx_busy_ = false;
 
   ClearActiveTx();
 
@@ -878,8 +881,7 @@ void IRAM_ATTR ESP32UART::OnTxTransferDone(bool in_isr, ErrorCode result)
           StartAndReportActive(in_isr);
       REQUIRE_FROM_CALLBACK(start_and_report_active_result, in_isr);
     }
-    else if (config_state_.load(std::memory_order_acquire) ==
-                 static_cast<uint8_t>(ConfigState::EMPTY) &&
+    else if (config_state_.load(std::memory_order_acquire) == ConfigState::EMPTY &&
              LoadActiveTxFromQueue(in_isr))
     {
       [[maybe_unused]] const auto start_and_report_active_result =
@@ -887,9 +889,8 @@ void IRAM_ATTR ESP32UART::OnTxTransferDone(bool in_isr, ErrorCode result)
       REQUIRE_FROM_CALLBACK(start_and_report_active_result, in_isr);
     }
 
-    if (tx_busy_.IsSet() && !tx_dma_buffer_.HasPending() &&
-        config_state_.load(std::memory_order_acquire) ==
-            static_cast<uint8_t>(ConfigState::EMPTY))
+    if (tx_busy_ && !tx_dma_buffer_.HasPending() &&
+        config_state_.load(std::memory_order_acquire) == ConfigState::EMPTY)
     {
       (void)LoadPendingTxFromQueue(in_isr);
     }

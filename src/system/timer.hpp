@@ -1,174 +1,158 @@
 #pragma once
 
+#include <atomic>
+
 #include "libxr_def.hpp"
-#include "lockfree_list.hpp"
 #include "thread.hpp"
 
 namespace LibXR
 {
 
 /**
- * @brief  定时器类，实现周期性任务调度
- *         Timer class for scheduling periodic tasks
- *
- * @details
- * 该定时器支持多任务调度，可用于执行周期性任务，如定时回调函数调用。
- * Timer 提供任务创建、启动、停止、删除及周期调整等功能，并使用 `Thread::SleepUntil`
- * 实现精确调度。
- *
- * This timer supports multi-task scheduling and can be used to execute periodic tasks,
- * such as invoking callback functions at regular intervals.
- * It provides task creation, start, stop, delete, and cycle adjustment functionalities,
- * utilizing `Thread::SleepUntil` for precise scheduling.
+ * @brief 周期性任务调度定时器（基于 `Thread::SleepUntil`） / Periodic task
+ *        scheduler (backed by `Thread::SleepUntil`)
  */
 class Timer
 {
  public:
-  /**
-   * @brief  控制块类，存储任务信息
-   *         Control block class for storing task information
-   */
+  /// @brief 定时器任务控制块 / Timer task control block
   class ControlBlock
   {
    public:
-    /**
-     * @brief  运行定时任务
-     *         Runs the scheduled task
-     */
-    void Run() { fun_(handle); }
+    /// @brief 默认构造控制块 / Default-construct control block
+    constexpr ControlBlock() noexcept = default;
 
-    void (*fun_)(void*);  ///< 任务执行函数 / Function pointer to the task
-    void* handle;         ///< 任务句柄 / Handle to the task
-    uint32_t cycle_;      ///< 任务周期（单位：毫秒） / Task cycle (unit: milliseconds)
-    uint32_t count_;      ///< 计数器 / Counter
-    bool enable_;         ///< 任务是否启用 / Flag indicating whether the task is enabled
+    /// @brief 禁止拷贝构造 / Non-copyable
+    ControlBlock(const ControlBlock&) = delete;
+
+    /// @brief 禁止拷贝赋值 / Non-copy-assignable
+    ControlBlock& operator=(const ControlBlock&) = delete;
+
+    /// @brief 执行任务回调 / Run task callback
+    void Run() { fun_(this); }
+
+    std::atomic<ControlBlock*> next_{nullptr};  ///< 链表后继指针 / Next node pointer
+
+    void (*fun_)(ControlBlock*) = nullptr;  ///< 任务执行函数 / Task function pointer
+    uint32_t cycle_ = 0;                    ///< 任务周期 (ms) / Task period (ms)
+    uint32_t count_ = 0;                    ///< 计数器 / Tick counter
+    bool enable_ = false;                   ///< 是否启用 / Whether enabled
   };
 
-  typedef LibXR::LockFreeList::Node<ControlBlock>*
-      TimerHandle;  ///< 定时器任务句柄 / Timer task handle
+  using TimerHandle = ControlBlock*;  ///< 定时器任务句柄 / Timer task handle
 
   /**
-   * @brief  创建定时任务
-   *         Creates a periodic task
-   * @tparam ArgType 任务参数类型 / Type of task argument
-   * @param  fun 定时执行的任务函数 / Function to execute periodically
-   * @param  arg 任务参数 / Argument for the function
-   * @param  cycle 任务周期（毫秒） / Task execution cycle (milliseconds)
-   * @return 任务句柄 / TimerHandle pointing to the created task
-   *
-   * @details
-   * 该方法创建一个新的周期性任务，任务将在 `cycle` 毫秒的周期内运行。
-   * 若 `cycle` 小于等于 0，则会触发 `ASSERT` 断言。
-   *
-   * This method creates a new periodic task that runs in a cycle of `cycle` milliseconds.
-   * If `cycle` is less than or equal to 0, it triggers an `ASSERT` assertion.
+   * @brief 创建周期性定时任务（`cycle > 0`，`fun != nullptr`） / Create periodic
+   *        timer task (`cycle > 0`, `fun != nullptr`)
+   * @note 在 `none`/WebAsm 平台上追赶与重入受 `RefreshTimerInIdle()` 约束 / Idle
+   *       catch-up and reentry on `none`/WebAsm follow `RefreshTimerInIdle()`
    */
   template <typename ArgType>
   [[nodiscard]] static TimerHandle CreateTask(void (*fun)(ArgType), ArgType arg,
                                               uint32_t cycle)
   {
+    ASSERT(fun != nullptr);
     ASSERT(cycle > 0);
 
-    typedef struct
+    struct Data : public ControlBlock
     {
-      LibXR::LockFreeList::Node<ControlBlock> ctrl_block;
       ArgType arg;
       void (*fun)(ArgType);
-    } Data;
+    };
 
-    Data* data = new Data;
+    auto* data = new Data();
     data->fun = fun;
     data->arg = arg;
-
-    data->ctrl_block.data_.handle = data;
-    data->ctrl_block.data_.fun_ = [](void* arg)
+    data->fun_ = [](ControlBlock* ctrl)
     {
-      Data* data = reinterpret_cast<Data*>(arg);
-      data->fun(data->arg);
+      auto* self = static_cast<Data*>(ctrl);
+      self->fun(self->arg);
     };
-    data->ctrl_block.data_.count_ = 0;
-    data->ctrl_block.data_.cycle_ = cycle;
-    data->ctrl_block.data_.enable_ = false;
+    data->count_ = 0U;
+    data->cycle_ = cycle;
+    data->enable_ = false;
 
-    return &data->ctrl_block;
+    return data;
   }
 
   /**
-   * @brief  启动定时任务
-   *         Starts a periodic task
-   * @param  handle 任务句柄 / Timer handle to start
+   * @brief 启动定时任务 / Start a periodic task
+   * @pre 须在 `Add()` 首次发布前调用，或与 `Refresh()` 严格串行（写普通成员 `enable_`）
+   *      / Configure before `Add()` publishes the task, or serialize with `Refresh()`
    */
   static void Start(TimerHandle handle);
 
   /**
-   * @brief  停止定时任务
-   *         Stops a periodic task
-   * @param  handle 任务句柄 / Timer handle to stop
+   * @brief 停止定时任务 / Stop a periodic task
+   * @pre 须与 `Refresh()` 严格串行（写普通成员 `enable_`） / Strictly serialize with
+   *      `Refresh()` (writes plain `enable_`)
    */
   static void Stop(TimerHandle handle);
 
   /**
-   * @brief  设置定时任务的周期
-   *         Sets the cycle of a periodic task
-   * @param  handle 任务句柄 / Timer handle to modify
-   * @param  cycle 任务周期（毫秒） / New cycle time (milliseconds)
+   * @brief 设置定时任务周期（毫秒） / Set task period (ms)
+   * @pre 须在 `Add()` 首次发布前调用，或与 `Refresh()` 严格串行（写普通成员 `cycle_`） /
+   *      Configure before `Add()` publishes the task, or serialize with `Refresh()`
    */
   static void SetCycle(TimerHandle handle, uint32_t cycle);
 
-  /**
-   * @brief  定时器管理线程函数
-   *         Timer management thread function
-   * @param  unused 未使用参数 / Unused parameter
-   *
-   * @details
-   * 该线程持续运行，定期刷新任务列表，并确保任务按时执行。
-   * `Thread::SleepUntil` 方式用于精确调度。
-   *
-   * This thread runs continuously, periodically refreshing the task list
-   * and ensuring timely task execution.
-   * `Thread::SleepUntil` is used for precise scheduling.
-   */
+  /// @brief 定时器管理线程入口（周期性调用 `Refresh()`） / Timer management thread
+  /// entry (periodically calls `Refresh()`)
   static void RefreshThreadFunction(void* unused);
 
   /**
-   * @brief  添加定时任务
-   *         Adds a periodic task
-   * @param  handle 任务句柄 / Timer handle to add
-   *
-   * @note 包含动态内存分配。
-   *       Contains dynamic memory allocation.
+   * @brief 添加定时任务 / Add a periodic task
+   * @pre `handle` 非空、已配置有效 `fun_` 与非零 `cycle_`、未添加过、程序期内常驻，且
+   *      于非 ISR 上下文调用。
+   *      `handle` must be non-null with valid `fun_` and `cycle_ > 0`, never added
+   *      before, alive for program lifetime, and called from non-ISR context.
+   * @note 链表挂接无锁且零堆分配；多线程平台首次 `Add()` 会原子启动 `libxr_timer_task`。
+   *       List insertion is lock-free and allocation-free; on multi-threaded targets,
+   *       the first `Add()` atomically starts `libxr_timer_task`.
    */
   static void Add(TimerHandle handle);
 
   /**
-   * @brief  刷新定时任务状态
-   *         Refreshes the state of periodic tasks
-   *
-   * @details
-   * 该方法遍历任务列表，并检查任务是否应当运行。
-   * 若任务启用，并且 `count_` 达到 `cycle_`，则执行任务并重置计数器。
-   * 第一次 `Add()` 之前任务列表尚未创建，此时直接返回。
-   *
-   * This method iterates through the task list and checks whether a task should run.
-   * If a task is enabled and its `count_` reaches `cycle_`, the task is executed and the
-   * counter is reset. Before the first `Add()` the task list does not exist yet, and the
-   * method returns at once.
+   * @brief 刷新并执行到期任务 / Refresh and run due tasks
+   * @pre 严格串行且不可重入（禁止在回调内递归调用，且在 `none` 上直接调用时回调内
+   *      不得调 `Semaphore::Wait()`）；多线程平台首次 `Add()` 后仅由 `libxr_timer_task`
+   *      独占调用。
+   *      Strictly serialized and non-reentrant (no recursive call from callbacks, and on
+   *      `none` avoid `Semaphore::Wait()` inside direct `Refresh()` callbacks); on
+   *      multi-threaded targets after first `Add()`, called only by `libxr_timer_task`.
    */
   static void Refresh();
+
   /**
-   * @brief  在空闲时刷新定时器
-   *         Refreshes the timer during idle time
+   * @brief 空闲时刷新定时器（仅 `none`/WebAsm 使用） / Refresh timer during idle (`none`
+   *        and WebAsm only)
+   * @note WebAsm 单次最多逐 tick 刷新 50 ms（超出部分累加进 `count_` 并饱和到
+   * `cycle_-1`）； `none` 每次推进 1 个欠下 tick，且入口有 `in_timer` 重入保护（回调内
+   * `Wait()` 在无计数且无 ISR 释放时会等到超时）。 WebAsm runs up to 50 trailing ticks
+   * (excess clamped to `cycle_-1`); `none` advances 1 overdue tick per call with an
+   * `in_timer` reentry guard
+   *       (`Wait()` inside a callback waits until timeout unless already posted or
+   *       posted by ISR).
    */
   static void RefreshTimerInIdle();
 
-  static inline LibXR::LockFreeList* list_ =
-      nullptr;  ///< 定时任务列表 / List of registered tasks
+  static ControlBlock tail_sentinel_;  ///< 静态链表尾哨兵节点 / Static list tail sentinel
 
-  static inline Thread thread_handle_;  ///< 定时器管理线程 / Timer management thread
+  static std::atomic<ControlBlock*>
+      head_;  ///< 定时任务链表原子表头 / Atomic head of registered timer tasks
+
+  static inline constinit std::atomic<uint32_t> thread_started_{
+      0U};  ///< 管理线程单次启动标记 / Single-launch state for the management thread
+
+  static inline constinit Thread
+      thread_handle_;  ///< 定时器管理线程 / Timer management thread
 
   static inline LibXR::Thread::Priority priority_ =
       LibXR::Thread::Priority::MEDIUM;        ///< 线程优先级 / Thread priority
   static inline uint32_t stack_depth_ = 512;  ///< 线程栈深度 / Thread stack depth
 };
+
+inline constinit Timer::ControlBlock Timer::tail_sentinel_{};
+inline constinit std::atomic<Timer::ControlBlock*> Timer::head_{&Timer::tail_sentinel_};
 
 }  // namespace LibXR

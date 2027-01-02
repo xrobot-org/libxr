@@ -1,24 +1,14 @@
-/**
- * @brief  `Terminal` 的命令解析片段
- *         Command-parsing fragment of `Terminal`
- *
- * @note 这一组函数只负责把当前输入行解释成命令：参数切分、路径解析、内建命令执行、
- *       可执行文件查找以及自动补全。
- *       This group is responsible only for interpreting the current input
- *       line as a command: argument tokenization, path resolution, built-in
- *       command execution, executable lookup, and auto-completion.
- */
+/// `Terminal` 的命令解析片段 / Command-parsing fragment of `Terminal`
 
 /**
- * @brief  解析输入行，将其拆分为参数数组
- *         Parses the input line and splits it into argument array
- *
- * @note 该过程会原地把空格改成 `\0`，并把每个参数起始位置填进 `arg_tab_`。
- *       This process overwrites spaces in-place with `\0` and stores each
- *       argument start pointer into `arg_tab_`.
+ * @brief 将输入行拆分为参数数组 / Split input line into argument array
+ * @note 原地覆写空格为 `\0` 并写入 `arg_tab_`；超过 `MAX_ARG_NUMBER`（含命令名）时清零并
+ *       拒绝整条命令。Overwrites spaces with `\0` into `arg_tab_`; clears count and
+ *       rejects the command when arguments exceed `MAX_ARG_NUMBER`.
  */
 void GetArgs()
 {
+  arg_number_ = 0;
   for (int i = 0; input_line_[i] != '\0'; i++)
   {
     if (input_line_[i] == ' ')
@@ -29,6 +19,9 @@ void GetArgs()
     {
       if (arg_number_ >= MAX_ARG_NUMBER)
       {
+        arg_number_ = 0;
+        WriteOutput("Too many arguments.");
+        LineFeed();
         return;
       }
       arg_tab_[arg_number_++] = &input_line_[i];
@@ -37,16 +30,9 @@ void GetArgs()
 }
 
 /**
- * @brief  将路径字符串解析为目录对象
- *         Converts a path string into a directory object
- * @param  path 目录路径字符串 / The directory path string
- * @return RamFS::Dir* 解析出的目录指针，若找不到则返回 nullptr
- *         Pointer to the resolved directory, or nullptr if not found
- *
- * @note 解析过程中会暂时把路径中的 `/` 改写成 `\0` 再恢复，所以调用方必须传入可写
- *       缓冲区，而不是字符串常量。
- *       The resolver temporarily rewrites `/` to `\0` and restores it later,
- *       so callers must provide a writable buffer rather than a string literal.
+ * @brief 将路径字符串解析为目录对象 / Resolve path string to directory object
+ * @param path 目录路径（需可写缓冲区） / Directory path (writable buffer required)
+ * @return 目录指针，找不到返回 `nullptr` / Directory pointer, or `nullptr` if not found
  */
 RamFS::Dir* Path2Dir(char* path)
 {
@@ -96,15 +82,9 @@ RamFS::Dir* Path2Dir(char* path)
 }
 
 /**
- * @brief  将路径字符串解析为文件对象
- *         Converts a path string into a file object
- * @param  path 文件路径字符串 / The file path string
- * @return RamFS::File* 解析出的文件指针，若找不到则返回 nullptr
- *         Pointer to the resolved file, or nullptr if not found
- *
- * @note 这个解析同样会临时切开路径字符串，因此也要求 `path` 可写。
- *       This resolver also temporarily splits the path string and therefore
- *       requires `path` to be writable.
+ * @brief 将路径字符串解析为文件对象 / Resolve path string to file object
+ * @param path 文件路径（需可写缓冲区） / File path (writable buffer required)
+ * @return 文件指针，找不到返回 `nullptr` / File pointer, or `nullptr` if not found
  */
 RamFS::File* Path2File(char* path)
 {
@@ -139,14 +119,10 @@ RamFS::File* Path2File(char* path)
 }
 
 /**
- * @brief  解析并执行输入的命令
- *         Parses and executes the entered command
- *
- * @note 当前实现只内建了 `cd` 和 `ls`；其它命令都按“把第一个参数当 RamFS 可执行文件
- *       路径”来处理。
- *       The current implementation provides only the built-in `cd` and `ls`;
- *       every other command is handled by treating the first argument as the
- *       path of an executable RamFS file.
+ * @brief 解析并执行输入命令 / Parse and execute entered command
+ * @pre 调用方须持有 `write_mutex_` / Caller must hold `write_mutex_`.
+ * @note 仅内建 `cd`/`ls`，其余按 RamFS 文件执行 / Only `cd`/`ls` built-in; others run
+ *       RamFS file.
  */
 void ExecuteCommand()
 {
@@ -154,7 +130,7 @@ void ExecuteCommand()
 
   GetArgs();
 
-  if (arg_number_ < 1 || arg_number_ > MAX_ARG_NUMBER)
+  if (arg_number_ == 0)
   {
     return;
   }
@@ -177,26 +153,26 @@ void ExecuteCommand()
       switch (item.GetNodeType())
       {
         case RamFS::FsNodeType::DIR:
-          write_stream_ << ConstRawData("d ");
+          WriteOutput("d ");
           break;
         case RamFS::FsNodeType::FILE:
           if (static_cast<RamFS::File&>(item).IsExecutable())
           {
-            write_stream_ << ConstRawData("x ");
+            WriteOutput("x ");
           }
           else
           {
-            write_stream_ << ConstRawData("f ");
+            WriteOutput("f ");
           }
           break;
         case RamFS::FsNodeType::CUSTOM:
-          write_stream_ << ConstRawData("? ");
+          WriteOutput("? ");
           break;
         default:
-          write_stream_ << ConstRawData("? ");
+          WriteOutput("? ");
           break;
       }
-      write_stream_ << ConstRawData(item.GetName());
+      WriteOutput(item.GetName());
       this->LineFeed();
       return ErrorCode::OK;
     };
@@ -209,14 +185,14 @@ void ExecuteCommand()
 
   if (ans == nullptr)
   {
-    write_stream_ << ConstRawData("Command not found.");
+    WriteOutput("Command not found.");
     LineFeed();
     return;
   }
 
   if (!ans->IsExecutable())
   {
-    write_stream_ << ConstRawData("Not an executable file.");
+    WriteOutput("Not an executable file.");
     LineFeed();
     return;
   }
@@ -229,12 +205,8 @@ void ExecuteCommand()
 }
 
 /**
- * @brief  实现命令自动补全，匹配目录或文件名
- *         Implements command auto-completion by matching directories or file names
- *
- * @note 当前自动补全只处理“第一参数且光标在该参数尾部”这一种情况，不会解析后续参数。
- *       The current auto-completion handles only the first argument when the
- *       cursor is at that argument's tail; it does not parse later arguments.
+ * @brief 命令自动补全 / Auto-complete command
+ * @note 仅补全位于尾部的第一参数 / Completes only the first argument at cursor tail
  */
 void AutoComplete()
 {
@@ -258,7 +230,7 @@ void AutoComplete()
   }
 
   /* return if not need complete */
-  if (tmp - &input_line_[0] != static_cast<int>(input_line_.Size() + offset_))
+  if (tmp - &input_line_[0] != static_cast<int>(input_len_) + offset_)
   {
     return;
   }
@@ -289,93 +261,79 @@ void AutoComplete()
     }
   }
 
-  /* prepre for match */
-  RamFS::FsNode* ans_node = nullptr;
-  uint32_t number = 0;
-  size_t shared_prefix_len = 0;
-
+  /* prepare for single-pass match */
   if (*prefix_start == '/')
   {
     prefix_start++;
   }
 
-  int prefix_len = static_cast<int>(tmp - prefix_start);
+  const size_t prefix_len = static_cast<size_t>(tmp - prefix_start);
+  RamFS::FsNode* first_match = nullptr;
+  uint32_t match_count = 0;
+  size_t shared_prefix_len = 0;
 
-  auto foreach_fun_find = [&](RamFS::FsNode& node)
-  {
-    if (strncmp(node.GetName(), prefix_start, prefix_len) == 0)
-    {
-      ans_node = &node;
-      number++;
-    }
-
-    return ErrorCode::OK;
-  };
-
-  /* start match */
-  dir->Foreach(foreach_fun_find);
-
-  if (number == 0)
-  {
-    return;
-  }
-  else if (number == 1)
-  {
-    auto name_len = strlen(ans_node->GetName());
-    for (size_t i = 0; i < name_len - prefix_len; i++)
-    {
-      DisplayChar(ans_node->GetName()[i + prefix_len]);
-    }
-  }
-  else
-  {
-    ans_node = nullptr;
-    LineFeed();
-
-    auto foreach_fun_show = [&](RamFS::FsNode& node)
-    {
-      if (strncmp(node.GetName(), prefix_start, prefix_len) == 0)
+  dir->Foreach(
+      [&](RamFS::FsNode& node)
       {
-        auto name_len = strlen(node.GetName());
-        write_stream_ << ConstRawData(node.GetName(), name_len);
-        this->LineFeed();
-        if (ans_node == nullptr)
+        const char* const name = node.GetName();
+        if (strncmp(name, prefix_start, prefix_len) != 0)
         {
-          ans_node = &node;
+          return ErrorCode::OK;
+        }
+
+        const size_t name_len = strlen(name);
+        ++match_count;
+        if (match_count == 1U)
+        {
+          first_match = &node;
           shared_prefix_len = name_len;
           return ErrorCode::OK;
         }
 
-        for (size_t i = 0; i < name_len; i++)
+        if (match_count == 2U)
         {
-          if (node.GetName()[i] != ans_node->GetName()[i])
-          {
-            shared_prefix_len = i;
-            break;
-          }
+          this->LineFeed();
+          const char* const first_name = first_match->GetName();
+          WriteOutput(ConstRawData(first_name, shared_prefix_len));
+          this->LineFeed();
         }
 
-        // Once one candidate is shorter than the previously retained shared
-        // prefix, the shared prefix must shrink to this candidate length.
-        if (shared_prefix_len > name_len)
+        WriteOutput(ConstRawData(name, name_len));
+        this->LineFeed();
+
+        const char* const ref_name = first_match->GetName();
+        const size_t limit = shared_prefix_len < name_len ? shared_prefix_len : name_len;
+        size_t lcp = prefix_len;
+        while (lcp < limit && name[lcp] == ref_name[lcp])
         {
-          shared_prefix_len = name_len;
+          ++lcp;
         }
+        shared_prefix_len = lcp;
 
-        ans_node = &node;
-      }
+        return ErrorCode::OK;
+      });
 
-      return ErrorCode::OK;
-    };
+  if (match_count == 0U)
+  {
+    return;
+  }
 
-    dir->Foreach(foreach_fun_show);
-
-    ShowHeader();
-    write_stream_ << ConstRawData(&input_line_[0], input_line_.Size());
-
-    for (size_t i = 0; i < shared_prefix_len - prefix_len; i++)
+  if (match_count == 1U)
+  {
+    const char* const first_name = first_match->GetName();
+    for (size_t i = prefix_len; i < shared_prefix_len; ++i)
     {
-      DisplayChar(ans_node->GetName()[i + prefix_len]);
+      DisplayChar(first_name[i]);
     }
+    return;
+  }
+
+  ShowHeader();
+  WriteOutput(ConstRawData(input_line_.data(), input_len_));
+
+  const char* const ref_name = first_match->GetName();
+  for (size_t i = prefix_len; i < shared_prefix_len; ++i)
+  {
+    DisplayChar(ref_name[i]);
   }
 }

@@ -1,7 +1,10 @@
 #pragma once
 
-#include "libxr.hpp"
+#include <cstdint>
+
+#include "libxr_def.hpp"
 #include "libxr_rw.hpp"
+#include "libxr_type.hpp"
 
 namespace LibXR
 {
@@ -53,20 +56,20 @@ class UART
     uint8_t stop_bits;  ///< 停止位长度 / Number of stop bits
   };
 
-  ReadPort* read_port_;    ///< 读取端口 / Read port
-  WritePort* write_port_;  ///< 写入端口 / Write port
+  Fixed<Detail::UARTReadOp> Read;    ///< 异步读取操作句柄 / Async read operation handle.
+  Fixed<Detail::UARTWriteOp> Write;  ///< 异步写入操作句柄 / Async write operation handle.
 
   /**
    * @brief UART 构造函数 / UART constructor
    * @param read_port 接收端口 / Read port
    * @param write_port 发送端口 / Write port
    *
-   * 该构造函数初始化 UART 的读取和写入端口。
-   * This constructor initializes the read and write ports of the UART.
+   * 该构造函数初始化 UART 的读取和写入操作句柄。
+   * This constructor initializes the read and write operation handles of the UART.
    */
   template <typename ReadPortType = ReadPort, typename WritePortType = WritePort>
   UART(ReadPortType* read_port, WritePortType* write_port)
-      : read_port_(read_port), write_port_(write_port)
+      : Read(Detail::UARTReadOp{read_port}), Write(Detail::UARTWriteOp{write_port})
   {
   }
 
@@ -84,20 +87,6 @@ class UART
    * configuration logic.
    */
   virtual ErrorCode SetConfig(Configuration config, bool in_isr = false) = 0;
-
-  template <typename OperationType, typename = std::enable_if_t<std::is_base_of_v<
-                                        WriteOperation, std::decay_t<OperationType>>>>
-  ErrorCode Write(ConstRawData data, OperationType&& op, bool in_isr = false)
-  {
-    return (*write_port_)(data, std::forward<OperationType>(op), in_isr);
-  }
-
-  template <typename OperationType, typename = std::enable_if_t<std::is_base_of_v<
-                                        ReadOperation, std::decay_t<OperationType>>>>
-  ErrorCode Read(RawData data, OperationType&& op, bool in_isr = false)
-  {
-    return (*read_port_)(data, std::forward<OperationType>(op), in_isr);
-  }
 };
 
 }  // namespace LibXR

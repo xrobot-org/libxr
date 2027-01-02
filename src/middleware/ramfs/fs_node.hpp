@@ -9,6 +9,13 @@ class FsNode
 {
  public:
   /**
+   * @brief 默认析构函数（允许栈上子节点与目录按任意声明顺序逆序析构） / Defaulted
+   *        destructor (allowing stack child nodes and directories to be destroyed in
+   *        declaration-reverse order)
+   */
+  ~FsNode() = default;
+
+  /**
    * @brief 获取节点类型 / Get the node type
    * @return 节点类型 / Node type
    */
@@ -36,16 +43,17 @@ class FsNode
    * @brief 拷贝构造节点基类部分 / Copy-construct the base-node portion
    * @param other 被拷贝的节点 / Node to copy from
    *
-   * @note 这里只复制节点元数据，不复制父目录关系；新对象默认重新脱离原目录树。
-   *       This copies only node metadata and does not preserve parent
-   *       linkage; the new object is detached from the original directory
-   *       tree by default.
+   * @note 这里只复制节点元数据，并将 `parent_` 与 `next_`
+   * 重置为空；新对象默认脱离原目录链。 This copies only node metadata while resetting
+   * `parent_` and `next_` to `nullptr`; the new object starts detached from any directory
+   * list.
    */
   FsNode(const FsNode& other);
   FsNode& operator=(const FsNode&) = delete;
 
-  Tree::Node<FsNode*> tree_node_;  ///< 当前节点挂进目录树时使用的树节点包装 / Tree node
-                                   ///< wrapper used when inserted into a directory tree.
+  std::atomic<FsNode*> next_{
+      nullptr};  ///< 当前目录无锁兄弟链表后继指针 / Next sibling pointer in parent
+                 ///< directory's lock-free child list.
 
   friend class Dir;
 };

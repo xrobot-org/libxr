@@ -1,39 +1,38 @@
 // NOLINTBEGIN(cppcoreguidelines-pro-type-cstyle-cast,performance-no-int-to-ptr)
 #include "ch32_gpio.hpp"
 
+#include "ch32_interrupt_guard.h"
+
 using namespace LibXR;
 
 uint32_t LibXR::ch32_get_gpio_periph(GPIO_TypeDef* port)
 {
-  if (false)
-  {
-  }
 #if defined(GPIOA)
-  else if (port == GPIOA)
+  if (port == GPIOA)
   {
     return RCC_APB2Periph_GPIOA;
+  }
 #endif
 #if defined(GPIOB)
-  }
-  else if (port == GPIOB)
+  if (port == GPIOB)
   {
     return RCC_APB2Periph_GPIOB;
+  }
 #endif
 #if defined(GPIOC)
-  }
-  else if (port == GPIOC)
+  if (port == GPIOC)
   {
     return RCC_APB2Periph_GPIOC;
+  }
 #endif
 #if defined(GPIOD)
-  }
-  else if (port == GPIOD)
+  if (port == GPIOD)
   {
     return RCC_APB2Periph_GPIOD;
+  }
 #endif
 #if defined(GPIOE)
-  }
-  else if (port == GPIOE)
+  if (port == GPIOE)
   {
     return RCC_APB2Periph_GPIOE;
   }
@@ -42,32 +41,32 @@ uint32_t LibXR::ch32_get_gpio_periph(GPIO_TypeDef* port)
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void EXTI0_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void EXTI0_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void EXTI0_IRQHandler(void) { LibXR::CH32GPIO::CheckInterrupt(EXTI_Line0); }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void EXTI1_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void EXTI1_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void EXTI1_IRQHandler(void) { LibXR::CH32GPIO::CheckInterrupt(EXTI_Line1); }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void EXTI2_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void EXTI2_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void EXTI2_IRQHandler(void) { LibXR::CH32GPIO::CheckInterrupt(EXTI_Line2); }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void EXTI3_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void EXTI3_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void EXTI3_IRQHandler(void) { LibXR::CH32GPIO::CheckInterrupt(EXTI_Line3); }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void EXTI4_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void EXTI4_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void EXTI4_IRQHandler(void) { LibXR::CH32GPIO::CheckInterrupt(EXTI_Line4); }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void EXTI9_5_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void EXTI9_5_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void EXTI9_5_IRQHandler(void)
 {
@@ -79,8 +78,7 @@ extern "C" void EXTI9_5_IRQHandler(void)
 }
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-extern "C" void EXTI15_10_IRQHandler(void)
-    __attribute__((interrupt("WCH-Interrupt-fast")));
+extern "C" void EXTI15_10_IRQHandler(void) LIBXR_CH32_WCH_FAST_ISR;
 // NOLINTNEXTLINE(readability-identifier-naming)
 extern "C" void EXTI15_10_IRQHandler(void)
 {
@@ -93,8 +91,8 @@ extern "C" void EXTI15_10_IRQHandler(void)
 }
 
 CH32GPIO::CH32GPIO(GPIO_TypeDef* port, uint16_t pin, GPIO::Direction direction,
-                   GPIO::Pull pull, IRQn_Type irq)
-    : port_(port), pin_(pin), irq_(irq)
+                   GPIO::Pull pull, IRQn_Type irq, std::optional<uint8_t> irq_priority)
+    : port_(port), pin_(pin), irq_(irq), irq_priority_(irq_priority)
 {
   if (irq_ != NonMaskableInt_IRQn)
   {
@@ -187,52 +185,52 @@ void CH32GPIO::ConfigureEXTI(EXTITrigger_TypeDef trigger)
   if (port_ == GPIOA)
   {
     port_source = GPIO_PortSourceGPIOA;
+  }
 #endif
 #if defined(GPIOB)
-  }
-  else if (port_ == GPIOB)
+  if (port_ == GPIOB)
   {
     port_source = GPIO_PortSourceGPIOB;
   }
 #endif
 #if defined(GPIOC)
-  else if (port_ == GPIOC)
+  if (port_ == GPIOC)
   {
     port_source = GPIO_PortSourceGPIOC;
   }
 #endif
 #if defined(GPIOD)
-  else if (port_ == GPIOD)
+  if (port_ == GPIOD)
   {
     port_source = GPIO_PortSourceGPIOD;
   }
 #endif
 #if defined(GPIOE)
-  else if (port_ == GPIOE)
+  if (port_ == GPIOE)
   {
     port_source = GPIO_PortSourceGPIOE;
   }
 #endif
 #if defined(GPIOF)
-  else if (port_ == GPIOF)
+  if (port_ == GPIOF)
   {
     port_source = GPIO_PortSourceGPIOF;
   }
 #endif
 #if defined(GPIOG)
-  else if (port_ == GPIOG)
+  if (port_ == GPIOG)
   {
     port_source = GPIO_PortSourceGPIOG;
   }
 #endif
 #if defined(GPIOH)
-  else if (port_ == GPIOH)
+  if (port_ == GPIOH)
   {
     port_source = GPIO_PortSourceGPIOH;
   }
 #endif
 #if defined(GPIOI)
-  else if (port_ == GPIOI)
+  if (port_ == GPIOI)
   {
     port_source = GPIO_PortSourceGPIOI;
   }
@@ -249,6 +247,10 @@ void CH32GPIO::ConfigureEXTI(EXTITrigger_TypeDef trigger)
   exti.EXTI_LineCmd = ENABLE;
   EXTI_Init(&exti);
 
+  if (irq_priority_.has_value())
+  {
+    NVIC_SetPriority(irq_, *irq_priority_);
+  }
   NVIC_EnableIRQ(irq_);
 }
 

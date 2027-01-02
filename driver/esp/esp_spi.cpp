@@ -8,9 +8,15 @@
 #include "driver/gpio.h"
 #include "driver/spi_common.h"
 #include "esp_attr.h"
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+#include "esp_cache.h"
+#endif
 #include "esp_clk_tree.h"
 #include "esp_err.h"
 #include "esp_memory_utils.h"
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+#include "esp_private/esp_cache_private.h"
+#endif
 #include "esp_private/periph_ctrl.h"
 #include "esp_private/spi_common_internal.h"
 #include "esp_timer.h"
@@ -20,6 +26,7 @@
 #include "esp_rom_gpio.h"
 #include "hal/spi_hal.h"
 #include "libxr_def.hpp"
+#include "libxr_mem.hpp"
 #include "soc/spi_periph.h"
 #include "timebase.hpp"
 
@@ -41,14 +48,64 @@ spi_dma_ctx_t* ToDmaCtx(void* ctx) { return reinterpret_cast<spi_dma_ctx_t*>(ctx
 
 uint64_t GetNowUs() { return static_cast<uint64_t>(Timebase::GetMicroseconds()); }
 
-uint64_t CalcPollingTimeoutUs(size_t size, uint32_t bus_hz)
+uint64_t CalcPollingTimeoutUs(size_t size, uint32_t bus_hz, bool in_isr)
 {
+  if (in_isr)
+  {
+    return 100ULL;
+  }
   const uint32_t safe_hz = (bus_hz == 0U) ? 1U : bus_hz;
   const uint64_t bits = static_cast<uint64_t>(size) * 8ULL;
   const uint64_t wire_time_us = (bits * 1000000ULL + safe_hz - 1ULL) / safe_hz;
   // Keep a generous margin for bus contention / APB jitter while staying
   // time-based.
   return std::max<uint64_t>(100ULL, wire_time_us * 8ULL + 50ULL);
+}
+
+void WritePaddedBuffer(spi_dev_t* hw, const uint8_t* tx, size_t size)
+{
+  static constexpr std::array<uint8_t, SOC_SPI_MAXIMUM_BUFFER_SIZE> ZERO = {};
+  alignas(4) std::array<uint8_t, SOC_SPI_MAXIMUM_BUFFER_SIZE> tx_pad;
+  const uint8_t* tx_data = (tx != nullptr) ? tx : ZERO.data();
+  if ((tx != nullptr) && ((size & 3U) != 0U))
+  {
+    // spi_ll_write_buffer reads full 32-bit words; pad non-4-byte tails to avoid OOB
+    // read.
+    const size_t padded = (size + 3U) & ~static_cast<size_t>(3U);
+    std::memcpy(tx_pad.data(), tx, size);
+    std::memset(tx_pad.data() + size, 0, padded - size);
+    tx_data = tx_pad.data();
+  }
+  spi_ll_write_buffer(hw, tx_data, size * 8U);
+}
+
+inline void ClearDmaEnableBits(spi_dev_t* hw)
+{
+  spi_ll_dma_rx_enable(hw, false);
+  spi_ll_dma_tx_enable(hw, false);
+#if CONFIG_IDF_TARGET_ESP32S2
+  spi_dma_ll_rx_disable(hw);
+  spi_dma_ll_tx_disable(hw);
+#endif
+}
+
+bool ApplySpiConfigBounded(spi_dev_t* hw)
+{
+#if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S2
+  spi_ll_apply_config(hw);
+  return true;
+#else
+  hw->cmd.update = 1;
+  const int64_t start_us = esp_timer_get_time();
+  while (hw->cmd.update != 0U)
+  {
+    if ((esp_timer_get_time() - start_us) >= 100LL)
+    {
+      return false;
+    }
+  }
+  return true;
+#endif
 }
 
 #if SOC_GDMA_SUPPORTED
@@ -72,36 +129,45 @@ esp_err_t DmaStart(spi_dma_chan_handle_t chan, const void* desc)
 }
 #endif
 
-#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE || SOC_PSRAM_DMA_CAPABLE
-extern "C" esp_err_t esp_cache_msync(void* addr, size_t size, int flags);
-
-constexpr int CACHE_SYNC_FLAG_UNALIGNED = (1 << 1);
-constexpr int CACHE_SYNC_FLAG_DIR_C2M = (1 << 2);
-constexpr int CACHE_SYNC_FLAG_DIR_M2C = (1 << 3);
-
-bool CacheSyncDmaBuffer(const void* addr, size_t size, bool cache_to_mem)
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+bool CacheSyncDmaBuffer(const void* addr, size_t size, int flags, size_t cache_align)
 {
   if ((addr == nullptr) || (size == 0U))
   {
     return true;
   }
 
-#if SOC_PSRAM_DMA_CAPABLE && !SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
-  if (!esp_ptr_external_ram(addr))
-  {
-    return true;
-  }
-#endif
-
-  int flags = cache_to_mem ? CACHE_SYNC_FLAG_DIR_C2M : CACHE_SYNC_FLAG_DIR_M2C;
-  flags |= CACHE_SYNC_FLAG_UNALIGNED;
-
-  const esp_err_t ret = esp_cache_msync(const_cast<void*>(addr), size, flags);
-  // Non-cacheable regions can return ESP_ERR_INVALID_ARG; treat as no-op
-  // success.
-  return (ret == ESP_OK) || (ret == ESP_ERR_INVALID_ARG);
+  const size_t sync_size =
+      ((flags & ESP_CACHE_MSYNC_FLAG_UNALIGNED) != 0)
+          ? size
+          : (((size + cache_align - 1U) / cache_align) * cache_align);
+  return esp_cache_msync(const_cast<void*>(addr), sync_size, flags) == ESP_OK;
 }
 #endif
+
+size_t ResolveDmaCacheAlignment()
+{
+  size_t align = 4U;
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+  size_t int_align = 0U;
+  if (esp_cache_get_alignment(MALLOC_CAP_INTERNAL, &int_align) == ESP_OK &&
+      int_align > 0U)
+  {
+    align = std::max(align, int_align);
+  }
+#endif
+  return align;
+}
+
+bool IsDmaBufferAligned(RawData buf, size_t align)
+{
+  if ((buf.addr_ == nullptr) || (buf.size_ == 0U) || !esp_ptr_dma_capable(buf.addr_))
+  {
+    return false;
+  }
+  return (reinterpret_cast<uintptr_t>(buf.addr_) % align) == 0U &&
+         (buf.size_ % align) == 0U;
+}
 
 }  // namespace
 
@@ -115,18 +181,25 @@ ESP32SPI::ESP32SPI(spi_host_device_t host, int sclk_pin, int miso_pin, int mosi_
       mosi_pin_(mosi_pin),
       dma_enable_min_size_(dma_enable_min_size),
       dma_requested_(enable_dma),
-      dma_rx_raw_(dma_rx),
-      dma_tx_raw_(dma_tx),
-      dbuf_rx_block_size_(dma_rx.size_ / 2U),
-      dbuf_tx_block_size_(dma_tx.size_ / 2U)
+      dma_cache_align_(ResolveDmaCacheAlignment())
 {
   ASSERT(host_ != SPI1_HOST);
   ASSERT(host_ < SPI_HOST_MAX);
   ASSERT(static_cast<int>(host_) < SOC_SPI_PERIPH_NUM);
-  ASSERT(dma_rx_raw_.addr_ != nullptr);
-  ASSERT(dma_tx_raw_.addr_ != nullptr);
-  ASSERT(dma_rx_raw_.size_ > 0U);
-  ASSERT(dma_tx_raw_.size_ > 0U);
+  ASSERT(dma_rx.addr_ != nullptr);
+  ASSERT(dma_tx.addr_ != nullptr);
+  ASSERT(dma_rx.size_ > 0U);
+  ASSERT(dma_tx.size_ > 0U);
+  if (dma_requested_)
+  {
+    const bool rx_ok = IsDmaBufferAligned(dma_rx, dma_cache_align_);
+    const bool tx_ok = IsDmaBufferAligned(dma_tx, dma_cache_align_);
+    const bool db_ok =
+        !config.double_buffer ||
+        (IsDmaBufferAligned({dma_rx.addr_, dma_rx.size_ / 2U}, dma_cache_align_) &&
+         IsDmaBufferAligned({dma_tx.addr_, dma_tx.size_ / 2U}, dma_cache_align_));
+    REQUIRE(rx_ok && tx_ok && db_ok);
+  }
 
   if (InitializeHardware() != ErrorCode::OK)
   {
@@ -148,7 +221,7 @@ ESP32SPI::ESP32SPI(spi_host_device_t host, int sclk_pin, int miso_pin, int mosi_
 
   if (dma_requested_)
   {
-    const ErrorCode dma_ans = InitDmaBackend();
+    const ErrorCode dma_ans = InitDmaBackend(dma_rx.size_, dma_tx.size_);
     REQUIRE(dma_ans == ErrorCode::OK);
     if (dma_ans != ErrorCode::OK)
     {
@@ -166,6 +239,37 @@ ESP32SPI::ESP32SPI(spi_host_device_t host, int sclk_pin, int miso_pin, int mosi_
 bool ESP32SPI::Acquire() { return !busy_.TestAndSet(); }
 
 void ESP32SPI::Release() { busy_.Clear(); }
+
+void ESP32SPI::ConfigureMasterRegisters()
+{
+  spi_ll_master_init(hw_);
+
+  const spi_line_mode_t line_mode = {
+      .cmd_lines = 1,
+      .addr_lines = 1,
+      .data_lines = 1,
+  };
+  spi_ll_master_set_line_mode(hw_, line_mode);
+  spi_ll_set_half_duplex(hw_, false);
+  spi_ll_set_tx_lsbfirst(hw_, false);
+  spi_ll_set_rx_lsbfirst(hw_, false);
+  spi_ll_set_mosi_delay(hw_, 0, 0);
+  spi_ll_enable_mosi(hw_, 1);
+  spi_ll_enable_miso(hw_, 1);
+  spi_ll_set_dummy(hw_, 0);
+  spi_ll_set_command_bitlen(hw_, 0);
+  spi_ll_set_addr_bitlen(hw_, 0);
+  spi_ll_set_command(hw_, 0, 0, false);
+  spi_ll_set_address(hw_, 0, 0, false);
+  hw_->user.usr_command = 0;
+  hw_->user.usr_addr = 0;
+  PERIPH_RCC_ATOMIC()
+  {
+    (void)__DECLARE_RCC_ATOMIC_ENV;
+    spi_ll_set_clk_source(hw_, SPI_CLK_SRC_DEFAULT);
+  }
+  ClearDmaEnableBits(hw_);
+}
 
 ErrorCode ESP32SPI::InitializeHardware()
 {
@@ -192,31 +296,10 @@ ErrorCode ESP32SPI::InitializeHardware()
     (void)__DECLARE_RCC_ATOMIC_ENV;
     spi_ll_enable_bus_clock(host_, true);
     spi_ll_reset_register(host_);
+    spi_ll_enable_clock(host_, true);
   }
-  spi_ll_enable_clock(host_, true);
-  spi_ll_master_init(hw_);
+  ConfigureMasterRegisters();
 
-  const spi_line_mode_t line_mode = {
-      .cmd_lines = 1,
-      .addr_lines = 1,
-      .data_lines = 1,
-  };
-  spi_ll_master_set_line_mode(hw_, line_mode);
-  spi_ll_set_half_duplex(hw_, false);
-  spi_ll_set_tx_lsbfirst(hw_, false);
-  spi_ll_set_rx_lsbfirst(hw_, false);
-  spi_ll_set_mosi_delay(hw_, 0, 0);
-  spi_ll_enable_mosi(hw_, 1);
-  spi_ll_enable_miso(hw_, 1);
-  spi_ll_set_dummy(hw_, 0);
-  spi_ll_set_command_bitlen(hw_, 0);
-  spi_ll_set_addr_bitlen(hw_, 0);
-  spi_ll_set_command(hw_, 0, 0, false);
-  spi_ll_set_address(hw_, 0, 0, false);
-  hw_->user.usr_command = 0;
-  hw_->user.usr_addr = 0;
-
-  spi_ll_set_clk_source(hw_, SPI_CLK_SRC_DEFAULT);
   if (ResolveClockSource(source_clock_hz_) != ErrorCode::OK)
   {
     return ErrorCode::INIT_ERR;
@@ -295,8 +378,8 @@ ErrorCode ESP32SPI::InstallInterrupt()
   }
 
   const int irq_source = static_cast<int>(spi_periph_signal[host_].irq);
-  if (esp_intr_alloc(irq_source, ESP_INTR_FLAG_IRAM, &ESP32SPI::SpiIsrEntry, this,
-                     &intr_handle_) != ESP_OK)
+  if (esp_intr_alloc(irq_source, 0, &ESP32SPI::SpiIsrEntry, this, &intr_handle_) !=
+      ESP_OK)
   {
     intr_handle_ = nullptr;
     return ErrorCode::INIT_ERR;
@@ -306,7 +389,7 @@ ErrorCode ESP32SPI::InstallInterrupt()
   return ErrorCode::OK;
 }
 
-ErrorCode ESP32SPI::InitDmaBackend()
+ErrorCode ESP32SPI::InitDmaBackend(size_t rx_size, size_t tx_size)
 {
   if (dma_enabled_)
   {
@@ -319,7 +402,7 @@ ErrorCode ESP32SPI::InitDmaBackend()
     return ErrorCode::INIT_ERR;
   }
 
-  const size_t cfg_max_size = std::max(dma_rx_raw_.size_, dma_tx_raw_.size_);
+  const size_t cfg_max_size = std::max(rx_size, tx_size);
   int actual_max_size = 0;
   if (spicommon_dma_desc_alloc(ctx, static_cast<int>(cfg_max_size), &actual_max_size) !=
       ESP_OK)
@@ -330,9 +413,8 @@ ErrorCode ESP32SPI::InitDmaBackend()
 
   dma_ctx_ = ctx;
   dma_enabled_ = true;
-  dma_max_transfer_bytes_ =
-      std::min<size_t>({static_cast<size_t>(actual_max_size), dma_rx_raw_.size_,
-                        dma_tx_raw_.size_, MAX_DMA_TRANSFER_BYTES});
+  dma_max_transfer_bytes_ = std::min<size_t>(
+      {static_cast<size_t>(actual_max_size), rx_size, tx_size, MAX_DMA_TRANSFER_BYTES});
 
   if (dma_max_transfer_bytes_ == 0U)
   {
@@ -342,7 +424,7 @@ ErrorCode ESP32SPI::InitDmaBackend()
   return ErrorCode::OK;
 }
 
-void IRAM_ATTR ESP32SPI::SpiIsrEntry(void* arg)
+void ESP32SPI::SpiIsrEntry(void* arg)
 {
   auto* spi = static_cast<ESP32SPI*>(arg);
   if (spi != nullptr)
@@ -351,14 +433,14 @@ void IRAM_ATTR ESP32SPI::SpiIsrEntry(void* arg)
   }
 }
 
-void IRAM_ATTR ESP32SPI::HandleInterrupt()
+void ESP32SPI::HandleInterrupt()
 {
   if ((hw_ == nullptr) || !initialized_)
   {
     return;
   }
 
-  if (!async_running_)
+  if (!async_running_.IsSet())
   {
     spi_ll_clear_int_stat(hw_);
     return;
@@ -369,19 +451,41 @@ void IRAM_ATTR ESP32SPI::HandleInterrupt()
     return;
   }
 
+  if (it_active_)
+  {
+    if (it_enable_rx_ && (it_rx_ptr_ != nullptr))
+    {
+      spi_ll_read_buffer(hw_, it_rx_ptr_ + it_offset_, it_chunk_ * 8U);
+    }
+    it_offset_ += it_chunk_;
+    if (it_offset_ < it_total_)
+    {
+      if (!StartNextItChunk())
+      {
+        (void)ResetAndReapplyConfig();
+        FinishAsync(true, ErrorCode::TIMEOUT);
+      }
+      return;
+    }
+  }
+
   FinishAsync(true, ErrorCode::OK);
 }
 
-void IRAM_ATTR ESP32SPI::FinishAsync(bool in_isr, ErrorCode ec)
+void ESP32SPI::FinishAsync(bool in_isr, ErrorCode ec)
 {
-  if (!async_running_)
+  if (!async_running_.IsSet())
   {
     return;
   }
 
+  [[maybe_unused]] const bool was_it = it_active_;
+  spi_ll_disable_int(hw_);
+  spi_ll_clear_int_stat(hw_);
+  ClearDmaEnableBits(hw_);
 #if CONFIG_IDF_TARGET_ESP32
   // Keep ESP32 SPI DMA workaround state in sync with transfer lifecycle.
-  if (dma_enabled_)
+  if (!was_it && dma_enabled_)
   {
     spi_dma_ctx_t* ctx = ToDmaCtx(dma_ctx_);
     if (ctx != nullptr)
@@ -391,61 +495,35 @@ void IRAM_ATTR ESP32SPI::FinishAsync(bool in_isr, ErrorCode ec)
   }
 #endif
 
-  spi_ll_disable_int(hw_);
-  spi_ll_clear_int_stat(hw_);
-
-  RawData rx = {nullptr, 0U};
-  const RawData read_back = read_back_;
-  const bool mem_read = mem_read_;
-  if ((ec == ErrorCode::OK) && async_dma_rx_enabled_)
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+  if (!was_it && (ec == ErrorCode::OK) && (async_rx_.size_ > 0U) &&
+      !CacheSyncDmaBuffer(async_rx_.addr_, async_rx_.size_, ESP_CACHE_MSYNC_FLAG_DIR_M2C,
+                          dma_cache_align_))
   {
-    rx = GetRxBuffer();
-#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE || SOC_PSRAM_DMA_CAPABLE
-    if (!CacheSyncDmaBuffer(rx.addr_, async_dma_size_, false))
-    {
-      ec = ErrorCode::FAILED;
-    }
+    ec = ErrorCode::FAILED;
+  }
 #endif
-  }
 
-  if ((ec == ErrorCode::OK) && (read_back.size_ > 0U))
+  if ((ec == ErrorCode::OK) && (read_back_.size_ > 0U) &&
+      (read_back_.addr_ != async_rx_.addr_))
   {
-    if (rx.addr_ == nullptr)
-    {
-      rx = GetRxBuffer();
-    }
-    uint8_t* src = static_cast<uint8_t*>(rx.addr_);
-    if (mem_read)
-    {
-      DEV_ASSERT_FROM_CALLBACK(rx.size_ >= (read_back.size_ + 1U), in_isr);
-      src += 1;
-    }
-    else
-    {
-      DEV_ASSERT_FROM_CALLBACK(rx.size_ >= read_back.size_, in_isr);
-    }
-    Memory::FastCopy(read_back.addr_, src, read_back.size_);
+    Memory::FastCopy(read_back_.addr_, async_rx_.addr_, read_back_.size_);
   }
 
-  if (ec == ErrorCode::OK)
-  {
-    SwitchBufferLocal();
-  }
-
-  async_running_ = false;
-  async_dma_size_ = 0U;
-  async_dma_rx_enabled_ = false;
-  mem_read_ = false;
+  auto callback = completion_;
+  completion_ = {};
+  it_active_ = false;
+  it_tx_ptr_ = nullptr;
+  it_rx_ptr_ = nullptr;
+  it_total_ = 0U;
+  it_offset_ = 0U;
+  it_chunk_ = 0U;
+  it_enable_rx_ = false;
+  async_rx_ = {};
   read_back_ = {nullptr, 0};
+  async_running_.Clear();
   Release();
-  if (rw_op_.type == OperationRW::OperationType::BLOCK)
-  {
-    (void)block_wait_.TryPost(in_isr, ec);
-  }
-  else
-  {
-    rw_op_.UpdateStatus(in_isr, ec);
-  }
+  callback.Run(in_isr, ec);
 }
 
 ErrorCode ESP32SPI::SetConfig(SPI::Configuration config)
@@ -454,90 +532,94 @@ ErrorCode ESP32SPI::SetConfig(SPI::Configuration config)
   {
     return ErrorCode::STATE_ERR;
   }
-  if (busy_.IsSet())
+  if (!Acquire())
   {
     return ErrorCode::BUSY;
   }
 
+  ErrorCode ec = ErrorCode::OK;
   if (config.prescaler == Prescaler::UNKNOWN)
   {
-    return ErrorCode::ARG_ERR;
+    ec = ErrorCode::ARG_ERR;
   }
-  if (config.double_buffer &&
-      ((dbuf_rx_block_size_ == 0U) || (dbuf_tx_block_size_ == 0U)))
+  else if (static_cast<uint8_t>(config.prescaler) >
+           static_cast<uint8_t>(GetMaxPrescaler()))
   {
-    return ErrorCode::ARG_ERR;
+    ec = ErrorCode::NOT_SUPPORT;
+  }
+  else
+  {
+    ec = ValidateConfig(config);
+    if ((ec == ErrorCode::OK) && dma_requested_ && config.double_buffer)
+    {
+      const size_t rx_total =
+          IsDoubleBuffer() ? (GetRxBuffer(false).size_ * 2U) : GetRxBuffer(false).size_;
+      const size_t tx_total =
+          IsDoubleBuffer() ? (GetTxBuffer(false).size_ * 2U) : GetTxBuffer(false).size_;
+      const RawData rx_slot{GetRxBuffer(false).addr_, rx_total / 2U};
+      const RawData tx_slot{GetTxBuffer(false).addr_, tx_total / 2U};
+      if (!IsDmaBufferAligned(rx_slot, dma_cache_align_) ||
+          !IsDmaBufferAligned(tx_slot, dma_cache_align_))
+      {
+        ec = ErrorCode::SIZE_ERR;
+      }
+    }
+  }
+
+  if (ec != ErrorCode::OK)
+  {
+    Release();
+    return ec;
   }
 
   const uint32_t div = PrescalerToDiv(config.prescaler);
   if ((div == 0) || (source_clock_hz_ == 0))
   {
+    Release();
     return ErrorCode::ARG_ERR;
   }
 
   const uint32_t target_hz = source_clock_hz_ / div;
   if (target_hz == 0)
   {
+    Release();
     return ErrorCode::ARG_ERR;
   }
-
-  const uint8_t mode = ResolveSpiMode(config.clock_polarity, config.clock_phase);
-  spi_ll_master_set_mode(hw_, mode);
 
   const int applied_hz = spi_ll_master_set_clock(hw_, static_cast<int>(source_clock_hz_),
                                                  static_cast<int>(target_hz), 128);
   if (applied_hz <= 0)
   {
+    Release();
     return ErrorCode::INIT_ERR;
   }
 
-  spi_ll_apply_config(hw_);
+  const uint8_t mode = ResolveSpiMode(config.clock_polarity, config.clock_phase);
+  spi_ll_master_set_mode(hw_, mode);
+  if (!ApplySpiConfigBounded(hw_))
+  {
+    initialized_ = false;
+    Release();
+    return ErrorCode::TIMEOUT;
+  }
+  applied_clock_hz_ = static_cast<uint32_t>(applied_hz);
   GetConfig() = config;
-  dbuf_enabled_ = config.double_buffer;
-  dbuf_active_block_ = 0U;
 
+  Release();
   return ErrorCode::OK;
-}
-
-bool ESP32SPI::UseLocalDoubleBuffer() const
-{
-  return dbuf_enabled_ && (dbuf_rx_block_size_ > 0U) && (dbuf_tx_block_size_ > 0U);
-}
-
-RawData ESP32SPI::GetRxBuffer()
-{
-  if (UseLocalDoubleBuffer())
-  {
-    auto* base = static_cast<uint8_t*>(dma_rx_raw_.addr_);
-    return {base + static_cast<size_t>(dbuf_active_block_) * dbuf_rx_block_size_,
-            dbuf_rx_block_size_};
-  }
-  return dma_rx_raw_;
-}
-
-RawData ESP32SPI::GetTxBuffer()
-{
-  if (UseLocalDoubleBuffer())
-  {
-    auto* base = static_cast<uint8_t*>(dma_tx_raw_.addr_);
-    return {base + static_cast<size_t>(dbuf_active_block_) * dbuf_tx_block_size_,
-            dbuf_tx_block_size_};
-  }
-  return dma_tx_raw_;
-}
-
-void ESP32SPI::SwitchBufferLocal()
-{
-  if (UseLocalDoubleBuffer())
-  {
-    dbuf_active_block_ ^= 1U;
-  }
 }
 
 bool ESP32SPI::CanUseDma(size_t size) const
 {
-  return dma_requested_ && dma_enabled_ && (dma_ctx_ != nullptr) &&
-         (size > dma_enable_min_size_) && (size <= dma_max_transfer_bytes_);
+#if SOC_GDMA_SUPPORTED
+  const bool above_threshold = (size > dma_enable_min_size_);
+#else
+  // Classic ESP32 / ESP32-S2 bind SPI_DMA permanently when DMA is enabled;
+  // mixing CPU buffer writes (W0..W15) desynchronizes the SPI_DMA FIFO.
+  const bool above_threshold = (size > 0U);
+#endif
+  return dma_requested_ && dma_enabled_ && (dma_ctx_ != nullptr) && above_threshold &&
+         (size <= dma_max_transfer_bytes_);
 }
 
 ErrorCode ESP32SPI::EnsureReadyAndAcquire()
@@ -553,24 +635,36 @@ ErrorCode ESP32SPI::EnsureReadyAndAcquire()
   return ErrorCode::OK;
 }
 
-ErrorCode ESP32SPI::FinalizeSyncResult(OperationRW& op, bool in_isr, ErrorCode ec)
+ErrorCode ESP32SPI::FinalizeSyncResult(Callback callback, bool in_isr, ErrorCode ec)
 {
-  if (op.type != OperationRW::OperationType::BLOCK)
-  {
-    op.UpdateStatus(in_isr, ec);
-  }
-  return ec;
+  callback.Run(in_isr, ec);
+  return ErrorCode::OK;
 }
 
-ErrorCode ESP32SPI::CompleteZeroSize(OperationRW& op, bool in_isr)
-{
-  return FinalizeSyncResult(op, in_isr, ErrorCode::OK);
-}
-
-ErrorCode ESP32SPI::ReturnAsyncStartResult(ErrorCode ec, bool started)
+ErrorCode ESP32SPI::ReturnAsyncStartResult(ErrorCode ec, bool started, bool dma_active)
 {
   if (!started)
   {
+    if (dma_active)
+    {
+      if (auto* ctx = ToDmaCtx(dma_ctx_))
+      {
+#if SOC_GDMA_SUPPORTED
+        (void)gdma_stop(ctx->rx_dma_chan);
+        (void)gdma_stop(ctx->tx_dma_chan);
+#endif
+        (void)DmaReset(ctx->rx_dma_chan);
+        (void)DmaReset(ctx->tx_dma_chan);
+#if CONFIG_IDF_TARGET_ESP32
+        if (dma_enabled_)
+        {
+          spicommon_dmaworkaround_idle(ctx->tx_dma_chan.chan_id);
+        }
+#endif
+      }
+    }
+    spi_ll_disable_int(hw_);
+    spi_ll_clear_int_stat(hw_);
     Release();
   }
   return ec;
@@ -597,10 +691,11 @@ void ESP32SPI::ConfigureTransferRegisters(size_t size)
 }
 
 ErrorCode ESP32SPI::StartAsyncTransfer(const uint8_t* tx, uint8_t* rx, size_t size,
-                                       bool enable_rx, RawData read_back, bool mem_read,
-                                       OperationRW& op, bool& started)
+                                       bool enable_rx, RawData read_back,
+                                       Callback callback, bool& started, bool& dma_active)
 {
   started = false;
+  dma_active = false;
 
   if (!CanUseDma(size))
   {
@@ -617,11 +712,20 @@ ErrorCode ESP32SPI::StartAsyncTransfer(const uint8_t* tx, uint8_t* rx, size_t si
     return ErrorCode::INIT_ERR;
   }
 
+  dma_active = true;
+#if CONFIG_IDF_TARGET_ESP32
+  // Mark channel active before touching shared Classic ESP32 SPI_DMA registers so
+  // a concurrent controller reset defers until this channel becomes idle.
+  spicommon_dmaworkaround_transfer_active(ctx->tx_dma_chan.chan_id);
+#endif
+
   const bool rx_enabled = enable_rx && (rx != nullptr);
   ConfigureTransferRegisters(size);
 
-#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE || SOC_PSRAM_DMA_CAPABLE
-  if (!CacheSyncDmaBuffer(tx, size, true))
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+  if (!CacheSyncDmaBuffer(tx, size,
+                          ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED,
+                          dma_cache_align_))
   {
     return ErrorCode::FAILED;
   }
@@ -629,6 +733,16 @@ ErrorCode ESP32SPI::StartAsyncTransfer(const uint8_t* tx, uint8_t* rx, size_t si
 
   if (enable_rx && (rx != nullptr))
   {
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+    // Flush dirty cache lines and invalidate before RX DMA so cache eviction
+    // cannot overwrite DMA-written SRAM.
+    if (!CacheSyncDmaBuffer(
+            rx, size, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE,
+            dma_cache_align_))
+    {
+      return ErrorCode::FAILED;
+    }
+#endif
     spicommon_dma_desc_setup_link(ctx->dmadesc_rx, rx, static_cast<int>(size), true);
     if (DmaReset(ctx->rx_dma_chan) != ESP_OK)
     {
@@ -660,19 +774,9 @@ ErrorCode ESP32SPI::StartAsyncTransfer(const uint8_t* tx, uint8_t* rx, size_t si
     return ErrorCode::INIT_ERR;
   }
 
-#if CONFIG_IDF_TARGET_ESP32
-  spicommon_dmaworkaround_transfer_active(ctx->tx_dma_chan.chan_id);
-#endif
-
-  rw_op_ = op;
+  completion_ = callback;
   read_back_ = read_back;
-  mem_read_ = mem_read;
-  async_dma_size_ = size;
-  async_dma_rx_enabled_ = rx_enabled;
-  if (op.type == OperationRW::OperationType::BLOCK)
-  {
-    block_wait_.Start(*op.data.sem_info.sem);
-  }
+  async_rx_ = {rx, rx_enabled ? size : 0U};
   started = true;
 
   // On ESP32 classic, enable data lines only after DMA descriptors/channels are
@@ -680,44 +784,114 @@ ErrorCode ESP32SPI::StartAsyncTransfer(const uint8_t* tx, uint8_t* rx, size_t si
   spi_ll_enable_mosi(hw_, 1);
   spi_ll_enable_miso(hw_, rx_enabled ? 1 : 0);
   spi_ll_clear_int_stat(hw_);
+  if (!ApplySpiConfigBounded(hw_))
+  {
+    started = false;
+    completion_ = {};
+    read_back_ = {nullptr, 0};
+    async_rx_ = {};
+    initialized_ = false;
+    return ErrorCode::TIMEOUT;
+  }
   spi_ll_enable_int(hw_);
-  async_running_ = true;
-  spi_ll_apply_config(hw_);
+  (void)async_running_.TestAndSet();
   spi_ll_user_start(hw_);
 
-  op.MarkAsRunning();
-  if (op.type == OperationRW::OperationType::BLOCK)
+  return ErrorCode::OK;
+}
+
+bool ESP32SPI::StartNextItChunk()
+{
+  const size_t chunk = std::min(it_total_ - it_offset_, MAX_POLLING_TRANSFER_BYTES);
+  it_chunk_ = chunk;
+  const uint8_t* tx_chunk = (it_tx_ptr_ != nullptr) ? (it_tx_ptr_ + it_offset_) : nullptr;
+
+  ConfigureTransferRegisters(chunk);
+  spi_ll_enable_mosi(hw_, 1);
+  spi_ll_enable_miso(hw_, it_enable_rx_ ? 1 : 0);
+  WritePaddedBuffer(hw_, tx_chunk, chunk);
+  spi_ll_clear_int_stat(hw_);
+  if (!ApplySpiConfigBounded(hw_))
   {
-    return block_wait_.Wait(op.data.sem_info.timeout);
+    return false;
+  }
+  spi_ll_enable_int(hw_);
+  spi_ll_user_start(hw_);
+  return true;
+}
+
+ErrorCode ESP32SPI::StartItTransfer(const uint8_t* tx, uint8_t* rx, size_t size,
+                                    bool enable_rx, RawData read_back, Callback callback)
+{
+  spi_ll_disable_int(hw_);
+  spi_ll_clear_int_stat(hw_);
+  ClearDmaEnableBits(hw_);
+
+  const bool rx_enabled = enable_rx && (rx != nullptr);
+  completion_ = callback;
+  read_back_ = read_back;
+  async_rx_ = {rx, rx_enabled ? size : 0U};
+  it_tx_ptr_ = tx;
+  it_rx_ptr_ = rx;
+  it_total_ = size;
+  it_offset_ = 0U;
+  it_chunk_ = 0U;
+  it_enable_rx_ = rx_enabled;
+  it_active_ = true;
+  (void)async_running_.TestAndSet();
+
+  if (!StartNextItChunk())
+  {
+    spi_ll_disable_int(hw_);
+    spi_ll_clear_int_stat(hw_);
+    (void)ResetAndReapplyConfig();
+    completion_ = {};
+    it_active_ = false;
+    it_tx_ptr_ = nullptr;
+    it_rx_ptr_ = nullptr;
+    it_total_ = 0U;
+    it_offset_ = 0U;
+    it_chunk_ = 0U;
+    it_enable_rx_ = false;
+    async_rx_ = {};
+    read_back_ = {nullptr, 0};
+    async_running_.Clear();
+    Release();
+    return ErrorCode::TIMEOUT;
   }
   return ErrorCode::OK;
 }
 
 ErrorCode ESP32SPI::ExecuteChunk(const uint8_t* tx, uint8_t* rx, size_t size,
-                                 bool enable_rx)
+                                 bool enable_rx, bool in_isr)
 {
   if ((size == 0U) || (size > MAX_POLLING_TRANSFER_BYTES))
   {
     return ErrorCode::SIZE_ERR;
   }
 
-  static constexpr std::array<uint8_t, MAX_POLLING_TRANSFER_BYTES> ZERO = {};
-  const uint8_t* tx_data = (tx != nullptr) ? tx : ZERO.data();
-
+  ClearDmaEnableBits(hw_);
   ConfigureTransferRegisters(size);
   spi_ll_enable_mosi(hw_, 1);
   spi_ll_enable_miso(hw_, enable_rx ? 1 : 0);
-  spi_ll_write_buffer(hw_, tx_data, size * 8U);
+  WritePaddedBuffer(hw_, tx, size);
   spi_ll_clear_int_stat(hw_);
-  spi_ll_apply_config(hw_);
+  if (!ApplySpiConfigBounded(hw_))
+  {
+    (void)ResetAndReapplyConfig();
+    return ErrorCode::TIMEOUT;
+  }
   spi_ll_user_start(hw_);
 
-  const uint64_t timeout_us = CalcPollingTimeoutUs(size, GetBusSpeed());
+  const uint32_t active_hz =
+      (applied_clock_hz_ != 0U) ? applied_clock_hz_ : GetBusSpeed();
+  const uint64_t timeout_us = CalcPollingTimeoutUs(size, active_hz, in_isr);
   const uint64_t start_us = GetNowUs();
   while (!spi_ll_usr_is_done(hw_))
   {
     if ((GetNowUs() - start_us) > timeout_us)
     {
+      (void)ResetAndReapplyConfig();
       return ErrorCode::TIMEOUT;
     }
   }
@@ -730,8 +904,50 @@ ErrorCode ESP32SPI::ExecuteChunk(const uint8_t* tx, uint8_t* rx, size_t size,
   return ErrorCode::OK;
 }
 
+bool ESP32SPI::ResetAndReapplyConfig()
+{
+  // Stop hardware before releasing ownership so CS never deasserts mid-shift.
+  spi_ll_disable_int(hw_);
+  if (auto* ctx = ToDmaCtx(dma_ctx_))
+  {
+#if SOC_GDMA_SUPPORTED
+    (void)gdma_stop(ctx->rx_dma_chan);
+    (void)gdma_stop(ctx->tx_dma_chan);
+#endif
+    (void)DmaReset(ctx->rx_dma_chan);
+    (void)DmaReset(ctx->tx_dma_chan);
+  }
+  PERIPH_RCC_ATOMIC()
+  {
+    (void)__DECLARE_RCC_ATOMIC_ENV;
+    spi_ll_reset_register(host_);
+    spi_ll_enable_clock(host_, true);
+  }
+  ConfigureMasterRegisters();
+  const auto config = GetConfig();
+  const uint32_t divider = PrescalerToDiv(config.prescaler);
+  spi_ll_master_set_mode(hw_, ResolveSpiMode(config.clock_polarity, config.clock_phase));
+  if (divider != 0U && source_clock_hz_ != 0U)
+  {
+    const int applied_hz =
+        spi_ll_master_set_clock(hw_, static_cast<int>(source_clock_hz_),
+                                static_cast<int>(source_clock_hz_ / divider), 128);
+    if (applied_hz > 0)
+    {
+      applied_clock_hz_ = static_cast<uint32_t>(applied_hz);
+    }
+  }
+  if (!ApplySpiConfigBounded(hw_))
+  {
+    initialized_ = false;
+    return false;
+  }
+  spi_ll_clear_int_stat(hw_);
+  return true;
+}
+
 ErrorCode ESP32SPI::ExecuteTransfer(const uint8_t* tx, uint8_t* rx, size_t size,
-                                    bool enable_rx)
+                                    bool enable_rx, bool in_isr)
 {
   size_t offset = 0U;
   while (offset < size)
@@ -741,7 +957,7 @@ ErrorCode ESP32SPI::ExecuteTransfer(const uint8_t* tx, uint8_t* rx, size_t size,
     const uint8_t* tx_chunk = (tx != nullptr) ? (tx + offset) : nullptr;
     uint8_t* rx_chunk = (enable_rx && (rx != nullptr)) ? (rx + offset) : nullptr;
 
-    const ErrorCode ec = ExecuteChunk(tx_chunk, rx_chunk, chunk, enable_rx);
+    const ErrorCode ec = ExecuteChunk(tx_chunk, rx_chunk, chunk, enable_rx, in_isr);
     if (ec != ErrorCode::OK)
     {
       return ec;
@@ -753,12 +969,16 @@ ErrorCode ESP32SPI::ExecuteTransfer(const uint8_t* tx, uint8_t* rx, size_t size,
 }
 
 ErrorCode ESP32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
-                                 OperationRW& op, bool in_isr)
+                                 Callback callback, bool in_isr)
 {
+  if ((read_data.size_ && !read_data.addr_) || (write_data.size_ && !write_data.addr_))
+  {
+    return ErrorCode::ARG_ERR;
+  }
   const size_t need = std::max(read_data.size_, write_data.size_);
   if (need == 0U)
   {
-    return CompleteZeroSize(op, in_isr);
+    return FinalizeSyncResult(callback, in_isr, ErrorCode::OK);
   }
 
   const ErrorCode lock_ec = EnsureReadyAndAcquire();
@@ -769,11 +989,14 @@ ErrorCode ESP32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
 
   RawData rx = GetRxBuffer();
   RawData tx = GetTxBuffer();
-  ASSERT(rx.size_ >= need);
-  ASSERT(tx.size_ >= need);
+  if (rx.size_ < need || tx.size_ < need)
+  {
+    Release();
+    return ErrorCode::SIZE_ERR;
+  }
 
   auto* tx_ptr = static_cast<uint8_t*>(tx.addr_);
-  if (write_data.size_ > 0U)
+  if (write_data.size_ > 0U && write_data.addr_ != tx_ptr)
   {
     Memory::FastCopy(tx_ptr, write_data.addr_, write_data.size_);
   }
@@ -785,116 +1008,49 @@ ErrorCode ESP32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
   if (CanUseDma(need))
   {
     bool started = false;
-    const ErrorCode ec = StartAsyncTransfer(tx_ptr, static_cast<uint8_t*>(rx.addr_), need,
-                                            true, read_data, false, op, started);
-    return ReturnAsyncStartResult(ec, started);
+    bool dma_active = false;
+    const ErrorCode ec =
+        StartAsyncTransfer(tx_ptr, static_cast<uint8_t*>(rx.addr_), need, true, read_data,
+                           callback, started, dma_active);
+    return ReturnAsyncStartResult(ec, started, dma_active);
+  }
+#if !SOC_GDMA_SUPPORTED
+  if (dma_enabled_)
+  {
+    Release();
+    return (need > dma_max_transfer_bytes_) ? ErrorCode::SIZE_ERR : ErrorCode::INIT_ERR;
+  }
+#endif
+  if (need > dma_enable_min_size_)
+  {
+    if (intr_installed_)
+    {
+      return StartItTransfer(tx_ptr, static_cast<uint8_t*>(rx.addr_), need, true,
+                             read_data, callback);
+    }
+    Release();
+    return ErrorCode::NOT_SUPPORT;
   }
 
   const ErrorCode ec =
-      ExecuteTransfer(tx_ptr, static_cast<uint8_t*>(rx.addr_), need, true);
+      ExecuteTransfer(tx_ptr, static_cast<uint8_t*>(rx.addr_), need, true, in_isr);
   if (ec == ErrorCode::OK)
   {
-    if (read_data.size_ > 0U)
+    if (read_data.size_ > 0U && read_data.addr_ != rx.addr_)
     {
       Memory::FastCopy(read_data.addr_, rx.addr_, read_data.size_);
     }
-    SwitchBufferLocal();
   }
 
   Release();
-  return FinalizeSyncResult(op, in_isr, ec);
+  return FinalizeSyncResult(callback, in_isr, ec);
 }
 
-ErrorCode ESP32SPI::MemRead(uint16_t reg, RawData read_data, OperationRW& op, bool in_isr)
-{
-  if (read_data.size_ == 0U)
-  {
-    return CompleteZeroSize(op, in_isr);
-  }
-
-  const ErrorCode lock_ec = EnsureReadyAndAcquire();
-  if (lock_ec != ErrorCode::OK)
-  {
-    return lock_ec;
-  }
-
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
-  const size_t total = read_data.size_ + 1U;
-
-  ASSERT(rx.size_ >= total);
-  ASSERT(tx.size_ >= total);
-
-  auto* tx_ptr = static_cast<uint8_t*>(tx.addr_);
-  tx_ptr[0] = static_cast<uint8_t>(reg | 0x80U);
-  Memory::FastSet(tx_ptr + 1, 0x00, read_data.size_);
-
-  if (CanUseDma(total))
-  {
-    bool started = false;
-    const ErrorCode ec = StartAsyncTransfer(tx_ptr, static_cast<uint8_t*>(rx.addr_),
-                                            total, true, read_data, true, op, started);
-    return ReturnAsyncStartResult(ec, started);
-  }
-
-  const ErrorCode ec =
-      ExecuteTransfer(tx_ptr, static_cast<uint8_t*>(rx.addr_), total, true);
-  if (ec == ErrorCode::OK)
-  {
-    auto* rx_ptr = static_cast<uint8_t*>(rx.addr_);
-    Memory::FastCopy(read_data.addr_, rx_ptr + 1, read_data.size_);
-    SwitchBufferLocal();
-  }
-
-  Release();
-  return FinalizeSyncResult(op, in_isr, ec);
-}
-
-ErrorCode ESP32SPI::MemWrite(uint16_t reg, ConstRawData write_data, OperationRW& op,
-                             bool in_isr)
-{
-  if (write_data.size_ == 0U)
-  {
-    return CompleteZeroSize(op, in_isr);
-  }
-
-  const ErrorCode lock_ec = EnsureReadyAndAcquire();
-  if (lock_ec != ErrorCode::OK)
-  {
-    return lock_ec;
-  }
-
-  RawData tx = GetTxBuffer();
-  const size_t total = write_data.size_ + 1U;
-  ASSERT(tx.size_ >= total);
-
-  auto* tx_ptr = static_cast<uint8_t*>(tx.addr_);
-  tx_ptr[0] = static_cast<uint8_t>(reg & 0x7FU);
-  Memory::FastCopy(tx_ptr + 1, write_data.addr_, write_data.size_);
-
-  if (CanUseDma(total))
-  {
-    bool started = false;
-    const ErrorCode ec = StartAsyncTransfer(tx_ptr, nullptr, total, false, {nullptr, 0},
-                                            false, op, started);
-    return ReturnAsyncStartResult(ec, started);
-  }
-
-  const ErrorCode ec = ExecuteTransfer(tx_ptr, nullptr, total, false);
-  if (ec == ErrorCode::OK)
-  {
-    SwitchBufferLocal();
-  }
-
-  Release();
-  return FinalizeSyncResult(op, in_isr, ec);
-}
-
-ErrorCode ESP32SPI::Transfer(size_t size, OperationRW& op, bool in_isr)
+ErrorCode ESP32SPI::Transfer(bool second, size_t size, Callback callback, bool in_isr)
 {
   if (size == 0U)
   {
-    return CompleteZeroSize(op, in_isr);
+    return FinalizeSyncResult(callback, in_isr, ErrorCode::OK);
   }
 
   const ErrorCode lock_ec = EnsureReadyAndAcquire();
@@ -903,33 +1059,59 @@ ErrorCode ESP32SPI::Transfer(size_t size, OperationRW& op, bool in_isr)
     return lock_ec;
   }
 
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
-  ASSERT(rx.size_ >= size);
-  ASSERT(tx.size_ >= size);
+  RawData rx = GetRxBuffer(second);
+  RawData tx = GetTxBuffer(second);
+  if (rx.size_ < size || tx.size_ < size)
+  {
+    Release();
+    return ErrorCode::SIZE_ERR;
+  }
 
   if (CanUseDma(size))
   {
     bool started = false;
+    bool dma_active = false;
     const ErrorCode ec = StartAsyncTransfer(static_cast<const uint8_t*>(tx.addr_),
                                             static_cast<uint8_t*>(rx.addr_), size, true,
-                                            {nullptr, 0}, false, op, started);
-    return ReturnAsyncStartResult(ec, started);
+                                            {nullptr, 0}, callback, started, dma_active);
+    return ReturnAsyncStartResult(ec, started, dma_active);
+  }
+#if !SOC_GDMA_SUPPORTED
+  if (dma_enabled_)
+  {
+    Release();
+    return (size > dma_max_transfer_bytes_) ? ErrorCode::SIZE_ERR : ErrorCode::INIT_ERR;
+  }
+#endif
+  if (size > dma_enable_min_size_)
+  {
+    if (intr_installed_)
+    {
+      return StartItTransfer(static_cast<const uint8_t*>(tx.addr_),
+                             static_cast<uint8_t*>(rx.addr_), size, true, {nullptr, 0},
+                             callback);
+    }
+    Release();
+    return ErrorCode::NOT_SUPPORT;
   }
 
-  const ErrorCode ec = ExecuteTransfer(static_cast<const uint8_t*>(tx.addr_),
-                                       static_cast<uint8_t*>(rx.addr_), size, true);
-  if (ec == ErrorCode::OK)
-  {
-    SwitchBufferLocal();
-  }
+  const ErrorCode ec =
+      ExecuteTransfer(static_cast<const uint8_t*>(tx.addr_),
+                      static_cast<uint8_t*>(rx.addr_), size, true, in_isr);
 
   Release();
-  return FinalizeSyncResult(op, in_isr, ec);
+  return FinalizeSyncResult(callback, in_isr, ec);
 }
 
 uint32_t ESP32SPI::GetMaxBusSpeed() const { return source_clock_hz_; }
 
-SPI::Prescaler ESP32SPI::GetMaxPrescaler() const { return Prescaler::DIV_65536; }
+SPI::Prescaler ESP32SPI::GetMaxPrescaler() const
+{
+#if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S2
+  return Prescaler::DIV_65536;
+#else
+  return Prescaler::DIV_1024;
+#endif
+}
 
 }  // namespace LibXR

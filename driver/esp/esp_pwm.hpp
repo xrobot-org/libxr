@@ -16,7 +16,8 @@ class ESP32PWM : public PWM
   /** @brief Construct a PWM channel object. */
   ESP32PWM(int gpio_num, ledc_channel_t channel, ledc_timer_t timer = LEDC_TIMER_0,
            ledc_timer_bit_t resolution = static_cast<ledc_timer_bit_t>(
-               static_cast<uint8_t>(LEDC_TIMER_BIT_MAX) - 1))
+               static_cast<uint8_t>(LEDC_TIMER_BIT_MAX) - 1),
+           Polarity polarity = Polarity::ACTIVE_HIGH)
       : gpio_num_(gpio_num),
         channel_(channel),
         timer_(timer),
@@ -34,6 +35,7 @@ class ESP32PWM : public PWM
     channel_conf.timer_sel = timer_;
     channel_conf.duty = 0;
     channel_conf.hpoint = 0;
+    channel_conf.flags.output_invert = (polarity == Polarity::ACTIVE_LOW) ? 1U : 0U;
 
     const esp_err_t err = ledc_channel_config(&channel_conf);
     if (err != ESP_OK)

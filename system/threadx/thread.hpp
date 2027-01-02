@@ -1,5 +1,9 @@
 #pragma once
 
+#include <algorithm>
+#include <limits>
+
+#include "libxr_assert.hpp"
 #include "libxr_system.hpp"
 #include "libxr_time.hpp"
 #include "tx_api.h"
@@ -33,7 +37,7 @@ class Thread
    * @brief  默认构造函数，初始化空线程
    *         Default constructor initializing an empty thread
    */
-  Thread() : thread_handle_(nullptr) {};
+  constexpr Thread() noexcept = default;
 
   /**
    * @brief  通过 ThreadX 线程句柄创建线程对象
@@ -79,13 +83,24 @@ class Thread
       ArgType arg_;
     };
 
+    constexpr size_t WORD_BYTES = sizeof(ULONG);
+    constexpr size_t MAX_RAW_BYTES =
+        std::min<size_t>(std::numeric_limits<size_t>::max(),
+                         static_cast<size_t>(std::numeric_limits<ULONG>::max()));
+    constexpr size_t MAX_ALIGNED_BYTES = MAX_RAW_BYTES - (MAX_RAW_BYTES % WORD_BYTES);
+    REQUIRE(stack_depth > 0U && stack_depth <= MAX_ALIGNED_BYTES);
+
+    const size_t stack_words = (stack_depth + WORD_BYTES - 1U) / WORD_BYTES;
+    const ULONG aligned_stack_bytes = static_cast<ULONG>(stack_words * WORD_BYTES);
+    REQUIRE(aligned_stack_bytes >= TX_MINIMUM_STACK);
+
     auto* block = new ThreadBlock(function, arg);
-    auto stack_buffer = new ULONG[stack_depth / sizeof(ULONG)];
+    auto stack_buffer = new ULONG[stack_words];
     thread_handle_ = new TX_THREAD;
 
     UINT status = tx_thread_create(
         thread_handle_, const_cast<char*>(name), ThreadBlock::Port, ULONG(block),
-        stack_buffer, stack_depth, static_cast<UINT>(priority),
+        stack_buffer, aligned_stack_bytes, static_cast<UINT>(priority),
         static_cast<UINT>(priority), TX_NO_TIME_SLICE, TX_AUTO_START);
     REQUIRE(status == TX_SUCCESS);
   }
@@ -121,9 +136,11 @@ class Thread
    * @pre 用 GetTime 初始化计划时间；目标位于当前时间前后 2^31 毫秒以内。
    *      Initialize the schedule with GetTime. The target must be less than 2^31
    *      milliseconds before or after now for unambiguous modular ordering.
-   * @note 保留计划唤醒时间；错过期限时不休眠，下一次仍按原周期推进。
+   * @note 保留计划唤醒时间；错过期限时不休眠，下一次仍按原周期推进。跨平台可移植代码
+   *       仍应仅传入过去唤醒时间戳（与 FreeRTOS/Linux/裸机契约一致）。
    *       Keep the scheduled wake time; overdue calls do not sleep and retain the
-   * cadence.
+   *       cadence. Portable code should still pass only past wakeup timestamps
+   *       (matching FreeRTOS/Linux/bare-metal).
    */
   static void SleepUntil(MillisecondTimestamp& last_wakeup_time, uint32_t time_to_sleep);
 
@@ -141,6 +158,6 @@ class Thread
   operator TX_THREAD*() { return thread_handle_; }
 
  private:
-  libxr_thread_handle thread_handle_;
+  libxr_thread_handle thread_handle_{};
 };
 }  // namespace LibXR

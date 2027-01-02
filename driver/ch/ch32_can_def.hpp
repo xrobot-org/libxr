@@ -3,7 +3,6 @@
 #include <cstdint>
 
 #include "ch32_can_caps.hpp"
-#include "libxr.hpp"
 
 /**
  * @brief CH32 CAN 实例编号 / CH32 CAN instance identifier

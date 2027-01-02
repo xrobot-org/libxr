@@ -12,6 +12,7 @@
 #endif
 
 #include "can.hpp"
+#include "serialized_service.hpp"
 #include "slot_pool.hpp"
 
 typedef enum
@@ -31,12 +32,21 @@ typedef enum
 
 static_assert(STM32_CAN_NUMBER >= 1, "No CAN instance detected for this MCU");
 
+/// 按外设基址映射 CAN 实例 ID，未匹配返回 `STM32_CAN_ID_ERROR` /
+/// Map CAN instance ID by peripheral base address; returns `STM32_CAN_ID_ERROR` if
+/// unmatched.
 stm32_can_id_t STM32_CAN_GetID(CAN_TypeDef* addr);  // NOLINT
 
 namespace LibXR
 {
 /**
  * @brief STM32 CAN 驱动实现 / STM32 CAN driver implementation
+ * @note 若同一 CAN 实例的多条中断向量（RX0/RX1/TX/SCE）都会进入 HAL 错误/接收回调，
+ *       CubeMX/NVIC 配置须为它们分配相同抢占优先级，防止互相嵌套并发修改 `ErrorCode`
+ *       或重入同一订阅者回调。
+ *       When multiple IRQ vectors of the same CAN instance (RX0/RX1/TX/SCE) invoke HAL
+ *       error or RX callbacks, assign them the same NVIC preemption priority so they
+ * cannot nest concurrently over `hcan_->ErrorCode` or reenter subscriber callbacks.
  */
 class STM32CAN : public CAN
 {
@@ -79,29 +89,37 @@ class STM32CAN : public CAN
 
   /**
    * @brief 处理错误中断 / Handle error interrupt
-   *
+   * @note 由 `HAL_CAN_ErrorCallback` 触发；在 STM32 bxCAN HAL 中既可能运行于错误中断
+   *       （SCE），也可能因 TX 邮箱错误运行于发送中断上下文中。
+   *       Triggered from `HAL_CAN_ErrorCallback`; in STM32 bxCAN HAL this may execute in
+   *       either the error (SCE) IRQ or a TX IRQ mailbox-error path.
    */
   void ProcessErrorInterrupt();
 
-  CAN_HandleTypeDef* hcan_;
+  CAN_HandleTypeDef* hcan_;  ///< STM32 HAL CAN 句柄 / STM32 HAL CAN handle.
 
-  stm32_can_id_t id_;
-  uint32_t fifo_;
-  static STM32CAN* map[STM32_CAN_NUMBER];  // NOLINT
+  stm32_can_id_t id_;                      ///< CAN 实例 ID / CAN instance ID.
+  uint32_t fifo_;                          ///< 接收 FIFO 编号 / RX FIFO index.
+  static STM32CAN* map[STM32_CAN_NUMBER];  ///< 按实例 ID 索引的驱动映射表 / Driver map
+                                           ///< indexed by CAN ID. NOLINT
 
+  /// 接收缓冲区（HAL 头 + Classic CAN 数据包） / Receive buffer (HAL header + classic
+  /// packet).
   struct
   {
-    CAN_RxHeaderTypeDef header;
-    ClassicPack pack;
+    CAN_RxHeaderTypeDef header;  ///< HAL CAN 接收帧头 / HAL CAN RX frame header.
+    ClassicPack pack;            ///< Classic CAN 数据包 / Classic CAN packet.
   } rx_buff_;
 
+  /// 发送缓冲区（HAL 头 + Classic CAN 数据包） / Transmit buffer (HAL header + classic
+  /// packet).
   struct
   {
-    CAN_TxHeaderTypeDef header;
-    ClassicPack pack;
+    CAN_TxHeaderTypeDef header;  ///< HAL CAN 发送帧头 / HAL CAN TX frame header.
+    ClassicPack pack;            ///< Classic CAN 数据包 / Classic CAN packet.
   } tx_buff_;
 
-  uint32_t txMailbox;
+  uint32_t txMailbox;  ///< 最近提交的 HAL 发送邮箱号 / Last submitted HAL TX mailbox.
 
   /// 发送槽池 / TX slot pool.
   SlotPool<ClassicPack> tx_queue_;
@@ -110,12 +128,20 @@ class STM32CAN : public CAN
   /// 待重试帧 / Pending retry frame.
   ClassicPack tx_retry_pack_{};
 
-  std::atomic<uint32_t> tx_lock_{0};
-  std::atomic<uint32_t> tx_pend_{0};
+  SerializedService tx_service_;  ///< 发送服务串行化调度器 / TX service serializer.
 
+  /**
+   * @brief 由 ClassicPack 构造 HAL 发送帧头 / Build HAL TX header from a `ClassicPack`.
+   * @param p Classic CAN 帧结构 / Source `ClassicPack`.
+   * @param h 输出 HAL 发送帧头 / Output HAL TX header.
+   */
   static inline void BuildTxHeader(const ClassicPack& p, CAN_TxHeaderTypeDef& h);
 
-  void TxService();
+  /**
+   * @brief 从发送队列提取待发帧并提交到 HAL 邮箱 / Drain TX queue into HAL TX mailbox.
+   * @param in_isr 是否处于中断上下文 / True if invoked from an ISR.
+   */
+  void TxService(bool in_isr = false);
 };
 }  // namespace LibXR
 

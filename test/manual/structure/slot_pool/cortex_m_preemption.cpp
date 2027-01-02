@@ -1,40 +1,46 @@
-// Cortex-M SlotPool/MPMC preemption harness compiled with arm-none-eabi-g++ and
+// Cortex-M SlotPool preemption harness compiled with arm-none-eabi-g++ and
 // driven by run_slot_pool_preemption.py under Unicorn.
 //
 // 低优先级上下文停在 SlotPool 每个操作（Acquire、写入、Publish、Take、读取、
 // Release）的中间点，或停在 Put/Get 的 FastCopy 边界时，高优先级上下文的
 // Put/Get 必须不被挡住：有空闲/就绪槽一定成功，FULL/EMPTY 只反映那一刻的
-// 真实状态。同一场景下 MPMC（origin/dev，无临界区）会返回假 FULL/EMPTY，
-// 作为对照。
+// 真实状态。
 //
 // While the low-priority context stops at an intermediate point of every
 // SlotPool operation (Acquire, writing, Publish, Take, reading, Release) or at
 // the FastCopy boundary inside Put/Get, a Put/Get from the high-priority
 // context must never be blocked: it succeeds whenever a free/ready slot exists,
-// and FULL/EMPTY reflect the true state at that moment. The same scenario on
-// the MPMC queue (origin/dev, no critical section) returns false FULL/EMPTY and
-// serves as the comparison.
+// and FULL/EMPTY reflect the true state at that moment.
 
 #include <cstddef>
 #include <cstdint>
 #include <new>
 
 #include "libxr_mem.hpp"
-#include "mpmc_queue_base.hpp"
 #include "slot_pool.hpp"
 
-alignas(16) static unsigned char arena[2048];
+alignas(64) static unsigned char arena[2048];
 static size_t arena_used;
+void* operator new(size_t size, std::align_val_t alignment)
+{
+  const auto align = static_cast<size_t>(alignment);
+  const auto base = reinterpret_cast<uintptr_t>(arena);
+  const uintptr_t aligned = (base + arena_used + align - 1U) & ~(align - 1U);
+  arena_used = static_cast<size_t>(aligned - base) + size;
+  return reinterpret_cast<void*>(aligned);
+}
+void operator delete(void*) noexcept {}
+void operator delete(void*, size_t) noexcept {}
+void operator delete(void*, std::align_val_t) noexcept {}
+void operator delete(void*, size_t, std::align_val_t) noexcept {}
 void* operator new[](size_t size, std::align_val_t alignment)
 {
-  auto align = static_cast<size_t>(alignment);
-  arena_used = (arena_used + align - 1) & ~(align - 1);
-  void* p = arena + arena_used;
-  arena_used += size;
-  return p;
+  return ::operator new(size, alignment);
 }
 void operator delete[](void*) noexcept {}
+void operator delete[](void*, size_t) noexcept {}
 void operator delete[](void*, std::align_val_t) noexcept {}
+void operator delete[](void*, size_t, std::align_val_t) noexcept {}
 extern "C" void* memset(void* ptr, int value, size_t length)
 {
   auto* bytes = static_cast<unsigned char*>(ptr);
@@ -48,6 +54,10 @@ extern "C" void libxr_fatal_error(const char*, uint32_t, bool)
   while (true)
   {
   }
+}
+extern "C" void libxr_fatal_error_and_print(const char* file, uint32_t line, bool in_isr)
+{
+  libxr_fatal_error(file, line, in_isr);
 }
 
 // A separate out-of-line byte copy exposes the writing/reading boundary of
@@ -72,14 +82,25 @@ class WrapSlotPool : public LibXR::SlotPool<uint32_t>
   {
     publish_seq_.store(value, std::memory_order_relaxed);
   }
+
+  uint32_t ReadingMask() const
+  {
+    uint32_t mask = 0U;
+    for (size_t i = 0; i < slot_count_; ++i)
+    {
+      if ((states_[i].load(std::memory_order_acquire) & 0x3U) == SLOT_READING)
+      {
+        mask |= (uint32_t{1} << i);
+      }
+    }
+    return mask;
+  }
 };
 
-alignas(8) static unsigned char pool_storage[sizeof(WrapSlotPool)];
+alignas(WrapSlotPool) static unsigned char pool_storage[sizeof(WrapSlotPool)];
 static WrapSlotPool* pool;
 static size_t low_index;
-
-alignas(8) static unsigned char queue_storage[sizeof(LibXR::MPMCQueueBase)];
-static LibXR::MPMCQueueBase* queue;
+static size_t ring_writing_slot;
 
 extern "C"
 {
@@ -89,14 +110,9 @@ extern "C"
   volatile uint32_t sp_high_put_value;
   volatile int32_t sp_high_get_status;
   volatile uint32_t sp_high_get_value;
+  volatile uint32_t sp_reading_mask_before_get;
   volatile int32_t sp_drain_status[3];
   volatile uint32_t sp_drain_value[3];
-
-  volatile uint32_t mpmc_low_value;
-  volatile int32_t mpmc_low_status;
-  volatile int32_t mpmc_high_status[5];
-  volatile uint32_t mpmc_high_value;
-  volatile uint32_t mpmc_drain_value[3];
 }
 
 // ---------------------------------------------------------------- SlotPool //
@@ -138,6 +154,22 @@ extern "C" void SpInit2FullWrap()
   low_index = 0;
   pool->Put(1000);
   pool->Put(1001);
+}
+
+extern "C" void SpInit4HalfCycleRing()
+{
+  arena_used = 0;
+  pool = new (pool_storage) WrapSlotPool(4);
+  low_index = 0;
+  ring_writing_slot = 0;
+  pool->PrimePublishSeq(0U);
+  (void)pool->Put(1000U);  // slot 0: X (seq 0)
+  pool->PrimePublishSeq(0x1FFFFFFDU);
+  (void)pool->Put(2000U);  // slot 1: A (seq H - 3)
+  (void)pool->Acquire(ring_writing_slot);
+  uint32_t c_val = 5000U;
+  LibXR::Memory::FastCopy(&pool->At(ring_writing_slot), &c_val, sizeof(c_val));
+  (void)pool->Put(3000U);  // slot 3: B (seq H - 2), publish_seq_ = H - 1
 }
 
 // Low-context steps: park the task between any two of them.
@@ -186,6 +218,7 @@ extern "C" void SpHighPut()
 }
 extern "C" void SpHighGet()
 {
+  sp_reading_mask_before_get = pool->ReadingMask();
   uint32_t value = 0;
   sp_high_get_status = static_cast<int32_t>(pool->Get(value));
   sp_high_get_value = value;
@@ -194,6 +227,24 @@ extern "C" void SpHighGetThenPut()
 {
   SpHighGet();
   SpHighPut();
+}
+extern "C" void SpHighTakeAThenPublishBC()
+{
+  SpHighGet();
+  if (sp_high_get_status == static_cast<int32_t>(LibXR::ErrorCode::OK))
+  {
+    (void)pool->Put(2000U);
+    (void)pool->Put(3000U);
+  }
+}
+extern "C" void SpHighTriggerHalfCycleRing()
+{
+  SpHighGet();
+  if (sp_high_get_status == static_cast<int32_t>(LibXR::ErrorCode::OK))
+  {
+    (void)pool->Put(4000U);            // slot 0 reused (seq H - 1)
+    pool->Publish(ring_writing_slot);  // slot 2: C (seq H)
+  }
 }
 extern "C" void SpHighPutThenDrain3()
 {
@@ -212,67 +263,5 @@ extern "C" void SpHighDrain2()
     uint32_t value = 0;
     sp_drain_status[i] = static_cast<int32_t>(pool->Get(value));
     sp_drain_value[i] = value;
-  }
-}
-
-// ------------------------------------------------------------------- MPMC //
-
-extern "C" void MpmcInit2Full()
-{
-  arena_used = 0;
-  queue = new (queue_storage) LibXR::MPMCQueueBase(sizeof(uint32_t), 2);
-  uint32_t value = 1000;
-  queue->PushBytes(&value);
-  value = 1001;
-  queue->PushBytes(&value);
-}
-
-// Capacity 4 with two published items: an interrupted push claims cell 2, a
-// later push publishes cell 3, and the drain must still see all three items.
-extern "C" void MpmcInit4TwoPublished()
-{
-  arena_used = 0;
-  queue = new (queue_storage) LibXR::MPMCQueueBase(sizeof(uint32_t), 4);
-  uint32_t value = 1000;
-  queue->PushBytes(&value);
-  value = 1001;
-  queue->PushBytes(&value);
-}
-
-extern "C" void MpmcLowPop()
-{
-  uint32_t value = 0;
-  mpmc_low_status = static_cast<int32_t>(queue->PopBytes(&value));
-  mpmc_low_value = value;
-}
-extern "C" void MpmcLowPush()
-{
-  uint32_t value = mpmc_low_value;
-  mpmc_low_status = static_cast<int32_t>(queue->PushBytes(&value));
-}
-extern "C" void MpmcHighPop()
-{
-  uint32_t value = 0;
-  mpmc_high_status[0] = static_cast<int32_t>(queue->PopBytes(&value));
-  mpmc_high_value = value;
-}
-extern "C" void MpmcHighPush()
-{
-  uint32_t value = mpmc_high_value;
-  mpmc_high_status[1] = static_cast<int32_t>(queue->PushBytes(&value));
-}
-extern "C" void MpmcHighPopThenPush()
-{
-  MpmcHighPop();
-  MpmcHighPush();
-}
-extern "C" void MpmcHighPushThenDrain3()
-{
-  MpmcHighPush();
-  for (int i = 0; i < 3; ++i)
-  {
-    uint32_t value = 0;
-    mpmc_high_status[2 + i] = static_cast<int32_t>(queue->PopBytes(&value));
-    mpmc_drain_value[i] = value;
   }
 }

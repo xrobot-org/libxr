@@ -16,9 +16,20 @@
 namespace LibXR
 {
 
+/**
+ * @class ESP32DAC
+ * @brief ESP32 DAC 驱动实现 / ESP32 DAC driver implementation.
+ */
 class ESP32DAC : public DAC
 {
  public:
+  /**
+   * @brief 构造 ESP32DAC 对象并输出初始电压 / Construct ESP32DAC and write an initial
+   *        voltage.
+   * @param channel_id DAC 通道编号 / DAC channel index.
+   * @param init_voltage 初始输出电压（V） / Initial output voltage in volts.
+   * @param reference_voltage 满量程参考电压（V） / Full-scale reference voltage in volts.
+   */
   explicit ESP32DAC(uint8_t channel_id = 0, float init_voltage = 0.0f,
                     float reference_voltage = 3.3f)
       : channel_id_(channel_id), reference_voltage_(reference_voltage)
@@ -30,10 +41,9 @@ class ESP32DAC : public DAC
     }
 
     ready_ = true;
-    dac_ll_power_on(ToChannel(channel_id_));
-    dac_ll_rtc_sync_by_adc(false);
     (void)gpio_config_as_analog(
         static_cast<gpio_num_t>(dac_periph_signal.dac_channel_io_num[channel_id_]));
+    dac_ll_rtc_sync_by_adc(false);
     (void)Write(init_voltage);
 #else
     (void)init_voltage;
@@ -65,7 +75,9 @@ class ESP32DAC : public DAC
       code = MAX_CODE;
     }
 
-    dac_ll_update_output_value(ToChannel(channel_id_), static_cast<uint8_t>(code));
+    const dac_channel_t chan = ToChannel(channel_id_);
+    dac_ll_power_on(chan);
+    dac_ll_update_output_value(chan, static_cast<uint8_t>(code));
     return ErrorCode::OK;
 #else
     (void)voltage;

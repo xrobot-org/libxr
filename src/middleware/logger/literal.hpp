@@ -1,44 +1,29 @@
-/**
- * @brief `Logger` 的字面量前端选择片段
- *        Literal-frontend selection fragment of `Logger`
- *
- * @note 这一组 helper 只负责在编译期判断一条日志字面量和一组参数应该落到
- *       brace 前端还是 printf 前端，不直接处理运行时 topic 发布。
- *       This helper set is responsible only for deciding at compile time
- *       whether one log literal plus one argument list should route to the
- *       brace frontend or the printf frontend; it does not perform runtime
- *       topic publication directly.
- */
+/// `Logger` 的编译期字面量前端选择辅助 / Compile-time literal-frontend selection helpers
+/// for `Logger`
 namespace Detail::LoggerLiteral
 {
-/**
- * @brief Logger 字面量前端选择模式 / Logger literal frontend selection mode.
- */
+/// Logger 字面量前端选择模式 / Logger literal frontend selection mode.
 enum class Frontend : uint8_t
 {
-  Auto,    ///< 自动选择 brace 或 printf / select brace or printf automatically
-  Format,  ///< 强制使用 brace 风格前端 / force brace-style frontend
-  Printf,  ///< 强制使用 printf 风格前端 / force printf-style frontend
+  AUTO,    ///< 自动选择 brace 或 printf / select brace or printf automatically
+  FORMAT,  ///< 强制使用 brace 风格前端 / force brace-style frontend
+  PRINTF,  ///< 强制使用 printf 风格前端 / force printf-style frontend
+
 };
 
-/**
- * @brief 将一条 logger 字面量与可用前端进行解析后的结果。
- *        Result of resolving one logger literal against the available
- *        frontends.
- */
+/// logger 字面量与可用前端的解析结果 / Result of resolving logger literal against
+/// frontends.
 enum class Resolution : uint8_t
 {
-  None,       ///< 两个前端都不匹配 / matches neither frontend
-  Format,     ///< 选择 brace 风格前端 / select brace-style frontend
-  Printf,     ///< 选择 printf 风格前端 / select printf-style frontend
-  Ambiguous,  ///< 两个前端都可用且都真的使用了自己的语法
+  NONE,       ///< 两个前端都不匹配 / matches neither frontend
+  FORMAT,     ///< 选择 brace 风格前端 / select brace-style frontend
+  PRINTF,     ///< 选择 printf 风格前端 / select printf-style frontend
+  AMBIGUOUS,  ///< 两个前端都可用且都真的使用了自己的语法
               ///< both frontends remain valid and both syntaxes are used
 };
 
-/**
- * @brief 判断一条合法 brace 字面量是否真的使用了 brace 语法。
- *        Returns whether one valid brace literal actually uses brace syntax.
- */
+/// 判断合法 brace 字面量是否使用了 brace 语法 / Return whether brace literal uses brace
+/// syntax.
 template <Print::Text Source>
 [[nodiscard]] consteval bool UsesFormatSyntax()
 {
@@ -52,10 +37,8 @@ template <Print::Text Source>
   return false;
 }
 
-/**
- * @brief 判断一条合法 printf 字面量是否真的使用了 printf 语法。
- *        Returns whether one valid printf literal actually uses printf syntax.
- */
+/// 判断合法 printf 字面量是否使用了 printf 语法 / Return whether printf literal uses
+/// printf syntax.
 template <Print::Text Source>
 [[nodiscard]] consteval bool UsesPrintfSyntax()
 {
@@ -69,39 +52,23 @@ template <Print::Text Source>
   return false;
 }
 
-/**
- * @brief 判断一条 brace 风格源串在源级上是否合法。
- *        Returns whether one brace-style source is source-level valid.
- */
+/// 判断 brace 风格源串在源级是否合法 / Return whether brace-style source is valid.
 template <Print::Text Source>
 [[nodiscard]] consteval bool FormatSourceValid()
 {
   return Print::Detail::FormatFrontend::Analyze<Source>().error ==
-         Print::Detail::FormatFrontend::Error::None;
+         Print::Detail::FormatFrontend::Error::NONE;
 }
 
-/**
- * @brief 判断一条 printf 风格源串在源级上是否合法。
- *        Returns whether one printf-style source is source-level valid.
- */
+/// 判断 printf 风格源串在源级是否合法 / Return whether printf-style source is valid.
 template <Print::Text Source>
 [[nodiscard]] consteval bool PrintfSourceValid()
 {
   return Print::Detail::PrintfCompile::Analyze<Source>().error ==
-         Print::Printf::Error::None;
+         Print::Printf::Error::NONE;
 }
 
-/**
- * @brief 判断一组参数是否能被 brace 前端接受；会先做源级合法性保护。
- *        Returns whether one argument list is accepted by the brace frontend,
- *        guarded by source-level validity first.
- *
- * logger 自动检测不能把多余实参当作 brace 字面量的无害输入，否则不受支持的
- * printf 风格源串可能回退成 brace 纯文本并静默丢弃实参。
- * Logger auto-detection must not treat extra call-site arguments as harmless
- * for brace literals, otherwise unsupported printf-like sources can fall back
- * to brace plain text and silently drop their arguments.
- */
+/// 判断参数是否被 brace 前端接受（含源串检查） / Return whether args match brace frontend
 template <Print::Text Source, typename... Args>
 [[nodiscard]] consteval bool FormatMatches()
 {
@@ -115,11 +82,8 @@ template <Print::Text Source, typename... Args>
   }
 }
 
-/**
- * @brief 判断一组参数是否能被 printf 前端接受；会先做源级合法性保护。
- *        Returns whether one argument list is accepted by the printf frontend,
- *        guarded by source-level validity first.
- */
+/// 判断参数是否被 printf 前端接受（含源串检查） / Return whether args match printf
+/// frontend
 template <Print::Text Source, typename... Args>
 [[nodiscard]] consteval bool PrintfMatches()
 {
@@ -133,105 +97,98 @@ template <Print::Text Source, typename... Args>
   }
 }
 
-/**
- * @brief 为一条 logger 字面量及一组具体参数选择前端。
- *        Selects the logger frontend for one literal plus one concrete
- *        argument list.
- */
+/// 为 logger 字面量及实参选择前端 / Select logger frontend for literal and arguments.
 template <Frontend Forced, Print::Text Source, typename... Args>
 [[nodiscard]] consteval Resolution ResolveFrontend()
 {
-  constexpr bool format_match = FormatMatches<Source, Args...>();
-  constexpr bool printf_match = PrintfMatches<Source, Args...>();
+  constexpr bool FORMAT_MATCH = FormatMatches<Source, Args...>();
+  constexpr bool PRINTF_MATCH = PrintfMatches<Source, Args...>();
 
-  if constexpr (Forced == Frontend::Format)
+  if constexpr (Forced == Frontend::FORMAT)
   {
-    return format_match ? Resolution::Format : Resolution::None;
+    return FORMAT_MATCH ? Resolution::FORMAT : Resolution::NONE;
   }
-  else if constexpr (Forced == Frontend::Printf)
+  else if constexpr (Forced == Frontend::PRINTF)
   {
-    return printf_match ? Resolution::Printf : Resolution::None;
+    return PRINTF_MATCH ? Resolution::PRINTF : Resolution::NONE;
   }
-  else if constexpr (format_match && !printf_match)
+  else if constexpr (FORMAT_MATCH && !PRINTF_MATCH)
   {
-    return Resolution::Format;
+    return Resolution::FORMAT;
   }
-  else if constexpr (!format_match && printf_match)
+  else if constexpr (!FORMAT_MATCH && PRINTF_MATCH)
   {
-    return Resolution::Printf;
+    return Resolution::PRINTF;
   }
-  else if constexpr (!format_match && !printf_match)
+  else if constexpr (!FORMAT_MATCH && !PRINTF_MATCH)
   {
-    return Resolution::None;
+    return Resolution::NONE;
   }
   else
   {
-    constexpr bool format_uses_syntax = UsesFormatSyntax<Source>();
-    constexpr bool printf_uses_syntax = UsesPrintfSyntax<Source>();
+    constexpr bool FORMAT_USES_SYNTAX = UsesFormatSyntax<Source>();
+    constexpr bool PRINTF_USES_SYNTAX = UsesPrintfSyntax<Source>();
 
-    if constexpr (format_uses_syntax && !printf_uses_syntax)
+    if constexpr (FORMAT_USES_SYNTAX && !PRINTF_USES_SYNTAX)
     {
-      return Resolution::Format;
+      return Resolution::FORMAT;
     }
-    else if constexpr (!format_uses_syntax && printf_uses_syntax)
+    else if constexpr (!FORMAT_USES_SYNTAX && PRINTF_USES_SYNTAX)
     {
-      return Resolution::Printf;
+      return Resolution::PRINTF;
     }
-    else if constexpr (!format_uses_syntax && !printf_uses_syntax)
+    else if constexpr (!FORMAT_USES_SYNTAX && !PRINTF_USES_SYNTAX)
     {
-      return Resolution::Format;
+      return Resolution::FORMAT;
     }
     else
     {
-      return Resolution::Ambiguous;
+      return Resolution::AMBIGUOUS;
     }
   }
 }
 
-/**
- * @brief 在校验解析结果后，选择最终 logger 前端。
- *        Selects the final logger frontend after validating the resolution
- *        result.
- */
+/// 校验解析结果后选择最终 logger 前端 / Select final logger frontend after validating
+/// resolution.
 template <Frontend Forced, Print::Text Source, typename... Args>
 [[nodiscard]] consteval Frontend SelectFrontend()
 {
-  constexpr auto resolution = ResolveFrontend<Forced, Source, Args...>();
+  constexpr auto RESOLUTION = ResolveFrontend<Forced, Source, Args...>();
 
-  if constexpr (Forced == Frontend::Format)
+  if constexpr (Forced == Frontend::FORMAT)
   {
     static_assert(
-        resolution == Resolution::Format,
+        RESOLUTION == Resolution::FORMAT,
         "LibXR::Logger: XR_FMT(...) literal is not accepted by the brace frontend");
-    return Frontend::Format;
+    return Frontend::FORMAT;
   }
-  else if constexpr (Forced == Frontend::Printf)
+  else if constexpr (Forced == Frontend::PRINTF)
   {
     static_assert(
-        resolution == Resolution::Printf,
+        RESOLUTION == Resolution::PRINTF,
         "LibXR::Logger: XR_PRINTF(...) literal is not accepted by the printf frontend");
-    return Frontend::Printf;
+    return Frontend::PRINTF;
   }
-  else if constexpr (resolution == Resolution::Format)
+  else if constexpr (RESOLUTION == Resolution::FORMAT)
   {
-    return Frontend::Format;
+    return Frontend::FORMAT;
   }
-  else if constexpr (resolution == Resolution::Printf)
+  else if constexpr (RESOLUTION == Resolution::PRINTF)
   {
-    return Frontend::Printf;
+    return Frontend::PRINTF;
   }
-  else if constexpr (resolution == Resolution::Ambiguous)
+  else if constexpr (RESOLUTION == Resolution::AMBIGUOUS)
   {
-    static_assert(resolution != Resolution::Ambiguous,
+    static_assert(RESOLUTION != Resolution::AMBIGUOUS,
                   "LibXR::Logger: literal is ambiguous between brace and printf "
                   "frontends; use XR_FMT(...) or XR_PRINTF(...)");
-    return Frontend::Auto;
+    return Frontend::AUTO;
   }
   else
   {
-    static_assert(resolution != Resolution::None,
+    static_assert(RESOLUTION != Resolution::NONE,
                   "LibXR::Logger: literal matches neither brace nor printf frontend");
-    return Frontend::Auto;
+    return Frontend::AUTO;
   }
 }
 }  // namespace Detail::LoggerLiteral

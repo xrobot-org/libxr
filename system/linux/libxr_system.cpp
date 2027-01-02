@@ -25,7 +25,7 @@ static LibXR::LinuxTimebase libxr_linux_timebase;
 // The STDIO threads never exit, so the semaphores stay valid during process exit.
 static LibXR::Semaphore& stdo_sem = *new LibXR::Semaphore();
 static LibXR::Semaphore& stdi_space_sem = *new LibXR::Semaphore();
-static constexpr size_t host_stdio_queue_bytes = 4096;
+static constexpr size_t HOST_STDIO_QUEUE_BYTES = 4096;
 
 namespace
 {
@@ -50,7 +50,7 @@ class StdioReadPort final : public LibXR::ReadPort
 
 void StdiThread(LibXR::ReadPort* read_port)
 {
-  static uint8_t read_buff[host_stdio_queue_bytes];
+  static uint8_t read_buff[HOST_STDIO_QUEUE_BYTES];
 
   if (!isatty(STDIN_FILENO))
   {
@@ -123,19 +123,25 @@ void StdoThread(LibXR::WritePort* write_port)
               [&failed](const uint8_t* first, size_t first_size, const uint8_t* second,
                         size_t second_size) -> size_t
               {
-                const size_t first_written =
-                    fwrite(first, sizeof(char), first_size, stdout);
-                if (first_written != first_size)
+                size_t first_written = 0U;
+                if (first_size > 0U)
                 {
-                  failed = true;
-                  return first_written;
+                  first_written = fwrite(first, sizeof(char), first_size, stdout);
+                  if (first_written != first_size)
+                  {
+                    failed = true;
+                    return first_written;
+                  }
                 }
 
-                const size_t second_written =
-                    fwrite(second, sizeof(char), second_size, stdout);
-                if (second_written != second_size)
+                size_t second_written = 0U;
+                if (second_size > 0U)
                 {
-                  failed = true;
+                  second_written = fwrite(second, sizeof(char), second_size, stdout);
+                  if (second_written != second_size)
+                  {
+                    failed = true;
+                  }
                 }
                 return first_written + second_written;
               });
@@ -166,11 +172,13 @@ void LibXR::PlatformInit(uint32_t timer_pri, uint32_t timer_stack_depth)
     stdo_sem.Post();
   };
 
-  LibXR::STDIO::write_ = new LibXR::WritePort(32, host_stdio_queue_bytes);
+  (void)LibXR::STDIO::EnsureWriteMutex();
+
+  LibXR::STDIO::write_ = new LibXR::WritePort(32, HOST_STDIO_QUEUE_BYTES);
 
   *LibXR::STDIO::write_ = write_fun;
 
-  LibXR::STDIO::read_ = new StdioReadPort(host_stdio_queue_bytes, stdi_space_sem);
+  LibXR::STDIO::read_ = new StdioReadPort(HOST_STDIO_QUEUE_BYTES, stdi_space_sem);
 
   struct termios tty = {};
   if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &tty) == 0)

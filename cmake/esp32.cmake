@@ -56,7 +56,7 @@ foreach(_component IN LISTS _libxr_idf_components)
 endforeach()
 
 # Newer IDF versions split driver components; link them when available.
-foreach(_component IN ITEMS esp_driver_gpio esp_driver_ledc)
+foreach(_component IN ITEMS esp_driver_gpio esp_driver_ledc esp_mm)
   if(TARGET idf::${_component})
     list(APPEND _libxr_idf_targets idf::${_component})
   endif()

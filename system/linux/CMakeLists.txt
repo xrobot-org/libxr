@@ -1,4 +1,9 @@
-file(GLOB ${PROJECT_NAME}_SYSTEM_SOURCES "${CMAKE_CURRENT_LIST_DIR}/*.cpp")
+set(${PROJECT_NAME}_SYSTEM_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/libxr_system.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/mutex.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/semaphore.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/thread.cpp"
+)
 
 target_sources(${PROJECT_NAME} PRIVATE ${${PROJECT_NAME}_SYSTEM_SOURCES})
 

@@ -111,7 +111,6 @@ void ESP32ADC::DrainContinuousFrames(uint32_t timeout_ms)
     }
 
     const uint16_t raw = static_cast<uint16_t>(sums[i] / counts[i]);
-    latest_raw_[i] = raw;
     latest_values_[i] = RawToVoltage(i, raw);
     channel_ready_[i] = true;
   }
@@ -164,7 +163,6 @@ ESP32ADC::ContinuousInitResult ESP32ADC::InitContinuous(uint32_t freq,
     ConfigureAnalogPad(channel_ids_[i]);
     channel_ready_[i] = false;
     latest_values_[i] = 0.0f;
-    latest_raw_[i] = 0U;
   }
 
   adc_continuous_config_t config = {};

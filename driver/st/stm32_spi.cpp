@@ -1,6 +1,7 @@
 #include "stm32_spi.hpp"
 
 #include "libxr_def.hpp"
+#include "libxr_mem.hpp"
 #include "stm32_dcache.hpp"
 
 #ifdef HAL_SPI_MODULE_ENABLED
@@ -69,194 +70,169 @@ stm32_spi_id_t STM32_SPI_GetID(SPI_TypeDef* addr)
   }
 }
 
+namespace
+{
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+constexpr bool IsCacheAlignedSpan(RawData buf)
+{
+  return buf.size_ == 0U ||
+         (buf.addr_ != nullptr &&
+          (reinterpret_cast<uintptr_t>(buf.addr_) % HW_CACHE_LINE_SIZE) == 0U &&
+          (buf.size_ % HW_CACHE_LINE_SIZE) == 0U);
+}
+#endif
+
+SPI::Prescaler MapHalPrescaler(uint32_t hal_presc)
+{
+  switch (hal_presc)
+  {
+#ifdef SPI_BAUDRATEPRESCALER_1
+    case SPI_BAUDRATEPRESCALER_1:
+      return SPI::Prescaler::DIV_1;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_2
+    case SPI_BAUDRATEPRESCALER_2:
+      return SPI::Prescaler::DIV_2;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_4
+    case SPI_BAUDRATEPRESCALER_4:
+      return SPI::Prescaler::DIV_4;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_8
+    case SPI_BAUDRATEPRESCALER_8:
+      return SPI::Prescaler::DIV_8;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_16
+    case SPI_BAUDRATEPRESCALER_16:
+      return SPI::Prescaler::DIV_16;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_32
+    case SPI_BAUDRATEPRESCALER_32:
+      return SPI::Prescaler::DIV_32;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_64
+    case SPI_BAUDRATEPRESCALER_64:
+      return SPI::Prescaler::DIV_64;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_128
+    case SPI_BAUDRATEPRESCALER_128:
+      return SPI::Prescaler::DIV_128;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_256
+    case SPI_BAUDRATEPRESCALER_256:
+      return SPI::Prescaler::DIV_256;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_512
+    case SPI_BAUDRATEPRESCALER_512:
+      return SPI::Prescaler::DIV_512;
+#endif
+#ifdef SPI_BAUDRATEPRESCALER_1024
+    case SPI_BAUDRATEPRESCALER_1024:
+      return SPI::Prescaler::DIV_1024;
+#endif
+    default:
+      return SPI::Prescaler::UNKNOWN;
+  }
+}
+}  // namespace
+
 STM32SPI::STM32SPI(SPI_HandleTypeDef* spi_handle, RawData rx, RawData tx,
                    uint32_t dma_enable_min_size)
     : SPI(rx, tx),
       spi_handle_(spi_handle),
-      id_(STM32_SPI_GetID(spi_handle_->Instance)),
+      id_(spi_handle == nullptr ? STM32_SPI_ID_ERROR
+                                : STM32_SPI_GetID(spi_handle->Instance)),
       dma_enable_min_size_(dma_enable_min_size)
 {
+  ASSERT(spi_handle_ != nullptr);
   ASSERT(id_ != STM32_SPI_ID_ERROR);
+  ASSERT(spi_handle_->Init.DataSize == SPI_DATASIZE_8BIT);
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+  if (spi_handle_->hdmarx != nullptr)
+  {
+    ASSERT(IsCacheAlignedSpan(rx));
+  }
+  if (spi_handle_->hdmatx != nullptr)
+  {
+    ASSERT(IsCacheAlignedSpan(tx));
+  }
+#endif
+
+  GetConfig().clock_polarity = (spi_handle_->Init.CLKPolarity == SPI_POLARITY_HIGH)
+                                   ? SPI::ClockPolarity::HIGH
+                                   : SPI::ClockPolarity::LOW;
+  GetConfig().clock_phase = (spi_handle_->Init.CLKPhase == SPI_PHASE_2EDGE)
+                                ? SPI::ClockPhase::EDGE_2
+                                : SPI::ClockPhase::EDGE_1;
+  GetConfig().prescaler = MapHalPrescaler(spi_handle_->Init.BaudRatePrescaler);
 
   map[id_] = this;
 }
 
-ErrorCode STM32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
-                                 OperationRW& op, bool in_isr)
+void STM32SPI::RecoverFailedDmaStart(HAL_StatusTypeDef st)
 {
-  uint32_t need_write = max(write_data.size_, read_data.size_);
-
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
-
-  if (rx.size_ > 0)
+  // HAL_BUSY 表示别处的传输占着句柄，不能中止；
+  // HAL_ERROR 且状态非 READY 只可能来自本次启动。
+  // HAL_BUSY means another transfer owns the handle and must not be aborted;
+  // HAL_ERROR with a non-READY state can only come from this start.
+  if (st == HAL_ERROR && spi_handle_->State != HAL_SPI_STATE_READY)
   {
-    ASSERT(need_write <= rx.size_);
+    (void)HAL_SPI_Abort(spi_handle_);
   }
-  if (tx.size_ > 0)
-  {
-    ASSERT(need_write <= tx.size_);
-  }
+}
 
-  if (spi_handle_->State != HAL_SPI_STATE_READY)
-  {
-    return ErrorCode::BUSY;
-  }
-
-  mem_read_ = false;
-
-  if (need_write > dma_enable_min_size_)
-  {
-    rw_op_ = op;
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
-
-    HAL_StatusTypeDef st = HAL_OK;
-
-    if (write_data.size_ > 0 && read_data.size_ > 0)
-    {
-      Memory::FastCopy(tx.addr_, write_data.addr_, write_data.size_);
-      if (write_data.size_ < need_write)
-      {
-        Memory::FastSet(reinterpret_cast<uint8_t*>(tx.addr_) + write_data.size_, 0,
-                        need_write - write_data.size_);
-      }
-      STM32_CleanDCacheByAddr(tx.addr_, need_write);
-      read_buff_ = read_data;
-
-      st = HAL_SPI_TransmitReceive_DMA(spi_handle_, static_cast<uint8_t*>(tx.addr_),
-                                       static_cast<uint8_t*>(rx.addr_), need_write);
-    }
-    else if (write_data.size_ > 0)
-    {
-      Memory::FastCopy(tx.addr_, write_data.addr_, write_data.size_);
-      if (write_data.size_ < need_write)
-      {
-        Memory::FastSet(reinterpret_cast<uint8_t*>(tx.addr_) + write_data.size_, 0,
-                        need_write - write_data.size_);
-      }
-      STM32_CleanDCacheByAddr(tx.addr_, need_write);
-      read_buff_ = {nullptr, 0};
-
-      st = HAL_SPI_Transmit_DMA(spi_handle_, static_cast<uint8_t*>(tx.addr_), need_write);
-    }
-    else if (read_data.size_ > 0)
-    {
-      read_buff_ = read_data;
-
-      st = HAL_SPI_Receive_DMA(spi_handle_, static_cast<uint8_t*>(rx.addr_),
-                               read_data.size_);
-    }
-    else
-    {
-      if (op.type != OperationRW::OperationType::BLOCK)
-      {
-        op.UpdateStatus(in_isr, ErrorCode::OK);
-      }
-      return ErrorCode::OK;
-    }
-
-    if (st != HAL_OK)
-    {
-      if (op.type == OperationRW::OperationType::BLOCK)
-      {
-        block_wait_.Cancel();
-      }
-      return ErrorCode::BUSY;
-    }
-
-    op.MarkAsRunning();
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      return block_wait_.Wait(op.data.sem_info.timeout);
-    }
-    return ErrorCode::OK;
-  }
-
-  ErrorCode ans = ErrorCode::OK;
-
-  if (write_data.size_ > 0 && read_data.size_ > 0)
-  {
-    Memory::FastCopy(tx.addr_, write_data.addr_, write_data.size_);
-    if (write_data.size_ < need_write)
-    {
-      Memory::FastSet(reinterpret_cast<uint8_t*>(tx.addr_) + write_data.size_, 0,
-                      need_write - write_data.size_);
-    }
-    STM32_CleanDCacheByAddr(tx.addr_, need_write);
-    ans = (HAL_SPI_TransmitReceive(spi_handle_, static_cast<uint8_t*>(tx.addr_),
-                                   static_cast<uint8_t*>(rx.addr_), need_write,
-                                   20) == HAL_OK)
-              ? ErrorCode::OK
-              : ErrorCode::BUSY;
-
-    if (ans == ErrorCode::OK)
-    {
-      Memory::FastCopy(read_data.addr_, rx.addr_, read_data.size_);
-    }
-    SwitchBuffer();
-  }
-  else if (read_data.size_ > 0)
-  {
-    ans = (HAL_SPI_Receive(spi_handle_, static_cast<uint8_t*>(rx.addr_), read_data.size_,
-                           20) == HAL_OK)
-              ? ErrorCode::OK
-              : ErrorCode::BUSY;
-
-    if (ans == ErrorCode::OK)
-    {
-      Memory::FastCopy(read_data.addr_, rx.addr_, read_data.size_);
-    }
-    SwitchBuffer();
-  }
-  else if (write_data.size_ > 0)
-  {
-    Memory::FastCopy(tx.addr_, write_data.addr_, write_data.size_);
-    STM32_CleanDCacheByAddr(tx.addr_, need_write);
-    ans = (HAL_SPI_Transmit(spi_handle_, static_cast<uint8_t*>(tx.addr_),
-                            write_data.size_, 20) == HAL_OK)
-              ? ErrorCode::OK
-              : ErrorCode::BUSY;
-
-    SwitchBuffer();
-  }
-  else
-  {
-    if (op.type != OperationRW::OperationType::BLOCK)
-    {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
-    }
-    return ErrorCode::OK;
-  }
-
-  if (op.type != OperationRW::OperationType::BLOCK)
-  {
-    op.UpdateStatus(in_isr, ans);
-  }
-  return ans;
+ErrorCode STM32SPI::ReadAndWrite(RawData read_data, ConstRawData write_data,
+                                 Callback callback, bool in_isr)
+{
+  return StartTransfer(read_data, write_data, false, false,
+                       max(read_data.size_, write_data.size_), callback, in_isr);
 }
 
 ErrorCode STM32SPI::SetConfig(SPI::Configuration config)
 {
+  if (transfer_active_ || spi_handle_->State != HAL_SPI_STATE_READY)
+  {
+    return ErrorCode::BUSY;
+  }
+  if (auto ec = ValidateConfig(config); ec != ErrorCode::OK)
+  {
+    return ec;
+  }
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+  if (config.double_buffer)
+  {
+    const size_t rx_total =
+        IsDoubleBuffer() ? (GetRxBuffer(false).size_ * 2U) : GetRxBuffer(false).size_;
+    const size_t tx_total =
+        IsDoubleBuffer() ? (GetTxBuffer(false).size_ * 2U) : GetTxBuffer(false).size_;
+    if ((spi_handle_->hdmarx != nullptr &&
+         ((rx_total / 2U) % HW_CACHE_LINE_SIZE) != 0U) ||
+        (spi_handle_->hdmatx != nullptr && ((tx_total / 2U) % HW_CACHE_LINE_SIZE) != 0U))
+    {
+      return ErrorCode::SIZE_ERR;
+    }
+  }
+#endif
+
+  uint32_t clk_polarity = SPI_POLARITY_LOW;
   switch (config.clock_polarity)
   {
     case SPI::ClockPolarity::LOW:
-      spi_handle_->Init.CLKPolarity = SPI_POLARITY_LOW;
+      clk_polarity = SPI_POLARITY_LOW;
       break;
     case SPI::ClockPolarity::HIGH:
-      spi_handle_->Init.CLKPolarity = SPI_POLARITY_HIGH;
+      clk_polarity = SPI_POLARITY_HIGH;
       break;
   }
 
+  uint32_t clk_phase = SPI_PHASE_1EDGE;
   switch (config.clock_phase)
   {
     case SPI::ClockPhase::EDGE_1:
-      spi_handle_->Init.CLKPhase = SPI_PHASE_1EDGE;
+      clk_phase = SPI_PHASE_1EDGE;
       break;
     case SPI::ClockPhase::EDGE_2:
-      spi_handle_->Init.CLKPhase = SPI_PHASE_2EDGE;
+      clk_phase = SPI_PHASE_2EDGE;
       break;
   }
 
@@ -330,155 +306,20 @@ ErrorCode STM32SPI::SetConfig(SPI::Configuration config)
     return ErrorCode::NOT_SUPPORT;
   }
 
+  const auto old_init = spi_handle_->Init;
+  spi_handle_->Init.CLKPolarity = clk_polarity;
+  spi_handle_->Init.CLKPhase = clk_phase;
   spi_handle_->Init.BaudRatePrescaler = hal_presc;
 
+  const HAL_StatusTypeDef st = HAL_SPI_Init(spi_handle_);
+  if (st != HAL_OK)
+  {
+    spi_handle_->Init = old_init;
+    return st == HAL_BUSY ? ErrorCode::BUSY : ErrorCode::INIT_ERR;
+  }
+
   GetConfig() = config;
-
-  return (HAL_SPI_Init(spi_handle_) == HAL_OK) ? ErrorCode::OK : ErrorCode::BUSY;
-}
-
-ErrorCode STM32SPI::MemRead(uint16_t reg, RawData read_data, OperationRW& op, bool in_isr)
-{
-  uint32_t need_read = read_data.size_;
-
-  if (spi_handle_->State != HAL_SPI_STATE_READY)
-  {
-    return ErrorCode::BUSY;
-  }
-
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
-
-  ASSERT(rx.size_ >= need_read + 1);
-  ASSERT(tx.size_ >= need_read + 1);
-
-  if (need_read + 1 > dma_enable_min_size_)
-  {
-    mem_read_ = true;
-    rw_op_ = op;
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
-
-    uint8_t* txb = reinterpret_cast<uint8_t*>(tx.addr_);
-    Memory::FastSet(txb, 0, need_read + 1);
-    txb[0] = static_cast<uint8_t>(reg | 0x80);
-    STM32_CleanDCacheByAddr(tx.addr_, need_read + 1);
-    read_buff_ = read_data;
-
-    HAL_StatusTypeDef st =
-        HAL_SPI_TransmitReceive_DMA(spi_handle_, static_cast<uint8_t*>(tx.addr_),
-                                    static_cast<uint8_t*>(rx.addr_), need_read + 1);
-
-    if (st != HAL_OK)
-    {
-      if (op.type == OperationRW::OperationType::BLOCK)
-      {
-        block_wait_.Cancel();
-      }
-      return ErrorCode::BUSY;
-    }
-
-    op.MarkAsRunning();
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      return block_wait_.Wait(op.data.sem_info.timeout);
-    }
-    return ErrorCode::OK;
-  }
-
-  mem_read_ = false;
-  uint8_t* txb = reinterpret_cast<uint8_t*>(tx.addr_);
-  Memory::FastSet(txb, 0, need_read + 1);
-  txb[0] = static_cast<uint8_t>(reg | 0x80);
-  STM32_CleanDCacheByAddr(tx.addr_, need_read + 1);
-
-  ErrorCode ans = (HAL_SPI_TransmitReceive(spi_handle_, static_cast<uint8_t*>(tx.addr_),
-                                           static_cast<uint8_t*>(rx.addr_), need_read + 1,
-                                           20) == HAL_OK)
-                      ? ErrorCode::OK
-                      : ErrorCode::BUSY;
-
-  if (ans == ErrorCode::OK)
-  {
-    uint8_t* rxb = reinterpret_cast<uint8_t*>(rx.addr_);
-    Memory::FastCopy(read_data.addr_, rxb + 1, need_read);
-  }
-  SwitchBuffer();
-
-  if (op.type != OperationRW::OperationType::BLOCK)
-  {
-    op.UpdateStatus(in_isr, ans);
-  }
-  return ans;
-}
-
-ErrorCode STM32SPI::MemWrite(uint16_t reg, ConstRawData write_data, OperationRW& op,
-                             bool in_isr)
-{
-  uint32_t need_write = write_data.size_;
-
-  if (spi_handle_->State != HAL_SPI_STATE_READY)
-  {
-    return ErrorCode::BUSY;
-  }
-
-  RawData tx = GetTxBuffer();
-  ASSERT(tx.size_ >= need_write + 1);
-
-  if (need_write + 1 > dma_enable_min_size_)
-  {
-    mem_read_ = false;
-    rw_op_ = op;
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
-
-    uint8_t* txb = reinterpret_cast<uint8_t*>(tx.addr_);
-    txb[0] = static_cast<uint8_t>(reg & 0x7F);
-    Memory::FastCopy(txb + 1, write_data.addr_, need_write);
-    STM32_CleanDCacheByAddr(tx.addr_, need_write + 1);
-    read_buff_ = {nullptr, 0};
-
-    HAL_StatusTypeDef st = HAL_SPI_Transmit_DMA(
-        spi_handle_, static_cast<uint8_t*>(tx.addr_), need_write + 1);
-
-    if (st != HAL_OK)
-    {
-      if (op.type == OperationRW::OperationType::BLOCK)
-      {
-        block_wait_.Cancel();
-      }
-      return ErrorCode::BUSY;
-    }
-
-    op.MarkAsRunning();
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      return block_wait_.Wait(op.data.sem_info.timeout);
-    }
-    return ErrorCode::OK;
-  }
-
-  uint8_t* txb = reinterpret_cast<uint8_t*>(tx.addr_);
-  txb[0] = static_cast<uint8_t>(reg & 0x7F);
-  Memory::FastCopy(txb + 1, write_data.addr_, need_write);
-  STM32_CleanDCacheByAddr(tx.addr_, need_write + 1);
-
-  ErrorCode ans = (HAL_SPI_Transmit(spi_handle_, static_cast<uint8_t*>(tx.addr_),
-                                    need_write + 1, 20) == HAL_OK)
-                      ? ErrorCode::OK
-                      : ErrorCode::BUSY;
-
-  SwitchBuffer();
-
-  if (op.type != OperationRW::OperationType::BLOCK)
-  {
-    op.UpdateStatus(in_isr, ans);
-  }
-  return ans;
+  return ErrorCode::OK;
 }
 
 uint32_t STM32SPI::GetMaxBusSpeed() const
@@ -568,22 +409,35 @@ uint32_t STM32SPI::GetMaxBusSpeed() const
   if (inst == SPI6) return HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SPI6);
 #endif
 #endif
+#if defined(RCC_PERIPHCLK_SPI2_I2S)
+#ifdef SPI2
+  if (inst == SPI2) return HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SPI2_I2S);
+#endif
+#endif
+#if defined(RCC_PERIPHCLK_SPI3_I2S)
+#ifdef SPI3
+  if (inst == SPI3) return HAL_RCCEx_GetPeriphCLKFreq(RCC_PERIPHCLK_SPI3_I2S);
+#endif
+#endif
 #endif  // HAL_RCC_MODULE_ENABLED
 
-  // 2) 回退到所在 APB 的 PCLK。
-  // 2) Fallback to APB PCLK if no dedicated kernel clock is available.
+  // 2) 回退到所在 APB 的 PCLK（HAL_RCC_GetPCLK*Freq 为函数而非宏，不可用 #ifdef）。
+  // 2) Fallback to APB PCLK (HAL_RCC_GetPCLK*Freq are functions, not preprocessor
+  //    macros).
 #if defined(STM32H7) && defined(SPI6)
   if (inst == SPI6)
   {
-#if defined(HAL_RCC_GetPCLK4Freq)
-    return HAL_RCC_GetPCLK4Freq();
-#else
-    return HAL_RCC_GetHCLKFreq();
-#endif
+    return HAL_RCCEx_GetD3PCLK1Freq();
   }
 #endif
 
-  // 大多数系列：SPI1/4/5/6/7/8 → APB2； / SPI2/3 → APB1
+#if defined(STM32C0) || defined(STM32F0) || defined(STM32G0) || defined(STM32U0)
+  return HAL_RCC_GetPCLK1Freq();
+#elif defined(STM32WB0) || defined(STM32WL3)
+  // WB0/WL3 SPI instances without an independent kernel clock selector run from 16 MHz.
+  return 16000000U;
+#else
+  // 大多数双 APB 系列：SPI1/4/5/6/7/8 → APB2；SPI2/3 → APB1。
   if (
 #ifdef SPI1
       inst == SPI1 ||
@@ -605,24 +459,21 @@ uint32_t STM32SPI::GetMaxBusSpeed() const
 #endif
       false)
   {
-#if defined(HAL_RCC_GetPCLK2Freq)
     return HAL_RCC_GetPCLK2Freq();
-#elif defined(HAL_RCC_GetPCLK1Freq)
-    return HAL_RCC_GetPCLK1Freq();  // 低端/单APB系列兜底
-#else
-    return HAL_RCC_GetHCLKFreq();
-#endif
   }
-  else
-  {
-#if defined(HAL_RCC_GetPCLK1Freq)
-    return HAL_RCC_GetPCLK1Freq();
-#elif defined(HAL_RCC_GetPCLK2Freq)
-    return HAL_RCC_GetPCLK2Freq();
-#else
-    return HAL_RCC_GetHCLKFreq();
+  return HAL_RCC_GetPCLK1Freq();
 #endif
-  }
+}
+
+STM32SPI::Prescaler STM32SPI::GetMinPrescaler() const
+{
+#if defined(SPI_BAUDRATEPRESCALER_1)
+  return Prescaler::DIV_1;
+#elif defined(SPI_BAUDRATEPRESCALER_2)
+  return Prescaler::DIV_2;
+#else
+  return Prescaler::UNKNOWN;
+#endif
 }
 
 STM32SPI::Prescaler STM32SPI::GetMaxPrescaler() const
@@ -654,166 +505,217 @@ STM32SPI::Prescaler STM32SPI::GetMaxPrescaler() const
 #endif
 }
 
-ErrorCode STM32SPI::Transfer(size_t size, OperationRW& op, bool in_isr)
+ErrorCode STM32SPI::Transfer(bool second, size_t size, Callback callback, bool in_isr)
 {
-  if (spi_handle_->State != HAL_SPI_STATE_READY)
+  return StartTransfer({}, {}, true, second, size, callback, in_isr);
+}
+
+ErrorCode STM32SPI::StartTransfer(RawData read_data, ConstRawData write_data, bool shared,
+                                  bool second, size_t size, Callback callback,
+                                  bool in_isr)
+{
+  if (spi_handle_->Init.DataSize != SPI_DATASIZE_8BIT)
+  {
+    return ErrorCode::NOT_SUPPORT;
+  }
+  if (spi_handle_->State != HAL_SPI_STATE_READY || transfer_active_)
   {
     return ErrorCode::BUSY;
   }
-
-  if (size == 0)
+  if (size > UINT16_MAX)
   {
-    if (op.type != OperationRW::OperationType::BLOCK)
+    return ErrorCode::SIZE_ERR;
+  }
+  if ((read_data.size_ && !read_data.addr_) || (write_data.size_ && !write_data.addr_))
+  {
+    return ErrorCode::ARG_ERR;
+  }
+  if (size == 0U)
+  {
+    callback.Run(in_isr, ErrorCode::OK);
+    return ErrorCode::OK;
+  }
+  const bool read = shared || read_data.size_ != 0U;
+  const bool write = shared || write_data.size_ != 0U;
+  const auto rx = GetRxBuffer(second);
+  const auto tx = GetTxBuffer(second);
+  if ((read && (rx.size_ < size || !rx.addr_)) ||
+      (write && (tx.size_ < size || !tx.addr_)))
+  {
+    return ErrorCode::SIZE_ERR;
+  }
+  if (!shared && write)
+  {
+    if (tx.addr_ != write_data.addr_)
     {
-      op.UpdateStatus(in_isr, ErrorCode::OK);
+      Memory::FastCopy(tx.addr_, write_data.addr_, write_data.size_);
+    }
+    if (write_data.size_ < size)
+    {
+      Memory::FastSet(static_cast<uint8_t*>(tx.addr_) + write_data.size_, 0,
+                      size - write_data.size_);
+    }
+  }
+  const bool need_tx_dma =
+      write || (read && spi_handle_->Init.Direction == SPI_DIRECTION_2LINES);
+  const bool has_dma = (!need_tx_dma || spi_handle_->hdmatx != nullptr) &&
+                       (!read || spi_handle_->hdmarx != nullptr);
+  // Follow size > dma_enable_min_size_ uniformly across task and ISR contexts.
+  // Route transfers above threshold through _IT only when required DMA handles are absent
+  // so 2-line RX DMA never touches a null hdmatx.
+  const bool use_dma = (size > dma_enable_min_size_) && has_dma;
+  const bool use_it = !use_dma && (size > dma_enable_min_size_);
+  if (use_dma && write)
+  {
+    STM32_CleanDCacheByAddr(tx.addr_, size);
+  }
+  // Invalidate before RX DMA as well: dirty lines must not evict over incoming bytes.
+  if (use_dma && read)
+  {
+    STM32_InvalidateDCacheByAddr(rx.addr_, size);
+  }
+  completion_ = callback;
+  read_buff_ = shared ? RawData{} : read_data;
+  transfer_rx_ = read ? RawData{rx.addr_, size} : RawData{};
+  dma_read_ = use_dma && read;
+  transfer_active_ = true;
+  auto* rx_ptr = static_cast<uint8_t*>(rx.addr_);
+  auto* tx_ptr = static_cast<uint8_t*>(tx.addr_);
+  if (use_dma || use_it)
+  {
+    HAL_StatusTypeDef status;
+    if (read && write)
+    {
+      status = use_dma ? HAL_SPI_TransmitReceive_DMA(spi_handle_, tx_ptr, rx_ptr, size)
+                       : HAL_SPI_TransmitReceive_IT(spi_handle_, tx_ptr, rx_ptr, size);
+    }
+    else if (write)
+    {
+      status = use_dma ? HAL_SPI_Transmit_DMA(spi_handle_, tx_ptr, size)
+                       : HAL_SPI_Transmit_IT(spi_handle_, tx_ptr, size);
+    }
+    else
+    {
+      status = use_dma ? HAL_SPI_Receive_DMA(spi_handle_, rx_ptr, size)
+                       : HAL_SPI_Receive_IT(spi_handle_, rx_ptr, size);
+    }
+    if (status != HAL_OK)
+    {
+      transfer_active_ = false;
+      completion_ = {};
+      RecoverFailedDmaStart(status);
+      read_buff_ = {};
+      transfer_rx_ = {};
+      dma_read_ = false;
+      return status == HAL_BUSY ? ErrorCode::BUSY : ErrorCode::FAILED;
     }
     return ErrorCode::OK;
   }
-
-  RawData rx = GetRxBuffer();
-  RawData tx = GetTxBuffer();
-
-  const uint16_t xfer = static_cast<uint16_t>(size);
-
-  if (size > dma_enable_min_size_)
+  HAL_StatusTypeDef status;
+  if (read && write)
   {
-    rw_op_ = op;
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      block_wait_.Start(*op.data.sem_info.sem);
-    }
-
-    STM32_CleanDCacheByAddr(tx.addr_, xfer);
-    STM32_InvalidateDCacheByAddr(rx.addr_, xfer);
-
-    HAL_StatusTypeDef st =
-        HAL_SPI_TransmitReceive_DMA(spi_handle_, static_cast<uint8_t*>(tx.addr_),
-                                    static_cast<uint8_t*>(rx.addr_), xfer);
-
-    if (st != HAL_OK)
-    {
-      if (op.type == OperationRW::OperationType::BLOCK)
-      {
-        block_wait_.Cancel();
-      }
-      return ErrorCode::BUSY;
-    }
-
-    op.MarkAsRunning();
-    if (op.type == OperationRW::OperationType::BLOCK)
-    {
-      return block_wait_.Wait(op.data.sem_info.timeout);
-    }
-    return ErrorCode::OK;
+    status = HAL_SPI_TransmitReceive(spi_handle_, tx_ptr, rx_ptr, size, 20);
   }
-
-  ErrorCode ans =
-      (HAL_SPI_TransmitReceive(spi_handle_, static_cast<uint8_t*>(tx.addr_),
-                               static_cast<uint8_t*>(rx.addr_), xfer, 20) == HAL_OK)
-          ? ErrorCode::OK
-          : ErrorCode::BUSY;
-
-  STM32_InvalidateDCacheByAddr(rx.addr_, xfer);
-
-  SwitchBuffer();
-
-  if (op.type != OperationRW::OperationType::BLOCK)
+  else if (write)
   {
-    op.UpdateStatus(in_isr, ans);
+    status = HAL_SPI_Transmit(spi_handle_, tx_ptr, size, 20);
   }
-  return ans;
+  else
+  {
+    status = HAL_SPI_Receive(spi_handle_, rx_ptr, size, 20);
+  }
+  FinishTransfer(in_isr, status == HAL_OK ? ErrorCode::OK
+                                          : (status == HAL_TIMEOUT ? ErrorCode::TIMEOUT
+                                                                   : ErrorCode::FAILED));
+  return ErrorCode::OK;
+}
+
+void STM32SPI::FinishTransfer(bool in_isr, ErrorCode result)
+{
+  if (!transfer_active_)
+  {
+    return;
+  }
+  // Clear before abort/notification: an abort IRQ or a raw callback must not settle
+  // twice.
+  transfer_active_ = false;
+  if (result != ErrorCode::OK)
+  {
+    (void)HAL_SPI_Abort(spi_handle_);
+  }
+  if (transfer_rx_.size_)
+  {
+    if (dma_read_)
+    {
+      STM32_InvalidateDCacheByAddr(transfer_rx_.addr_, transfer_rx_.size_);
+    }
+    if (result == ErrorCode::OK && read_buff_.size_ &&
+        read_buff_.addr_ != transfer_rx_.addr_)
+    {
+      Memory::FastCopy(read_buff_.addr_, transfer_rx_.addr_, read_buff_.size_);
+    }
+  }
+  auto callback = completion_;
+  completion_ = {};
+  read_buff_ = {};
+  transfer_rx_ = {};
+  dma_read_ = false;
+  callback.Run(in_isr, result);
 }
 
 extern "C" void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef* hspi)
 {
-  const auto spi_id = STM32_SPI_GetID(hspi->Instance);
-  STM32SPI* spi = (spi_id == STM32_SPI_ID_ERROR) ? nullptr : STM32SPI::map[spi_id];
-  if (spi == nullptr)
+  const auto id = STM32_SPI_GetID(hspi->Instance);
+  if (id == STM32_SPI_ID_ERROR)
   {
     return;
   }
-  if (spi->rw_op_.type == STM32SPI::OperationRW::OperationType::NONE)
+  auto* spi = STM32SPI::map[id];
+  if (spi)
   {
-    return;
-  }
-  spi->SwitchBuffer();
-  if (spi->rw_op_.type == STM32SPI::OperationRW::OperationType::BLOCK)
-  {
-    (void)spi->block_wait_.TryPost(true, ErrorCode::OK);
-  }
-  else
-  {
-    spi->rw_op_.UpdateStatus(true, ErrorCode::OK);
+    spi->FinishTransfer(true, ErrorCode::OK);
   }
 }
 
 extern "C" void HAL_SPI_RxCpltCallback(SPI_HandleTypeDef* hspi)
 {
-  const auto spi_id = STM32_SPI_GetID(hspi->Instance);
-  STM32SPI* spi = (spi_id == STM32_SPI_ID_ERROR) ? nullptr : STM32SPI::map[spi_id];
-  if (spi == nullptr)
+  const auto id = STM32_SPI_GetID(hspi->Instance);
+  if (id == STM32_SPI_ID_ERROR)
   {
     return;
   }
-  if (spi->rw_op_.type == STM32SPI::OperationRW::OperationType::NONE)
+  auto* spi = STM32SPI::map[id];
+  if (spi)
   {
-    return;
-  }
-
-  RawData rx = spi->GetRxBuffer();
-  const bool has_user_read_copy = (spi->read_buff_.size_ > 0);
-
-  if (has_user_read_copy)
-  {
-    if (!spi->mem_read_)
-    {
-      STM32_InvalidateDCacheByAddr(rx.addr_, spi->read_buff_.size_);
-      Memory::FastCopy(spi->read_buff_.addr_, rx.addr_, spi->read_buff_.size_);
-    }
-    else
-    {
-      STM32_InvalidateDCacheByAddr(rx.addr_, spi->read_buff_.size_ + 1);
-      uint8_t* rx_dma_buff = reinterpret_cast<uint8_t*>(rx.addr_);
-      Memory::FastCopy(spi->read_buff_.addr_, rx_dma_buff + 1, spi->read_buff_.size_);
-    }
-    spi->read_buff_.size_ = 0;
-  }
-
-  spi->SwitchBuffer();
-  if (spi->rw_op_.type == STM32SPI::OperationRW::OperationType::BLOCK)
-  {
-    (void)spi->block_wait_.TryPost(true, ErrorCode::OK);
-  }
-  else
-  {
-    spi->rw_op_.UpdateStatus(true, ErrorCode::OK);
+    spi->FinishTransfer(true, ErrorCode::OK);
   }
 }
 
 extern "C" void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef* hspi)
 {
-  HAL_SPI_RxCpltCallback(hspi);
+  const auto id = STM32_SPI_GetID(hspi->Instance);
+  if (id == STM32_SPI_ID_ERROR)
+  {
+    return;
+  }
+  auto* spi = STM32SPI::map[id];
+  if (spi)
+  {
+    spi->FinishTransfer(true, ErrorCode::OK);
+  }
 }
 
 extern "C" void HAL_SPI_ErrorCallback(SPI_HandleTypeDef* hspi)
 {
-  const auto spi_id = STM32_SPI_GetID(hspi->Instance);
-  STM32SPI* spi = (spi_id == STM32_SPI_ID_ERROR) ? nullptr : STM32SPI::map[spi_id];
-  if (spi == nullptr)
+  const auto id = STM32_SPI_GetID(hspi->Instance);
+  if (id == STM32_SPI_ID_ERROR)
   {
     return;
   }
-  if (spi->rw_op_.type == STM32SPI::OperationRW::OperationType::NONE)
+  auto* spi = STM32SPI::map[id];
+  if (spi)
   {
-    return;
-  }
-  if (spi->rw_op_.type == STM32SPI::OperationRW::OperationType::BLOCK)
-  {
-    (void)spi->block_wait_.TryPost(true, ErrorCode::FAILED);
-  }
-  else
-  {
-    spi->rw_op_.UpdateStatus(true, ErrorCode::FAILED);
+    spi->FinishTransfer(true, ErrorCode::FAILED);
   }
 }
 

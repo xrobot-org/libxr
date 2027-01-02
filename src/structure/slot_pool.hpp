@@ -18,98 +18,66 @@
 namespace LibXR
 {
 /**
- * @class SlotPoolBase
- * @brief 槽池的无类型内核：槽状态机、发布序号与扫描逻辑。
- *        Typeless core of the slot pool: slot state machine, publish sequence
- *        and scan logic.
+ * @brief 槽池无类型内核 / Typeless core of the slot pool
  *
- * 内核只管理每个槽的原子状态与发布序号，以及按槽位下标访问的原始存储；
- * payload 类型语义由上层的 `SlotPool<T>` 负责。所有状态转换都用 CAS 完成，
- * 同一时刻一个槽只属于一个执行者。
- *
- * The core only manages the per-slot atomic state, the publish sequence and the
- * raw per-index storage; payload type semantics live in `SlotPool<T>` above it.
- * Every state transition is a CAS, so at any moment a slot belongs to exactly
- * one execution context.
+ * 每槽使用 32 位原子字（`[1:0]` 为槽状态，`SLOT_READY` 时 `[31:2]` 为 30 位发布序号），
+ * 所有状态转换由 CAS 完成，同一时刻一个槽只属于一个执行上下文。
+ * Manages per-slot 32-bit atomic words (`[1:0]` state; `[31:2]` 30-bit publish seq
+ * while `SLOT_READY`) and raw storage; CAS transitions keep each slot single-owner.
  */
 class SlotPoolBase
 {
  public:
   /**
-   * @brief 构造槽池内核 / Construct the slot-pool core.
-   * @param slot_size 单个槽的字节数 / Byte size of one slot
-   * @param slot_align 槽存储的对齐要求 / Alignment requirement of the slot storage
-   * @param slot_count 槽总数 / Total number of slots
-   *
-   * @note 仅构造时分配内存，运行期不再分配 / Allocates only at construction;
-   *       no allocation at run time.
+   * @brief 构造槽池内核（仅构造时一次性分配连续存储） / Construct core (single
+   *        construction-time contiguous allocation)
+   * @param slot_size 单个槽字节数 / Byte size of one slot
+   * @param slot_align 槽存储对齐 / Storage alignment
+   * @param slot_count 槽总数 / Total slot count
    */
   SlotPoolBase(size_t slot_size, size_t slot_align, size_t slot_count);
-  /**
-   * @brief 析构槽池内核 / Destroy the slot-pool core.
-   */
+  /// @brief 析构槽池内核 / Destroy the slot-pool core
   ~SlotPoolBase();
 
   /**
-   * @brief 认领一个空闲槽（空闲 → 写入中） / Claim one free slot (free -> writing).
-   * @param index 成功时写入认领的槽位下标 / Receives the claimed slot index on success
-   * @return 成功返回 `ErrorCode::OK`；没有空闲槽返回 `ErrorCode::FULL`
-   *         Returns `ErrorCode::OK` on success; `ErrorCode::FULL` when no slot
-   *         is free
-   *
-   * 扫描全部槽位，跳过被其他上下文占用的槽（写入中、就绪、读取中）。
-   * 一个被打断的操作只占住它自己的槽，不会挡住其他上下文认领剩余的空闲槽。
-   * The full slot array is scanned and slots owned by other contexts (writing,
-   * ready, reading) are skipped. An interrupted operation only occupies its own
-   * slot and never blocks other contexts from claiming the remaining free slots.
+   * @brief 认领一个空闲槽（FREE -> WRITING） / Claim a free slot (FREE -> WRITING)
+   * @param index 成功时写入槽位下标 / Receives claimed slot index on success
+   * @return `OK` 或无可用槽时 `FULL` / `OK`, or `FULL` when scan/rescan finds none
    */
   ErrorCode Acquire(size_t& index);
+
   /**
-   * @brief 发布已写好的槽（写入中 → 就绪），并取得发布序号
-   *        / Publish a fully written slot (writing -> ready) and take a publish
-   *        sequence number.
-   * @param index 已通过 `Acquire` 认领的槽位下标 / Slot index claimed via `Acquire`
-   *
-   * 发布序号在 `Publish` 开始时由全局计数器 `fetch_add` 取得；`Take` 在已就绪
-   * 的槽中按序号先后出队。调用方必须仍持有该槽（写入中），重复发布或发布未
-   * 认领的槽是调用方错误。
-   * The sequence number comes from a global `fetch_add` counter when `Publish`
-   * begins; `Take` dequeues ready slots in sequence order. The caller must still
-   * own the slot (writing);
-   * double publishing or publishing an unclaimed slot is a caller error.
+   * @brief 发布已写好的槽（WRITING -> READY）并取发布序号 / Publish owned slot
+   *        (WRITING -> READY) with a publish sequence
+   * @param index 调用方持有的槽位下标 / Slot index owned by caller
+   * @pre 调用方须持有该槽（WRITING）；重复或未认领发布属调用方错误 / Caller must own
+   *      the slot (WRITING); double or unowned publish is a caller error
    */
   void Publish(size_t index);
+
   /**
-   * @brief 认领序号最小的就绪槽（就绪 → 读取中）
-   *        / Claim the oldest ready slot (ready -> reading).
-   * @param index 成功时写入认领的槽位下标 / Receives the claimed slot index on success
-   * @return 成功返回 `ErrorCode::OK`；没有就绪槽返回 `ErrorCode::EMPTY`
-   *         Returns `ErrorCode::OK` on success; `ErrorCode::EMPTY` when no slot
-   *         is ready
-   *
-   * 槽之间按发布序号挑选（序号比较允许回绕）：同一发布者内部严格保序；一个
-   * 还没发布完的槽不会挡住其他就绪槽，因此不同发布者之间不保证先进先出。
-   * Slots are selected by publish sequence (wraparound-safe comparison): each
-   * publisher keeps its own order, and a slot that is not published yet never
-   * hides other ready slots, so there is no FIFO guarantee across publishers.
+   * @brief 认领序号最小的就绪槽（READY -> READING） / Claim oldest ready slot
+   *        (READY -> READING)
+   * @param index 成功时写入槽位下标 / Receives claimed slot index on success
+   * @return `OK` 或无就绪槽时 `EMPTY` / `OK`, or `EMPTY` when scan/rescan finds none
+   * @note 每轮 O(N) 扫描，按 30 位带符号回绕序号挑选（同发布者保序，跨发布者不保
+   *       FIFO）。要求从 `Publish()` 取号到 `Take()` 认领、消费者上次同步到 `Take()`、
+   *       及单次 `Take()` 挂起期间累计发布 `< 2^29`；多核未同步窗口至同槽复用 `< 2^30`。
+   *       O(N) scan using 30-bit wraparound-safe sequence (per-producer order, no
+   *       cross-producer FIFO). Requires `< 2^29` publishes across publish-to-take,
+   *       prior-sync-to-take, and suspended `Take()` windows, and `< 2^30` before
+   *       same-slot reuse for unsynchronized multi-core observers.
    */
   ErrorCode Take(size_t& index);
+
   /**
-   * @brief 释放自己持有的槽（写入中或读取中 → 空闲）
-   *        / Release an owned slot (writing or reading -> free).
-   * @param index 自己持有的槽位下标 / Slot index owned by the caller
-   *
-   * 释放不会失败；放弃一个只 `Acquire` 未发布的槽同样是合法用法
-   * （分配器模式）。释放其他执行者持有的槽是调用方错误。
-   * Releasing cannot fail; abandoning a slot that was only acquired (allocator
-   * usage) is also valid. Releasing a slot owned by another context is a caller
-   * error.
+   * @brief 释放自己持有的槽（WRITING/READING -> FREE，不失败） / Release an owned
+   *        slot (WRITING/READING -> FREE; cannot fail)
+   * @param index 调用方持有的槽位下标 / Slot index owned by caller
    */
   void Release(size_t index);
-  /**
-   * @brief 获取槽总数 / Get the total number of slots.
-   * @return 槽总数 / Total number of slots
-   */
+
+  /// @brief 获取槽总数 / Get total slot count
   [[nodiscard]] size_t Size() const { return slot_count_; }
 
  protected:
@@ -133,11 +101,14 @@ class SlotPoolBase
   const size_t slot_size_;    ///< 单个槽的字节数 / Byte size of one slot.
   const size_t slot_count_;   ///< 槽总数 / Total number of slots.
   const size_t slot_stride_;  ///< 相邻槽位之间的步长 / Byte stride between slots.
-  const size_t alloc_align_;  ///< 槽存储的分配对齐 / Allocation alignment of the slot
-                              ///< storage.
-  std::atomic<uint32_t>* states_;  ///< 每槽状态字 / Per-slot atomic state word.
-  std::atomic<uint32_t>* seqs_;    ///< 每槽发布序号 / Per-slot publish sequence.
-  std::byte* slots_;               ///< 槽存储缓冲区 / Byte buffer storing slots.
+  const size_t alloc_align_;  ///< 连续底盘存储的分配对齐 / Allocation alignment of the
+                              ///< single contiguous backing block.
+  /// 每槽 32 位原子状态字：低 2 位 `[1:0]` 为 `SlotState`，`SLOT_READY` 时高 30 位
+  /// `[31:2]` 为发布序号 / Per-slot 32-bit atomic word: bits `[1:0]` hold
+  /// `SlotState`, and while `SLOT_READY`, bits `[31:2]` hold the 30-bit publish
+  /// sequence.
+  std::atomic<uint32_t>* states_;
+  std::byte* slots_;  ///< 槽存储缓冲区 / Byte buffer storing slots.
 
   /// 发布序号计数器，兼作 `Take` 重扫的发布计数 / Publish counter, also the
   /// change detector for the `Take` rescan.
@@ -147,11 +118,24 @@ class SlotPoolBase
   alignas(LibXR::CONCURRENCY_ALIGNMENT) std::atomic<uint32_t> release_count_;
 
  private:
-  /// @brief 判定序号 `a` 是否早于 `b`（带符号差值，允许回绕）
-  ///        / Whether sequence `a` is older than `b` (signed delta, wraparound-safe).
-  static bool SeqBefore(uint32_t a, uint32_t b)
+  static constexpr uint32_t STATE_MASK = 0x3U;
+  static constexpr uint32_t SEQ_SHIFT = 2U;
+  static constexpr uint32_t SEQ_MASK = ~STATE_MASK;
+  static constexpr uint32_t HALF_SEQ_RANGE = uint32_t{1} << (32U - SEQ_SHIFT - 1U);
+
+  /// @brief 打包就绪态与 30 位发布序号 / Pack `SLOT_READY` with 30-bit publish sequence.
+  static constexpr uint32_t PackReady(uint32_t seq)
   {
-    return static_cast<int32_t>(a - b) < 0;
+    return (seq << SEQ_SHIFT) | SLOT_READY;
+  }
+
+  /// @brief 判定已左移的 30 位序号 `a_shifted` 是否早于
+  /// `b_shifted`（带符号差值，允许回绕）
+  ///        / Whether shifted 30-bit sequence `a_shifted` is older than `b_shifted`
+  ///        (signed delta, wraparound-safe).
+  static bool SeqBefore(uint32_t a_shifted, uint32_t b_shifted)
+  {
+    return static_cast<int32_t>(a_shifted - b_shifted) < 0;
   }
 
   /// @brief 安全地向上对齐字节数 / Align one byte count upward safely.
@@ -164,37 +148,21 @@ class SlotPoolBase
 };
 
 /**
- * @class SlotPool
- * @brief 面向任务与中断的小容量消息槽池。
- *        Small message slot pool shared between tasks and interrupts.
- *
- * 每个槽一个原子状态（空闲、写入中、就绪、读取中），所有状态转换用 CAS
- * 完成；`Publish` 时取全局递增的发布序号，`Take` 选序号最小的就绪槽。
- * 适用于几到几十个槽的小容量场合，`Acquire`/`Take` 是 O(N) 扫描。
- * 一个被打断的操作只占住它自己的槽：任务停在 `Acquire`、写入、`Publish`、
- * `Take`、读取、`Release` 的任何中间点时，中断里的 `Put`/`Get` 都不会被挡住，
- * 拿到的 FULL/EMPTY 反映那一刻的真实状态。多生产者多消费者均可用；请勿在
- * NMI 中使用。出队顺序按发布序号，同一发布者内部保序；不保证跨发布者的
- * 全局先进先出。
- *
- * Each slot carries one atomic state (free, writing, ready, reading) and every
- * state transition is a CAS; `Publish` takes a globally increasing sequence and
- * `Take` picks the ready slot with the smallest sequence. It targets small pools
- * of a few to a few dozen slots; `Acquire`/`Take` are O(N) scans. An interrupted
- * operation only occupies its own slot: while a task stops at any intermediate
- * point of `Acquire`, writing, `Publish`, `Take`, reading or `Release`, a
- * `Put`/`Get` from an interrupt is never blocked by it, and the FULL/EMPTY it
- * observes reflects the true state at that moment. Any number of producers and
- * consumers may run concurrently; do not use it inside NMI. Dequeue order follows
- * the publish sequence, order inside one publisher is preserved, and no global
- * cross-publisher FIFO is guaranteed.
- *
- * @tparam T 槽存储的数据类型 / Slot element type.
+ * @brief 面向任务与中断的小容量 MPMC 消息槽池 / Small task/ISR MPMC message slot pool
+ * @tparam T 平凡可拷贝、隐式生命周期载荷类型 / Trivially copyable payload type
+ * @note 建议槽数不超过 16–32（`Acquire`/`Take` 为 O(N) 扫描）。被打断的操作只占用自身槽，
+ *       不阻塞高优先级中断；支持多任务/多中断并发，禁止在 NMI 中使用；不保证跨发布者
+ * FIFO。 Recommended `<= 16-32` slots (`Acquire`/`Take` scan O(N)). An interrupted op
+ *       only holds its own slot; safe for concurrent tasks/ISRs (not NMI); no
+ *       cross-producer FIFO guarantee.
  */
 template <typename T>
 class SlotPool : public SlotPoolBase
 {
  public:
+  static_assert(std::is_trivially_copyable_v<T>,
+                "SlotPool requires a trivially copyable type");
+
   /**
    * @brief 构造槽池 / Construct one slot pool.
    * @param slot_count 槽总数 / Total number of slots
@@ -211,24 +179,30 @@ class SlotPool : public SlotPoolBase
    *        reading).
    * @param index 自己持有的槽位下标 / Slot index owned by the caller
    * @return 槽内数据的引用 / Reference to the slot data
+   * @note 槽存储仅分配原始字节；`SlotPool<T>` 要求 `T` 为平凡可拷贝且隐式生命周期
+   *       的载荷类型，不调用构造或析构函数。
+   *       Slot storage holds raw bytes only; `SlotPool<T>` requires a trivially
+   *       copyable, implicit-lifetime payload `T` and never runs constructors or
+   *       destructors.
    */
-  T& At(size_t index) { return *static_cast<T*>(SlotPtr(index)); }
+  T& At(size_t index) { return *std::launder(reinterpret_cast<T*>(SlotPtr(index))); }
   /// @brief 只读访问自己持有的槽 / Read-only access to an owned slot.
-  const T& At(size_t index) const { return *static_cast<const T*>(SlotPtr(index)); }
+  const T& At(size_t index) const
+  {
+    return *std::launder(reinterpret_cast<const T*>(SlotPtr(index)));
+  }
 
   /**
    * @brief 便捷入队：`Acquire` + 拷贝 + `Publish` / Convenient enqueue:
    *        `Acquire` + copy + `Publish`.
    * @param value 待入队的数据 / Data to enqueue
-   * @return 成功返回 `ErrorCode::OK`；没有空闲槽返回 `ErrorCode::FULL`
-   *         Returns `ErrorCode::OK` on success; `ErrorCode::FULL` when no slot
-   *         is free
+   * @return 成功返回 `ErrorCode::OK`；扫描及必要重扫后未能认领空闲槽返回
+   *         `ErrorCode::FULL` / Returns `ErrorCode::OK` on success;
+   *         `ErrorCode::FULL` when the scan/rescan fails to claim a free slot
    * @note 要求 `T` 平凡可拷贝 / Requires `T` to be trivially copyable.
    */
   ErrorCode Put(const T& value)
   {
-    static_assert(std::is_trivially_copyable_v<T>,
-                  "SlotPool::Put requires a trivially copyable type");
     size_t index = INVALID_INDEX;
     const ErrorCode ec = Acquire(index);
     if (ec != ErrorCode::OK)
@@ -244,15 +218,13 @@ class SlotPool : public SlotPoolBase
    * @brief 便捷出队：`Take` + 拷贝 + `Release` / Convenient dequeue:
    *        `Take` + copy + `Release`.
    * @param value 接收数据的缓冲区 / Buffer receiving the data
-   * @return 成功返回 `ErrorCode::OK`；没有就绪槽返回 `ErrorCode::EMPTY`
-   *         Returns `ErrorCode::OK` on success; `ErrorCode::EMPTY` when no slot
-   *         is ready
+   * @return 成功返回 `ErrorCode::OK`；本次扫描与重扫未发现就绪槽返回
+   *         `ErrorCode::EMPTY` / Returns `ErrorCode::OK` on success;
+   *         `ErrorCode::EMPTY` when the scan/rescan finds no ready slot
    * @note 要求 `T` 平凡可拷贝 / Requires `T` to be trivially copyable.
    */
   ErrorCode Get(T& value)
   {
-    static_assert(std::is_trivially_copyable_v<T>,
-                  "SlotPool::Get requires a trivially copyable type");
     size_t index = INVALID_INDEX;
     const ErrorCode ec = Take(index);
     if (ec != ErrorCode::OK)

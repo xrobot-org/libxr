@@ -6,12 +6,6 @@ using namespace LibXR;
 
 STM32CAN* STM32CAN::map[STM32_CAN_NUMBER] = {nullptr};
 
-/**
- * @brief 获取 CAN ID / Get CAN ID
- *
- * @param addr CAN外设地址 / CAN device address
- * @return stm32_can_id_t
- */
 stm32_can_id_t STM32_CAN_GetID(CAN_TypeDef* addr)
 {
   // NOLINTBEGIN
@@ -116,6 +110,11 @@ ErrorCode STM32CAN::Init(void)
     return ErrorCode::FAILED;
   }
 
+#ifdef CAN_MCR_TXFP
+  SET_BIT(hcan_->Instance->MCR, CAN_MCR_TXFP);
+  hcan_->Init.TransmitFifoPriority = ENABLE;
+#endif
+
   if (HAL_CAN_Start(hcan_) != HAL_OK)
   {
     return ErrorCode::FAILED;
@@ -124,10 +123,16 @@ ErrorCode STM32CAN::Init(void)
   if (fifo_ == CAN_RX_FIFO0)
   {
     HAL_CAN_ActivateNotification(hcan_, CAN_IT_RX_FIFO0_MSG_PENDING);
+#ifdef CAN_IT_RX_FIFO0_OVERRUN
+    HAL_CAN_ActivateNotification(hcan_, CAN_IT_RX_FIFO0_OVERRUN);
+#endif
   }
   else
   {
     HAL_CAN_ActivateNotification(hcan_, CAN_IT_RX_FIFO1_MSG_PENDING);
+#ifdef CAN_IT_RX_FIFO1_OVERRUN
+    HAL_CAN_ActivateNotification(hcan_, CAN_IT_RX_FIFO1_OVERRUN);
+#endif
   }
 
   HAL_CAN_ActivateNotification(hcan_, CAN_IT_ERROR);
@@ -136,6 +141,7 @@ ErrorCode STM32CAN::Init(void)
   HAL_CAN_ActivateNotification(hcan_, CAN_IT_ERROR_WARNING);
   HAL_CAN_ActivateNotification(hcan_, CAN_IT_TX_MAILBOX_EMPTY);
 
+  TxService(false);
   return ErrorCode::OK;
 }
 
@@ -144,6 +150,71 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   ASSERT(hcan_ != nullptr && hcan_->Instance != nullptr);
 
   CAN_TypeDef* can = hcan_->Instance;
+  const auto& bt = cfg.bit_timing;
+
+  // 纯参数范围校验（0 表示保留原值），在关中断与 HAL_CAN_Stop 之前完成，
+  // 避免非法参数把正常运行的 bxCAN 留在停机且关中断状态。
+  // Validate pure timing ranges before stopping CAN or touching registers.
+  constexpr uint32_t BRP_FIELD_MAX =
+      (CAN_BTR_BRP_Msk >> CAN_BTR_BRP_Pos);  // 存的是 brp-1
+  constexpr uint32_t TS1_FIELD_MAX =
+      (CAN_BTR_TS1_Msk >> CAN_BTR_TS1_Pos);  // 存的是 ts1-1
+  constexpr uint32_t TS2_FIELD_MAX =
+      (CAN_BTR_TS2_Msk >> CAN_BTR_TS2_Pos);  // 存的是 ts2-1
+  constexpr uint32_t SJW_FIELD_MAX =
+      (CAN_BTR_SJW_Msk >> CAN_BTR_SJW_Pos);  // 存的是 sjw-1
+
+  // 实际可配置的量（寄存器值 + 1）
+  constexpr uint32_t BRP_MAX = BRP_FIELD_MAX + 1u;  // 1..1024
+  constexpr uint32_t TS1_MAX = TS1_FIELD_MAX + 1u;  // 1..16
+  constexpr uint32_t TS2_MAX = TS2_FIELD_MAX + 1u;  // 1..8
+  constexpr uint32_t SJW_MAX = SJW_FIELD_MAX + 1u;  // 1..4
+
+  // brp 范围检查
+  if (bt.brp != 0u)
+  {
+    if (bt.brp < 1u || bt.brp > BRP_MAX)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+  }
+
+  // tseg1 = prop_seg + phase_seg1（先防 uint32_t 加法回绕）
+  uint32_t tseg1 = 0u;
+  if (bt.prop_seg != 0u || bt.phase_seg1 != 0u)
+  {
+    if (bt.prop_seg > TS1_MAX || bt.phase_seg1 > TS1_MAX - bt.prop_seg)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+    tseg1 = bt.prop_seg + bt.phase_seg1;
+    if (tseg1 < 1u)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+  }
+
+  if (bt.phase_seg2 != 0u)
+  {
+    if (bt.phase_seg2 < 1u || bt.phase_seg2 > TS2_MAX)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+  }
+
+  if (bt.sjw != 0u)
+  {
+    if (bt.sjw < 1u || bt.sjw > SJW_MAX)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+
+    // 规范上 SJW ≤ TSEG2（只在二者都要更新时检查）
+    if (bt.phase_seg2 != 0u && bt.sjw > bt.phase_seg2)
+    {
+      return ErrorCode::ARG_ERR;
+    }
+  }
 
   // 先关掉与 Init 对应的中断
   uint32_t it_mask = 0u;
@@ -152,6 +223,9 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   if (fifo_ == CAN_RX_FIFO0)
   {
     it_mask |= CAN_IT_RX_FIFO0_MSG_PENDING;
+#ifdef CAN_IT_RX_FIFO0_OVERRUN
+    it_mask |= CAN_IT_RX_FIFO0_OVERRUN;
+#endif
   }
 #endif
 
@@ -159,6 +233,9 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   if (fifo_ == CAN_RX_FIFO1)
   {
     it_mask |= CAN_IT_RX_FIFO1_MSG_PENDING;
+#ifdef CAN_IT_RX_FIFO1_OVERRUN
+    it_mask |= CAN_IT_RX_FIFO1_OVERRUN;
+#endif
   }
 #endif
 
@@ -193,65 +270,10 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   }
 #endif
 
-  const auto& bt = cfg.bit_timing;
-
-  // 参数范围校验（0 表示保留原值）。
-  // Derive field maxima from masks instead of hard-coded constants.
-  constexpr uint32_t BRP_FIELD_MAX =
-      (CAN_BTR_BRP_Msk >> CAN_BTR_BRP_Pos);  // 存的是 brp-1
-  constexpr uint32_t TS1_FIELD_MAX =
-      (CAN_BTR_TS1_Msk >> CAN_BTR_TS1_Pos);  // 存的是 ts1-1
-  constexpr uint32_t TS2_FIELD_MAX =
-      (CAN_BTR_TS2_Msk >> CAN_BTR_TS2_Pos);  // 存的是 ts2-1
-  constexpr uint32_t SJW_FIELD_MAX =
-      (CAN_BTR_SJW_Msk >> CAN_BTR_SJW_Pos);  // 存的是 sjw-1
-
-  // 实际可配置的量（寄存器值 + 1）
-  constexpr uint32_t BRP_MAX = BRP_FIELD_MAX + 1u;  // 1..1024
-  constexpr uint32_t TS1_MAX = TS1_FIELD_MAX + 1u;  // 1..16
-  constexpr uint32_t TS2_MAX = TS2_FIELD_MAX + 1u;  // 1..8
-  constexpr uint32_t SJW_MAX = SJW_FIELD_MAX + 1u;  // 1..4
-
-  // brp 范围检查
-  if (bt.brp != 0u)
-  {
-    if (bt.brp < 1u || bt.brp > BRP_MAX)
-    {
-      return ErrorCode::ARG_ERR;
-    }
-  }
-
-  // tseg1 = prop_seg + phase_seg1
-  uint32_t tseg1 = bt.prop_seg + bt.phase_seg1;
-  if (bt.prop_seg != 0u || bt.phase_seg1 != 0u)
-  {
-    if (tseg1 < 1u || tseg1 > TS1_MAX)
-    {
-      return ErrorCode::ARG_ERR;
-    }
-  }
-
-  if (bt.phase_seg2 != 0u)
-  {
-    if (bt.phase_seg2 < 1u || bt.phase_seg2 > TS2_MAX)
-    {
-      return ErrorCode::ARG_ERR;
-    }
-  }
-
-  if (bt.sjw != 0u)
-  {
-    if (bt.sjw < 1u || bt.sjw > SJW_MAX)
-    {
-      return ErrorCode::ARG_ERR;
-    }
-
-    // 规范上 SJW ≤ TSEG2（只在二者都要更新时检查）
-    if (bt.phase_seg2 != 0u && bt.sjw > bt.phase_seg2)
-    {
-      return ErrorCode::ARG_ERR;
-    }
-  }
+#ifdef CAN_MCR_TXFP
+  SET_BIT(can->MCR, CAN_MCR_TXFP);
+  hcan_->Init.TransmitFifoPriority = ENABLE;
+#endif
 
   uint32_t btr_old = can->BTR;
   uint32_t btr_new = btr_old;
@@ -359,6 +381,9 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   if (fifo_ == CAN_RX_FIFO0)
   {
     it_rx = CAN_IT_RX_FIFO0_MSG_PENDING;
+#ifdef CAN_IT_RX_FIFO0_OVERRUN
+    it_rx |= CAN_IT_RX_FIFO0_OVERRUN;
+#endif
   }
 #endif
 
@@ -366,6 +391,9 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   if (fifo_ == CAN_RX_FIFO1)
   {
     it_rx = CAN_IT_RX_FIFO1_MSG_PENDING;
+#ifdef CAN_IT_RX_FIFO1_OVERRUN
+    it_rx |= CAN_IT_RX_FIFO1_OVERRUN;
+#endif
   }
 #endif
 
@@ -380,6 +408,7 @@ ErrorCode STM32CAN::SetConfig(const CAN::Configuration& cfg)
   HAL_CAN_ActivateNotification(hcan_, CAN_IT_ERROR_WARNING);
   HAL_CAN_ActivateNotification(hcan_, CAN_IT_TX_MAILBOX_EMPTY);
 
+  TxService(false);
   return ErrorCode::OK;
 }
 
@@ -405,78 +434,49 @@ inline void STM32CAN::BuildTxHeader(const ClassicPack& p, CAN_TxHeaderTypeDef& h
   h.TransmitGlobalTime = DISABLE;
 }
 
-void STM32CAN::TxService()
+void STM32CAN::TxService(bool in_isr)
 {
   if (hcan_ == nullptr || hcan_->Instance == nullptr)
   {
     return;
   }
 
-  // 标记：需要一次 TX 服务（无论本次是否抢到锁）
-  tx_pend_.store(1u, std::memory_order_release);
+  constexpr uint32_t TX_EVENT = 1U;
 
-  // 尝试抢占服务锁：0 -> 1
-  uint32_t expected = 0u;
-  if (!tx_lock_.compare_exchange_strong(expected, 1u, std::memory_order_acquire,
-                                        std::memory_order_relaxed))
-  {
-    // 有别的上下文在服务；PEND 已置位，它会在结束时看到并再服务
-    return;
-  }
-
-  constexpr uint32_t TME_MASK = (CAN_TSR_TME0 | CAN_TSR_TME1 | CAN_TSR_TME2);
-
-  for (;;)
-  {
-    // 本轮服务开始：消费掉 pend（期间如有新 kick，会再次置 1）
-    tx_pend_.store(0u, std::memory_order_release);
-
-    // 尽可能把空 mailbox 填满：一直到队列空或者 AddTxMessage 失败（邮箱满/忙）
-    while ((hcan_->Instance->TSR & TME_MASK) != 0u)
-    {
-      ClassicPack p{};
-      if (tx_retry_valid_)
+  tx_service_.Invoke(
+      TX_EVENT, in_isr,
+      [this](uint32_t, bool)
       {
-        p = tx_retry_pack_;
-      }
-      else if (tx_queue_.Get(p) != ErrorCode::OK)
-      {
-        break;  // 队列空 / Queue empty.
-      }
+        constexpr uint32_t TME_MASK = (CAN_TSR_TME0 | CAN_TSR_TME1 | CAN_TSR_TME2);
 
-      CAN_TxHeaderTypeDef hdr{};
-      BuildTxHeader(p, hdr);
+        // 尽可能把空 mailbox 填满：一直到队列空或者 AddTxMessage 失败（邮箱满/忙）
+        while ((hcan_->Instance->TSR & TME_MASK) != 0u)
+        {
+          ClassicPack p{};
+          if (tx_retry_valid_)
+          {
+            p = tx_retry_pack_;
+          }
+          else if (tx_queue_.Get(p) != ErrorCode::OK)
+          {
+            break;  // 队列空 / Queue empty.
+          }
 
-      uint32_t mailbox = 0u;
-      if (HAL_CAN_AddTxMessage(hcan_, &hdr, p.data, &mailbox) != HAL_OK)
-      {
-        tx_retry_pack_ = p;
-        tx_retry_valid_ = true;
-        break;
-      }
+          CAN_TxHeaderTypeDef hdr{};
+          BuildTxHeader(p, hdr);
 
-      tx_retry_valid_ = false;
-      txMailbox = mailbox;
-    }
+          uint32_t mailbox = 0u;
+          if (HAL_CAN_AddTxMessage(hcan_, &hdr, p.data, &mailbox) != HAL_OK)
+          {
+            tx_retry_pack_ = p;
+            tx_retry_valid_ = true;
+            break;
+          }
 
-    // 先解锁，再检查是否仍有待处理发送请求。
-    // Release lock first, then check whether pending TX work remains.
-    tx_lock_.store(0u, std::memory_order_release);
-
-    // 再看是否还有 pend：若没有，直接退出
-    if (tx_pend_.load(std::memory_order_acquire) == 0u)
-    {
-      return;
-    }
-
-    // 允许出现 PEND=1, LOCK=0 的“无人服务”状态：尝试重新加锁再服务
-    expected = 0u;
-    if (!tx_lock_.compare_exchange_strong(expected, 1u, std::memory_order_acquire,
-                                          std::memory_order_relaxed))
-    {
-      return;
-    }
-  }
+          tx_retry_valid_ = false;
+          txMailbox = mailbox;
+        }
+      });
 }
 
 ErrorCode STM32CAN::AddMessage(const ClassicPack& pack)
@@ -492,7 +492,7 @@ ErrorCode STM32CAN::AddMessage(const ClassicPack& pack)
   }
 
   // kick
-  TxService();
+  TxService(false);
   return ErrorCode::OK;
 }
 
@@ -538,6 +538,30 @@ void STM32CAN::ProcessErrorInterrupt()
     return;
   }
 
+  const uint32_t err = hcan_->ErrorCode;
+  uint32_t fov_mask = 0u;
+#ifdef HAL_CAN_ERROR_RX_FOV0
+  fov_mask |= HAL_CAN_ERROR_RX_FOV0;
+#endif
+#ifdef HAL_CAN_ERROR_RX_FOV1
+  fov_mask |= HAL_CAN_ERROR_RX_FOV1;
+#endif
+  const bool rx_overrun = (err & fov_mask) != 0u;
+
+  if (rx_overrun)
+  {
+    CAN::ClassicPack overrun_pack{};
+    overrun_pack.type = CAN::Type::ERROR;
+    overrun_pack.dlc = 0;
+    overrun_pack.id = static_cast<uint32_t>(CAN::ErrorID::CAN_ERROR_ID_RX_OVERRUN);
+    OnMessage(overrun_pack, true);
+  }
+
+  if (rx_overrun && ((err & ~fov_mask) == 0u))
+  {
+    return;
+  }
+
   uint32_t esr = hcan_->Instance->ESR;
 
   CAN::ClassicPack pack{};
@@ -560,8 +584,7 @@ void STM32CAN::ProcessErrorInterrupt()
   }
   else
   {
-    uint32_t lec = (esr >> 4) & 0x7u;
-
+    const uint32_t lec = (esr >> 4) & 0x7u;
     switch (lec)
     {
       case 0x01:
@@ -643,6 +666,11 @@ extern "C" void HAL_CAN_ErrorCallback(CAN_HandleTypeDef* hcan)
   }
 
   HAL_CAN_ResetError(hcan);
+
+  if (can)
+  {
+    can->TxService(true);
+  }
 }
 
 extern "C" void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef* hcan)
@@ -650,7 +678,7 @@ extern "C" void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef* hcan)
   STM32CAN* can = STM32CAN::map[STM32_CAN_GetID(hcan->Instance)];
   if (can)
   {
-    can->TxService();
+    can->TxService(true);
   }
 }
 
@@ -659,7 +687,7 @@ extern "C" void HAL_CAN_TxMailbox1CompleteCallback(CAN_HandleTypeDef* hcan)
   STM32CAN* can = STM32CAN::map[STM32_CAN_GetID(hcan->Instance)];
   if (can)
   {
-    can->TxService();
+    can->TxService(true);
   }
 }
 
@@ -668,7 +696,7 @@ extern "C" void HAL_CAN_TxMailbox2CompleteCallback(CAN_HandleTypeDef* hcan)
   STM32CAN* can = STM32CAN::map[STM32_CAN_GetID(hcan->Instance)];
   if (can)
   {
-    can->TxService();
+    can->TxService(true);
   }
 }
 

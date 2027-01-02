@@ -1,14 +1,13 @@
 #pragma once
 
-#ifndef LIBXR_NO_EIGEN
-
 #include <Eigen/Core>
 #include <Eigen/Dense>
+#include <utility>
 
 #include "Eigen/src/Core/Matrix.h"
 #include "Eigen/src/Geometry/Quaternion.h"
 #include "inertia.hpp"
-#include "list.hpp"
+#include "libxr_assert.hpp"
 #include "transform.hpp"
 
 namespace LibXR
@@ -19,15 +18,8 @@ using DefaultScalar = LIBXR_DEFAULT_SCALAR;
 namespace Kinematic
 {
 /**
- * @brief 关节（Joint）类，表示机器人连杆间的旋转关节。
- *        Joint class representing a rotational joint between robot links.
- *
- * 该类包含关节的运动学信息，如旋转轴、前向/逆向运动学参数，并提供状态与目标设定方法。
- * This class contains kinematic information of the joint, such as rotation axis,
- * forward/inverse kinematics parameters, and provides methods to set states and targets.
- *
- * @tparam Scalar 角度和位置的存储类型。
- *                The storage type for angles and positions.
+ * @brief 机器人连杆间的旋转关节 / Rotational joint between robot links
+ * @tparam Scalar 数值类型 / Numeric type
  */
 template <typename Scalar = DefaultScalar>
 class Joint;
@@ -42,84 +34,92 @@ template <typename Scalar>
 class Joint
 {
  public:
-  /**
-   * @brief 关节参数结构体。
-   *        Structure containing joint parameters.
-   */
+  /// @brief 关节参数 / Joint parameters
   typedef struct Param
   {
-    Transform<Scalar> parent2this;  ///< 父坐标系到当前关节的变换 / Transform from the
-                                    ///< parent frame to the current joint.
-    Transform<Scalar> this2child;   ///< 当前关节到子坐标系的变换 / Transform from the
-                                    ///< current joint to the child frame.
-    Axis<Scalar> axis;              ///< 关节旋转轴 / Rotation axis of the joint.
-    Scalar
-        ik_mult;  ///< 逆向运动学步长系数 / Step size coefficient for inverse kinematics.
+    Transform<Scalar>
+        parent2this;               ///< 父坐标系到当前关节变换 / Parent-to-joint transform
+    Transform<Scalar> this2child;  ///< 当前关节到子坐标系变换 / Joint-to-child transform
+    Axis<Scalar> axis;             ///< 关节旋转轴 / Rotation axis
+    Scalar ik_mult;  ///< 逆运动学步长系数 / Inverse kinematics step multiplier
   } Param;
 
-  /**
-   * @brief 关节运行时状态结构体。
-   *        Structure containing runtime state of the joint.
-   */
+  /// @brief 关节运行时状态 / Joint runtime state
   typedef struct Runtime
   {
-    Eigen::AngleAxis<Scalar>
-        state_angle;  ///< 当前关节角度状态 / Current joint angle state.
-    Eigen::AngleAxis<Scalar>
-        target_angle;  ///< 目标关节角度状态 / Target joint angle state.
+    Eigen::AngleAxis<Scalar> state_angle;   ///< 当前关节角 / Current joint angle
+    Eigen::AngleAxis<Scalar> target_angle;  ///< 目标关节角 / Target joint angle
 
-    Eigen::Matrix<Scalar, 3, 3>
-        inertia;  ///< 关节的惯性矩阵 / Inertia matrix of the joint.
+    Eigen::Matrix<Scalar, 3, 3> inertia;  ///< 关节惯性矩阵 / Joint inertia matrix
 
-    Axis<Scalar> state_axis;   ///< 当前关节轴向 / Current axis orientation.
-    Axis<Scalar> target_axis;  ///< 目标关节轴向 / Target axis orientation.
+    Axis<Scalar> state_axis;   ///< 当前关节轴向 / Current axis orientation
+    Axis<Scalar> target_axis;  ///< 目标关节轴向 / Target axis orientation
 
-    Transform<Scalar>
-        state;  ///< 当前状态的变换矩阵 / Transformation matrix of the current state.
-    Transform<Scalar>
-        target;  ///< 目标状态的变换矩阵 / Transformation matrix of the target state.
+    Transform<Scalar> state;   ///< 当前状态变换 / Current state transform
+    Transform<Scalar> target;  ///< 目标状态变换 / Target state transform
   } Runtime;
 
-  Runtime runtime_;  ///< 关节的运行时数据 / Runtime data of the joint.
+  Runtime runtime_;  ///< 运行时状态 / Runtime state
 
-  Object<Scalar>* parent = nullptr;  ///< 指向父物体的指针 / Pointer to the parent object.
-  Object<Scalar>* child = nullptr;   ///< 指向子物体的指针 / Pointer to the child object.
-  Param param_;                      ///< 关节的参数配置 / Parameters of the joint.
+  Object<Scalar>* parent = nullptr;  ///< 父物体指针 / Parent object pointer
+  Object<Scalar>* child = nullptr;   ///< 子物体指针 / Child object pointer
+  Param param_;                      ///< 关节参数 / Joint parameters
 
   /**
-   * @brief 构造 `Joint` 关节对象。
-   *        Constructs a `Joint` object.
-   *
-   * @param axis 关节旋转轴 / Rotation axis of the joint.
-   * @param parent 关节的父对象 / Parent object of the joint.
-   * @param parent2this 父坐标系到该关节的变换。
-   * Transform from the parent frame to this joint.
-   * @param child 关节的子对象 / Child object of the joint.
-   * @param this2child 该关节到子坐标系的变换。
-   * Transform from this joint to the child frame.
-   *
-   * @note 包含动态内存分配。
-   *       Contains dynamic memory allocation.
+   * @brief 构造并挂接关节 / Construct and attach a joint
+   * @pre 拓扑构建与遍历须在同一上下文串行执行；`Joint` 与 `Object` 在树使用期间
+   *      须保持地址稳定且存活。
+   *      Topology construction and traversal must be serialized; `Joint` and `Object`
+   *      must remain alive at stable addresses while the tree is in use.
    */
   Joint(Axis<Scalar> axis, Object<Scalar>* parent, Transform<Scalar>& parent2this,
         Object<Scalar>* child, Transform<Scalar>& this2child)
       : parent(parent), child(child), param_({parent2this, this2child, axis, 1.0})
   {
+    runtime_.state_angle = Eigen::AngleAxis<Scalar>(Scalar(0), axis);
+    runtime_.target_angle = Eigen::AngleAxis<Scalar>(Scalar(0), axis);
     runtime_.inertia = Eigen::Matrix<Scalar, 3, 3>::Zero();
-    auto link = new typename Object<Scalar>::Link(this);
-    parent->joints.Add(*link);
+    parent->AddJoint(*this);
     child->parent = this;
   }
 
-  /**
-   * @brief 设置关节当前状态角度。
-   *        Sets the current state angle of the joint.
-   *
-   * 该函数确保角度值在 `[-π, π]` 之间。
-   * This function ensures the angle value remains within `[-π, π]`.
-   *
-   * @param state 需要设置的角度值（弧度） / The angle value to be set (in radians).
-   */
+  /// @brief 复制构造脱离拓扑的关节值（`parent`/`child` 置空） / Copy-construct
+  /// detached joint (`parent`/`child` null)
+  Joint(const Joint& other) : runtime_(other.runtime_), param_(other.param_) {}
+
+  /// @brief 移动构造脱离拓扑的关节值（`parent`/`child` 置空） / Move-construct
+  /// detached joint (`parent`/`child` null)
+  Joint(Joint&& other) noexcept
+      : runtime_(std::move(other.runtime_)), param_(std::move(other.param_))
+  {
+  }
+
+  /// @brief 复制赋值关节值，保留图边 (`parent`/`child`/`next_`/`attached_`) /
+  /// Copy-assign values while preserving graph edges
+  Joint& operator=(const Joint& other)
+  {
+    if (this != &other)
+    {
+      runtime_ = other.runtime_;
+      param_ = other.param_;
+    }
+    return *this;
+  }
+
+  /// @brief 移动赋值关节值，保留图边 (`parent`/`child`/`next_`/`attached_`) /
+  /// Move-assign values while preserving graph edges
+  Joint& operator=(Joint&& other) noexcept
+  {
+    if (this != &other)
+    {
+      runtime_ = std::move(other.runtime_);
+      param_ = std::move(other.param_);
+    }
+    return *this;
+  }
+
+  /// @brief 设置当前关节角（弧度，归一化到 [-π, π]） / Set current angle (rad,
+  /// wrapped to [-π, π])
   void SetState(Scalar state)
   {
     if (state > LibXR::PI)
@@ -134,15 +134,8 @@ class Joint
     runtime_.state_angle.axis() = param_.axis;
   }
 
-  /**
-   * @brief 设置关节的目标角度。
-   *        Sets the target angle of the joint.
-   *
-   * 该函数确保目标角度值在 `[-π, π]` 之间。
-   * This function ensures the target angle value remains within `[-π, π]`.
-   *
-   * @param target 目标角度值（弧度） / The target angle value (in radians).
-   */
+  /// @brief 设置目标关节角（弧度，归一化到 [-π, π]） / Set target angle (rad, wrapped
+  /// to [-π, π])
   void SetTarget(Scalar target)
   {
     if (target > LibXR::PI)
@@ -157,244 +150,255 @@ class Joint
     runtime_.target_angle.axis() = param_.axis;
   }
 
-  /**
-   * @brief 设置逆向运动学计算的步长系数。
-   *        Sets the step size coefficient for inverse kinematics calculations.
-   *
-   * 该参数用于调整关节在逆向运动学计算中的变化速率。
-   * This parameter adjusts the rate of change of the joint during inverse kinematics
-   * calculations.
-   *
-   * @param mult 逆向运动学步长系数 / The step size coefficient.
-   */
+  /// @brief 设置逆运动学步长系数 / Set inverse kinematics step multiplier
   void SetBackwardMult(Scalar mult) { param_.ik_mult = mult; }
+
+ private:
+  friend class Object<Scalar>;
+  Joint<Scalar>* next_ = nullptr;  ///< 侵入式兄弟关节指针 / Next sibling joint pointer
+  bool attached_ = false;          ///< 是否已挂接父链表 / Whether attached to parent list
 };
 
 /**
- * @brief 机器人中的物体（Object）类。
- *        Object class representing an entity in the robot.
- *
- * 该类表示机器人中的刚性体，如连杆、基座等，并提供运动学计算方法。
- * This class represents rigid bodies in the robot, such as links and bases,
- * and provides kinematic computation methods.
- *
- * @tparam Scalar 角度和位置的存储类型。
- *                The storage type for angles and positions.
+ * @brief 运动学刚体节点（连杆、基座等） / Kinematic rigid-body node (link, base, etc.)
+ * @tparam Scalar 数值类型 / Numeric type
  */
 template <typename Scalar>
 class Object
 {
  public:
-  typedef List::Node<Joint<Scalar>*> Link;  ///< 关节链接类型 / Type for linking joints.
-
-  /**
-   * @brief 物体参数结构体，存储物体的惯性参数。
-   *        Structure storing inertia parameters of the object.
-   */
+  /// @brief 物体惯性参数 / Object inertia parameters
   typedef struct
   {
-    Inertia<Scalar> inertia;
+    Inertia<Scalar> inertia;  ///< 惯性参数 / Inertia parameters
   } Param;
 
-  /**
-   * @brief 物体运行时状态结构体，存储物体的变换信息。
-   *        Structure storing runtime transformation data of the object.
-   */
+  /// @brief 物体运行时变换状态 / Object runtime transform state
   typedef struct
   {
-    Transform<Scalar>
-        state;  ///< 物体的当前状态变换矩阵 / Transformation matrix of the current state.
-    Transform<Scalar>
-        target;  ///< 物体的目标状态变换矩阵 / Transformation matrix of the target state.
+    Transform<Scalar> state;   ///< 当前状态变换 / Current state transform
+    Transform<Scalar> target;  ///< 目标状态变换 / Target state transform
   } Runtime;
 
-  List joints;  ///< 物体的关节列表 / List of joints associated with the object.
+  Joint<Scalar>* parent = nullptr;  ///< 父关节指针 / Parent joint pointer
 
-  Joint<Scalar>* parent = nullptr;  ///< 指向父关节的指针 / Pointer to the parent joint.
+  Param param_;      ///< 物体参数 / Object parameters
+  Runtime runtime_;  ///< 运行时状态 / Runtime state
 
-  Param param_;      ///< 物体参数 / Object parameters.
-  Runtime runtime_;  ///< 物体运行时状态 / Object runtime data.
+  /// @brief 复制构造脱离拓扑的物体值（`parent` 与子链表置空） / Copy-construct
+  /// detached object (`parent` and child list empty)
+  Object(const Object& other) : param_(other.param_), runtime_(other.runtime_) {}
+
+  /// @brief 移动构造脱离拓扑的物体值（`parent` 与子链表置空） / Move-construct
+  /// detached object (`parent` and child list empty)
+  Object(Object&& other) noexcept
+      : param_(std::move(other.param_)), runtime_(std::move(other.runtime_))
+  {
+  }
+
+  /// @brief 复制赋值物体值，保留图边 (`parent`/`joints_head_`) / Copy-assign values
+  /// while preserving graph edges
+  Object& operator=(const Object& other)
+  {
+    if (this != &other)
+    {
+      param_ = other.param_;
+      runtime_ = other.runtime_;
+    }
+    return *this;
+  }
+
+  /// @brief 移动赋值物体值，保留图边 (`parent`/`joints_head_`) / Move-assign values
+  /// while preserving graph edges
+  Object& operator=(Object&& other) noexcept
+  {
+    if (this != &other)
+    {
+      param_ = std::move(other.param_);
+      runtime_ = std::move(other.runtime_);
+    }
+    return *this;
+  }
 
   /**
-   * @brief 使用惯性参数构造 `Object` 对象。
-   *        Constructs an `Object` using inertia parameters.
-   *
-   * @param inertia 物体的惯性参数 / The inertia parameters of the object.
+   * @brief 按头插顺序遍历子关节 / Traverse attached joints in prepend order
+   * @param func 访问函数 `ErrorCode(Joint<Scalar>*)` / Visitor callable
+   * @return 首个非 `OK` 错误码或 `ErrorCode::OK` / First non-`OK` error or
+   * `ErrorCode::OK`
+   */
+  template <typename Func>
+  ErrorCode ForeachJoint(Func&& func) const
+  {
+    for (auto* joint = joints_head_; joint != nullptr; joint = joint->next_)
+    {
+      if (auto res = func(joint); res != ErrorCode::OK)
+      {
+        return res;
+      }
+    }
+    return ErrorCode::OK;
+  }
+
+  /**
+   * @brief 用惯性参数构造物体 / Construct an `Object` with inertia parameters
+   * @pre `Object` 在运动学树使用期间须保持地址稳定且存活。
+   *      `Object` must remain alive at a stable address while the tree is in use.
    */
   Object(Inertia<Scalar>& inertia) : param_({inertia}) {}
 
-  /**
-   * @brief 设置物体的位置信息。
-   *        Sets the position of the object.
-   *
-   * 该函数将 `pos` 赋值给 `runtime_.state`，用于更新物体的当前位置。
-   * This function assigns `pos` to `runtime_.state`, updating the current position of the
-   * object.
-   *
-   * @param pos 物体的新位置。
-   *            The new position of the object.
-   */
+  /// @brief 设置当前位置 / Set current position
   void SetPosition(const Position<Scalar>& pos) { runtime_.state = pos; }
 
-  /**
-   * @brief 设置物体的旋转信息（四元数表示）。
-   *        Sets the rotation of the object using a quaternion.
-   *
-   * 该函数将 `quat` 赋值给 `runtime_.state`，用于更新物体的当前旋转状态。
-   * This function assigns `quat` to `runtime_.state`, updating the current rotation state
-   * of the object.
-   *
-   * @param quat 物体的新旋转四元数。
-   *             The new quaternion representing the object's rotation.
-   */
+  /// @brief 设置当前姿态四元数 / Set current orientation quaternion
   void SetQuaternion(const Quaternion<Scalar>& quat) { runtime_.state = quat; }
 
+  /// @brief 逆向运动学递推虚接口 / Virtual backward kinematics hook
   virtual void CalcBackward() {}
+
+ private:
+  friend class Joint<Scalar>;
+
+  void AddJoint(Joint<Scalar>& joint)
+  {
+    ASSERT(!joint.attached_ && joint.next_ == nullptr);
+    joint.next_ = joints_head_;
+    joint.attached_ = true;
+    joints_head_ = &joint;
+  }
+
+  Joint<Scalar>* joints_head_ =
+      nullptr;  ///< 侵入式子关节链表头 / Intrusive child joint list head
 };
 
 /**
- * @brief 机器人末端点（EndPoint）类，继承自 Object。
- *        EndPoint class representing the end effector of a robotic system, inheriting
- * from Object.
- *
- * 该类用于处理机器人末端的目标位置与方向，
- * 并计算逆运动学（IK）以调整关节角度，使末端达到期望位置。
- * This class handles the target position and orientation of the robot's end effector
- * and computes inverse kinematics (IK) to adjust joint angles to reach the desired
- * position.
- *
- * @tparam Scalar 角度和位置的存储类型。
- *                The storage type for angles and positions.
+ * @brief 机器人末端执行器节点，支持雅可比伪逆逆运动学 / Robotic end-effector node
+ *        with Jacobian pseudo-inverse IK
+ * @tparam Scalar 数值类型 / Numeric type
  */
 template <typename Scalar>
 class EndPoint : public Object<Scalar>
 {
  private:
   Eigen::Matrix<Scalar, 6, Eigen::Dynamic>* jacobian_matrix_ =
-      nullptr;  ///< 雅可比矩阵，用于逆运动学计算 / Jacobian matrix for inverse kinematics
-                ///< calculations.
+      nullptr;  ///< 雅可比矩阵 / Jacobian matrix
   Eigen::Matrix<Scalar, Eigen::Dynamic, 1>* delta_theta_ =
-      nullptr;  ///< 关节角度调整量 / Joint angle adjustments.
+      nullptr;  ///< 关节角增量 / Joint angle delta
   Eigen::Matrix<Scalar, 6, 1> err_weight_ =
-      Eigen::Matrix<Scalar, 6, 1>::Constant(1);  ///< 误差权重矩阵 / Error weight matrix.
-  int joint_num_ = 0;  ///< 机器人末端至基座的关节数量 / Number of joints from the end
-                       ///< effector to the base.
+      Eigen::Matrix<Scalar, 6, 1>::Constant(1);  ///< 误差权重 / Error weight
+  int joint_num_ = 0;  ///< 末端到基座的关节数 / Joint count from end-effector to base
 
-  Quaternion<Scalar> target_quat_;  ///< 目标四元数方向 / Target quaternion orientation.
-  Position<Scalar> target_pos_;     ///< 目标位置 / Target position.
-  Scalar max_angular_velocity_ =
-      -1.0;  ///< 最大角速度（若小于 0 则无约束） / Maximum angular velocity (negative
-             ///< value means no limit).
-  Scalar max_line_velocity_ = -1.0;  ///< 最大线速度（若小于 0 则无约束） / Maximum linear
-                                     ///< velocity (negative value means no limit).
+  Quaternion<Scalar> target_quat_;      ///< 目标四元数 / Target quaternion
+  Position<Scalar> target_pos_;         ///< 目标位置 / Target position
+  Scalar max_angular_velocity_ = -1.0;  ///< 最大角速度（<0 无限制） / Max angular
+                                        ///< velocity (<0 unlimited)
+  Scalar max_line_velocity_ = -1.0;     ///< 最大线速度（<0 无限制） / Max linear velocity
+                                        ///< (<0 unlimited)
 
  public:
-  /**
-   * @brief 构造 `EndPoint` 末端点对象。
-   *        Constructs an `EndPoint` object.
-   *
-   * @param inertia 物体的惯性参数 / The inertia parameters of the object.
-   */
+  using Object<Scalar>::CalcBackward;
+
+  /// @brief 构造末端点 / Construct an `EndPoint`
   EndPoint(Inertia<Scalar>& inertia) : Object<Scalar>(inertia) {}
 
-  /**
-   * @brief 设置目标四元数方向。
-   *        Sets the target quaternion orientation.
-   *
-   * @param quat 目标四元数 / The target quaternion.
-   */
+  /// @brief 复制构造脱离拓扑的末端点（重置 IK 缓存） / Copy-construct detached
+  /// `EndPoint` with cleared IK caches
+  EndPoint(const EndPoint& other)
+      : Object<Scalar>(other),
+        err_weight_(other.err_weight_),
+        target_quat_(other.target_quat_),
+        target_pos_(other.target_pos_),
+        max_angular_velocity_(other.max_angular_velocity_),
+        max_line_velocity_(other.max_line_velocity_)
+  {
+  }
+
+  /// @brief 移动构造脱离拓扑的末端点（重置 IK 缓存） / Move-construct detached
+  /// `EndPoint` with cleared IK caches
+  EndPoint(EndPoint&& other) noexcept
+      : Object<Scalar>(std::move(other)),
+        err_weight_(std::move(other.err_weight_)),
+        target_quat_(std::move(other.target_quat_)),
+        target_pos_(std::move(other.target_pos_)),
+        max_angular_velocity_(other.max_angular_velocity_),
+        max_line_velocity_(other.max_line_velocity_)
+  {
+  }
+
+  /// @brief 复制赋值目标与权重，保留图边与 IK 缓存 / Copy-assign targets/weights while
+  /// preserving graph edges and IK caches
+  EndPoint& operator=(const EndPoint& other)
+  {
+    if (this != &other)
+    {
+      Object<Scalar>::operator=(other);
+      err_weight_ = other.err_weight_;
+      target_quat_ = other.target_quat_;
+      target_pos_ = other.target_pos_;
+      max_angular_velocity_ = other.max_angular_velocity_;
+      max_line_velocity_ = other.max_line_velocity_;
+    }
+    return *this;
+  }
+
+  /// @brief 移动赋值目标与权重，保留图边与 IK 缓存 / Move-assign targets/weights while
+  /// preserving graph edges and IK caches
+  EndPoint& operator=(EndPoint&& other) noexcept
+  {
+    if (this != &other)
+    {
+      Object<Scalar>::operator=(std::move(other));
+      err_weight_ = std::move(other.err_weight_);
+      target_quat_ = std::move(other.target_quat_);
+      target_pos_ = std::move(other.target_pos_);
+      max_angular_velocity_ = other.max_angular_velocity_;
+      max_line_velocity_ = other.max_line_velocity_;
+    }
+    return *this;
+  }
+
+  /// @brief 设置目标四元数 / Set target quaternion
   void SetTargetQuaternion(const Quaternion<Scalar>& quat) { target_quat_ = quat; }
 
-  /**
-   * @brief 设置目标位置。
-   *        Sets the target position.
-   *
-   * @param pos 目标位置 / The target position.
-   */
+  /// @brief 设置目标位置 / Set target position
   void SetTargetPosition(const Position<Scalar>& pos) { target_pos_ = pos; }
 
-  /**
-   * @brief 设置误差权重矩阵。
-   *        Sets the error weight matrix.
-   *
-   * 该矩阵用于调整不同方向上的误差贡献权重。
-   * This matrix is used to adjust the contribution weights of errors in different
-   * directions.
-   *
-   * @param weight 误差权重矩阵 / The error weight matrix.
-   */
+  /// @brief 设置 6 维误差权重 / Set 6D error weights
   void SetErrorWeight(const Eigen::Matrix<Scalar, 6, 1>& weight) { err_weight_ = weight; }
 
-  /**
-   * @brief 设置最大角速度。
-   *        Sets the maximum angular velocity.
-   *
-   * 该函数用于限制末端点旋转变化的速率。
-   * This function limits the rate of rotational changes at the end effector.
-   *
-   * @param velocity 角速度上限（负值表示无限制）。
-   * The maximum angular velocity (negative value means no limit).
-   */
+  /// @brief 设置最大角速度（仅当线/角速度上限均 > 0 时启用限幅） / Set max angular
+  /// velocity (clamped only when both limits > 0)
   void SetMaxAngularVelocity(Scalar velocity) { max_angular_velocity_ = velocity; }
 
-  /**
-   * @brief 获取末端点位置误差。
-   *        Gets the position error of the end effector.
-   *
-   * 该误差表示当前状态与目标位置之间的差值。
-   * This error represents the difference between the current state and the target
-   * position.
-   *
-   * @return 位置误差向量 / The position error vector.
-   */
+  /// @brief 获取位置误差 / Get position error
   Eigen::Matrix<Scalar, 3, 1> GetPositionError()
   {
     return target_pos_ - Object<Scalar>::runtime_.target.translation;
   }
 
-  /**
-   * @brief 获取末端点方向误差。
-   *        Gets the orientation error of the end effector.
-   *
-   * 计算当前方向和目标方向的四元数误差。
-   * Computes the quaternion error between the current and target orientations.
-   *
-   * @return 方向误差的四元数 / The quaternion representing the orientation error.
-   */
+  /// @brief 获取姿态四元数误差 / Get orientation quaternion error
   Eigen::Quaternion<Scalar> GetQuaternionError()
   {
     return Object<Scalar>::runtime_.target.rotation / target_quat_;
   }
 
-  /**
-   * @brief 设置最大线速度。
-   *        Sets the maximum linear velocity.
-   *
-   * 该函数用于限制末端点线性移动的速率。
-   * This function limits the rate of linear movement at the end effector.
-   *
-   * @param velocity 线速度上限（负值表示无限制）。
-   * The maximum linear velocity (negative value means no limit).
-   */
+  /// @brief 设置最大线速度（仅当线/角速度上限均 > 0 时启用限幅） / Set max linear
+  /// velocity (clamped only when both limits > 0)
   void SetMaxLineVelocity(Scalar velocity) { max_line_velocity_ = velocity; }
 
   /**
-   * @brief 计算逆运动学（IK），调整关节角度以达到目标位置和方向。
-   *        Computes inverse kinematics (IK) to adjust joint angles for reaching the
-   * target position and orientation.
-   *
-   * 该函数采用雅可比矩阵求解最优关节角度调整量，并进行迭代优化。
-   * This function uses the Jacobian matrix to compute optimal joint angle adjustments and
-   * performs iterative optimization.
-   *
-   * @param dt 时间步长 / Time step.
-   * @param max_step 最大迭代步数 / Maximum number of iterations.
-   * @param max_err 允许的最大误差 / Maximum allowable error.
-   * @param step_size 逆运动学步长 / Step size for inverse kinematics.
-   * @return 计算后的误差向量 / The computed error vector.
-   *
-   * @note 包含动态内存分配。
-   *       Contains dynamic memory allocation.
+   * @brief 雅可比伪逆迭代求解逆运动学 / Solve inverse kinematics via Jacobian
+   *        pseudo-inverse iteration
+   * @param dt 时间步长 / Time step
+   * @param max_step 最大迭代步数（须 > 0 才执行迭代） / Maximum iteration steps
+   *                 (> 0 to iterate)
+   * @param max_err 收敛误差阈值 / Convergence error threshold
+   * @param step_size 迭代步长系数 / Iteration step size
+   * @return 最终加权 6 维误差向量 / Final weighted 6D error vector
+   * @note 首次调用会动态分配雅可比与增量矩阵；仅当线/角速度上限均 > 0 时限幅，
+   *       且当前实现将最大角/线速度分别乘 `dt` 用于位置/角度步长。
+   *       Allocates Jacobian and delta matrices on first call; clamps only when both
+   *       velocity limits > 0, and cross-applies `max_angular_velocity_ * dt` to
+   *       position and `max_line_velocity_ * dt` to angle.
    */
   Eigen::Matrix<Scalar, 6, 1> CalcBackward(Scalar dt, int max_step = 10,
                                            Scalar max_err = 1e-3, Scalar step_size = 1.0)
@@ -543,98 +547,72 @@ class EndPoint : public Object<Scalar>
 };
 
 /**
- * @brief 机器人起始点（StartPoint）类，继承自 Object。
- *        StartPoint class representing the base or root of a robotic kinematic chain,
- * inheriting from Object.
- *
- * 该类作为运动学链的起始点，负责计算前向运动学、逆向运动学、
- * 质心计算以及惯性计算等关键功能。
- * This class serves as the starting point of a kinematic chain and is responsible for
- * computing forward kinematics, inverse kinematics, center of mass calculation,
- * and inertia computation.
- *
- * @tparam Scalar 角度和位置的存储类型。
- *                The storage type for angles and positions.
+ * @brief 运动学链根节点，负责前向运动学、质心与惯性计算 / Kinematic chain root
+ *        handling FK, center of mass, and inertia
+ * @tparam Scalar 数值类型 / Numeric type
  */
 template <typename Scalar>
 class StartPoint : public Object<Scalar>
 {
  public:
-  CenterOfMass<Scalar> cog;  ///< 机器人质心 / The center of mass of the robot.
+  CenterOfMass<Scalar> cog;  ///< 系统总质心 / System center of mass
 
-  /**
-   * @brief 构造 `StartPoint` 物体对象。
-   *        Constructs a `StartPoint` object.
-   *
-   * @param inertia 物体的惯性参数 / The inertia parameters of the object.
-   */
+  /// @brief 构造根节点 / Construct a `StartPoint`
   StartPoint(Inertia<Scalar>& inertia) : Object<Scalar>(inertia) {}
 
-  /**
-   * @brief 计算当前状态的前向运动学（FK）。
-   *        Computes forward kinematics (FK) for the current state.
-   *
-   * 该函数遍历所有关节，根据当前状态计算其空间变换矩阵。
-   * This function traverses all joints and calculates their spatial transformations based
-   * on the current state.
-   */
+  /// @brief 计算当前状态的前向运动学 / Compute forward kinematics for current state
   void CalcForward()
   {
     this->runtime_.target = this->runtime_.state;
     auto fun = [&](Joint<Scalar>* joint) { return ForwardForeachFunLoop(joint, *this); };
-    this->joints.template Foreach<Joint<Scalar>*>(fun);
+    this->ForeachJoint(fun);
   }
 
-  /**
-   * @brief 计算目标状态的前向运动学（FK）。
-   *        Computes forward kinematics (FK) for the target state.
-   *
-   * 该函数用于目标位置调整，确保所有关节正确响应目标状态的变化。
-   * This function is used for target position adjustments, ensuring all joints
-   * correctly respond to changes in the target state.
-   */
+  /// @brief 计算目标状态的前向运动学 / Compute forward kinematics for target state
   void CalcTargetForward()
   {
     this->runtime_.target = this->runtime_.state;
     auto fun = [&](Joint<Scalar>* joint)
     { return TargetForwardForeachFunLoop(joint, *this); };
-    this->joints.template Foreach<Joint<Scalar>*>(fun);
+    this->ForeachJoint(fun);
   }
 
-  /**
-   * @brief 计算机器人系统的惯性分布。
-   *        Computes the inertia distribution of the robotic system.
-   *
-   * 该函数遍历所有关节，并根据质心和旋转惯性矩计算整体惯性分布。
-   * This function traverses all joints and calculates the overall inertia distribution
-   * based on the center of mass and rotational inertia matrix.
-   */
+  /// @brief 计算整棵树的等效惯性 / Compute system inertia distribution
   void CalcInertia()
   {
     Joint<Scalar>* res = nullptr;
     auto fun = [&](Joint<Scalar>* joint)
     { return InertiaForeachFunLoopStart(joint, res); };
-    this->joints.template Foreach<Joint<Scalar>*>(fun);
+    this->ForeachJoint(fun);
   }
 
   /**
-   * @brief 计算机器人系统的质心。
-   *        Computes the center of mass (CoM) of the robotic system.
-   *
-   * 该函数遍历所有关节，并利用惯性计算系统整体质心位置。
-   * This function traverses all joints and uses inertia calculations
-   * to determine the overall center of mass.
+   * @brief 计算系统总质心（总质量 <= 0 时写入零质量及根节点位置，避免 0/0 NaN） /
+   *        Compute system CoM (writes zero mass and root position when total mass
+   *        <= 0)
    */
   void CalcCenterOfMass()
   {
-    this->cog = CenterOfMass<Scalar>(this->param_.inertia, this->runtime_.state);
-    this->joints.Foreach(CenterOfMassForeachFunLoop, *this);
+    Scalar total_mass = this->param_.inertia.mass;
+    Eigen::Matrix<Scalar, 3, 1> weighted_pos =
+        static_cast<const Eigen::Matrix<Scalar, 3, 1>&>(
+            this->runtime_.state.translation) *
+        this->param_.inertia.mass;
+    auto fun = [&](Joint<Scalar>* joint)
+    { return CenterOfMassForeachFunLoop(joint, total_mass, weighted_pos); };
+    this->ForeachJoint(fun);
+    if (total_mass > Scalar(0))
+    {
+      this->cog =
+          CenterOfMass<Scalar>(total_mass, Position<Scalar>(weighted_pos / total_mass));
+    }
+    else
+    {
+      this->cog = CenterOfMass<Scalar>(Scalar(0), this->runtime_.state.translation);
+    }
   }
 
-  /**
-   * @brief 计算起始点惯性（首次遍历）。
-   *        Computes the inertia of the start point (first traversal).
-   */
+  /// @brief 递归累加首层关节惯性 / Recursively accumulate first-level joint inertia
   static ErrorCode InertiaForeachFunLoopStart(Joint<Scalar>* joint, Joint<Scalar>* parent)
   {
     UNUSED(parent);
@@ -653,16 +631,13 @@ class StartPoint : public Object<Scalar>
     auto fun_start = [&](Joint<Scalar>* child_joint)
     { return InertiaForeachFunLoopStart(child_joint, joint); };
 
-    joint->child->joints.template Foreach<Joint<Scalar>*>(fun_loop);
-    joint->child->joints.template Foreach<Joint<Scalar>*>(fun_start);
+    joint->child->ForeachJoint(fun_loop);
+    joint->child->ForeachJoint(fun_start);
 
     return ErrorCode::OK;
   }
 
-  /**
-   * @brief 计算机器人系统的惯性（后续遍历）。
-   *        Computes the inertia of the robotic system (subsequent traversal).
-   */
+  /// @brief 递归累加子关节惯性 / Recursively accumulate child joint inertia
   static ErrorCode InertiaForeachFunLoop(Joint<Scalar>* joint, Joint<Scalar>* parent)
   {
     auto new_inertia =
@@ -676,15 +651,12 @@ class StartPoint : public Object<Scalar>
     auto fun_loop = [&](Joint<Scalar>* child_joint)
     { return InertiaForeachFunLoop(child_joint, joint); };
 
-    joint->child->joints.template Foreach<Joint<Scalar>*>(fun_loop);
+    joint->child->ForeachJoint(fun_loop);
 
     return ErrorCode::OK;
   }
 
-  /**
-   * @brief 计算当前状态的前向运动学（FK）。
-   *        Computes forward kinematics (FK) for the current state.
-   */
+  /// @brief 递归计算当前状态前向运动学 / Recursively compute current-state FK
   static ErrorCode ForwardForeachFunLoop(Joint<Scalar>* joint, StartPoint<Scalar>& start)
   {
     Transform<Scalar> t_joint(joint->parent->runtime_.state + joint->param_.parent2this);
@@ -708,15 +680,12 @@ class StartPoint : public Object<Scalar>
     auto fun = [&](Joint<Scalar>* child_joint)
     { return ForwardForeachFunLoop(child_joint, start); };
 
-    joint->child->joints.template Foreach<Joint<Scalar>*>(fun);
+    joint->child->ForeachJoint(fun);
 
     return ErrorCode::OK;
   }
 
-  /**
-   * @brief 计算目标状态的前向运动学（FK）。
-   *        Computes forward kinematics (FK) for the target state.
-   */
+  /// @brief 递归计算目标状态前向运动学 / Recursively compute target-state FK
   static ErrorCode TargetForwardForeachFunLoop(Joint<Scalar>* joint,
                                                StartPoint<Scalar>& start)
   {
@@ -736,24 +705,27 @@ class StartPoint : public Object<Scalar>
     auto fun = [&](Joint<Scalar>* child_joint)
     { return TargetForwardForeachFunLoop(child_joint, start); };
 
-    joint->child->joints.template Foreach<Joint<Scalar>*>(fun);
+    joint->child->ForeachJoint(fun);
 
     return ErrorCode::OK;
   }
 
   /**
-   * @brief 计算系统的质心。
-   *        Computes the center of mass of the system.
+   * @brief 累加子树质量与一阶质量矩 / Accumulate subtree mass and first mass moment.
    */
-  static ErrorCode CenterOfMassForeachFunLoop(Joint<Scalar>* joint,
-                                              StartPoint<Scalar>& start)
+  static ErrorCode CenterOfMassForeachFunLoop(Joint<Scalar>* joint, Scalar& total_mass,
+                                              Eigen::Matrix<Scalar, 3, 1>& weighted_pos)
   {
-    CenterOfMass<Scalar> child_cog(joint->child->param_.inertia,
-                                   joint->child->runtime_.state);
+    const Scalar child_mass = joint->child->param_.inertia.mass;
+    total_mass += child_mass;
+    weighted_pos += static_cast<const Eigen::Matrix<Scalar, 3, 1>&>(
+                        joint->child->runtime_.state.translation) *
+                    child_mass;
 
-    start.cog += child_cog;
+    auto fun = [&](Joint<Scalar>* child_joint)
+    { return CenterOfMassForeachFunLoop(child_joint, total_mass, weighted_pos); };
 
-    joint->child->joints.Foreach(TargetForwardForeachFunLoop, start);
+    joint->child->ForeachJoint(fun);
 
     return ErrorCode::OK;
   }
@@ -762,5 +734,3 @@ class StartPoint : public Object<Scalar>
 }  // namespace Kinematic
 
 }  // namespace LibXR
-
-#endif

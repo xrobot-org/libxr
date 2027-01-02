@@ -18,6 +18,13 @@ namespace LibXR
 
 bool ESP32ADC::InitOneshot()
 {
+#if SOC_ADC_DIG_CTRL_SUPPORTED && !SOC_ADC_RTC_CTRL_SUPPORTED && (SOC_ADC_PERIPH_NUM > 1)
+  if (!EnsureSharedOneshotMutex())
+  {
+    return false;
+  }
+#endif
+
   DEV_ASSERT(oneshot_hal_ == nullptr);
   if (oneshot_hal_ != nullptr)
   {
@@ -41,6 +48,8 @@ bool ESP32ADC::InitOneshot()
                                    ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED,
                                    &unit_cfg.clk_src_freq_hz) != ESP_OK)
   {
+    delete oneshot_hal_;
+    oneshot_hal_ = nullptr;
     return false;
   }
   adc_apb_periph_claim();
@@ -72,7 +81,6 @@ bool ESP32ADC::InitOneshot()
     ConfigureAnalogPad(channel_ids_[i]);
     channel_ready_[i] = false;
     latest_values_[i] = 0.0f;
-    latest_raw_[i] = 0U;
   }
 
   backend_ = Backend::ONESHOT;

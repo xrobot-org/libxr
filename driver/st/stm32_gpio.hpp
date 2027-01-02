@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 #include "gpio.hpp"
 #include "main.h"
 
@@ -53,6 +55,14 @@
     "Ambiguous STM32 GPIO layout detection: both F1 and MODER layout signatures are present."
 #endif
 
+#if defined(STM32WB0x_HAL_GPIO_H) || defined(STM32WL3x_HAL_GPIO_H) ||  \
+    defined(STM32WL4x_HAL_GPIO_H) || defined(STM32WL4xx_HAL_GPIO_H) || \
+    (defined(GPIO_MODE_IT_LEVEL_HIGH) && defined(GPIO_MODE_IT_LEVEL_LOW))
+#define XR_STM32_GPIO_PORT_EXTI 1
+#else
+#define XR_STM32_GPIO_PORT_EXTI 0
+#endif
+
 namespace LibXR
 {
 /**
@@ -63,6 +73,12 @@ class STM32GPIO final : public GPIO
  public:
   /**
    * @brief 构造 GPIO 对象 / Construct GPIO object
+   * @param port GPIO 端口 / GPIO port.
+   * @param pin 引脚掩码（EXTI/IRQ 注册及引脚配置路径须为单引脚掩码，`PIN_0 | PIN_1`
+   *            无效） /
+   *            Pin bitmask (single-pin bitmask required for EXTI/IRQ registration and pin
+   *            configuration paths; `PIN_0 | PIN_1` is invalid).
+   * @param irq 外部中断线 / EXTI interrupt line.
    */
   STM32GPIO(GPIO_TypeDef* port, uint16_t pin, IRQn_Type irq = NonMaskableInt_IRQn);
 
@@ -84,6 +100,21 @@ class STM32GPIO final : public GPIO
 
   ErrorCode DisableInterrupt();
 
+  /**
+   * @brief 配置 GPIO 工作模式与上下拉 / Configure GPIO direction and pull mode.
+   *
+   * @param config 目标 GPIO 配置 / Target GPIO configuration.
+   * @return ErrorCode 操作结果 / Operation result.
+   * @note 非中断方向走无锁寄存器快路径，同一 GPIO 端口的并发重配（及双核器件跨核共享
+   *       GPIO/EXTI 寄存器配置）须由调用方串行化；中断模式需在 STM32PrimaskGuard 内调用
+   *       HAL_GPIO_Init()，在低主频 MCU 高位引脚上可能屏蔽中断数微秒，建议在初始化或
+   *       低优先级上下文调用 / Non-interrupt directions use the lockless register fast
+   *       path, so concurrent SetConfig() calls on the same GPIO port (and cross-core
+   *       shared GPIO/EXTI setup on dual-core MCUs) must be serialized by the caller;
+   *       interrupt modes call HAL_GPIO_Init() under STM32PrimaskGuard, which may mask
+   *       IRQs for several microseconds on slower MCUs for high pin indices (call during
+   *       init or low-priority contexts).
+   */
   inline ErrorCode SetConfig(Configuration config)
   {
     const bool IS_NON_IRQ_DIRECTION =
@@ -155,14 +186,16 @@ class STM32GPIO final : public GPIO
       if (config.direction != Direction::INPUT)
       {
         const uint32_t PIN_MASK = 0x1u << PIN_POS;
+        uint32_t otyper = port_->OTYPER;
         if (config.direction == Direction::OUTPUT_OPEN_DRAIN)
         {
-          port_->OTYPER |= PIN_MASK;
+          otyper |= PIN_MASK;
         }
         else
         {
-          port_->OTYPER &= ~PIN_MASK;
+          otyper &= ~PIN_MASK;
         }
+        port_->OTYPER = otyper;
 
 #if XR_STM32_GPIO_HAS_OSPEEDR
         uint32_t ospeedr = port_->OSPEEDR;
@@ -228,14 +261,40 @@ class STM32GPIO final : public GPIO
 
     gpio_init.Speed = GPIO_SPEED_FREQ_HIGH;
 
-    HAL_GPIO_Init(port_, &gpio_init);
+    InitInterruptPin(&gpio_init);
 
     return ErrorCode::OK;
   }
 
-  static STM32GPIO* map[16];  // NOLINT
+#if XR_STM32_GPIO_PORT_EXTI
+#ifdef GPIOD
+  static constexpr std::size_t PORT_COUNT =
+      4U;  ///< 支持 Port EXTI 映射的 GPIO 端口数 / Number of GPIO ports mapped for port
+           ///< EXTI.
+#elif defined(GPIOC)
+  static constexpr std::size_t PORT_COUNT =
+      3U;  ///< 支持 Port EXTI 映射的 GPIO 端口数 / Number of GPIO ports mapped for port
+           ///< EXTI.
+#elif defined(GPIOB)
+  static constexpr std::size_t PORT_COUNT =
+      2U;  ///< 支持 Port EXTI 映射的 GPIO 端口数 / Number of GPIO ports mapped for port
+           ///< EXTI.
+#else
+  static constexpr std::size_t PORT_COUNT =
+      1U;  ///< 支持 Port EXTI 映射的 GPIO 端口数 / Number of GPIO ports mapped for port
+           ///< EXTI.
+#endif
+  static STM32GPIO* map[PORT_COUNT]
+                       [16];  ///< 按端口与 EXTI 线路号索引的 GPIO 实例表 / GPIO instance
+                              ///< map indexed by port and EXTI line. NOLINT
+#else
+  static STM32GPIO* map[16];  ///< 按 EXTI 线路号索引的 GPIO 实例表 / GPIO instance map
+                              ///< indexed by EXTI line. NOLINT
+#endif
 
  private:
+  void InitInterruptPin(GPIO_InitTypeDef* gpio_init);
+
   GPIO_TypeDef* port_;
   uint16_t pin_;
   IRQn_Type irq_;
