@@ -134,6 +134,7 @@ static inline uint32_t ComputeAsyncTimeoutMs(size_t wire_bytes, uint32_t scl_hz)
           : total_ms);
 }
 
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
 static inline bool IsCacheAlignedSpan(RawData buf)
 {
   return buf.size_ == 0U ||
@@ -141,6 +142,7 @@ static inline bool IsCacheAlignedSpan(RawData buf)
           (reinterpret_cast<uintptr_t>(buf.addr_) % HW_CACHE_LINE_SIZE) == 0U &&
           (buf.size_ % HW_CACHE_LINE_SIZE) == 0U);
 }
+#endif
 
 static void ResolveI2CIrqns(const I2C_TypeDef* instance, IRQn_Type& ev_irqn,
                             IRQn_Type& er_irqn)

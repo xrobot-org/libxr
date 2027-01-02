@@ -72,6 +72,7 @@ stm32_spi_id_t STM32_SPI_GetID(SPI_TypeDef* addr)
 
 namespace
 {
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
 constexpr bool IsCacheAlignedSpan(RawData buf)
 {
   return buf.size_ == 0U ||
@@ -79,6 +80,7 @@ constexpr bool IsCacheAlignedSpan(RawData buf)
           (reinterpret_cast<uintptr_t>(buf.addr_) % HW_CACHE_LINE_SIZE) == 0U &&
           (buf.size_ % HW_CACHE_LINE_SIZE) == 0U);
 }
+#endif
 
 SPI::Prescaler MapHalPrescaler(uint32_t hal_presc)
 {

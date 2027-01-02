@@ -459,7 +459,7 @@ class JtagDp final
 
   static void PackLe64(uint64_t word, uint32_t byte_count, uint8_t* out)
   {
-    for (uint32_t i = 0u; i < byte_count; ++i)
+    for (uint32_t i = 0u; i < byte_count && i < 8u; ++i)
     {
       out[i] = static_cast<uint8_t>((word >> (i * 8u)) & 0xFFu);
     }
